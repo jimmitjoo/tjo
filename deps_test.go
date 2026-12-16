@@ -15,8 +15,6 @@ import (
 // SDK and three mail vendors (#97). Nothing noticed, because a dependency
 // nobody calls compiles perfectly.
 //
-// The list grows as each of those leaves the core.
-//
 // What this package links is what every application links, so its closure is
 // the thing to check. A prefix listed here that turns up again fails the build
 // rather than a later audit.
@@ -28,6 +26,8 @@ func TestCoreLinksNoOptInBackend(t *testing.T) {
 
 	forbidden := []string{
 		"github.com/jimmitjoo/tjo/email",
+		"github.com/jimmitjoo/tjo/otel",
+		"go.opentelemetry.io/",
 		"github.com/jimmitjoo/tjo/sms",
 		"github.com/jimmitjoo/tjo/filesystems/",
 		"github.com/aws/",

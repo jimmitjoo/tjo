@@ -2,6 +2,8 @@ package tjo
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/filesystems"
+	"github.com/jimmitjoo/tjo/otel"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // newTestRoot is an application directory with an empty .env. Every setting a
@@ -23,7 +27,8 @@ func newTestRoot(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, ".env"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"DATABASE_TYPE", "CACHE", "S3_BUCKET", "MINIO_SECRET", "SMS_PROVIDER", "SMTP_HOST", "MAILER_API"} {
+	for _, key := range []string{"DATABASE_TYPE", "CACHE", "S3_BUCKET", "MINIO_SECRET", "SMS_PROVIDER", "SMTP_HOST", "MAILER_API",
+		"OTEL_ENABLED", "OTEL_SERVICE_NAME", "OTEL_EXPORTER"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("SESSION_TYPE", "cookie")
@@ -42,6 +47,21 @@ func (m *providerModule) Initialize(app any) error {
 	return nil
 }
 
+// tracingModule contributes request middleware the way the otel module does.
+type tracingModule struct {
+	testModule
+	seen []string
+}
+
+func (m *tracingModule) HTTPMiddleware() (func(http.Handler) http.Handler, error) {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m.seen = append(m.seen, r.Method+" "+r.URL.Path)
+			next.ServeHTTP(w, r)
+		})
+	}, nil
+}
+
 // nopFS and nopCache satisfy their interfaces and store nothing.
 type nopFS struct{ filesystems.FS }
 type nopCache struct{ cache.Cache }
@@ -58,43 +78,43 @@ func TestNewRefusesAConfiguredBackendNobodyProvides(t *testing.T) {
 		name     string
 		env      map[string]string
 		register string
-		module   string
-		provide  func(*Tjo)
+		provider Module
 	}{
 		{
 			name:     "s3",
 			env:      map[string]string{"S3_BUCKET": "uploads"},
 			register: "s3filesystem.NewModule()",
-			module:   "s3filesystem",
-			provide:  func(g *Tjo) { g.Data.Files.Register("s3", nopFS{}) },
+			provider: &providerModule{testModule{name: "s3filesystem"}, func(g *Tjo) { g.Data.Files.Register("s3", nopFS{}) }},
 		},
 		{
 			name:     "badger",
 			env:      map[string]string{"CACHE": "badger"},
 			register: "badgercache.NewModule()",
-			module:   "badgercache",
-			provide:  func(g *Tjo) { g.Data.Cache = nopCache{} },
+			provider: &providerModule{testModule{name: "badgercache"}, func(g *Tjo) { g.Data.Cache = nopCache{} }},
 		},
 		{
 			name:     "email over smtp",
 			env:      map[string]string{"SMTP_HOST": "smtp.example.com"},
 			register: "email.NewModule()",
-			module:   "email",
-			provide:  func(*Tjo) {},
+			provider: &testModule{name: "email"},
 		},
 		{
 			name:     "email over an api",
 			env:      map[string]string{"MAILER_API": "mailgun"},
 			register: "email.NewModule()",
-			module:   "email",
-			provide:  func(*Tjo) {},
+			provider: &testModule{name: "email"},
+		},
+		{
+			name:     "tracing",
+			env:      map[string]string{"OTEL_ENABLED": "true", "OTEL_SERVICE_NAME": "orders", "OTEL_EXPORTER": "none"},
+			register: "otel.NewModule()",
+			provider: &tracingModule{testModule: testModule{name: "otel"}},
 		},
 		{
 			name:     "sms",
 			env:      map[string]string{"SMS_PROVIDER": "twilio"},
 			register: "sms.NewModule()",
-			module:   "sms",
-			provide:  func(*Tjo) {},
+			provider: &testModule{name: "sms"},
 		},
 	}
 
@@ -113,8 +133,7 @@ func TestNewRefusesAConfiguredBackendNobodyProvides(t *testing.T) {
 				t.Errorf("the error does not say what to register: %v", err)
 			}
 
-			provider := &providerModule{testModule: testModule{name: tt.module}, provide: tt.provide}
-			if err := (&Tjo{}).New(root, provider); err != nil {
+			if err := (&Tjo{}).New(root, tt.provider); err != nil {
 				t.Errorf("New failed although a module provided the backend: %v", err)
 			}
 		})
@@ -167,5 +186,65 @@ func TestEmailModuleIsConfiguredFromDotEnv(t *testing.T) {
 	}
 	if !module.IsConfigured() {
 		t.Error("the module reports itself unconfigured")
+	}
+}
+
+// TestTracingWrapsTheRequestsTheRouterRejects is the order, tested through the
+// router, and with the real module.
+//
+// Tracing used to be mounted by the core, first, from a provider the core
+// built. As a module it is initialised last, after the router exists, and a
+// router takes no middleware once it has routes. Mounting it from Initialize
+// would have worked and put it innermost, behind the session and CSRF layers,
+// where every request they turn away disappears from the traces. A rejected
+// request is exactly the one worth a span.
+func TestTracingWrapsTheRequestsTheRouterRejects(t *testing.T) {
+	root := newTestRoot(t)
+	t.Setenv("OTEL_ENABLED", "true")
+	t.Setenv("OTEL_SERVICE_NAME", "orders")
+	t.Setenv("OTEL_EXPORTER", "none")
+
+	module := otel.NewModule()
+	app := &Tjo{}
+	if err := app.New(root, module); err != nil {
+		t.Fatal(err)
+	}
+	defer app.Shutdown(context.Background())
+
+	if module.Provider == nil {
+		t.Fatal("the module has no provider after New")
+	}
+	recorder := tracetest.NewSpanRecorder()
+	module.Provider.TracerProvider().RegisterSpanProcessor(recorder)
+
+	app.HTTP.Router.Post("/orders", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the handler ran: the request was supposed to be rejected before it")
+	})
+
+	// No CSRF token, so the router answers before the handler does.
+	rec := httptest.NewRecorder()
+	app.HTTP.Router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/orders", nil))
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want the router's 403: this test proves nothing unless the request is rejected", rec.Code)
+	}
+	if n := len(recorder.Ended()); n != 1 {
+		t.Errorf("%d spans for a rejected request, want 1: tracing is not the outermost middleware", n)
+	}
+}
+
+// TestNewRefusesAnOTelModuleThatCannotTrace is new core with an old module,
+// which is a build list Go will happily select. An otel module from before the
+// hook existed registers, initialises, and installs nothing, and the
+// application would run untraced without a word.
+func TestNewRefusesAnOTelModuleThatCannotTrace(t *testing.T) {
+	root := newTestRoot(t)
+
+	err := (&Tjo{}).New(root, &testModule{name: "otel"})
+	if err == nil {
+		t.Fatal("an otel module with no HTTPMiddleware was accepted")
+	}
+	if !strings.Contains(err.Error(), "github.com/jimmitjoo/tjo/otel") {
+		t.Errorf("the error does not say what to upgrade: %v", err)
 	}
 }

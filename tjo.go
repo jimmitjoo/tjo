@@ -18,7 +18,6 @@ import (
 	"github.com/jimmitjoo/tjo/config"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
-	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/session"
 	"github.com/joho/godotenv"
@@ -112,8 +111,15 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	g.RootPath = rootPath
 	g.AppName = g.Config.App.Name
 
-	// Initialize module registry
+	// Register the modules now and initialise them last. Registration is only
+	// bookkeeping, and the router has to know which modules there are while it
+	// is being built: see requestMiddleware.
 	g.Modules = NewModuleRegistry()
+	for _, m := range modules {
+		if err := g.Modules.Register(m); err != nil {
+			return fmt.Errorf("failed to register module: %w", err)
+		}
+	}
 
 	// Initialize services
 	g.Logging = &LoggingService{}
@@ -208,6 +214,11 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// Setup HTTP router. Must come after InitSession: routes() gates
 	// SessionLoad and NoSurf behind a non-nil g.HTTP.Session, so building the
 	// router first silently ships every app without session or CSRF middleware.
+	g.HTTP.middleware, err = g.requestMiddleware()
+	if err != nil {
+		return err
+	}
+
 	g.HTTP.Router, err = g.routes()
 	if err != nil {
 		return err
@@ -229,18 +240,54 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	g.createRenderer()
 
-	// Register and initialize user-provided modules
-	for _, m := range modules {
-		if err := g.Modules.Register(m); err != nil {
-			return fmt.Errorf("failed to register module: %w", err)
-		}
-	}
-
 	if err := g.Modules.InitializeAll(g); err != nil {
 		return err
 	}
 
 	return g.requireConfiguredBackends()
+}
+
+// requestMiddleware collects the middleware that registered modules wrap
+// every request in. In practice that is tracing, from the otel module.
+//
+// It exists because of an ordering that cannot be had any other way. Tracing
+// has to be outermost, or a request the session or CSRF layer rejects is never
+// traced. But modules are initialised last, after the router is built, and a
+// router takes no middleware once it has routes. So a module that wraps
+// requests says so through this hook, which is consulted before routes(),
+// instead of mounting anything from Initialize.
+//
+// The hook is matched by shape, not by a named interface, because the otel
+// module is versioned separately and cannot import this package to name one.
+func (g *Tjo) requestMiddleware() ([]func(http.Handler) http.Handler, error) {
+	type wrapper interface {
+		HTTPMiddleware() (func(http.Handler) http.Handler, error)
+	}
+
+	var middleware []func(http.Handler) http.Handler
+	for _, name := range g.Modules.Names() {
+		w, ok := g.Modules.Get(name).(wrapper)
+
+		// New core with an older otel module is a build list Go will select.
+		// That module registers, initialises and installs nothing, and the
+		// application would run untraced without a word.
+		if name == "otel" && !ok {
+			return nil, errors.New("the registered otel module predates this framework and cannot install its tracing middleware: " +
+				"upgrade github.com/jimmitjoo/tjo/otel to the framework's version")
+		}
+		if !ok {
+			continue
+		}
+
+		mw, err := w.HTTPMiddleware()
+		if err != nil {
+			return nil, fmt.Errorf("module %q: %w", name, err)
+		}
+		if mw != nil {
+			middleware = append(middleware, mw)
+		}
+	}
+	return middleware, nil
 }
 
 // requireConfiguredBackends refuses to start when the environment describes a
@@ -268,6 +315,11 @@ func (g *Tjo) requireConfiguredBackends() error {
 	if mail := g.Config.Mail; (mail.SMTPHost != "" || mail.API != "") && !g.Modules.Has("email") {
 		return errors.New("SMTP_HOST or MAILER_API is set but the email module is not registered: " +
 			"pass email.NewModule() to New (github.com/jimmitjoo/tjo/email), or unset them")
+	}
+
+	if g.Config.OTel.IsEnabled() && !g.Modules.Has("otel") {
+		return errors.New("OTEL_ENABLED is set but the otel module is not registered, so nothing would be traced: " +
+			"pass otel.NewModule() to New (github.com/jimmitjoo/tjo/otel), or unset OTEL_ENABLED")
 	}
 
 	if g.Config.App.SMSProvider != "" && !g.Modules.Has("sms") {
@@ -573,68 +625,6 @@ func (g *Tjo) setupStructuredLogging() {
 		"log_level": logLevel.String(),
 		"json_logs": enableJSON,
 	})
-
-	// Initialize OpenTelemetry if enabled
-	if g.Config.OTel.IsEnabled() {
-		g.setupOpenTelemetry()
-	}
-}
-
-// setupOpenTelemetry initializes the OpenTelemetry provider for distributed tracing.
-func (g *Tjo) setupOpenTelemetry() {
-	cfg := otel.Config{
-		ServiceName:    g.Config.OTel.ServiceName,
-		ServiceVersion: g.Config.OTel.ServiceVersion,
-		Environment:    g.Config.OTel.Environment,
-		Endpoint:       g.Config.OTel.Endpoint,
-		Insecure:       g.Config.OTel.Insecure,
-		EnableTracing:  true,
-		EnableMetrics:  g.Config.OTel.EnableMetrics,
-	}
-
-	// Set exporter type
-	switch g.Config.OTel.Exporter {
-	case "otlp":
-		cfg.Exporter = otel.ExporterOTLP
-	case "zipkin":
-		cfg.Exporter = otel.ExporterZipkin
-	case "none":
-		cfg.Exporter = otel.ExporterNone
-	default:
-		cfg.Exporter = otel.ExporterOTLP
-	}
-
-	// Set sampler
-	switch g.Config.OTel.Sampler {
-	case "always":
-		cfg.Sampler = otel.SamplerAlways
-	case "never":
-		cfg.Sampler = otel.SamplerNever
-	case "ratio":
-		cfg.Sampler = otel.SamplerRatio
-		cfg.SampleRatio = g.Config.OTel.SampleRatio
-	case "parent":
-		cfg.Sampler = otel.SamplerParentBased
-	default:
-		cfg.Sampler = otel.SamplerAlways
-	}
-
-	provider, err := otel.New(cfg)
-	if err != nil {
-		g.Logging.Logger.Error("Failed to initialize OpenTelemetry", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return
-	}
-
-	g.Logging.OTel = provider
-
-	g.Logging.Logger.Info("OpenTelemetry initialized", map[string]interface{}{
-		"service":  cfg.ServiceName,
-		"exporter": string(cfg.Exporter),
-		"endpoint": cfg.Endpoint,
-		"sampler":  string(cfg.Sampler),
-	})
 }
 
 func (g *Tjo) createRenderer() {
@@ -716,13 +706,6 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 	if g.Modules != nil {
 		if err := g.Modules.ShutdownAll(ctx); err != nil {
 			errs = append(errs, err)
-		}
-	}
-
-	// Shutdown OpenTelemetry (flushes pending spans)
-	if g.Logging.OTel != nil {
-		if err := g.Logging.OTel.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("otel shutdown: %w", err))
 		}
 	}
 

@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strconv"
 )
@@ -26,14 +27,33 @@ import (
 type Module struct {
 	Provider *Provider
 	config   Config
+	opts     []ModuleOption
 }
 
 // ModuleOption is a function that configures the OTel module
 type ModuleOption func(*Module)
 
-// NewModule creates a new OpenTelemetry module with default configuration from environment.
+// NewModule creates a new OpenTelemetry module, configured from the
+// environment and then by the options.
 func NewModule(opts ...ModuleOption) *Module {
-	// Parse sample ratio
+	m := &Module{opts: opts}
+	m.configure()
+	return m
+}
+
+// configure reads the environment and applies the options on top.
+//
+// It runs in NewModule and again when the provider is built, and the second
+// run is the one that counts. A module is constructed as an argument to
+// tjo.New, before New has loaded .env, so the first read sees only what the
+// process was started with.
+//
+// The names and the parsing are the ones the framework's own configuration
+// uses, since this module replaced the provider the framework used to build:
+// booleans are whatever strconv.ParseBool accepts, and metrics are switched on
+// by OTEL_ENABLE_METRICS. OTEL_METRICS_ENABLED, which this module alone used to
+// read, is still honoured.
+func (m *Module) configure() {
 	sampleRatio := 1.0
 	if ratio := os.Getenv("OTEL_SAMPLE_RATIO"); ratio != "" {
 		if parsed, err := strconv.ParseFloat(ratio, 64); err == nil {
@@ -41,24 +61,19 @@ func NewModule(opts ...ModuleOption) *Module {
 		}
 	}
 
-	m := &Module{
-		config: Config{
-			ServiceName:    os.Getenv("OTEL_SERVICE_NAME"),
-			ServiceVersion: os.Getenv("OTEL_SERVICE_VERSION"),
-			Environment:    os.Getenv("OTEL_ENVIRONMENT"),
-			Endpoint:       os.Getenv("OTEL_ENDPOINT"),
-			Exporter:       ExporterType(os.Getenv("OTEL_EXPORTER")),
-			Insecure:       os.Getenv("OTEL_INSECURE") == "true",
-			EnableTracing:  os.Getenv("OTEL_ENABLED") == "true",
-			EnableMetrics:  os.Getenv("OTEL_METRICS_ENABLED") == "true",
-			SampleRatio:    sampleRatio,
-		},
+	m.config = Config{
+		ServiceName:    os.Getenv("OTEL_SERVICE_NAME"),
+		ServiceVersion: os.Getenv("OTEL_SERVICE_VERSION"),
+		Environment:    os.Getenv("OTEL_ENVIRONMENT"),
+		Endpoint:       os.Getenv("OTEL_ENDPOINT"),
+		Exporter:       ExporterType(os.Getenv("OTEL_EXPORTER")),
+		Insecure:       envBool("OTEL_INSECURE"),
+		EnableTracing:  envBool("OTEL_ENABLED"),
+		EnableMetrics:  envBool("OTEL_ENABLE_METRICS") || envBool("OTEL_METRICS_ENABLED"),
+		SampleRatio:    sampleRatio,
 	}
 
-	// Set sampler from environment
 	switch os.Getenv("OTEL_SAMPLER") {
-	case "always":
-		m.config.Sampler = SamplerAlways
 	case "never":
 		m.config.Sampler = SamplerNever
 	case "ratio":
@@ -69,11 +84,14 @@ func NewModule(opts ...ModuleOption) *Module {
 		m.config.Sampler = SamplerAlways
 	}
 
-	for _, opt := range opts {
+	for _, opt := range m.opts {
 		opt(m)
 	}
+}
 
-	return m
+func envBool(key string) bool {
+	b, _ := strconv.ParseBool(os.Getenv(key))
+	return b
 }
 
 // WithConfig sets the full configuration
@@ -143,9 +161,38 @@ func (m *Module) Name() string {
 	return "otel"
 }
 
-// Initialize creates the OpenTelemetry provider.
-// This is called automatically during app.New().
+// Initialize creates the OpenTelemetry provider, unless HTTPMiddleware already
+// has. This is called automatically during app.New().
 func (m *Module) Initialize(g interface{}) error {
+	return m.start()
+}
+
+// HTTPMiddleware returns the middleware that traces every request, or nil when
+// tracing is not configured.
+//
+// The framework calls it while building the router, which is before any module
+// is initialised. Tracing has to be the outermost middleware, or a request the
+// session or CSRF layer rejects is never traced, and a router takes no
+// middleware once it has routes. So the provider is built here, on first use,
+// and Initialize finds it already there.
+func (m *Module) HTTPMiddleware() (func(http.Handler) http.Handler, error) {
+	if err := m.start(); err != nil {
+		return nil, err
+	}
+	if !m.IsEnabled() {
+		return nil, nil
+	}
+	return m.Provider.Middleware(), nil
+}
+
+// start builds the provider once.
+func (m *Module) start() error {
+	if m.Provider != nil {
+		return nil
+	}
+
+	m.configure()
+
 	// Only initialize if service name is configured
 	if m.config.ServiceName == "" {
 		return nil

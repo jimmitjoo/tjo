@@ -46,9 +46,11 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 	// naive implementation mounted above it does not add a fallback; it removes
 	// the guarantee.
 
-	// Add OpenTelemetry tracing middleware if enabled
-	if g.Logging != nil && g.Logging.OTel != nil && g.Logging.OTel.IsEnabled() {
-		mux.Use(g.Logging.OTel.Middleware())
+	// Tracing, from the otel module, when it is registered. Here and nowhere
+	// later, so that a span covers everything below it, including the requests
+	// the session and CSRF layers turn away.
+	for _, mw := range g.HTTP.middleware {
+		mux.Use(mw)
 	}
 
 	// Add structured logging middleware if available

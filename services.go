@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
@@ -16,7 +17,6 @@ import (
 	"github.com/jimmitjoo/tjo/filesystems"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
-	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/robfig/cron/v3"
 )
@@ -29,7 +29,6 @@ type LoggingService struct {
 	Metrics *logging.MetricRegistry
 	Health  *logging.HealthMonitor
 	App     *logging.ApplicationMetrics
-	OTel    *otel.Provider // OpenTelemetry provider for distributed tracing
 }
 
 // HTTPService handles HTTP routing, sessions, and rendering
@@ -38,6 +37,10 @@ type HTTPService struct {
 	Session  *scs.SessionManager
 	Render   *render.Render
 	JetViews *jet.Set
+
+	// middleware is what registered modules wrap every request in. routes()
+	// mounts it outermost. See requestMiddleware.
+	middleware []func(http.Handler) http.Handler
 }
 
 // DataService handles database, caching, and file storage
