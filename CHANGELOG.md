@@ -29,6 +29,10 @@ the process, and a durable workflow was lost at its first `Sleep`.
   handlers, and failed them.
 - A queue that settles keeps failed jobs at status `failed`, so it gets no
   `dead_letter` queue.
+- Each worker polls the table once a second while idle, so an application with
+  a database issues `JOB_WORKERS` small claim queries per second from
+  `ListenAndServe` on, handlers registered or not. Lower `JOB_WORKERS` if that
+  matters.
 - `JOB_ENABLE_PERSISTENCE` and `JobManager.SetPersistence` are deprecated and
   ignored by `New`. They copied in-memory jobs to a table and never read them
   back; with a database the table is now the queue.
@@ -43,6 +47,11 @@ the process, and a durable workflow was lost at its first `Sleep`.
   writes failed at once with `SQLITE_BUSY`. A worker that could not record a
   completed job left it claimed, to run again. `OpenDB` now sets
   `busy_timeout(5000)` unless the DSN sets one.
+- `SQLQueue.Migrate` failed on MySQL, which has no `CREATE INDEX IF NOT
+  EXISTS`; the claim index is now part of the MySQL table. Checked against
+  MySQL 8.4 and Postgres 17, migrating twice.
+- A claim whose context was cancelled between the claiming `UPDATE` and the
+  read-back stayed locked, with an attempt spent, until `LockTimeout`.
 - `Shutdown` wrote `Background.Mail.Jobs` while the mail listener read it, a
   data race.
 

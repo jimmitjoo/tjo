@@ -396,10 +396,10 @@ func TestConcurrentPopsAreExclusive(t *testing.T) {
 					return
 				}
 
-				// Long enough that the deadline never lands between a claim
-				// and its read-back, which would strand a claimed row and
-				// count it as missing.
-				ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				// Short, so some deadlines land between a claim and its
+				// read-back. That used to strand the claimed row until
+				// LockTimeout, and it would count here as missing.
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 				job, err := q.Pop(ctx)
 				cancel()
 				if err != nil {
