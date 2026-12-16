@@ -363,7 +363,7 @@ func TestMakeModelOutputCompiles(t *testing.T) {
 	}
 
 	cmd := exec.Command("go", "vet", "./...")
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		models, _ := os.ReadFile(filepath.Join(dir, "data/models.go"))
 		t.Fatalf("generated model does not build: %v\n%s\n--- data/models.go\n%s", err, out, models)

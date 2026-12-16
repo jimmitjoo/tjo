@@ -33,12 +33,19 @@ request's context to every call.
   `.WhereNull("deleted_at")`, or a scope.
 - **Generated code no longer uses upper/db**, and `go.mod.txt` no longer
   requires it. Each model is a row struct plus a `<Name>Model` that holds the
-  application's `data.DB`; every method takes `ctx` first. In an existing
-  project, the generated `data/*.go` files and their call sites change: see
-  `docs/query-builder.md#models-in-an-application`. The project skeleton
+  application's `data.DB`; every method takes `ctx` first (see
+  `docs/query-builder.md#models-in-an-application`). The project skeleton
   (tjo-bare) replaces its package-global upper/db session with `data.DB`,
   built by `data.NewDB(pool, databaseType)` and passed to `data.New`, so
   `bootstrap.go` no longer has a setup step that has to be fatal.
+- **Existing projects:** code already generated keeps working on upper/db;
+  nothing rewrites it. Before running `tjo make model` or `tjo make auth`
+  from this CLI in a project created by v0.14.0 or earlier, copy the new
+  skeleton's `data/db.go` (keep the old session alongside it while old models
+  still use it), change `data.New` to take a `data.DB`, and in
+  `bootstrap.go` call `data.New(data.NewDB(app.Data.DB.Pool,
+  app.Config.Database.Type))`. Otherwise the generated code references a
+  `DB` the project does not have and does not compile.
 
 ### Added
 
@@ -61,9 +68,27 @@ A test runs every executing method with a cancelled context and requires
 `context.Canceled` with the table untouched, and another cancels a `Count`
 over a view that would run for minutes. Pointing `Count` back at
 `context.Background()` makes the first fail and the second hang. The generated
-user, token and post models were run against PostgreSQL 17 and SQLite; all
-four starters were scaffolded, extended with `make auth`, `model`,
-`controller`, `handler` and `api-controller`, and built, vetted and tested.
+user, token and post models were run against PostgreSQL 17 (create, activate,
+lookup with token, TOTP, password hash, update, token insert and validation,
+post CRUD). On SQLite only the user model ran clean: see Known gaps. All four
+starters were scaffolded, extended with `make auth`, `model`, `controller`,
+`handler` and `api-controller`, and built, vetted and tested. MySQL was not
+run.
+
+### Known gaps, found while doing this and not fixed here
+
+All predate this change; upper/db hit the same ones.
+
+- The SQLite and MySQL auth migrations name the tokens column `name`, the
+  PostgreSQL one and the `Token` model `first_name`, so inserting a token
+  fails on SQLite and MySQL.
+- The blog starter's generic posts migration uses `id SERIAL PRIMARY KEY`,
+  which on SQLite is not an alias for the rowid: `id` stays NULL.
+- `tjo make model` in a SQLite project stops at the missing
+  `migration.sqlite.up.sql` template, before adding the model to `models.go`.
+- `SoftDelete` binds the string `"NOW()"` as a parameter rather than a
+  timestamp. `Chunk` and `ChunkByID` drop the dialect (and so emit `?` on
+  PostgreSQL), and `ChunkByID` never advances past the first chunk.
 
 ## [0.14.0] - 2026-08-14
 
