@@ -200,7 +200,7 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-		Table(resource.Table).Insert(values)
+		Table(resource.Table).Insert(ctx, values)
 	if err != nil {
 		p.renderFormWithProblems(w, r, ctx, resource, values, "", map[string]string{"": err.Error()})
 		return
@@ -264,7 +264,7 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	if len(values) > 0 {
 		_, err = database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-			Table(resource.Table).Where(resource.key(), "=", id).Update(values)
+			Table(resource.Table).Where(resource.key(), "=", id).Update(ctx, values)
 		if err != nil {
 			p.renderFormWithProblems(w, r, ctx, resource, values, id, map[string]string{"": err.Error()})
 			return
@@ -306,7 +306,7 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-		Table(resource.Table).Where(resource.key(), "=", id).Delete(); err != nil {
+		Table(resource.Table).Where(resource.key(), "=", id).Delete(ctx); err != nil {
 		p.fail(w, err)
 		return
 	}
@@ -394,7 +394,7 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 			values = append(values, id)
 		}
 		if _, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-			Table(resource.Table).WhereIn(resource.key(), values).Delete(); err != nil {
+			Table(resource.Table).WhereIn(resource.key(), values).Delete(ctx); err != nil {
 			p.fail(w, err)
 			return
 		}

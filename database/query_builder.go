@@ -1,26 +1,28 @@
 package database
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
-// DB is an interface that both *sql.DB and *sql.Tx implement
-// This allows QueryBuilder to work with both regular queries and transactions
+// DB is what both *sql.DB and *sql.Tx implement, so a QueryBuilder runs the
+// same way inside and outside a transaction.
+//
+// Only the context-taking methods: a builder that could reach Query or Exec
+// would have a way to run a statement the request can no longer cancel.
 type DB interface {
-	Query(query string, args ...interface{}) (*sql.Rows, error)
-	QueryRow(query string, args ...interface{}) *sql.Row
-	Exec(query string, args ...interface{}) (sql.Result, error)
-	Prepare(query string) (*sql.Stmt, error)
+	QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
 }
 
-// TxBeginner is an interface for types that can begin a transaction
-type TxBeginner interface {
-	Begin() (*sql.Tx, error)
-}
+// ErrNoConnection is returned by a builder created without a database.
+var ErrNoConnection = errors.New("database: no connection")
 
 // validIdentifier matches valid SQL identifiers (letters, digits, underscores)
 // Also allows table.column syntax and quoted identifiers
@@ -168,10 +170,12 @@ type joinClause struct {
 //
 // Use WithDialect for PostgreSQL: its wire protocol only accepts $1, $2, ...
 // and rejects ? outright.
+//
+// A nil db builds SQL (ToSQL) and fails every query with ErrNoConnection. It
+// used to be a nil-pointer panic on the first query, which is why the project
+// skeleton treated a failed database setup as fatal.
 func NewQueryBuilder(db *sql.DB) *QueryBuilder {
-	return &QueryBuilder{
-		db:         db,
-		rawDB:      db,
+	qb := &QueryBuilder{
 		selectCols: []string{},
 		whereConds: []whereCondition{},
 		orderBy:    []string{},
@@ -179,6 +183,35 @@ func NewQueryBuilder(db *sql.DB) *QueryBuilder {
 		having:     []whereCondition{},
 		joins:      []joinClause{},
 	}
+	// Assigned only when non-nil: a nil *sql.DB stored in the DB interface is
+	// a non-nil interface, and the checks below would miss it.
+	if db != nil {
+		qb.db, qb.rawDB = db, db
+	}
+	return qb
+}
+
+// query, exec and scanRow are the only places the builder reaches the
+// database, so the missing-connection check lives here once.
+func (qb *QueryBuilder) query(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error) {
+	if qb.db == nil {
+		return nil, ErrNoConnection
+	}
+	return qb.db.QueryContext(ctx, query, args...)
+}
+
+func (qb *QueryBuilder) exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+	if qb.db == nil {
+		return nil, ErrNoConnection
+	}
+	return qb.db.ExecContext(ctx, query, args...)
+}
+
+func (qb *QueryBuilder) scanRow(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	if qb.db == nil {
+		return ErrNoConnection
+	}
+	return qb.db.QueryRowContext(ctx, query, args...).Scan(dest)
 }
 
 // newQueryBuilderWithDB creates a query builder with a DB interface (for transactions)
@@ -204,12 +237,15 @@ func (qb *QueryBuilder) WithDialect(dialect Dialect) *QueryBuilder {
 // Transaction executes a function within a database transaction.
 // If the function returns an error, the transaction is rolled back.
 // If the function returns nil, the transaction is committed.
-func (qb *QueryBuilder) Transaction(fn func(tx *QueryBuilder) error) error {
+//
+// The transaction is bound to ctx: if it is cancelled before Commit,
+// database/sql rolls the transaction back.
+func (qb *QueryBuilder) Transaction(ctx context.Context, fn func(tx *QueryBuilder) error) error {
 	if qb.rawDB == nil {
-		return fmt.Errorf("cannot start transaction: no database connection")
+		return fmt.Errorf("cannot start transaction: %w", ErrNoConnection)
 	}
 
-	tx, err := qb.rawDB.Begin()
+	tx, err := qb.rawDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -631,26 +667,20 @@ func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
 	return qb.dialect.rebind(query.String()), params, nil
 }
 
-// Get executes the query and returns all rows
-func (qb *QueryBuilder) Get() (*sql.Rows, error) {
+// Get executes the query and returns the rows unscanned. Most callers want
+// All or One, which scan into a struct; Get is for the ones that do not know
+// the columns ahead of time.
+func (qb *QueryBuilder) Get(ctx context.Context) (*sql.Rows, error) {
 	query, params, err := qb.ToSQL()
 	if err != nil {
 		return nil, err
 	}
 
-	return qb.db.Query(query, params...)
-}
-
-// First executes the query and returns the first row
-func (qb *QueryBuilder) First() *sql.Row {
-	qb.Limit(1)
-	query, params, _ := qb.ToSQL()
-
-	return qb.db.QueryRow(query, params...)
+	return qb.query(ctx, query, params...)
 }
 
 // Count returns the count of rows
-func (qb *QueryBuilder) Count() (int64, error) {
+func (qb *QueryBuilder) Count(ctx context.Context) (int64, error) {
 	originalSelect := qb.selectCols
 	qb.selectCols = []string{"COUNT(*)"}
 
@@ -663,13 +693,13 @@ func (qb *QueryBuilder) Count() (int64, error) {
 	qb.selectCols = originalSelect
 
 	var count int64
-	err = qb.db.QueryRow(query, params...).Scan(&count)
+	err = qb.scanRow(ctx, &count, query, params...)
 	return count, err
 }
 
 // Exists checks if any rows exist
-func (qb *QueryBuilder) Exists() (bool, error) {
-	count, err := qb.Count()
+func (qb *QueryBuilder) Exists(ctx context.Context) (bool, error) {
+	count, err := qb.Count(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -690,12 +720,44 @@ func (qb *QueryBuilder) Paginate(page, perPage int) *QueryBuilder {
 }
 
 // Insert builds and executes an INSERT query
-func (qb *QueryBuilder) Insert(data map[string]interface{}) (sql.Result, error) {
+func (qb *QueryBuilder) Insert(ctx context.Context, data map[string]interface{}) (sql.Result, error) {
+	query, values, err := qb.insertSQL(data)
+	if err != nil {
+		return nil, err
+	}
+	return qb.exec(ctx, query, values...)
+}
+
+// InsertGetID inserts a row and returns the value of its id column.
+//
+// sql.Result.LastInsertId is not implemented by the PostgreSQL drivers, so on
+// that dialect the id comes back from the INSERT itself with RETURNING. The
+// column is always id; a table keyed on anything else uses Insert.
+func (qb *QueryBuilder) InsertGetID(ctx context.Context, data map[string]interface{}) (int64, error) {
+	query, values, err := qb.insertSQL(data)
+	if err != nil {
+		return 0, err
+	}
+
+	if qb.dialect == DialectDollar {
+		var id int64
+		err := qb.scanRow(ctx, &id, query+" RETURNING id", values...)
+		return id, err
+	}
+
+	res, err := qb.exec(ctx, query, values...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (qb *QueryBuilder) insertSQL(data map[string]interface{}) (string, []interface{}, error) {
 	if qb.err != nil {
-		return nil, qb.err
+		return "", nil, qb.err
 	}
 	if qb.table == "" {
-		return nil, fmt.Errorf("table name is required")
+		return "", nil, fmt.Errorf("table name is required")
 	}
 
 	var columns []string
@@ -704,7 +766,7 @@ func (qb *QueryBuilder) Insert(data map[string]interface{}) (sql.Result, error) 
 
 	for col, val := range data {
 		if !isValidIdentifier(col) {
-			return nil, fmt.Errorf("invalid column name in Insert: %q", col)
+			return "", nil, fmt.Errorf("invalid column name in Insert: %q", col)
 		}
 		columns = append(columns, col)
 		placeholders = append(placeholders, "?")
@@ -718,11 +780,11 @@ func (qb *QueryBuilder) Insert(data map[string]interface{}) (sql.Result, error) 
 
 	// Insert, Update and Delete build their SQL directly rather than going
 	// through ToSQL, so each needs its own rebind.
-	return qb.db.Exec(qb.dialect.rebind(query), values...)
+	return qb.dialect.rebind(query), values, nil
 }
 
 // Update builds and executes an UPDATE query
-func (qb *QueryBuilder) Update(data map[string]interface{}) (sql.Result, error) {
+func (qb *QueryBuilder) Update(ctx context.Context, data map[string]interface{}) (sql.Result, error) {
 	if qb.err != nil {
 		return nil, qb.err
 	}
@@ -772,11 +834,11 @@ func (qb *QueryBuilder) Update(data map[string]interface{}) (sql.Result, error) 
 		}
 	}
 
-	return qb.db.Exec(qb.dialect.rebind(query), params...)
+	return qb.exec(ctx, qb.dialect.rebind(query), params...)
 }
 
 // Delete builds and executes a DELETE query
-func (qb *QueryBuilder) Delete() (sql.Result, error) {
+func (qb *QueryBuilder) Delete(ctx context.Context) (sql.Result, error) {
 	if qb.err != nil {
 		return nil, qb.err
 	}
@@ -816,17 +878,17 @@ func (qb *QueryBuilder) Delete() (sql.Result, error) {
 		}
 	}
 
-	return qb.db.Exec(qb.dialect.rebind(query), params...)
+	return qb.exec(ctx, qb.dialect.rebind(query), params...)
 }
 
 // Raw executes a raw SQL query
-func (qb *QueryBuilder) Raw(query string, params ...interface{}) (*sql.Rows, error) {
-	return qb.db.Query(query, params...)
+func (qb *QueryBuilder) Raw(ctx context.Context, query string, params ...interface{}) (*sql.Rows, error) {
+	return qb.query(ctx, query, params...)
 }
 
 // RawExec executes a raw SQL statement
-func (qb *QueryBuilder) RawExec(query string, params ...interface{}) (sql.Result, error) {
-	return qb.db.Exec(query, params...)
+func (qb *QueryBuilder) RawExec(ctx context.Context, query string, params ...interface{}) (sql.Result, error) {
+	return qb.exec(ctx, query, params...)
 }
 
 // ============================================================================
@@ -835,23 +897,23 @@ func (qb *QueryBuilder) RawExec(query string, params ...interface{}) (sql.Result
 
 // SoftDelete sets deleted_at to current timestamp instead of deleting the row.
 // This is useful for preserving data while marking it as deleted.
-func (qb *QueryBuilder) SoftDelete() (sql.Result, error) {
-	return qb.Update(map[string]interface{}{
+func (qb *QueryBuilder) SoftDelete(ctx context.Context) (sql.Result, error) {
+	return qb.Update(ctx, map[string]interface{}{
 		"deleted_at": "NOW()",
 	})
 }
 
 // Restore clears the deleted_at timestamp, effectively "undeleting" the row.
-func (qb *QueryBuilder) Restore() (sql.Result, error) {
-	return qb.Update(map[string]interface{}{
+func (qb *QueryBuilder) Restore(ctx context.Context) (sql.Result, error) {
+	return qb.Update(ctx, map[string]interface{}{
 		"deleted_at": nil,
 	})
 }
 
 // ForceDelete permanently deletes rows, ignoring soft delete.
 // This is an alias for Delete() but makes the intent explicit.
-func (qb *QueryBuilder) ForceDelete() (sql.Result, error) {
-	return qb.Delete()
+func (qb *QueryBuilder) ForceDelete(ctx context.Context) (sql.Result, error) {
+	return qb.Delete(ctx)
 }
 
 // WithTrashed includes soft-deleted records in the query results.
@@ -902,7 +964,7 @@ type Scope func(*QueryBuilder) *QueryBuilder
 //	Active := func(qb *QueryBuilder) *QueryBuilder {
 //	    return qb.Where("active", "=", true)
 //	}
-//	users, _ := db.Table("users").Scope(Active).Get()
+//	users, _ := database.All[User](ctx, qb.Table("users").Scope(Active))
 func (qb *QueryBuilder) Scope(scopes ...Scope) *QueryBuilder {
 	for _, scope := range scopes {
 		qb = scope(qb)
@@ -916,13 +978,13 @@ func (qb *QueryBuilder) Scope(scopes ...Scope) *QueryBuilder {
 //
 // Example:
 //
-//	db.Table("users").Chunk(100, func(rows *sql.Rows) bool {
+//	qb.Table("users").Chunk(ctx, 100, func(rows *sql.Rows) bool {
 //	    for rows.Next() {
 //	        // process row
 //	    }
 //	    return true // continue processing
 //	})
-func (qb *QueryBuilder) Chunk(size int, fn func(rows *sql.Rows) bool) error {
+func (qb *QueryBuilder) Chunk(ctx context.Context, size int, fn func(rows *sql.Rows) bool) error {
 	if size <= 0 {
 		return fmt.Errorf("chunk size must be positive")
 	}
@@ -945,7 +1007,7 @@ func (qb *QueryBuilder) Chunk(size int, fn func(rows *sql.Rows) bool) error {
 			includeTrashed: qb.includeTrashed,
 		}
 
-		rows, err := chunkQB.Get()
+		rows, err := chunkQB.Get(ctx)
 		if err != nil {
 			return err
 		}
@@ -958,7 +1020,7 @@ func (qb *QueryBuilder) Chunk(size int, fn func(rows *sql.Rows) bool) error {
 			rows.Close()
 
 			// Re-execute the query for the callback
-			rows, err = chunkQB.Get()
+			rows, err = chunkQB.Get(ctx)
 			if err != nil {
 				return err
 			}
@@ -985,7 +1047,7 @@ func (qb *QueryBuilder) Chunk(size int, fn func(rows *sql.Rows) bool) error {
 
 // ChunkByID processes query results by ID in batches.
 // This is more efficient for large tables as it uses indexed ID lookups.
-func (qb *QueryBuilder) ChunkByID(size int, column string, fn func(rows *sql.Rows) bool) error {
+func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, fn func(rows *sql.Rows) bool) error {
 	if size <= 0 {
 		return fmt.Errorf("chunk size must be positive")
 	}
@@ -1011,7 +1073,7 @@ func (qb *QueryBuilder) ChunkByID(size int, column string, fn func(rows *sql.Row
 			includeTrashed: qb.includeTrashed,
 		}
 
-		rows, err := chunkQB.Get()
+		rows, err := chunkQB.Get(ctx)
 		if err != nil {
 			return err
 		}
@@ -1027,7 +1089,7 @@ func (qb *QueryBuilder) ChunkByID(size int, column string, fn func(rows *sql.Row
 		}
 
 		// Re-execute for callback
-		rows, err = chunkQB.Get()
+		rows, err = chunkQB.Get(ctx)
 		if err != nil {
 			return err
 		}

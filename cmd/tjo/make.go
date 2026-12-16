@@ -384,8 +384,8 @@ func doModel(name string) error {
 		return errors.New(modelCamelName + " already exists in models.go")
 	}
 
-	modelsContent = bytes.Replace(modelsContent, []byte("type Models struct {"), []byte("type Models struct {\n\t"+modelCamelNamePlural+" "+modelCamelName+"\n"), 1)
-	modelsContent = bytes.Replace(modelsContent, []byte("return Models{"), []byte("return Models{\n\t\t"+modelCamelNamePlural+": "+modelCamelName+"{},\n"), 1)
+	modelsContent = bytes.Replace(modelsContent, []byte("type Models struct {"), []byte("type Models struct {\n\t"+modelCamelNamePlural+" "+modelCamelName+"Model\n"), 1)
+	modelsContent = bytes.Replace(modelsContent, []byte("return Models{"), []byte("return Models{\n\t\t"+modelCamelNamePlural+": "+modelCamelName+"Model{db: db},\n"), 1)
 	if err = os.WriteFile(rootPath+"/data/models.go", modelsContent, 0644); err != nil {
 		return err
 	}
