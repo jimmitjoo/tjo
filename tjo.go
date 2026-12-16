@@ -2,6 +2,7 @@ package tjo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,8 +18,6 @@ import (
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/config"
 	"github.com/jimmitjoo/tjo/email"
-	"github.com/jimmitjoo/tjo/filesystems/miniofilesystem"
-	"github.com/jimmitjoo/tjo/filesystems/s3filesystem"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/otel"
@@ -252,9 +251,6 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	g.createRenderer()
 
-	// Setup file systems
-	g.createFileSystems()
-
 	// The core used to build an SMS provider and a mailer unconditionally,
 	// including for apps that had passed the corresponding module -- so
 	// registering the email module gave you two mail pipelines. A registered
@@ -282,6 +278,35 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	if err := g.Modules.InitializeAll(g); err != nil {
 		return err
+	}
+
+	return g.requireConfiguredBackends()
+}
+
+// requireConfiguredBackends refuses to start when the environment describes a
+// backend that no module provided.
+//
+// The core used to build each of these itself, which is how an application
+// that never stored a file came to link an AWS SDK (#97). They are modules
+// now, and that leaves an upgrade path worth closing: an application that
+// keeps its settings and does not register the module would start normally
+// and discover the absence at its first upload. A setting nothing acts on is
+// a configuration error, and it is reported where configuration is read.
+func (g *Tjo) requireConfiguredBackends() error {
+	storage := g.Config.Storage
+
+	if storage.IsS3Enabled() && !g.Data.Files.Has("s3") {
+		return errors.New("S3_BUCKET is set but no \"s3\" file system is registered: " +
+			"pass s3filesystem.NewModule() to New (github.com/jimmitjoo/tjo/filesystems/s3filesystem), or unset S3_BUCKET")
+	}
+
+	// A warning, not an error, and only for this one. Every generated .env
+	// shipped live MINIO_* values, so MINIO_SECRET being set says nothing
+	// about whether the application uses MinIO, and refusing to start would
+	// break every application that never did.
+	if storage.IsMinIOEnabled() && !g.Data.Files.Has("minio") {
+		g.Logging.Logger.Warn("MINIO_SECRET is set but no \"minio\" file system is registered: " +
+			"pass miniofilesystem.NewModule() to New (github.com/jimmitjoo/tjo/filesystems/miniofilesystem), or remove the MINIO_* settings")
 	}
 
 	return nil
@@ -737,32 +762,6 @@ func (g *Tjo) createBadgerConn() (*badger.DB, error) {
 // Deprecated: Use g.Config.Database.DSN(g.RootPath) instead.
 func (g *Tjo) BuildDSN() string {
 	return g.Config.Database.DSN(g.RootPath)
-}
-
-// createFileSystems initializes file storage systems and registers them with the type-safe registry.
-func (g *Tjo) createFileSystems() {
-	if g.Config.Storage.IsMinIOEnabled() {
-		minio := &miniofilesystem.Minio{
-			Endpoint:  g.Config.Storage.MinIOEndpoint,
-			AccessKey: g.Config.Storage.MinIOAccessKey,
-			SecretKey: g.Config.Storage.MinIOSecret,
-			UseSSL:    g.Config.Storage.MinIOUseSSL,
-			Region:    g.Config.Storage.MinIORegion,
-			Bucket:    g.Config.Storage.MinIOBucket,
-		}
-		g.Data.Files.Register("minio", minio)
-	}
-
-	if g.Config.Storage.IsS3Enabled() {
-		s3 := &s3filesystem.S3{
-			Key:      g.Config.Storage.S3Key,
-			Secret:   g.Config.Storage.S3Secret,
-			Region:   g.Config.Storage.S3Region,
-			Endpoint: g.Config.Storage.S3Endpoint,
-			Bucket:   g.Config.Storage.S3Bucket,
-		}
-		g.Data.Files.Register("s3", s3)
-	}
 }
 
 // Shutdown gracefully shuts down the application and all its components.
