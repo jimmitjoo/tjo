@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/config"
 )
 
 // Module implements the tjo.Module interface for OpenTelemetry functionality.
@@ -147,7 +148,15 @@ func (m *Module) Name() string {
 
 // Initialize creates the OpenTelemetry provider and, when tracing is on,
 // makes it app.Logging.Tracer, which the router wraps every request in.
+//
+// NewModule reads OTEL_* when it is called, which is as an argument to app.New,
+// before New has loaded .env. When it found no service name, the application's
+// configuration, loaded after .env, supplies the settings.
 func (m *Module) Initialize(app *tjo.Tjo) error {
+	if m.config.ServiceName == "" && app != nil && app.Config != nil && app.Config.OTel.IsEnabled() {
+		m.config = configFrom(app.Config.OTel)
+	}
+
 	// Only initialize if service name is configured
 	if m.config.ServiceName == "" {
 		return nil
@@ -160,7 +169,9 @@ func (m *Module) Initialize(app *tjo.Tjo) error {
 
 	m.Provider = provider
 	if provider.IsEnabled() {
-		app.Logging.Tracer = provider
+		if app != nil {
+			app.Logging.Tracer = provider
+		}
 	}
 	return nil
 }
@@ -181,4 +192,30 @@ func (m *Module) Shutdown(ctx context.Context) error {
 // IsEnabled returns true if tracing is enabled and configured
 func (m *Module) IsEnabled() bool {
 	return m.Provider != nil && m.Provider.IsEnabled()
+}
+
+// configFrom maps the framework's OTEL_* configuration onto the provider's.
+func configFrom(c config.OTelConfig) Config {
+	cfg := Config{
+		ServiceName:    c.ServiceName,
+		ServiceVersion: c.ServiceVersion,
+		Environment:    c.Environment,
+		Endpoint:       c.Endpoint,
+		Insecure:       c.Insecure,
+		EnableTracing:  true,
+		EnableMetrics:  c.EnableMetrics,
+		Exporter:       ExporterType(c.Exporter),
+		SampleRatio:    c.SampleRatio,
+	}
+	switch c.Sampler {
+	case "never":
+		cfg.Sampler = SamplerNever
+	case "ratio":
+		cfg.Sampler = SamplerRatio
+	case "parent":
+		cfg.Sampler = SamplerParentBased
+	default:
+		cfg.Sampler = SamplerAlways
+	}
+	return cfg
 }

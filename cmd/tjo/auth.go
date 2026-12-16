@@ -16,6 +16,21 @@ import (
 func doAuth() error {
 	rootPath := getRootPath()
 
+	// The handlers send activation and reset links through
+	// app.Background.Mail, which the core no longer fills by itself (issue
+	// #97), so the email module has to be registered in bootstrap.go. Worked
+	// out before anything is written: a bootstrap.go this cannot edit should
+	// stop make auth, not leave it half applied and refusing a rerun.
+	bootstrapFile := filepath.Join(rootPath, "bootstrap.go")
+	bootstrapContent, err := os.ReadFile(bootstrapFile)
+	if err != nil {
+		return err
+	}
+	bootstrapOutput, err := registerEmailModule(bootstrapContent)
+	if err != nil {
+		return err
+	}
+
 	// Prompt for database if not configured
 	dbType, err := promptForDatabase()
 	if err != nil {
@@ -270,18 +285,6 @@ func doAuth() error {
 		return err
 	}
 
-	// The handlers send activation and reset links through
-	// app.Background.Mail, which the core no longer fills by itself (issue
-	// #97). Without the module every link would fail with tjo.ErrNoMailer.
-	bootstrapFile := filepath.Join(rootPath, "bootstrap.go")
-	bootstrapContent, err := os.ReadFile(bootstrapFile)
-	if err != nil {
-		return err
-	}
-	bootstrapOutput, err := registerEmailModule(bootstrapContent)
-	if err != nil {
-		return err
-	}
 	if err = os.WriteFile(bootstrapFile, bootstrapOutput, 0644); err != nil {
 		return err
 	}
@@ -374,9 +377,10 @@ func registerEmailModule(bootstrap []byte) ([]byte, error) {
 		return nil, fmt.Errorf("could not find app.New(path...) in bootstrap.go, so the email module was not registered -- pass %s to app.New, or sign-up and password-reset mail fails with tjo.ErrNoMailer", module)
 	}
 
-	// Already registered, judged by the call itself: the skeleton names the
+	// Already registered, judged by the call itself, to its closing
+	// parenthesis and over as many lines as it takes: the skeleton names the
 	// module in a comment, which is not a registration.
-	if line, _, _ := bytes.Cut(bootstrap[loc[0]:], []byte("\n")); bytes.Contains(line, []byte(module)) {
+	if bytes.Contains(callArgs(bootstrap[loc[0]:]), []byte(module)) {
 		return bootstrap, nil
 	}
 
@@ -390,4 +394,21 @@ func registerEmailModule(bootstrap []byte) ([]byte, error) {
 	out = append(out, bootstrap[loc[1]:]...)
 
 	return bytes.Replace(out, []byte(tjoImport), []byte(tjoImport+"\n\t"+emailImport), 1), nil
+}
+
+// callArgs returns a call from its opening parenthesis to the matching close.
+func callArgs(src []byte) []byte {
+	depth := 0
+	for i, c := range src {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return src[:i+1]
+			}
+		}
+	}
+	return src
 }
