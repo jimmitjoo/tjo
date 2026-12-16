@@ -60,22 +60,14 @@ func (b *Cache) Set(str string, value interface{}, ttl ...int) error {
 		return err
 	}
 
-	// Handle expiry
+	entry := badger.NewEntry([]byte(key), encoded)
 	if len(ttl) > 0 {
-		b.Conn.Update(func(txn *badger.Txn) error {
-			e := badger.NewEntry([]byte(key), encoded).WithTTL(time.Second * time.Duration(ttl[0]))
-			err = txn.SetEntry(e)
-			return err
-		})
-	} else {
-		b.Conn.Update(func(txn *badger.Txn) error {
-			e := badger.NewEntry([]byte(key), encoded)
-			err = txn.SetEntry(e)
-			return err
-		})
+		entry = entry.WithTTL(time.Second * time.Duration(ttl[0]))
 	}
 
-	return nil
+	return b.Conn.Update(func(txn *badger.Txn) error {
+		return txn.SetEntry(entry)
+	})
 }
 
 func (b *Cache) Forget(str string) error {

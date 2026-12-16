@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/dgraph-io/badger/v4"
 )
 
 func TestCache_Has(t *testing.T) {
@@ -217,5 +219,26 @@ func TestCache_EmptyByMatchDoesNotAliasIteratorBuffers(t *testing.T) {
 		if _, err := testCache.Get(fmt.Sprintf("keeper:%d%s", i, pad)); err != nil {
 			t.Errorf("keeper:%d%s was deleted by EmptyByMatch(\"doomed:*\")", i, pad)
 		}
+	}
+}
+
+// TestCache_SetReportsAFailedWrite: Set discarded the error from the
+// transaction and returned nil, so a write that never happened was reported as
+// done. A closed database is the simplest way to make a write fail.
+func TestCache_SetReportsAFailedWrite(t *testing.T) {
+	db, err := badger.Open(badger.DefaultOptions(t.TempDir()).WithLogger(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := Cache{Conn: db}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Set("foo", "bar"); err == nil {
+		t.Error("Set on a closed database returned nil")
+	}
+	if err := c.Set("foo", "bar", 60); err == nil {
+		t.Error("Set with a TTL on a closed database returned nil")
 	}
 }
