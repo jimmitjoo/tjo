@@ -518,8 +518,14 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 
+	// A claimant name of its own, per call. The SQLite claim reads its row
+	// back by this name, and with one shared name two workers could each read
+	// back the row the other had claimed: one job ran twice and the other sat
+	// locked until LockTimeout.
+	claimant := "pop-" + generateJobID()
+
 	for {
-		job, err := q.TryPop(ctx, "pop")
+		job, err := q.TryPop(ctx, claimant)
 		if err == nil {
 			return job, nil
 		}
