@@ -263,6 +263,7 @@ OTEL_ENDPOINT=localhost:4317
 ## Security
 
 - Cross-origin request protection (`net/http.CrossOriginProtection`) and CSRF tokens
+- Security headers (CSP, HSTS, frame protection) and CORS on every response, mounted by `tjo.New`
 - Rate limiting and throttling, with trusted-proxy-aware client IP resolution
 - Input validation and sanitization
 - SQL injection prevention

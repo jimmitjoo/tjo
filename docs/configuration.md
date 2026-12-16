@@ -22,7 +22,7 @@ KEY=your-32-character-encryption-key
 | `APP_NAME` | Application name (used in logs, emails) | - | No |
 | `APP_URL` | Full application URL | - | No |
 | `DEBUG` | Enable debug mode | `false` | No |
-| `KEY` | 32-character encryption key | - | Yes (for sessions) |
+| `KEY` | 32-character encryption key; signs activation and password-reset links | - | Yes, unless `DEBUG=true` |
 | `RENDERER` | Template engine: `jet`, `go` | `jet` | No |
 | `CACHE` | Cache driver: `redis`, `badger`, or empty | - | No |
 
@@ -293,10 +293,39 @@ CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5173
 
 **Security Note:** Leaving `CORS_ALLOWED_ORIGINS` empty blocks all cross-origin requests. This is the safest default.
 
-**Where this is read:** CORS settings are owned by the `security` package, not by
-`config`. They take effect only if your application installs the security
-middleware, which loads them via `security.LoadFromEnv()`. Setting the variable
-without installing that middleware configures nothing.
+**Where this is read:** `tjo.New` reads it into `app.HTTP.Security.AllowedOrigins`,
+and `CrossOriginProtection` trusts the same origins. Nothing has to be installed
+for it to take effect.
+
+## Security Headers
+
+`tjo.New` mounts the security headers (CSP, HSTS over TLS, `X-Frame-Options`,
+`nosniff`, `Referrer-Policy`, `Permissions-Policy`) on every application, and
+CORS when `CORS_ALLOWED_ORIGINS` names at least one origin. The policy is
+`security.ProductionSecurityConfig()`, or `security.DevelopmentSecurityConfig()`
+when `DEBUG=true`, with the origins above.
+
+With no origins configured the framework leaves CORS alone, so `OPTIONS`
+preflights reach `api.CORS` or an application's own CORS middleware.
+
+Adjust it after `New`, before the server starts. It is read at the first
+request:
+
+```go
+app.HTTP.Security.ContentSecurityPolicy = "default-src 'self'; img-src 'self' https://cdn.example.com"
+```
+
+Turning it off is a call, so it cannot happen by leaving a line out:
+
+```go
+app.HTTP.DisableSecurityMiddleware()
+```
+
+The request size cap and timeout in `security.SecureMiddleware` are not part of
+the default. `http.TimeoutHandler` cannot flush or hijack, so on the root router
+it would break Server-Sent Events and WebSockets. Mount
+`security.RequestSizeMiddleware` and `security.TimeoutMiddleware` on the routes
+that want them.
 
 ---
 
@@ -508,6 +537,8 @@ configuration errors: PORT="80O0" is not a valid integer
 - `LOG_LEVEL`: Must be `trace`, `debug`, `info`, `warn`, `error`, or `fatal`
 - `LOG_FORMAT`: Must be `json` or `text`
 - `JOB_WORKERS`: Must be at least 1
+- `KEY`: 16, 24 or 32 characters. `tjo.New` also refuses an empty one unless
+  `DEBUG=true`; the CLI does not, so `tjo make key` works in a project without one
 - `OTEL_EXPORTER`: Must be `otlp`, `zipkin`, or `none`
 - `OTEL_SAMPLER`: Must be `always`, `never`, `ratio`, or `parent`
 - `OTEL_SAMPLE_RATIO`: Must be between 0.0 and 1.0

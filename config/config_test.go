@@ -95,3 +95,33 @@ func TestSessionTypeValidation(t *testing.T) {
 		}
 	})
 }
+
+// TestEmptyKeyIsRefusedOutsideDebug covers issue #93. Validate checked the
+// length of KEY only when it was set, so an empty one passed and urlsigner
+// signed activation and password-reset links with an empty secret: anyone
+// could forge them. Development keeps working without one.
+func TestEmptyKeyIsRefusedOutsideDebug(t *testing.T) {
+	t.Run("production", func(t *testing.T) {
+		setEnv(t, map[string]string{"KEY": "", "DEBUG": "false"})
+		cfg, err := Load()
+		if err != nil {
+			// The CLI loads this too, and `tjo make key` must run in a
+			// project without a key.
+			t.Fatalf("Load() = %v, want the configuration to load", err)
+		}
+		if err := cfg.RequireEncryptionKey(); err == nil || !strings.Contains(err.Error(), "KEY") {
+			t.Fatalf("RequireEncryptionKey() = %v, want an error naming KEY", err)
+		}
+	})
+
+	t.Run("debug", func(t *testing.T) {
+		setEnv(t, map[string]string{"KEY": "", "DEBUG": "true"})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.RequireEncryptionKey(); err != nil {
+			t.Fatalf("RequireEncryptionKey() = %v, want no error in debug mode", err)
+		}
+	})
+}
