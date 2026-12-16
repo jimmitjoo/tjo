@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,8 +36,22 @@ func doAuth() error {
 		}
 	}
 
-	// Before anything is written, so that a bootstrap.go this cannot patch
-	// stops the command with the project untouched and nothing to undo.
+	// Both checks run before anything is written, so that a project this
+	// cannot handle is left untouched with nothing to undo.
+	goMod, err := os.ReadFile(rootPath + "/go.mod")
+	if err != nil {
+		return err
+	}
+	pinned, err := pinnedFrameworkVersion()
+	if err != nil {
+		return err
+	}
+	if have, older := frameworkOlderThan(goMod, pinned); older {
+		return fmt.Errorf("this project requires github.com/jimmitjoo/tjo %s, and this tjo generates code for %s -- "+
+			"the handlers would compile against %s and send mail to no host. Nothing was generated. Upgrade first:\n\n"+
+			"\tgo get github.com/jimmitjoo/tjo@%s github.com/jimmitjoo/tjo/email@%s", have, pinned, have, pinned, pinned)
+	}
+
 	bootstrapFile := rootPath + "/bootstrap.go"
 	bootstrapContent, err := os.ReadFile(bootstrapFile)
 	if err != nil {
@@ -355,6 +370,62 @@ func registerEmailModule(bootstrap []byte) ([]byte, error) {
 	out := bytes.Replace(bootstrap, []byte(importMarker),
 		[]byte("\"github.com/jimmitjoo/tjo\"\n\t\"github.com/jimmitjoo/tjo/email\"\n"), 1)
 	return bytes.Replace(out, []byte(newMarker), []byte(registration), 1), nil
+}
+
+// frameworkRequirement matches the framework's own line in a go.mod, in a
+// require block or on its own, and not a submodule's.
+var frameworkRequirement = regexp.MustCompile(`(?m)^\s*(?:require\s+)?github\.com/jimmitjoo/tjo\s+(v\d+\.\d+\.\d+)`)
+
+// frameworkReplaced matches a replace directive for the framework itself.
+var frameworkReplaced = regexp.MustCompile(`(?m)^\s*(?:replace\s+)?github\.com/jimmitjoo/tjo\s+(?:v\S+\s+)?=>`)
+
+// pinnedFrameworkVersion is the framework version this binary generates code
+// for: the one its embedded go.mod template requires.
+func pinnedFrameworkVersion() (string, error) {
+	template, err := templateFS.ReadFile("templates/go.mod.txt")
+	if err != nil {
+		return "", err
+	}
+	m := frameworkRequirement.FindSubmatch(template)
+	if m == nil {
+		return "", errors.New("templates/go.mod.txt does not require the framework")
+	}
+	return string(m[1]), nil
+}
+
+// frameworkOlderThan reports the framework version a project's go.mod requires
+// and whether it is older than pinned.
+//
+// It exists because generated code is written for one framework version and
+// compiled against whichever the project has. What make auth writes compiles
+// against v0.14.0 and does not work there: that core drops its mailer once an
+// email module is registered, and that module reads its settings before .env
+// is loaded (#97). A build that succeeds and a mailer with no host is the
+// outcome a version check is for.
+//
+// A replaced framework is not judged. The requirement says nothing about the
+// code a replace directive points at, which is how CI and a local checkout
+// build.
+func frameworkOlderThan(goMod []byte, pinned string) (have string, older bool) {
+	if frameworkReplaced.Match(goMod) {
+		return "", false
+	}
+
+	m := frameworkRequirement.FindSubmatch(goMod)
+	if m == nil {
+		return "", false
+	}
+	have = string(m[1])
+
+	var h, p [3]int
+	fmt.Sscanf(have, "v%d.%d.%d", &h[0], &h[1], &h[2])
+	fmt.Sscanf(pinned, "v%d.%d.%d", &p[0], &p[1], &p[2])
+	for i := range h {
+		if h[i] != p[i] {
+			return have, h[i] < p[i]
+		}
+	}
+	return have, false
 }
 
 // migrationDialect maps a driver name to the migration file family it shares.
