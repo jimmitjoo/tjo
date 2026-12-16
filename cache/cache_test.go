@@ -205,12 +205,12 @@ func TestEncodeDecode(t *testing.T) {
 	entry := Entry{}
 	entry["foo"] = "bar"
 
-	bytes, err := encode(entry)
+	bytes, err := Encode(entry)
 	if err != nil {
 		t.Error(err)
 	}
 
-	_, err = decode(string(bytes))
+	_, err = Decode(string(bytes))
 	if err != nil {
 		t.Error(err)
 	}

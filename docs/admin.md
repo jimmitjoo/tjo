@@ -190,8 +190,9 @@ without escaping, so a page rendering user input must escape it.
 ```go
 import "github.com/jimmitjoo/tjo/ops"
 
+tracing := otel.NewModule()           // passed to app.New(rootPath, tracing)
 recorder := ops.NewRecorder(0)
-app.Logging.OTel.TracerProvider().RegisterSpanProcessor(recorder)
+tracing.Provider.TracerProvider().RegisterSpanProcessor(recorder)
 
 panel.AddPage(ops.Pages(ops.Config{
     Recorder:  recorder,

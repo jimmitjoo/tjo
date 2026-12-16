@@ -18,19 +18,13 @@ import (
 	"time"
 
 	"github.com/CloudyKit/jet/v6"
-	"github.com/dgraph-io/badger/v4"
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/config"
-	"github.com/jimmitjoo/tjo/email"
-	"github.com/jimmitjoo/tjo/filesystems/miniofilesystem"
-	"github.com/jimmitjoo/tjo/filesystems/s3filesystem"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
-	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/session"
-	"github.com/jimmitjoo/tjo/sms"
 	"github.com/joho/godotenv"
 	"github.com/robfig/cron/v3"
 )
@@ -208,25 +202,6 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		g.Data.redisPool = g.Data.redisCache.Conn
 	}
 
-	// connect to badger
-	if g.Config.App.Cache == "badger" || g.Config.Session.Type == "badger" {
-		badgerCache, err := g.createClientBadgerCache()
-		if err != nil {
-			return fmt.Errorf("failed to create badger cache: %w", err)
-		}
-		g.Data.badgerCache = badgerCache
-		g.Data.Cache = g.Data.badgerCache
-		g.Data.badgerConn = g.Data.badgerCache.Conn
-
-		// start badger garbage collector
-		_, err = g.Background.Scheduler.AddFunc("@daily", func() {
-			_ = g.Data.badgerCache.Conn.RunValueLogGC(0.7)
-		})
-		if err != nil {
-			return err
-		}
-	}
-
 	// Structured logging registers health checks against the database and
 	// Redis handles, so it has to run after both are connected -- otherwise
 	// the nil guards inside it are always false and /health reports an empty
@@ -290,33 +265,14 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	g.createRenderer()
 
-	// Setup file systems
-	g.createFileSystems()
+	// Mail and SMS until a module provides them: an error on send rather
+	// than a nil interface or a silent drop.
+	g.Background.Mail = noMailer{}
+	g.Background.SMS = noSMSSender{}
 
-	// The core used to build an SMS provider and a mailer unconditionally,
-	// including for apps that had passed the corresponding module -- so
-	// registering the email module gave you two mail pipelines. A registered
-	// module now owns its subsystem outright.
-	registered := make(map[string]bool, len(modules))
-	for _, m := range modules {
-		registered[m.Name()] = true
-	}
-
-	if !registered["sms"] {
-		g.Background.SMS = sms.CreateSMSProvider(g.Config.App.SMSProvider)
-	}
-
-	if !registered["email"] {
-		g.Background.Mail = g.createMailer()
-
-		// The listener gets its own copy of the struct: the same channels, but
-		// not the field Shutdown sets to nil, which it used to read while
-		// Shutdown wrote it.
-		listener := g.Background.Mail
-		go listener.ListenForMail()
-	}
-
-	// Register and initialize user-provided modules
+	// Modules plug in what they provide: mail, SMS, cache, file storage,
+	// tracing. The core used to build each of these itself, which is why it
+	// imported every implementation (issue #97).
 	for _, m := range modules {
 		if err := g.Modules.Register(m); err != nil {
 			return fmt.Errorf("failed to register module: %w", err)
@@ -324,6 +280,10 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	}
 
 	if err := g.Modules.InitializeAll(g); err != nil {
+		return err
+	}
+
+	if err := g.requireConfiguredServices(); err != nil {
 		return err
 	}
 
@@ -606,68 +566,6 @@ func (g *Tjo) setupStructuredLogging() {
 		"log_level": logLevel.String(),
 		"json_logs": enableJSON,
 	})
-
-	// Initialize OpenTelemetry if enabled
-	if g.Config.OTel.IsEnabled() {
-		g.setupOpenTelemetry()
-	}
-}
-
-// setupOpenTelemetry initializes the OpenTelemetry provider for distributed tracing.
-func (g *Tjo) setupOpenTelemetry() {
-	cfg := otel.Config{
-		ServiceName:    g.Config.OTel.ServiceName,
-		ServiceVersion: g.Config.OTel.ServiceVersion,
-		Environment:    g.Config.OTel.Environment,
-		Endpoint:       g.Config.OTel.Endpoint,
-		Insecure:       g.Config.OTel.Insecure,
-		EnableTracing:  true,
-		EnableMetrics:  g.Config.OTel.EnableMetrics,
-	}
-
-	// Set exporter type
-	switch g.Config.OTel.Exporter {
-	case "otlp":
-		cfg.Exporter = otel.ExporterOTLP
-	case "zipkin":
-		cfg.Exporter = otel.ExporterZipkin
-	case "none":
-		cfg.Exporter = otel.ExporterNone
-	default:
-		cfg.Exporter = otel.ExporterOTLP
-	}
-
-	// Set sampler
-	switch g.Config.OTel.Sampler {
-	case "always":
-		cfg.Sampler = otel.SamplerAlways
-	case "never":
-		cfg.Sampler = otel.SamplerNever
-	case "ratio":
-		cfg.Sampler = otel.SamplerRatio
-		cfg.SampleRatio = g.Config.OTel.SampleRatio
-	case "parent":
-		cfg.Sampler = otel.SamplerParentBased
-	default:
-		cfg.Sampler = otel.SamplerAlways
-	}
-
-	provider, err := otel.New(cfg)
-	if err != nil {
-		g.Logging.Logger.Error("Failed to initialize OpenTelemetry", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return
-	}
-
-	g.Logging.OTel = provider
-
-	g.Logging.Logger.Info("OpenTelemetry initialized", map[string]interface{}{
-		"service":  cfg.ServiceName,
-		"exporter": string(cfg.Exporter),
-		"endpoint": cfg.Endpoint,
-		"sampler":  string(cfg.Sampler),
-	})
 }
 
 func (g *Tjo) createRenderer() {
@@ -683,47 +581,12 @@ func (g *Tjo) createRenderer() {
 	g.HTTP.Render = &myRenderer
 }
 
-func (g *Tjo) createMailer() email.Mail {
-	m := email.Mail{
-		Templates: g.RootPath + "/email",
-
-		Host:       g.Config.Mail.SMTPHost,
-		Username:   g.Config.Mail.SMTPUsername,
-		Password:   g.Config.Mail.SMTPPassword,
-		Encryption: g.Config.Mail.SMTPEncryption,
-		Port:       g.Config.Mail.SMTPPort,
-
-		Domain:   g.Config.Mail.Domain,
-		From:     g.Config.Mail.FromAddress,
-		FromName: g.Config.Mail.FromName,
-
-		Jobs:    make(chan email.Message, 20),
-		Results: make(chan email.Result, 20),
-
-		API:    g.Config.Mail.API,
-		APIKey: g.Config.Mail.APIKey,
-		APIUrl: g.Config.Mail.APIURL,
-	}
-	return m
-}
-
 func (g *Tjo) createClientRedisCache() *cache.RedisCache {
 	cacheClient := cache.RedisCache{
 		Conn:   g.createRedisPool(),
 		Prefix: g.Config.Redis.Prefix,
 	}
 	return &cacheClient
-}
-
-func (g *Tjo) createClientBadgerCache() (*cache.BadgerCache, error) {
-	conn, err := g.createBadgerConn()
-	if err != nil {
-		return nil, err
-	}
-	cacheClient := cache.BadgerCache{
-		Conn: conn,
-	}
-	return &cacheClient, nil
 }
 
 func (g *Tjo) createRedisPool() *redis.Pool {
@@ -758,45 +621,10 @@ func (g *Tjo) createRedisPool() *redis.Pool {
 	}
 }
 
-func (g *Tjo) createBadgerConn() (*badger.DB, error) {
-	db, err := badger.Open(badger.DefaultOptions(fmt.Sprintf("%s/tmp/badger", g.RootPath)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to open badger database: %w", err)
-	}
-
-	return db, nil
-}
-
 // BuildDSN returns the database connection string.
 // Deprecated: Use g.Config.Database.DSN(g.RootPath) instead.
 func (g *Tjo) BuildDSN() string {
 	return g.Config.Database.DSN(g.RootPath)
-}
-
-// createFileSystems initializes file storage systems and registers them with the type-safe registry.
-func (g *Tjo) createFileSystems() {
-	if g.Config.Storage.IsMinIOEnabled() {
-		minio := &miniofilesystem.Minio{
-			Endpoint:  g.Config.Storage.MinIOEndpoint,
-			AccessKey: g.Config.Storage.MinIOAccessKey,
-			SecretKey: g.Config.Storage.MinIOSecret,
-			UseSSL:    g.Config.Storage.MinIOUseSSL,
-			Region:    g.Config.Storage.MinIORegion,
-			Bucket:    g.Config.Storage.MinIOBucket,
-		}
-		g.Data.Files.Register("minio", minio)
-	}
-
-	if g.Config.Storage.IsS3Enabled() {
-		s3 := &s3filesystem.S3{
-			Key:      g.Config.Storage.S3Key,
-			Secret:   g.Config.Storage.S3Secret,
-			Region:   g.Config.Storage.S3Region,
-			Endpoint: g.Config.Storage.S3Endpoint,
-			Bucket:   g.Config.Storage.S3Bucket,
-		}
-		g.Data.Files.Register("s3", s3)
-	}
 }
 
 // Shutdown gracefully shuts down the application and all its components.
@@ -816,24 +644,10 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 		g.Background.Scheduler.Stop()
 	}
 
-	// Stop the mail listener started in New(). Nothing closed it before, so
-	// the goroutine outlived every shutdown.
-	if g.Background.Mail.Jobs != nil {
-		close(g.Background.Mail.Jobs)
-		g.Background.Mail.Jobs = nil
-	}
-
 	// Shutdown modules in reverse order
 	if g.Modules != nil {
 		if err := g.Modules.ShutdownAll(ctx); err != nil {
 			errs = append(errs, err)
-		}
-	}
-
-	// Shutdown OpenTelemetry (flushes pending spans)
-	if g.Logging.OTel != nil {
-		if err := g.Logging.OTel.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("otel shutdown: %w", err))
 		}
 	}
 
@@ -848,13 +662,6 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 	if g.Data.redisPool != nil {
 		if err := g.Data.redisPool.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("redis close: %w", err))
-		}
-	}
-
-	// Close Badger connection
-	if g.Data.badgerConn != nil {
-		if err := g.Data.badgerConn.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("badger close: %w", err))
 		}
 	}
 

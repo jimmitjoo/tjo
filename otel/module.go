@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"strconv"
+
+	"github.com/jimmitjoo/tjo"
 )
 
 // Module implements the tjo.Module interface for OpenTelemetry functionality.
@@ -143,9 +145,9 @@ func (m *Module) Name() string {
 	return "otel"
 }
 
-// Initialize creates the OpenTelemetry provider.
-// This is called automatically during app.New().
-func (m *Module) Initialize(g interface{}) error {
+// Initialize creates the OpenTelemetry provider and, when tracing is on,
+// makes it app.Logging.Tracer, which the router wraps every request in.
+func (m *Module) Initialize(app *tjo.Tjo) error {
 	// Only initialize if service name is configured
 	if m.config.ServiceName == "" {
 		return nil
@@ -157,8 +159,16 @@ func (m *Module) Initialize(g interface{}) error {
 	}
 
 	m.Provider = provider
+	if provider.IsEnabled() {
+		app.Logging.Tracer = provider
+	}
 	return nil
 }
+
+var (
+	_ tjo.Module = (*Module)(nil)
+	_ tjo.Tracer = (*Provider)(nil)
+)
 
 // Shutdown gracefully stops the OpenTelemetry provider, flushing pending spans.
 func (m *Module) Shutdown(ctx context.Context) error {

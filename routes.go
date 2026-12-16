@@ -51,10 +51,9 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 	// naive implementation mounted above it does not add a fallback; it removes
 	// the guarantee.
 
-	// Add OpenTelemetry tracing middleware if enabled
-	if g.Logging != nil && g.Logging.OTel != nil && g.Logging.OTel.IsEnabled() {
-		mux.Use(g.Logging.OTel.Middleware())
-	}
+	// Tracing, when a module provides it. Modules initialise after the router
+	// is built, so the tracer is looked up at the first request.
+	mux.Use(g.tracingMiddleware)
 
 	// Add structured logging middleware if available
 	if g.Logging != nil && g.Logging.Logger != nil {
@@ -137,4 +136,22 @@ func defaultSecurityConfig(debug bool) security.SecurityConfig {
 	}
 
 	return config
+}
+
+// tracingMiddleware wraps requests in g.Logging.Tracer's middleware, as it
+// stands at the first request, or passes them through when there is none.
+func (g *Tjo) tracingMiddleware(next http.Handler) http.Handler {
+	var (
+		once    sync.Once
+		handler http.Handler
+	)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() {
+			handler = next
+			if g.Logging != nil && g.Logging.Tracer != nil {
+				handler = g.Logging.Tracer.Middleware()(next)
+			}
+		})
+		handler.ServeHTTP(w, r)
+	})
 }

@@ -7,6 +7,53 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking: the core imports no opt-in module
+
+The readme said "import only what you need", and the core imported every
+opt-in module itself (#97). An unmodified skeleton linked 701 packages, among
+them the AWS SDK, MinIO, three mail vendors, Badger and the OpenTelemetry SDK,
+whether it registered a module or not. The core package now links 324 and the
+skeleton 331, and `TestCoreLinksNoOptInModule` fails if any of those come back.
+
+The core declares what it needs and a registered module plugs it in:
+
+| Service | Was | Now |
+|---|---|---|
+| Mail | `app.Background.Mail` an `email.Mail`, built by `New` | a `tjo.Mailer`, set by `email.NewModule()`; `Send(ctx, tjo.MailMessage)` |
+| SMS | built by `New` from `SMS_PROVIDER` | a `tjo.SMSSender`, set by `sms.NewModule()` |
+| Tracing | `app.Logging.OTel`, built by `New` when `OTEL_ENABLED` | `app.Logging.Tracer`, set by `otel.NewModule()` |
+| Badger cache | `cache.BadgerCache`, opened by `New` when `CACHE=badger` | `badgercache.Cache` and `badgercache.NewModule()` in `cache/badgercache` |
+| S3, MinIO | registered by `New` when configured | `s3filesystem.NewModule()`, `miniofilesystem.NewModule()` |
+
+- `Module.Initialize` takes `*tjo.Tjo` instead of `any`. It took `any` only
+  because the shipped modules could not import the package that imported them.
+  The email, sms, otel and websocket modules now require the root module.
+- Without a module, `app.Background.Mail.Send` returns `tjo.ErrNoMailer` and
+  SMS `tjo.ErrNoSMSSender`, rather than a nil interface or a silent drop.
+- Configuration that selects a service without its module (`CACHE=badger`,
+  `S3_*`, `MINIO_*`, `SMS_PROVIDER`, `OTEL_ENABLED=true`) stops `New` with an
+  error naming the line to add.
+- `email.Message` is an alias of `tjo.MailMessage`, and `email.Module.Send`
+  takes a context.
+- `tjo make auth` passes `email.NewModule()` to `app.New` in `bootstrap.go`,
+  because the handlers it writes send through `app.Background.Mail`.
+- The Redis cache stays in the core: the Redis session store needs the same
+  client.
+
+**Upgrading:** one line per service the application uses, in `app.New`:
+
+```go
+app.New(path, email.NewModule(), sms.NewModule(), badgercache.NewModule())
+```
+
+Code that sent with `app.Background.Mail.Jobs <- msg` and read `Results` calls
+`app.Background.Mail.Send(ctx, msg)`; code that used `app.Logging.OTel` keeps
+the module and uses `module.Provider`.
+
+**Separate `go.mod` files:** not changed here. With the core importing none of
+them, one module would link exactly the same packages and remove the workspace
+trap `AGENTS.md` opens with. That is the recommendation for a follow-up.
+
 ### Breaking: `New` creates nothing, and views and migrations can come from the binary
 
 A tjo application could not run from its binary alone (#95). `New` created nine

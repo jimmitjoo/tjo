@@ -9,6 +9,7 @@ import (
 	"time"
 
 	apimail "github.com/ainsleyclark/go-mail"
+	"github.com/jimmitjoo/tjo"
 	"github.com/vanng822/go-premailer/premailer"
 	mail "github.com/xhit/go-simple-mail/v2"
 )
@@ -30,15 +31,9 @@ type Mail struct {
 	APIUrl     string
 }
 
-type Message struct {
-	From        string
-	FromName    string
-	To          string
-	Subject     string
-	Template    string
-	Attachments []string
-	Data        interface{}
-}
+// Message is one email. It is the framework's tjo.MailMessage, so a message
+// built for app.Background.Mail and one built for this package are the same.
+type Message = tjo.MailMessage
 
 type Result struct {
 	Success bool
