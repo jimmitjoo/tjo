@@ -93,6 +93,14 @@ func TestNewRefusesAConfiguredBackendNobodyProvides(t *testing.T) {
 			provider: &providerModule{testModule{name: "badgercache"}, func(g *Tjo) { g.Data.Cache = nopCache{} }},
 		},
 		{
+			// The core gives the application a redis cache whenever sessions
+			// are in redis, so "is there a cache" is the wrong question here.
+			name:     "badger beside redis sessions",
+			env:      map[string]string{"CACHE": "badger", "SESSION_TYPE": "redis", "REDIS_HOST": "127.0.0.1"},
+			register: "badgercache.NewModule()",
+			provider: &providerModule{testModule{name: "badgercache"}, func(g *Tjo) { g.Data.Cache = nopCache{} }},
+		},
+		{
 			name:     "email over smtp",
 			env:      map[string]string{"SMTP_HOST": "smtp.example.com"},
 			register: "email.NewModule()",
@@ -233,10 +241,9 @@ func TestTracingWrapsTheRequestsTheRouterRejects(t *testing.T) {
 	}
 }
 
-// TestNewRefusesAnOTelModuleThatCannotTrace is new core with an old module,
-// which is a build list Go will happily select. An otel module from before the
-// hook existed registers, initialises, and installs nothing, and the
-// application would run untraced without a word.
+// TestNewRefusesAnOTelModuleThatCannotTrace is new core with an old module. An
+// otel module from before the hook existed registers, initialises, and
+// installs nothing, and the application would run untraced without a word.
 func TestNewRefusesAnOTelModuleThatCannotTrace(t *testing.T) {
 	root := newTestRoot(t)
 
@@ -246,5 +253,29 @@ func TestNewRefusesAnOTelModuleThatCannotTrace(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "github.com/jimmitjoo/tjo/otel") {
 		t.Errorf("the error does not say what to upgrade: %v", err)
+	}
+}
+
+// TestDisabledTracingNeedsNoCollector is the otel module left registered in an
+// environment that does not trace, which is how a module is used: registered
+// once in code, switched by the environment. The module built its provider
+// whenever a service name was set, so a development machine with
+// OTEL_SERVICE_NAME and no collector failed validation for an endpoint it was
+// never going to contact. The core it replaced only looked when OTEL_ENABLED
+// was set.
+func TestDisabledTracingNeedsNoCollector(t *testing.T) {
+	root := newTestRoot(t)
+	t.Setenv("OTEL_SERVICE_NAME", "orders")
+	t.Setenv("OTEL_ENDPOINT", "")
+
+	module := otel.NewModule()
+	app := &Tjo{}
+	if err := app.New(root, module); err != nil {
+		t.Fatalf("tracing is off and New failed anyway: %v", err)
+	}
+	defer app.Shutdown(context.Background())
+
+	if module.IsEnabled() {
+		t.Error("OTEL_ENABLED is unset and the module reports tracing enabled")
 	}
 }

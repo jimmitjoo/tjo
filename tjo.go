@@ -268,9 +268,12 @@ func (g *Tjo) requestMiddleware() ([]func(http.Handler) http.Handler, error) {
 	for _, name := range g.Modules.Names() {
 		w, ok := g.Modules.Get(name).(wrapper)
 
-		// New core with an older otel module is a build list Go will select.
-		// That module registers, initialises and installs nothing, and the
-		// application would run untraced without a word.
+		// An otel module from before this hook registers, initialises and
+		// installs nothing, and the application would run untraced without a
+		// word. This module's go.mod requires otel at its own version, which
+		// keeps such a module out of an ordinary build, but a replace
+		// directive or a module registered under the same name gets past
+		// that, and the check costs one type assertion.
 		if name == "otel" && !ok {
 			return nil, errors.New("the registered otel module predates this framework and cannot install its tracing middleware: " +
 				"upgrade github.com/jimmitjoo/tjo/otel to the framework's version")
@@ -307,8 +310,11 @@ func (g *Tjo) requireConfiguredBackends() error {
 			"pass s3filesystem.NewModule() to New (github.com/jimmitjoo/tjo/filesystems/s3filesystem), or unset S3_BUCKET")
 	}
 
-	if g.Config.App.Cache == "badger" && g.Data.Cache == nil {
-		return errors.New("CACHE=badger but nothing provided a cache: " +
+	// "Is there a cache" is the wrong question. The core hands the application
+	// its redis cache whenever sessions are in redis, so with CACHE=badger and
+	// SESSION_TYPE=redis there is one, and it is not the one that was asked for.
+	if g.Config.App.Cache == "badger" && (g.Data.Cache == nil || g.Data.Cache == cache.Cache(g.Data.redisCache)) {
+		return errors.New("CACHE=badger but nothing provided a badger cache: " +
 			"pass badgercache.NewModule() to New (github.com/jimmitjoo/tjo/cache/badgercache), or unset CACHE")
 	}
 

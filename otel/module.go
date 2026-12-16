@@ -193,8 +193,12 @@ func (m *Module) start() error {
 
 	m.configure()
 
-	// Only initialize if service name is configured
-	if m.config.ServiceName == "" {
+	// Nothing to build without a service name, or with tracing switched off.
+	// The second half matters where the module stays registered and the
+	// environment decides: a machine with OTEL_SERVICE_NAME set and
+	// OTEL_ENABLED unset has no collector, and validating the configuration
+	// there fails on an endpoint that was never going to be contacted.
+	if m.config.ServiceName == "" || !m.config.EnableTracing {
 		return nil
 	}
 
