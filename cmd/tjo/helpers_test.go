@@ -95,6 +95,8 @@ func TestGetDSN(t *testing.T) {
 			for k, v := range tt.env {
 				os.Setenv(k, v)
 			}
+			// Validate refuses an empty KEY outside debug mode.
+			t.Setenv("KEY", "12345678901234567890123456789012")
 
 			// Load config after setting environment variables
 			loadedCfg, err := config.Load()

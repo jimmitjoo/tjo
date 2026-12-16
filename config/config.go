@@ -340,7 +340,15 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// Encryption key validation (if set)
+	// An empty KEY used to pass: the length check below ran only when one was
+	// set. urlsigner then signed activation and password-reset links with an
+	// empty secret, so anyone could forge them. Development may run without
+	// one; anything else may not (issue #93).
+	if c.App.EncryptionKey == "" && !c.App.Debug {
+		errs = append(errs, "KEY is required unless DEBUG=true: without it signed links "+
+			"(account activation, password reset) are forgeable. Use 'tjo make key' to generate one")
+	}
+
 	if c.App.EncryptionKey != "" {
 		keyLen := len(c.App.EncryptionKey)
 		if keyLen != 16 && keyLen != 24 && keyLen != 32 {

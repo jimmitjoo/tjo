@@ -114,6 +114,7 @@ DROP TABLE IF EXISTS test_table;`
 			if dbType == "" {
 				dbType = "postgres"
 			}
+			t.Setenv("KEY", "12345678901234567890123456789012")
 			loadedCfg, _ := config.Load()
 			cfg = &core.CLIConfig{
 				RootPath: tempDir,
