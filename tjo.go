@@ -156,16 +156,22 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// initialize job manager
 	jobConfig := jobs.DefaultManagerConfig()
 	jobConfig.DefaultWorkers = g.Config.Jobs.Workers
-	jobConfig.EnablePersistence = g.Config.Jobs.EnablePersistence
-	g.Background.Jobs = jobs.NewJobManager(jobConfig)
 
-	// setup job persistence if database is available and persistence is enabled
-	if jobConfig.EnablePersistence && g.Data.DB.Pool != nil {
-		err := g.Background.Jobs.SetPersistence(g.Data.DB.Pool)
-		if err != nil {
+	// With a database, the queue is the database (issue #98). This used to
+	// wire the in-memory queue regardless, so queued jobs died with the
+	// process and a workflow was lost at its first Sleep, while SQLQueue, the
+	// queue the docs describe, was wired by nothing. MemoryQueue remains for
+	// applications without a database.
+	if g.Data.DB.Pool != nil {
+		if err := g.setupSQLQueue(jobConfig); err != nil {
 			return err
 		}
 	}
+	if g.Config.Jobs.EnablePersistence {
+		g.Logging.Error.Println("JOB_ENABLE_PERSISTENCE is deprecated and ignored: with a database configured, jobs are stored in it")
+	}
+
+	g.Background.Jobs = jobs.NewJobManager(jobConfig)
 
 	// connect to redis
 	if g.Config.App.Cache == "redis" || g.Config.Session.Type == "redis" {
@@ -270,7 +276,12 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	if !registered["email"] {
 		g.Background.Mail = g.createMailer()
-		go g.Background.Mail.ListenForMail()
+
+		// The listener gets its own copy of the struct: the same channels, but
+		// not the field Shutdown sets to nil, which it used to read while
+		// Shutdown wrote it.
+		listener := g.Background.Mail
+		go listener.ListenForMail()
 	}
 
 	// Register and initialize user-provided modules
@@ -861,4 +872,45 @@ func (g *Tjo) HasModule(name string) bool {
 		return false
 	}
 	return g.Modules.Has(name)
+}
+
+// setupSQLQueue creates the job and workflow tables and points every queue
+// name at the database.
+func (g *Tjo) setupSQLQueue(cfg *jobs.ManagerConfig) error {
+	db := g.Data.DB.Pool
+	dialect := jobs.DialectSQLite
+	switch g.Config.Database.Type {
+	case "postgres", "postgresql", "pgx":
+		dialect = jobs.DialectPostgres
+	case "mysql", "mariadb":
+		dialect = jobs.DialectMySQL
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	queue := jobs.NewSQLQueue(db, cfg.DefaultQueue, dialect)
+	if err := queue.Migrate(ctx); err != nil {
+		return fmt.Errorf("job queue migration: %w", err)
+	}
+
+	workflows := jobs.NewWorkflows(db, dialect)
+	if err := workflows.Migrate(ctx); err != nil {
+		return fmt.Errorf("workflow migration: %w", err)
+	}
+
+	cfg.NewQueue = func(name string) jobs.Queue {
+		if name == cfg.DefaultQueue {
+			return queue
+		}
+		return jobs.NewSQLQueue(db, name, dialect)
+	}
+
+	// MaxQueueSize protects memory. A table does not need it, and checking it
+	// would cost a COUNT on every enqueue.
+	cfg.MaxQueueSize = 0
+
+	g.Background.Queue = queue
+	g.Background.Workflows = workflows
+	return nil
 }

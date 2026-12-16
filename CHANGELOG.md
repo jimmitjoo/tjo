@@ -5,6 +5,47 @@ All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/). While the
 major version is 0, breaking changes may land in a minor release.
 
+## [Unreleased]
+
+### Breaking: with a database, the job queue is the database
+
+`tjo.New` wired the in-memory `JobManager` whatever was configured, while
+`jobs.SQLQueue`, the queue with transactional enqueue, settling and parking
+that the readme describes, was wired by nothing (#98). Queued jobs died with
+the process, and a durable workflow was lost at its first `Sleep`.
+
+- With a database configured, `New` creates `tjo_jobs` and the workflow
+  tables, and every queue name is an `SQLQueue`. `app.Background.Queue` is the
+  default queue (for `PushTx` and the ops dashboard) and
+  `app.Background.Workflows` the checkpoint store. `MemoryQueue` remains for
+  applications without a database.
+- `JobManager.RegisterWorkflow` registers a handler as a workflow. `Enqueue`
+  refuses one onto a queue that cannot park, with `jobs.ErrCannotPark`, instead
+  of losing it at its first `Sleep`.
+- `ManagerConfig.NewQueue` chooses the queue behind a name.
+- **Workers start with `Start`**, which `ListenAndServe` calls, not in
+  `NewJobManager`. On a durable queue a worker started in the constructor
+  claimed last run's jobs before the application had registered their
+  handlers, and failed them.
+- A queue that settles keeps failed jobs at status `failed`, so it gets no
+  `dead_letter` queue.
+- `JOB_ENABLE_PERSISTENCE` and `JobManager.SetPersistence` are deprecated and
+  ignored by `New`. They copied in-memory jobs to a table and never read them
+  back; with a database the table is now the queue.
+
+### Fixed
+
+- `SQLQueue.Pop` claimed under one fixed name, and the SQLite claim reads its
+  row back by that name. With several workers one job ran twice and another
+  stayed claimed until its lock went stale: 17 distinct jobs out of 40 in the
+  new test against the old code.
+- SQLite connections from `OpenDB` had no busy timeout, so two simultaneous
+  writes failed at once with `SQLITE_BUSY`. A worker that could not record a
+  completed job left it claimed, to run again. `OpenDB` now sets
+  `busy_timeout(5000)` unless the DSN sets one.
+- `Shutdown` wrote `Background.Mail.Jobs` while the mail listener read it, a
+  data race.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login
