@@ -2,6 +2,7 @@ package tjo
 
 import (
 	"database/sql"
+	"strings"
 
 	// Only stdlib performs the sql.Register call, so pgconn and pgx itself do
 	// not need blank-importing alongside it. pgx v4 was a dead end: GO-2026-5004
@@ -44,6 +45,10 @@ func (g *Tjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 		dbType = "sqlite"
 	}
 
+	if dbType == "sqlite" {
+		dsn = withBusyTimeout(dsn)
+	}
+
 	db, err := sql.Open(dbType, dsn)
 
 	if err != nil {
@@ -57,4 +62,20 @@ func (g *Tjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+// withBusyTimeout makes a SQLite connection wait up to five seconds for the
+// write lock instead of failing at once with SQLITE_BUSY. Without it, any two
+// goroutines writing at the same moment fail, and the job queue's workers do
+// exactly that: a worker that cannot record a completed job leaves it claimed,
+// and it runs again when the lock goes stale. A DSN that sets its own timeout
+// keeps it.
+func withBusyTimeout(dsn string) string {
+	if strings.Contains(dsn, "busy_timeout") || strings.Contains(dsn, "_timeout=") {
+		return dsn
+	}
+	if strings.Contains(dsn, "?") {
+		return dsn + "&_pragma=busy_timeout(5000)"
+	}
+	return dsn + "?_pragma=busy_timeout(5000)"
 }
