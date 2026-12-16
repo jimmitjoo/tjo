@@ -11,7 +11,7 @@ application that does not use it.
 **The framework builds none of these for you.** Until v0.15.0 it did: it
 constructed a mailer, an SMS provider, a tracer, an S3 and a MinIO client and a
 badger cache from the environment, which meant it imported all of them, and an
-application that rendered one page linked 669 packages. Now the import is what
+application that rendered one page linked 701 packages. Now the import is what
 links them, and `go list -deps` on the framework's own package is asserted in
 `deps_test.go`.
 
@@ -479,7 +479,8 @@ app.New(rootPath,
 4. **Shutdown**: `Shutdown()` is called in reverse order during `app.Shutdown()`
 
 Read the environment in `Initialize`, not in `NewModule`. A module is
-constructed as an argument to `app.New`, which is before `.env` is loaded.
+constructed as an argument to `app.New`, which is before `.env` is loaded. The
+email, sms and otel modules all got this wrong until v0.15.0.
 
 A module that has to wrap every request, as tracing does, cannot mount its
 middleware from `Initialize`: the router exists by then and it would end up

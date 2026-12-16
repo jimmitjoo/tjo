@@ -76,13 +76,26 @@ Two recurring failure modes in this codebase, both of which have shipped:
    request takes.** The rate-limiter fix was correct and was defeated by a
    middleware mounted two lines earlier. Test through the router.
 
+A third, in modules: **reading the environment in `NewModule`.** A module is
+constructed as an argument to `New`, before `New` loads `.env`. The email, sms
+and otel modules all did it, and each passed its own tests. Read it in
+`Initialize`.
+
+## The core imports no backend
+
+`deps_test.go` asserts the dependency closure of the root package: no module,
+no object-storage client, no badger, no OpenTelemetry. Whatever the root
+package imports, every application links. A new backend is a module passed to
+`New`, and a setting it depends on gets a line in `requireConfiguredBackends`,
+so that configuring it without registering it is a startup error.
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `tjo.go`, `routes.go`, `middleware.go` | framework wiring |
 | `api/` | REST helpers, versioning, rate limiting |
-| `cache/`, `session/` | Redis and Badger backends |
+| `cache/`, `session/` | Redis cache and session stores; `cache/badgercache` is the badger cache, a module |
 | `cmd/tjo/` | the CLI, its templates, and the MCP server |
 | `core/` | minimal helpers usable without the framework |
 | `database/` | query builder, migrations, seeding |

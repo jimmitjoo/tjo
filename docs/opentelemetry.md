@@ -6,7 +6,17 @@ Tjo includes built-in support for OpenTelemetry, enabling distributed tracing, m
 
 ### 1. Enable OpenTelemetry
 
-Add these environment variables to your `.env` file:
+Register the module. The framework does not import OpenTelemetry itself, so
+without this line nothing is traced, and `OTEL_ENABLED=true` stops `app.New`
+with an error that says so:
+
+```go
+import "github.com/jimmitjoo/tjo/otel"
+
+app.New(rootPath, otel.NewModule())
+```
+
+Then add these environment variables to your `.env` file:
 
 ```env
 OTEL_ENABLED=true
@@ -50,7 +60,7 @@ Open http://localhost:16686 to see your traces in Jaeger UI.
 
 ## Automatic Tracing
 
-When enabled, Tjo automatically traces:
+When the module is registered and enabled, Tjo automatically traces:
 
 - **HTTP Requests**: Every request gets a span with method, URL, status, duration
 - **Response Headers**: `X-Trace-ID` header added to all responses
@@ -360,7 +370,7 @@ Tjo follows OpenTelemetry semantic conventions for attributes:
 
 ### No traces appearing
 
-1. Check `OTEL_ENABLED=true`
+1. Check `OTEL_ENABLED=true` and that `otel.NewModule()` is passed to `app.New`
 2. Verify `OTEL_ENDPOINT` is correct
 3. Check if collector is running: `curl localhost:4317`
 4. Look for errors in application logs

@@ -47,6 +47,12 @@ they send mail. `tjo make auth` now registers the email module in
 `bootstrap.go` itself, before it writes anything else, and stops with the
 project untouched if it cannot find the `app.New` call.
 
+`tjo make auth` also refuses a project whose `go.mod` requires a framework
+older than the one the CLI generates code for, and prints the `go get` to run.
+What it writes compiles against v0.14.0 and does not work there: that core
+drops its mailer once an email module is registered, and that module reads its
+settings before `.env` is loaded.
+
 `Module.Initialize` still takes `any`. Typing it as `*Tjo` would make every
 separately versioned module require this one, and none of them reads the value.
 
@@ -75,6 +81,10 @@ innermost, and every request those layers reject would vanish from the traces.
   nothing mounted its middleware. It also read `OTEL_METRICS_ENABLED` where the
   framework and the configuration reference say `OTEL_ENABLE_METRICS`; both are
   read now.
+- **The otel module needed a collector to stay switched off.** It built its
+  provider whenever `OTEL_SERVICE_NAME` was set, so with `OTEL_ENABLED` unset
+  it still failed on a missing `OTEL_ENDPOINT`. It builds nothing unless
+  tracing is enabled.
 - **`BadgerCache.Set` reported success for a write that did not happen.** It
   dropped the error from the transaction and returned nil.
 - **Generated auth handlers could read each other's mail result.** They queued
