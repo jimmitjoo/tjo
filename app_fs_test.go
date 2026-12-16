@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -105,4 +106,28 @@ func TestMigrationsRunFromAFileSystem(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO widgets (id) VALUES (1)`); err != nil {
 		t.Errorf("the migration did not run: %v", err)
 	}
+}
+
+// TestMissingSQLiteDirectoryIsNamed: New no longer creates RootPath/data, and
+// SQLite's own error for a missing directory says only "unable to open
+// database file".
+func TestMissingSQLiteDirectoryIsNamed(t *testing.T) {
+	setEnvOnly(t)
+	t.Setenv("DATABASE_TYPE", "sqlite")
+	t.Setenv("DATABASE_NAME", "app.db")
+
+	dir := t.TempDir()
+	err := (&Tjo{}).New(dir)
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "data")) {
+		t.Fatalf("New() = %v, want an error naming %s", err, filepath.Join(dir, "data"))
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := &Tjo{}
+	if err := g.New(dir); err != nil {
+		t.Fatalf("New() with the directory present: %v", err)
+	}
+	g.Data.DB.Pool.Close()
 }

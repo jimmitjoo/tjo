@@ -27,7 +27,14 @@ read-only root filesystem was out of the question.
 
 **Upgrading:** an application that relied on `New` creating `migrations/`,
 `email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
-The `tjo make` commands create the folders they write into.
+The `tjo make` commands now create the folders they write into; `tjo make mail`
+did not, and failed in a project that had never booted.
+
+With SQLite and a relative `DATABASE_NAME`, the database lives in
+`RootPath/data`, which `New` used to create. A deploy into a fresh release
+directory therefore started on a new, empty database each time without saying
+so. `New` now stops with an error naming the missing directory; point
+`DATABASE_NAME` at an absolute path outside the release.
 
 ## [0.14.0] - 2026-08-14
 

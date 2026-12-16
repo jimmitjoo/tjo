@@ -172,3 +172,15 @@ func TestDeployLeavesEmbeddedDirectoriesBehind(t *testing.T) {
 		})
 	}
 }
+
+// TestGeneratorsCreateTheirFolder: tjo make mail wrote into email/ and relied
+// on tjo.New having created it on some earlier boot (issue #95).
+func TestGeneratorsCreateTheirFolder(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "email", "welcome.html.tmpl")
+	if err := copyDataToFile([]byte("hi"), target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatal(err)
+	}
+}

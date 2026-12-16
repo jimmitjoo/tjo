@@ -4,6 +4,7 @@ import (
 	"embed"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -36,6 +37,12 @@ func copyFileFromTemplate(templatePath, targetPath string) error {
 }
 
 func copyDataToFile(data []byte, targetPath string) error {
+	// Every generator writes through here. They relied on folders tjo.New
+	// created on boot, so `tjo make mail` in a project that had never run
+	// failed on a missing email/. New no longer creates them (issue #95).
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		exitGracefully(err)
+	}
 
 	err := os.WriteFile(targetPath, data, 0644)
 	if err != nil {

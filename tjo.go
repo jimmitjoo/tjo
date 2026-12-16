@@ -105,9 +105,9 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// New used to create nine folders and an empty .env here, and then
 	// required that .env even when systemd or a container had already set
 	// every variable. An application could not run from its binary alone, nor
-	// on a read-only root filesystem (issue #95). Creating the layout is tjo
-	// new's job; a missing .env just means the environment is the
-	// configuration.
+	// on a read-only root filesystem (issue #95). The skeleton ships the
+	// layout and each tjo make command creates the folder it writes into; a
+	// missing .env just means the environment is the configuration.
 	err := godotenv.Load(filepath.Join(rootPath, ".env"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -143,7 +143,21 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	// connect to database
 	if g.Config.Database.IsEnabled() {
-		db, err := g.OpenDB(g.Config.Database.Type, g.Config.Database.DSN(rootPath))
+		dsn := g.Config.Database.DSN(rootPath)
+
+		// New used to create RootPath/data, so a relative SQLite name always
+		// had a directory, and a deploy into a fresh release directory got a
+		// new, empty database there without a word. SQLite's own error for a
+		// missing directory is "unable to open database file", so name it.
+		if t := g.Config.Database.Type; t == "sqlite" || t == "sqlite3" {
+			if dir := filepath.Dir(strings.SplitN(dsn, "?", 2)[0]); dir != "" {
+				if _, statErr := os.Stat(dir); statErr != nil {
+					return fmt.Errorf("SQLite database directory %s does not exist: create it, or set DATABASE_NAME to an absolute path outside the release", dir)
+				}
+			}
+		}
+
+		db, err := g.OpenDB(g.Config.Database.Type, dsn)
 		if err != nil {
 			return fmt.Errorf("failed to connect to database: %w", err)
 		}
