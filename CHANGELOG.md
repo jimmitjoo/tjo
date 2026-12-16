@@ -25,6 +25,21 @@ read-only root filesystem was out of the question.
   directive in the project names the directory.
 - The skeleton embeds both.
 
+### Added: `tjotest`, an application inside a test
+
+The framework's rule is to test through the router, and applications had no
+way to (#96). The generated handler test opened with `t.Skip` until someone
+wrote a `setupTestApp`, `tjo make handler` generated no test at all, and the
+tests that did run called handlers directly, with no session or CSRF on the
+path. The root cause was #95: `New` needed a directory and a `.env`.
+
+`tjotest.New(t)` returns a started application on a temporary SQLite file, the
+in-memory session store and capturing mail and SMS fakes, shut down by
+`t.Cleanup`. `Get`, `Post` (with the session's CSRF token) and `Do` go through
+the real router and keep cookies between requests. `tjo make handler` and
+`tjo make controller` generate tests that use it and are not skipped; the API
+controller's drift test still calls handlers directly, which is its purpose.
+
 **Upgrading:** an application that relied on `New` creating `migrations/`,
 `email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
 The `tjo make` commands now create the folders they write into; `tjo make mail`

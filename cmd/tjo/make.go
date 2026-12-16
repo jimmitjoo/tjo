@@ -210,8 +210,26 @@ func doHandler(name string) error {
 	if err != nil {
 		return err
 	}
-	
-	return nil
+
+	// A test that goes through the router, which the generated tests used to
+	// skip until someone wrote a setupTestApp (issue #96).
+	testFileName := rootPath + "/handlers/" + strings.ToLower(name) + "_test.go"
+	if fileExists(testFileName) {
+		return nil
+	}
+	return os.WriteFile(testFileName, []byte(handlerTest(name)), 0644)
+}
+
+// handlerTest is the generated test for handler name.
+func handlerTest(name string) string {
+	test, err := templateFS.ReadFile("templates/tests/handler_test.go.txt")
+	if err != nil {
+		panic(err) // embedded at build time
+	}
+	return strings.NewReplacer(
+		"$HANDLERNAME$", strcase.ToCamel(name),
+		"$HANDLERPATH$", strcase.ToKebab(name),
+	).Replace(string(test))
 }
 
 func doMigration(name string) error {
@@ -465,11 +483,12 @@ func doResourceController(name string) error {
 	// Also create the test file
 	testFileName := rootPath + "/handlers/" + strings.ToLower(name) + "_handlers_test.go"
 	
-	testData, err := templateFS.ReadFile("templates/tests/handler_test.go.txt")
+	testData, err := templateFS.ReadFile("templates/tests/resource_test.go.txt")
 	if err == nil {
 		test := string(testData)
-		test = strings.ReplaceAll(test, "$HANDLERNAME$", controllerName+"Index")
-		
+		test = strings.ReplaceAll(test, "$CONTROLLERNAME$", controllerName)
+		test = strings.ReplaceAll(test, "$CONTROLLERNAME_LOWER$", strings.ToLower(name))
+
 		err = os.WriteFile(testFileName, []byte(test), 0644)
 		if err == nil {
 			color.Green("Test file created: %s", testFileName)
@@ -530,22 +549,13 @@ func doTest(name string) error {
 	}
 
 	rootPath := getRootPath()
-	testName := strcase.ToCamel(name)
 	fileName := rootPath + "/handlers/" + strings.ToLower(name) + "_test.go"
 	
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
 
-	data, err := templateFS.ReadFile("templates/tests/handler_test.go.txt")
-	if err != nil {
-		return err
-	}
-
-	test := string(data)
-	test = strings.ReplaceAll(test, "$HANDLERNAME$", testName)
-
-	err = os.WriteFile(fileName, []byte(test), 0644)
+	err := os.WriteFile(fileName, []byte(handlerTest(name)), 0644)
 	if err != nil {
 		return err
 	}

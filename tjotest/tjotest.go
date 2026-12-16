@@ -1,0 +1,230 @@
+// Package tjotest builds a real tjo application inside a test and sends
+// requests through its router.
+//
+// The framework's own rule is to test through the router: a fix verified at
+// the function it changed was defeated more than once by a middleware mounted
+// two lines earlier. Applications had no way to follow it, because tjo.New
+// needed a directory and a .env on disk, so the generated handler tests were
+// skipped and the ones that ran called handlers directly (issue #96).
+//
+//	app := tjotest.New(t)
+//	app.Router().Get("/things", h.Things)
+//	res := app.Get("/things")
+//
+// Each App has its own temporary root, an SQLite database in it, the in-memory
+// session store, and fakes for mail and SMS. It is configured through the
+// process environment with t.Setenv, so it cannot be used from parallel tests.
+package tjotest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/email"
+)
+
+// App is a started application and a client for it that keeps cookies
+// between requests, as a browser would.
+type App struct {
+	*tjo.Tjo
+
+	t       testing.TB
+	cookies map[string]*http.Cookie
+	csrf    string
+
+	mu    sync.Mutex
+	mails []email.Message
+	texts []Text
+}
+
+// Text is one SMS the application sent.
+type Text struct {
+	To      string
+	Message string
+	Unicode bool
+}
+
+// Option adjusts the application before tjo.New runs, for instance to give it
+// the views or migrations the real one embeds.
+type Option func(*tjo.Tjo)
+
+// New builds and returns an application, and shuts it down when the test
+// ends. Migrations given through an Option are run against the fresh database.
+//
+// Environment variables set with t.Setenv before New take part, except those
+// New sets itself: the database, session, key and debug settings.
+func New(t testing.TB, opts ...Option) *App {
+	t.Helper()
+
+	root := t.TempDir()
+	key := make([]byte, 16)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+
+	for k, v := range map[string]string{
+		"APP_NAME":        "tjotest",
+		"DEBUG":           "false",
+		"KEY":             hex.EncodeToString(key),
+		"SESSION_TYPE":    "cookie",
+		"COOKIE_NAME":     "tjotest",
+		"COOKIE_LIFETIME": "60",
+		"COOKIE_SECURE":   "false",
+		"CACHE":           "",
+		// A file, not :memory:. database/sql pools connections and each
+		// in-memory SQLite connection is a separate, empty database.
+		"DATABASE_TYPE": "sqlite",
+		"DATABASE_NAME": filepath.Join(root, "test.db"),
+	} {
+		t.Setenv(k, v)
+	}
+
+	app := &App{Tjo: &tjo.Tjo{}, t: t, cookies: map[string]*http.Cookie{}}
+	for _, opt := range opts {
+		opt(app.Tjo)
+	}
+	migrations := app.Migrations
+
+	if err := app.Tjo.New(root, fakeMail{app}, fakeSMS{app}); err != nil {
+		t.Fatalf("tjotest: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+
+	if migrations != nil {
+		if err := app.MigrateUp("sqlite://" + app.Config.Database.DSN(root)); err != nil && !strings.Contains(err.Error(), "no change") {
+			t.Fatalf("tjotest: migrations: %v", err)
+		}
+	}
+
+	return app
+}
+
+// Router is the application's router, with every framework middleware on it.
+func (a *App) Router() *chi.Mux { return a.HTTP.Router }
+
+// Get requests path.
+func (a *App) Get(path string) *httptest.ResponseRecorder {
+	return a.Do(httptest.NewRequest(http.MethodGet, path, nil))
+}
+
+// Post submits form to path with the session's CSRF token, the way a form
+// rendered by the application would.
+func (a *App) Post(path string, form url.Values) *httptest.ResponseRecorder {
+	if form == nil {
+		form = url.Values{}
+	}
+	form.Set("csrf_token", a.CSRFToken())
+
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return a.Do(req)
+}
+
+// Do sends req through the router with the cookies earlier responses set.
+func (a *App) Do(req *http.Request) *httptest.ResponseRecorder {
+	for _, c := range a.cookies {
+		req.AddCookie(c)
+	}
+
+	res := httptest.NewRecorder()
+	a.HTTP.Router.ServeHTTP(res, req)
+
+	for _, c := range res.Result().Cookies() {
+		if c.MaxAge < 0 {
+			delete(a.cookies, c.Name)
+		} else {
+			a.cookies[c.Name] = c
+		}
+	}
+	if token := res.Header().Get("X-CSRF-Token"); token != "" {
+		a.csrf = token
+	}
+	return res
+}
+
+// CSRFToken returns the session's CSRF token, starting a session for it if
+// there is none yet.
+func (a *App) CSRFToken() string {
+	if a.csrf == "" {
+		a.Get("/")
+	}
+	if a.csrf == "" {
+		a.t.Fatal("tjotest: the router returned no CSRF token")
+	}
+	return a.csrf
+}
+
+// Mails returns the mail the application has sent, in order.
+func (a *App) Mails() []email.Message {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]email.Message(nil), a.mails...)
+}
+
+// Texts returns the SMS the application has sent, in order.
+func (a *App) Texts() []Text {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]Text(nil), a.texts...)
+}
+
+// fakeMail takes the place of the mailer. Registering under the name "email"
+// is what tells tjo.New not to build the real one, so the fake is in place
+// before anything can send.
+type fakeMail struct{ app *App }
+
+func (f fakeMail) Name() string                       { return "email" }
+func (f fakeMail) Shutdown(ctx context.Context) error { return nil }
+
+func (f fakeMail) Initialize(any) error {
+	jobs := make(chan email.Message)
+	results := make(chan email.Result, 20) // as buffered as the real mailer's
+	f.app.Background.Mail.Jobs = jobs
+	f.app.Background.Mail.Results = results
+
+	// Answers like the real listener, because the generated handlers wait for
+	// a Result after every send. Shutdown closes jobs, which ends this.
+	go func() {
+		for msg := range jobs {
+			f.app.mu.Lock()
+			f.app.mails = append(f.app.mails, msg)
+			f.app.mu.Unlock()
+			// Not every sender waits for a Result. Dropping one when the
+			// buffer is full keeps this goroutine taking mail rather than
+			// blocking the next sender forever.
+			select {
+			case results <- email.Result{Success: true}:
+			default:
+			}
+		}
+	}()
+	return nil
+}
+
+// fakeSMS takes the place of the SMS provider, by the same mechanism.
+type fakeSMS struct{ app *App }
+
+func (f fakeSMS) Name() string                       { return "sms" }
+func (f fakeSMS) Shutdown(ctx context.Context) error { return nil }
+
+func (f fakeSMS) Initialize(any) error {
+	f.app.Background.SMS = f
+	return nil
+}
+
+func (f fakeSMS) Send(to, message string, unicode bool) error {
+	f.app.mu.Lock()
+	defer f.app.mu.Unlock()
+	f.app.texts = append(f.app.texts, Text{To: to, Message: message, Unicode: unicode})
+	return nil
+}
