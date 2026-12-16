@@ -12,7 +12,6 @@ import (
 const legacySkeletonRoutes = `package main
 
 import (
-	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -36,7 +35,6 @@ func (a *application) routes() *chi.Mux {
 const skeletonRoutes = `package main
 
 import (
-	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -143,7 +141,6 @@ func TestAuthRegistersTheEmailModule(t *testing.T) {
 	const bootstrap = `package main
 
 import (
-	"fmt"
 	"log"
 	"os"
 
@@ -181,6 +178,13 @@ func initApplication() {
 				t.Error("registering twice changed the file")
 			}
 		})
+	}
+
+	// Registered already, in a call spread over lines: left alone, not
+	// registered a second time.
+	spread := fmt.Sprintf(bootstrap, ",\n\t\tsms.NewModule(),\n\t\temail.NewModule(),\n\t")
+	if out, err := registerEmailModule([]byte(spread)); err != nil || string(out) != spread {
+		t.Errorf("a registration over several lines was not recognised:\n%s", out)
 	}
 
 	if _, err := registerEmailModule([]byte("package main\n")); err == nil {

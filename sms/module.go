@@ -125,11 +125,32 @@ func (m *Module) Name() string {
 // Initialize sets up the SMS provider based on configuration and makes the
 // module app.Background.SMS. A provider not given to the module falls back to
 // the application's SMS_PROVIDER.
+//
+// NewModule reads the environment when it is called, which is as an argument
+// to app.New, before New has loaded .env. Anything still blank is read again
+// here, after it has.
 func (m *Module) Initialize(app *tjo.Tjo) error {
-	if m.config.Provider == "" && app.Config != nil {
-		m.config.Provider = app.Config.App.SMSProvider
+	c := m.config
+	for _, f := range []struct {
+		field *string
+		key   string
+	}{
+		{&c.Provider, "SMS_PROVIDER"},
+		{&c.Vonage.APIKey, "VONAGE_API_KEY"},
+		{&c.Vonage.APISecret, "VONAGE_API_SECRET"},
+		{&c.Vonage.FromNumber, "VONAGE_FROM_NUMBER"},
+		{&c.Twilio.AccountSid, "TWILIO_ACCOUNT_SID"},
+		{&c.Twilio.APIKey, "TWILIO_API_KEY"},
+		{&c.Twilio.APISecret, "TWILIO_API_SECRET"},
+		{&c.Twilio.FromNumber, "TWILIO_FROM_NUMBER"},
+	} {
+		if *f.field == "" {
+			*f.field = os.Getenv(f.key)
+		}
 	}
-	app.Background.SMS = m
+	if app != nil {
+		app.Background.SMS = m
+	}
 
 	switch m.config.Provider {
 	case "vonage":
