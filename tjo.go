@@ -107,6 +107,9 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	if err != nil {
 		return fmt.Errorf("configuration error: %w", err)
 	}
+	if err := g.Config.RequireEncryptionKey(); err != nil {
+		return fmt.Errorf("configuration error: %w", err)
+	}
 
 	// Identity has to be set before anything reads it. setupStructuredLogging
 	// stamps AppName and Version onto every log line and every health check,

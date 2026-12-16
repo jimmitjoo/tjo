@@ -103,16 +103,25 @@ func TestSessionTypeValidation(t *testing.T) {
 func TestEmptyKeyIsRefusedOutsideDebug(t *testing.T) {
 	t.Run("production", func(t *testing.T) {
 		setEnv(t, map[string]string{"KEY": "", "DEBUG": "false"})
-		_, err := Load()
-		if err == nil || !strings.Contains(err.Error(), "KEY") {
-			t.Fatalf("Load() = %v, want an error naming KEY", err)
+		cfg, err := Load()
+		if err != nil {
+			// The CLI loads this too, and `tjo make key` must run in a
+			// project without a key.
+			t.Fatalf("Load() = %v, want the configuration to load", err)
+		}
+		if err := cfg.RequireEncryptionKey(); err == nil || !strings.Contains(err.Error(), "KEY") {
+			t.Fatalf("RequireEncryptionKey() = %v, want an error naming KEY", err)
 		}
 	})
 
 	t.Run("debug", func(t *testing.T) {
 		setEnv(t, map[string]string{"KEY": "", "DEBUG": "true"})
-		if _, err := Load(); err != nil {
-			t.Fatalf("Load() = %v, want no error in debug mode", err)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.RequireEncryptionKey(); err != nil {
+			t.Fatalf("RequireEncryptionKey() = %v, want no error in debug mode", err)
 		}
 	})
 }

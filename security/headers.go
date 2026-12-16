@@ -61,7 +61,7 @@ func DefaultSecurityConfig() SecurityConfig {
 		ReferrerPolicy:        "strict-origin-when-cross-origin",
 		PermissionsPolicy:     "camera=(), microphone=(), geolocation=()",
 		AllowedOrigins:        []string{}, // Empty by default - must be explicitly configured
-		AllowedMethods:        []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedMethods:        []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:        []string{"Accept", "Content-Type", "Content-Length", "Accept-Encoding", "X-CSRF-Token", "Authorization"},
 		AllowedCredentials:    false, // Safer default
 		MaxAge:                86400, // 24 hours
@@ -371,9 +371,17 @@ func ContentTypeMiddleware(allowedTypes map[string][]string) func(next http.Hand
 // default cannot be taken off a single route. A global 10 MB cap would
 // likewise refuse the admin panel's 32 MiB uploads. Both are per-route
 // decisions; mount RequestSizeMiddleware and TimeoutMiddleware where they fit.
+//
+// CORS is applied only when AllowedOrigins is non-empty. CORSMiddleware
+// answers every OPTIONS request itself, so at the root with nothing to allow
+// it would only intercept preflights meant for api.CORS or an application's
+// own CORS handler further in, and answer them without their headers.
 func HeadersAndCORS(config SecurityConfig) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		handler := CORSMiddleware(config)(SecurityHeadersMiddleware(config)(next))
+		handler := SecurityHeadersMiddleware(config)(next)
+		if len(config.AllowedOrigins) > 0 {
+			handler = CORSMiddleware(config)(handler)
+		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), securedKey{}, true)))
 		})

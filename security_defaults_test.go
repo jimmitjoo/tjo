@@ -3,6 +3,7 @@ package tjo
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -114,5 +115,64 @@ func TestSecurityDefaultsFollowDebugAndCORS(t *testing.T) {
 
 	if dev := defaultSecurityConfig(true); dev.HSTSMaxAge != 0 {
 		t.Errorf("debug defaults send HSTS (max-age %d)", dev.HSTSMaxAge)
+	}
+}
+
+// TestPreflightsReachTheApplicationWithoutConfiguredOrigins: CORSMiddleware
+// answers every OPTIONS itself. Mounted at the root with no origins
+// configured, it would answer preflights meant for api.CORS or a generated
+// middleware/cors.go further in, with none of their headers, and the browser
+// would refuse the real request.
+func TestPreflightsReachTheApplicationWithoutConfiguredOrigins(t *testing.T) {
+	g := newBareApp(t)
+	g.HTTP.Router.Options("/api/thing", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "https://app.example")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodOptions, "/api/thing", nil)
+	req.Header.Set("Origin", "https://app.example")
+	req.Header.Set("Access-Control-Request-Method", "PATCH")
+	w := httptest.NewRecorder()
+	g.HTTP.Router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK || w.Header().Get("Access-Control-Allow-Origin") != "https://app.example" {
+		t.Errorf("preflight answered with %d and ACAO %q; the application's handler did not run",
+			w.Code, w.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
+
+// TestConfiguredOriginsArePreflightedWithPATCH: with origins configured the
+// framework answers, and PATCH is a method it allows.
+func TestConfiguredOriginsArePreflightedWithPATCH(t *testing.T) {
+	g := newBareApp(t)
+	g.HTTP.Security.AllowedOrigins = []string{"https://app.example"}
+	g.HTTP.Router.Get("/page", func(w http.ResponseWriter, r *http.Request) {})
+
+	req := httptest.NewRequest(http.MethodOptions, "/page", nil)
+	req.Header.Set("Origin", "https://app.example")
+	w := httptest.NewRecorder()
+	g.HTTP.Router.ServeHTTP(w, req)
+
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Errorf("Access-Control-Allow-Origin = %q", got)
+	}
+	if !strings.Contains(w.Header().Get("Access-Control-Allow-Methods"), "PATCH") {
+		t.Errorf("Access-Control-Allow-Methods = %q, want PATCH in it", w.Header().Get("Access-Control-Allow-Methods"))
+	}
+}
+
+// TestNewRefusesAnEmptyKeyOutsideDebug: the start-up half of issue #93.
+func TestNewRefusesAnEmptyKeyOutsideDebug(t *testing.T) {
+	newBareApp(t) // sets the environment
+	t.Setenv("KEY", "")
+
+	if err := (&Tjo{}).New(t.TempDir()); err == nil || !strings.Contains(err.Error(), "KEY") {
+		t.Fatalf("New() = %v, want an error naming KEY", err)
+	}
+
+	t.Setenv("DEBUG", "true")
+	if err := (&Tjo{}).New(t.TempDir()); err != nil {
+		t.Fatalf("New() in debug mode = %v", err)
 	}
 }
