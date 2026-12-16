@@ -17,13 +17,22 @@ type Module interface {
 	// Called during app.New() after core services are ready.
 	//
 	// app is the *Tjo instance. The parameter is any rather than *Tjo because
-	// the shipped modules (email, sms, otel, websocket) are separate Go
-	// modules that tjo imports, so they cannot import tjo back to name the
-	// concrete type. A module that needs something from the framework should
-	// declare the narrow interface it wants and assert against it:
+	// email, sms, otel, websocket and llm are separate Go modules with their
+	// own versions. Naming the concrete type would make each of them require
+	// this module, and none of them needs anything from it.
 	//
-	//	type mailer interface{ SendEmail(to, subject, body string) error }
-	//	if m, ok := app.(mailer); ok { ... }
+	// A module that does need the application asserts for it. One that ships
+	// in this Go module, as the storage and cache backends do, is always the
+	// application's own version and asserts the type:
+	//
+	//	g, ok := app.(*tjo.Tjo)
+	//
+	// One versioned separately should declare the narrow interface it wants
+	// instead, so that it keeps compiling against a framework it was not
+	// released with.
+	//
+	// Read the environment here and not in the constructor: a module is
+	// constructed as an argument to New, before New has loaded .env.
 	Initialize(app any) error
 
 	// Shutdown gracefully stops the module.

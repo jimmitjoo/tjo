@@ -191,7 +191,7 @@ without escaping, so a page rendering user input must escape it.
 import "github.com/jimmitjoo/tjo/ops"
 
 recorder := ops.NewRecorder(0)
-app.Logging.OTel.TracerProvider().RegisterSpanProcessor(recorder)
+app.GetModule("otel").(*otel.Module).Provider.TracerProvider().RegisterSpanProcessor(recorder)
 
 panel.AddPage(ops.Pages(ops.Config{
     Recorder:  recorder,

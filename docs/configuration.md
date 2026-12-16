@@ -160,6 +160,9 @@ COOKIE_DOMAIN=.example.com
 
 ## Email Settings (SMTP)
 
+Register `email.NewModule()` with `app.New` as well. Setting `SMTP_HOST` or
+`MAILER_API` without it is a startup error. See [modules.md](modules.md).
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `SMTP_HOST` | SMTP server hostname | - | If sending email |
@@ -194,6 +197,10 @@ MAIL_FROM_NAME=MyApp
 ---
 
 ## File Storage Settings
+
+Register `s3filesystem.NewModule()` or `miniofilesystem.NewModule()` with
+`app.New` as well. Setting `S3_BUCKET` without the module is a startup error,
+and `MINIO_SECRET` without it logs a warning. See [modules.md](modules.md).
 
 ### Amazon S3
 
@@ -302,6 +309,9 @@ without installing that middleware configures nothing.
 
 ## OpenTelemetry Settings
 
+Register `otel.NewModule()` with `app.New` as well. `OTEL_ENABLED=true` without
+it is a startup error. See [modules.md](modules.md).
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `OTEL_ENABLED` | Enable OpenTelemetry tracing | `false` | No |
@@ -344,6 +354,9 @@ See [OpenTelemetry Guide](opentelemetry.md) for detailed setup instructions.
 ---
 
 ## SMS Settings
+
+Register `sms.NewModule()` with `app.New` as well. Setting `SMS_PROVIDER`
+without it is a startup error. See [modules.md](modules.md).
 
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|

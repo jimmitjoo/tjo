@@ -14,7 +14,7 @@
 // # Mounting it
 //
 //	recorder := ops.NewRecorder(0)
-//	app.Logging.OTel.TracerProvider().RegisterSpanProcessor(recorder)
+//	app.GetModule("otel").(*otel.Module).Provider.TracerProvider().RegisterSpanProcessor(recorder)
 //
 //	panel.AddPage(ops.Page(ops.Config{
 //	    Recorder: recorder,

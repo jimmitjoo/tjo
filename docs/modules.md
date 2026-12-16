@@ -8,6 +8,43 @@ the framework. The rule for what becomes a module is dependency weight: a module
 exists when it would otherwise put a vendor SDK in the graph of every
 application that does not use it.
 
+**The framework builds none of these for you.** Until v0.15.0 it did: it
+constructed a mailer, an SMS provider, a tracer, an S3 and a MinIO client and a
+badger cache from the environment, which meant it imported all of them, and an
+application that rendered one page linked 669 packages. Now the import is what
+links them, and `go list -deps` on the framework's own package is asserted in
+`deps_test.go`.
+
+So a setting with no module behind it is a startup error, not a silent no-op.
+`SMTP_HOST`, `MAILER_API`, `SMS_PROVIDER`, `OTEL_ENABLED`, `S3_BUCKET` and
+`CACHE=badger` each make `app.New` fail until the matching module is passed to
+it, and the error names the import. `MINIO_SECRET` only logs a warning, because
+every `.env` generated before v0.15.0 contains one.
+
+## Storage and cache backends
+
+These three are packages of the framework's own Go module rather than separate
+modules, and are registered the same way:
+
+```go
+import (
+    "github.com/jimmitjoo/tjo/cache/badgercache"
+    "github.com/jimmitjoo/tjo/filesystems/miniofilesystem"
+    "github.com/jimmitjoo/tjo/filesystems/s3filesystem"
+)
+
+app.New(rootPath,
+    s3filesystem.NewModule(),    // app.Data.Files.Get("s3"), from S3_*
+    miniofilesystem.NewModule(), // app.Data.Files.Get("minio"), from MINIO_*
+    badgercache.NewModule(),     // app.Data.Cache, when CACHE=badger
+)
+```
+
+Each registers its backend when its settings are present and does nothing
+otherwise, so the same binary runs in an environment without them. Redis is
+still built by the framework: the session store needs the pool before any
+module is initialised.
+
 ## Quick Start
 
 ```go
@@ -295,7 +332,7 @@ OTEL_SAMPLER=always  # always, never, ratio, parent
 OTEL_SAMPLE_RATIO=0.1  # When using ratio sampler
 
 # Metrics (optional)
-OTEL_METRICS_ENABLED=true
+OTEL_ENABLE_METRICS=true
 ```
 
 ### Usage
@@ -434,10 +471,24 @@ app.New(rootPath,
 
 ## Module Lifecycle
 
-1. **Registration**: Modules are registered during `app.New()`
-2. **Initialization**: `Initialize()` is called in registration order
+1. **Registration**: Modules are registered during `app.New()`, before the
+   router is built
+2. **Initialization**: `Initialize()` is called in registration order, last,
+   when the session, router and renderer exist
 3. **Runtime**: Access via `app.GetModule("name")`
 4. **Shutdown**: `Shutdown()` is called in reverse order during `app.Shutdown()`
+
+Read the environment in `Initialize`, not in `NewModule`. A module is
+constructed as an argument to `app.New`, which is before `.env` is loaded.
+
+A module that has to wrap every request, as tracing does, cannot mount its
+middleware from `Initialize`: the router exists by then and it would end up
+innermost, behind the session and CSRF layers. Implement this instead, and the
+framework mounts what it returns outermost while it builds the router:
+
+```go
+func (m *Module) HTTPMiddleware() (func(http.Handler) http.Handler, error)
+```
 
 ```go
 // Graceful shutdown

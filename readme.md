@@ -209,6 +209,12 @@ func main() {
 }
 ```
 
+The framework imports none of these, so an application links only what it
+registers. A setting with no module behind it (`SMTP_HOST`, `SMS_PROVIDER`,
+`OTEL_ENABLED`, `S3_BUCKET`, `CACHE=badger`) stops `app.New` with an error that
+names the import. S3, MinIO and the badger cache are registered the same way:
+see [docs/modules.md](docs/modules.md#storage-and-cache-backends).
+
 ### Module Configuration
 
 ```go

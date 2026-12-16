@@ -122,8 +122,9 @@ func (p *MyProvider) Send(to string, message string, unicode bool) error {
 
 **Usage:**
 ```go
-app := tjo.New()
-app.Background.SMS = &mysms.MyProvider{
+app.New(rootPath, sms.NewModule())
+
+app.GetModule("sms").(*sms.Module).Provider = &mysms.MyProvider{
     APIKey: os.Getenv("MY_SMS_API_KEY"),
 }
 ```
@@ -262,7 +263,7 @@ Tjo includes these implementations out of the box:
 
 | Interface | Implementations |
 |-----------|----------------|
-| Cache | `RedisCache`, `BadgerCache` |
+| Cache | `cache.RedisCache`, `badgercache.Cache` |
 | FS | `S3`, `MinIO` |
 | SMSProvider | `Vonage`, `Twilio` |
 | RateLimiter | `TokenBucket` |

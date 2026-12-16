@@ -33,6 +33,13 @@ appear in generated code because the training data predates them.
 - **`jobs.SQLQueue` needs a worker that settles.** The framework's `Worker`
   does this; a hand-rolled loop that pops and runs will re-run every job
   forever, because claiming a row is not completing it.
+- **The framework builds no mailer, SMS provider, tracer, S3 or MinIO client,
+  or badger cache.** `app.Background.Mail`, `app.Background.SMS` and
+  `app.Logging.OTel` do not exist. Pass the module to `app.New`
+  (`email.NewModule()`, `sms.NewModule()`, `otel.NewModule()`,
+  `s3filesystem.NewModule()`, `miniofilesystem.NewModule()`,
+  `badgercache.NewModule()`) and reach it with `app.GetModule("email")`. A
+  setting with no module registered is a startup error that names the import.
 - **The admin panel refuses to serve without an authorizer.** That is not a
   bug to work around; `admin.AllowAll` exists for development and says so.
 

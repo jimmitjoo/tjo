@@ -5,6 +5,84 @@ All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/). While the
 major version is 0, breaking changes may land in a minor release.
 
+## [Unreleased]
+
+### Changed: the framework no longer builds what it called opt-in (breaking)
+
+The readme has said "import only what you need" for as long as there have been
+modules. It was not true. `tjo.go` imported the email, sms and otel modules,
+both object-storage clients and badger, and built each one from the
+environment, so an application that rendered one page linked 701 packages,
+among them an AWS SDK, three mail vendors' libraries and a gRPC stack (#97).
+Nothing noticed, because a dependency nobody calls compiles perfectly.
+
+The framework now imports none of them. A generated application links 347
+packages, and `deps_test.go` asserts the closure of the framework's own
+package so the list cannot grow back unnoticed.
+
+What an application has to change:
+
+| If you use | Do this |
+|---|---|
+| `app.Background.Mail` | Pass `email.NewModule(email.WithTemplates(path+"/email"))` to `app.New`, and send with `app.GetModule("email").(*email.Module).Send(msg)` |
+| `app.Background.SMS` | Pass `sms.NewModule()`, and send with `app.GetModule("sms").(*sms.Module).Send(...)` |
+| `app.Logging.OTel`, or `OTEL_ENABLED=true` | Pass `otel.NewModule()`. The provider is `app.GetModule("otel").(*otel.Module).Provider` |
+| `app.Data.Files.Get("s3")` | Pass `s3filesystem.NewModule()` |
+| `app.Data.Files.Get("minio")` | Pass `miniofilesystem.NewModule()` |
+| `CACHE=badger` | Pass `badgercache.NewModule()`. `cache.BadgerCache` is now `badgercache.Cache` |
+
+Redis is unchanged. The session store needs the pool before any module is
+initialised, and redigo has no dependencies of its own.
+
+**An application that forgets fails at startup, not in production.** The three
+removed fields are compile errors. For the rest, a setting with no module
+behind it stops `app.New` with an error naming the import: `SMTP_HOST`,
+`MAILER_API`, `SMS_PROVIDER`, `OTEL_ENABLED`, `S3_BUCKET`, `CACHE=badger`.
+`MINIO_SECRET` only logs a warning, because every `.env` generated before this
+release contains one and an error would stop applications that never used
+MinIO. New projects get those lines commented out.
+
+Handlers written by an earlier `tjo make auth` stop compiling at the two places
+they send mail. `tjo make auth` now registers the email module in
+`bootstrap.go` itself, before it writes anything else, and stops with the
+project untouched if it cannot find the `app.New` call.
+
+`Module.Initialize` still takes `any`. Typing it as `*Tjo` would make every
+separately versioned module require this one, and none of them reads the value.
+
+### Changed: module lifecycle
+
+Modules are registered before the router is built and initialised after it, as
+before. A module that wraps every request implements
+`HTTPMiddleware() (func(http.Handler) http.Handler, error)` and the router
+mounts it outermost. That is how tracing stays outside the session and CSRF
+layers now that the otel module owns it: mounted from `Initialize` it would sit
+innermost, and every request those layers reject would vanish from the traces.
+
+### Fixed
+
+- **The email, sms and otel modules read their settings before `.env` was
+  loaded.** A module is constructed as an argument to `app.New`, which loads
+  `.env` afterwards, so an application configured through `.env` got a mailer
+  with no host, no SMS provider and no tracer. It went unseen because the
+  framework built its own of each, after the load. They read the environment
+  again in `Initialize`.
+- **The email module was not the mailer the framework built.** It defaulted
+  `SMTP_PORT` to 0 instead of 587 and `SMTP_ENCRYPTION` to nothing instead of
+  `tls`, and looked for templates in `""`, which renders as
+  `/welcome.html.tmpl`. It now defaults to the `email` directory.
+- **Registering the otel module traced nothing.** It built a provider and
+  nothing mounted its middleware. It also read `OTEL_METRICS_ENABLED` where the
+  framework and the configuration reference say `OTEL_ENABLE_METRICS`; both are
+  read now.
+- **`BadgerCache.Set` reported success for a write that did not happen.** It
+  dropped the error from the transaction and returned nil.
+- **Generated auth handlers could read each other's mail result.** They queued
+  on the mailer's `Jobs` channel and read `Results`; with two requests in
+  flight each could receive the other's. They call `Send` now.
+- The generated `.env` spelled `MINIO_USE_SSL` as `MINIO_USESSL`, which nothing
+  read.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login
