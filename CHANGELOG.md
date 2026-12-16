@@ -5,6 +5,47 @@ All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/). While the
 major version is 0, breaking changes may land in a minor release.
 
+## [Unreleased]
+
+### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
+
+Two controls existed only if the application remembered them (#93).
+
+**Security headers and CORS.** They were one line in the skeleton's
+`routes.go`. An application that did not start from the skeleton, or lost the
+line in a refactor, served without CSP, frame protection or `nosniff`, and
+nothing failed. `tjo.New` now mounts them on every router, outside the session
+and CSRF middleware, from `security.ProductionSecurityConfig()` or, with
+`DEBUG=true`, `security.DevelopmentSecurityConfig()`, and with the origins in
+`CORS_ALLOWED_ORIGINS`. Adjust the policy through `app.HTTP.Security` after
+`New`; turn it off with `app.HTTP.DisableSecurityMiddleware()`, never by
+omission.
+
+The default leaves out `SecureMiddleware`'s 10 MB request cap and 30 second
+timeout. `http.TimeoutHandler` can neither flush nor hijack, so on the root
+router it breaks every SSE stream and WebSocket upgrade, and the cap refuses the
+admin panel's 32 MiB uploads. Applications built from the skeleton had both
+problems; mount those two per route where they fit.
+
+**Upgrading:** delete this line from `routes.go`, and the `securityConfig()`
+method with it:
+
+```go
+a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))
+```
+
+Left in place it runs a second time behind the framework's layer and logs a
+warning once. The headers still come out as the application set them, but CORS
+preflights are answered by the outer layer, so customised CORS methods or
+headers belong in `app.HTTP.Security`. `tjo make auth` accepts both layouts.
+
+**An empty `KEY` is an error outside debug mode.** The length check ran only
+when a key was set, and `urlsigner` signed activation and password-reset links
+with an empty secret, so anyone could forge them. An application with an empty
+`KEY` and `DEBUG=false` now stops at start-up with a message naming the
+variable. `tjo new` has always generated one; run `tjo make key` if yours is
+empty.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login

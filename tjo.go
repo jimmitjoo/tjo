@@ -228,6 +228,8 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	}
 	g.EncryptionKey = g.Config.App.EncryptionKey
 
+	g.HTTP.Security = defaultSecurityConfig(g.Debug)
+
 	// Setup HTTP router. Must come after InitSession: routes() gates
 	// SessionLoad and NoSurf behind a non-nil g.HTTP.Session, so building the
 	// router first silently ships every app without session or CSRF middleware.

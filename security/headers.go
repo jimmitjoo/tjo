@@ -1,9 +1,12 @@
 package security
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -357,7 +360,39 @@ func ContentTypeMiddleware(allowedTypes map[string][]string) func(next http.Hand
 	}
 }
 
+// HeadersAndCORS is the security layer tjo.New mounts on every application:
+// the response headers and CORS, in the same order SecureMiddleware applies
+// them.
+//
+// It leaves out SecureMiddleware's request size cap and timeout, on purpose.
+// http.TimeoutHandler buffers the response and its writer implements neither
+// http.Flusher nor http.Hijacker, so on the root router it breaks every
+// Server-Sent Events stream and every WebSocket upgrade, and a framework
+// default cannot be taken off a single route. A global 10 MB cap would
+// likewise refuse the admin panel's 32 MiB uploads. Both are per-route
+// decisions; mount RequestSizeMiddleware and TimeoutMiddleware where they fit.
+func HeadersAndCORS(config SecurityConfig) func(next http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		handler := CORSMiddleware(config)(SecurityHeadersMiddleware(config)(next))
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), securedKey{}, true)))
+		})
+	}
+}
+
+// securedKey marks a request that has passed HeadersAndCORS.
+type securedKey struct{}
+
+var warnMountedTwice sync.Once
+
 // SecureMiddleware combines multiple security middlewares
+//
+// Since issue #93 the framework mounts the headers and CORS itself (see
+// HeadersAndCORS), so an application that still mounts this behind it runs
+// those twice. The headers come out right, the inner Set wins, but CORS
+// preflights are answered by the outer layer with the framework's settings. It
+// says so once rather than leaving an application's CORS changes to fail
+// silently.
 func SecureMiddleware(config SecurityConfig) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		// Chain multiple security middlewares
@@ -369,7 +404,15 @@ func SecureMiddleware(config SecurityConfig) func(next http.Handler) http.Handle
 		handler = RequestSizeMiddleware(10 * 1024 * 1024)(handler) // 10MB default
 		handler = TimeoutMiddleware(30 * time.Second)(handler)     // 30s default
 
-		return handler
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Context().Value(securedKey{}) != nil {
+				warnMountedTwice.Do(func() {
+					log.Printf("security: SecureMiddleware is mounted behind the framework's own security layer; " +
+						"remove it from routes.go and configure app.HTTP.Security instead (tjo issue #93)")
+				})
+			}
+			handler.ServeHTTP(w, r)
+		})
 	}
 }
 

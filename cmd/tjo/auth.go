@@ -251,42 +251,16 @@ func doAuth() error {
 	//
 	// Failing loudly now, because "generated an auth system you cannot log in
 	// to" is not an outcome worth reporting as done.
-	const (
-		returnMarker     = "return a.App.HTTP.Router"
-		middlewareMarker = "a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))"
-	)
+	const returnMarker = "return a.App.HTTP.Router"
 
 	if !bytes.Contains(routesContent, []byte(returnMarker)) {
 		return fmt.Errorf("could not find %q in routes.go, so the authentication routes were not added -- add them by hand or restore the generated routes() function", returnMarker)
 	}
-	// chi panics if a middleware is registered after a route, so CheckRemember
-	// goes next to the security middleware rather than beside the routes it
-	// belongs to.
-	if !bytes.Contains(routesContent, []byte(middlewareMarker)) {
-		return fmt.Errorf("could not find %q in routes.go, so the remember-me middleware was not added -- add a.App.HTTP.Router.Use(a.Middleware.CheckRemember) above your first route", middlewareMarker)
+
+	routesOutput, err := insertAuthMiddleware(routesContent)
+	if err != nil {
+		return err
 	}
-
-	rememberMiddleware := middlewareMarker + `
-
-	// Negotiates the reader's language from Accept-Language, a ?lang= parameter
-	// or a cookie, and puts it in the request context. Without it every
-	// framework-produced string -- validation, flash messages, the admin panel
-	// -- comes out in the fallback language.
-	a.App.HTTP.Router.Use(i18n.Default().Middleware)
-
-	// Logs a returning visitor back in from their remember cookie, renewing the
-	// session as it does. Registered here because chi requires every middleware
-	// to be declared before the first route.
-	a.App.HTTP.Router.Use(a.Middleware.CheckRemember)`
-
-	// The import, without which the middleware line does not compile. Added
-	// next to the security import the marker sits in, so the block stays
-	// gofmt-clean.
-	routesOutput := bytes.Replace(routesContent,
-		[]byte(`"github.com/jimmitjoo/tjo/security"`),
-		[]byte("\"github.com/jimmitjoo/tjo/i18n\"\n\t\"github.com/jimmitjoo/tjo/security\""), 1)
-
-	routesOutput = bytes.Replace(routesOutput, []byte(middlewareMarker), []byte(rememberMiddleware), 1)
 	routesOutput = bytes.Replace(routesOutput, []byte(returnMarker),
 		[]byte(string(authRoutes)+"\n"+string(tfaRoutes)+"\n"+string(socialRoutes)+"\n\t"+returnMarker), 1)
 
@@ -317,5 +291,53 @@ func migrationDialect(dbType string) string {
 		return "sqlite"
 	default:
 		return strings.ToLower(dbType)
+	}
+}
+
+// Where make auth puts its middleware in routes.go. chi panics if a middleware
+// is registered after a route, so it has to land above the first one.
+//
+// Skeletons up to v0.14.0 mounted security.SecureMiddleware at the top of
+// routes() and the middleware went after that line. From issue #93 the
+// framework mounts the security layer itself, the skeleton no longer has the
+// line, and the middleware goes above the "Public routes" comment instead. Both
+// are accepted, because a new CLI meets old projects.
+const (
+	legacyMiddlewareMarker = "a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))"
+	middlewareMarker       = "// Public routes"
+	chiImport              = `"github.com/go-chi/chi/v5"`
+)
+
+const authMiddleware = `// Negotiates the reader's language from Accept-Language, a ?lang= parameter
+	// or a cookie, and puts it in the request context. Without it every
+	// framework-produced string -- validation, flash messages, the admin panel
+	// -- comes out in the fallback language.
+	a.App.HTTP.Router.Use(i18n.Default().Middleware)
+
+	// Logs a returning visitor back in from their remember cookie, renewing the
+	// session as it does. Registered here because chi requires every middleware
+	// to be declared before the first route.
+	a.App.HTTP.Router.Use(a.Middleware.CheckRemember)`
+
+// insertAuthMiddleware adds the i18n and remember-me middleware, and the i18n
+// import they need, to a routes.go.
+func insertAuthMiddleware(routes []byte) ([]byte, error) {
+	// Next to the chi import, which every skeleton has, so the block stays
+	// gofmt-clean: chi, i18n, then security where an old skeleton has it.
+	if !bytes.Contains(routes, []byte(chiImport)) {
+		return nil, fmt.Errorf("could not find the %s import in routes.go, so the remember-me middleware was not added", chiImport)
+	}
+	routes = bytes.Replace(routes, []byte(chiImport),
+		[]byte(chiImport+"\n\t\"github.com/jimmitjoo/tjo/i18n\""), 1)
+
+	switch {
+	case bytes.Contains(routes, []byte(legacyMiddlewareMarker)):
+		return bytes.Replace(routes, []byte(legacyMiddlewareMarker),
+			[]byte(legacyMiddlewareMarker+"\n\n\t"+authMiddleware), 1), nil
+	case bytes.Contains(routes, []byte(middlewareMarker)):
+		return bytes.Replace(routes, []byte(middlewareMarker),
+			[]byte(authMiddleware+"\n\n\t"+middlewareMarker), 1), nil
+	default:
+		return nil, fmt.Errorf("could not find %q in routes.go, so the remember-me middleware was not added -- add a.App.HTTP.Router.Use(a.Middleware.CheckRemember) above your first route", middlewareMarker)
 	}
 }
