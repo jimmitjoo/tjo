@@ -33,7 +33,7 @@ func (h *Handlers) TwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Models.Users.Find(userID)
+	user, err := h.Models.Users.Find(r.Context(), userID)
 	if err != nil {
 		h.App.Logging.Error.Println("error finding user:", err)
 		h.App.Error500(w, r)
@@ -124,12 +124,12 @@ func (h *Handlers) TwoFactorVerifySetup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := h.Models.Users.EnableTOTP(userID, secret); err != nil {
+	if err := h.Models.Users.EnableTOTP(r.Context(), userID, secret); err != nil {
 		h.App.Logging.Error.Println("error enabling 2FA:", err)
 		h.App.Error500(w, r)
 		return
 	}
-	if err := h.Models.Users.SetTOTPLastStep(userID, step); err != nil {
+	if err := h.Models.Users.SetTOTPLastStep(r.Context(), userID, step); err != nil {
 		h.App.Logging.Error.Println("error recording TOTP step:", err)
 	}
 
@@ -166,7 +166,7 @@ func (h *Handlers) TwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Models.Users.Find(userID)
+	user, err := h.Models.Users.Find(r.Context(), userID)
 	if err != nil {
 		h.App.Logging.Error.Println("error finding user:", err)
 		h.App.Error500(w, r)
@@ -201,7 +201,7 @@ func (h *Handlers) TwoFactorDisablePost(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	user, err := h.Models.Users.Find(userID)
+	user, err := h.Models.Users.Find(r.Context(), userID)
 	if err != nil {
 		h.App.Logging.Error.Println("error finding user:", err)
 		h.App.Error500(w, r)
@@ -214,11 +214,11 @@ func (h *Handlers) TwoFactorDisablePost(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, "/user/2fa/disable", http.StatusSeeOther)
 		return
 	}
-	if err := h.Models.Users.SetTOTPLastStep(userID, step); err != nil {
+	if err := h.Models.Users.SetTOTPLastStep(r.Context(), userID, step); err != nil {
 		h.App.Logging.Error.Println("error recording TOTP step:", err)
 	}
 
-	if err := h.Models.Users.DisableTOTP(userID); err != nil {
+	if err := h.Models.Users.DisableTOTP(r.Context(), userID); err != nil {
 		h.App.Logging.Error.Println("error disabling 2FA:", err)
 		h.App.Error500(w, r)
 		return
@@ -266,7 +266,7 @@ func (h *Handlers) TwoFactorVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Models.Users.Find(pendingUserID)
+	user, err := h.Models.Users.Find(r.Context(), pendingUserID)
 	if err != nil {
 		h.App.Logging.Error.Println("error finding user:", err)
 		h.App.Error500(w, r)
@@ -292,7 +292,7 @@ func (h *Handlers) TwoFactorVerify(w http.ResponseWriter, r *http.Request) {
 		}
 		// Recorded before the session is granted, so a code cannot be spent
 		// twice even by two requests arriving together.
-		if err := h.Models.Users.SetTOTPLastStep(user.ID, step); err != nil {
+		if err := h.Models.Users.SetTOTPLastStep(r.Context(), user.ID, step); err != nil {
 			h.App.Logging.Error.Println("error recording TOTP step:", err)
 		}
 	}

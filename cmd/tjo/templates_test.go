@@ -6,10 +6,14 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/jimmitjoo/tjo/core"
 )
 
 // Template .go.txt files are never compiled: they are embedded data, so neither
@@ -248,5 +252,120 @@ func TestTheLoginViewIsTranslatable(t *testing.T) {
 		if bytes.Contains(content, []byte(english)) {
 			t.Errorf("login.jet still contains the literal %q", english)
 		}
+	}
+}
+
+// Generated code queries through the framework's query builder, and nothing
+// else (#94). Models used to be generated against upper/db while the docs
+// taught the query builder, so a reader of either learned a different
+// framework, and every generated model dereferenced a package-global session
+// that bootstrap had to treat as fatal.
+func TestTemplatesUseOneDataAccessLibrary(t *testing.T) {
+	err := fs.WalkDir(templateFS, "templates", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := templateFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(data, []byte("github.com/upper/db")) {
+			t.Errorf("%s uses upper/db", p)
+		}
+		if bytes.Contains(data, []byte("upper.Collection")) {
+			t.Errorf("%s uses the upper/db session", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// skeletonDataDB mirrors data/db.go in jimmitjoo/tjo-bare: the handle every
+// generated model is given. The scaffold job in CI builds against the real
+// one; this copy lets the test below run without cloning it.
+const skeletonDataDB = `package data
+
+import (
+	"database/sql"
+
+	"github.com/jimmitjoo/tjo/database"
+)
+
+type DB struct {
+	pool    *sql.DB
+	dialect database.Dialect
+}
+
+func NewDB(pool *sql.DB, databaseType string) DB {
+	return DB{pool: pool, dialect: database.DialectFor(databaseType)}
+}
+
+func (db DB) Table(name string) *database.QueryBuilder {
+	return database.NewQueryBuilder(db.pool).WithDialect(db.dialect).Table(name)
+}
+`
+
+const skeletonDataModels = `package data
+
+type Models struct {
+}
+
+func New(db DB) (Models, error) {
+	return Models{}, nil
+}
+`
+
+// tjo make model output has to compile against this checkout of the
+// framework, with nothing but the framework (#94). It used to import upper/db
+// and dereference a session the skeleton kept in a package variable.
+func TestMakeModelOutputCompiles(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go toolchain")
+	}
+	framework, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := os.ReadFile(filepath.Join(framework, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module app\n\ngo 1.25.0\n\nrequire github.com/jimmitjoo/tjo v0.0.0\n\nreplace github.com/jimmitjoo/tjo => "+framework+"\n")
+	write("go.sum", string(sum))
+	write("data/db.go", skeletonDataDB)
+	write("data/models.go", skeletonDataModels)
+
+	// A configured database type, so doModel writes the migration and goes on
+	// to add the model to models.go instead of stopping at the prompt.
+	originalCfg := cfg
+	cfg = &core.CLIConfig{RootPath: dir, DBType: "postgres"}
+	t.Cleanup(func() { cfg = originalCfg })
+	if err := os.MkdirAll(filepath.Join(dir, "migrations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(dir)
+	if err := doModel("product"); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("go", "vet", "./...")
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		models, _ := os.ReadFile(filepath.Join(dir, "data/models.go"))
+		t.Fatalf("generated model does not build: %v\n%s\n--- data/models.go\n%s", err, out, models)
 	}
 }

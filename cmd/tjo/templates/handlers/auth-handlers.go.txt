@@ -64,7 +64,7 @@ func (h *Handlers) PostUserRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = h.Models.Users.Create(user)
+	_, err = h.Models.Users.Create(r.Context(), user)
 	if err != nil {
 		h.App.Logging.Error.Println("error creating user:", err)
 		w.Write([]byte(err.Error()))
@@ -145,15 +145,14 @@ func (h *Handlers) PostUserLogin(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	account, err := auth.AuthenticateAndUpgrade(ctx, data.Accounts{},
+	account, err := auth.AuthenticateAndUpgrade(ctx, data.Accounts{Users: h.Models.Users},
 		r.Form.Get("email"), r.Form.Get("password"),
 		func(ctx context.Context, account auth.Account, newHash []byte) {
 			id, convErr := strconv.Atoi(account.AuthID())
 			if convErr != nil {
 				return
 			}
-			var user *data.User
-			if err := user.SetPasswordHash(id, newHash); err != nil {
+			if err := h.Models.Users.SetPasswordHash(ctx, id, newHash); err != nil {
 				// The user authenticated correctly. A storage problem is not
 				// their problem, so this is logged and the login proceeds.
 				h.App.Logging.Error.Println("error upgrading password hash:", err)
@@ -169,7 +168,7 @@ func (h *Handlers) PostUserLogin(w http.ResponseWriter, r *http.Request) {
 		// and mailed a stranger's inbox on request while it was at it.
 		id, convErr := strconv.Atoi(account.AuthID())
 		if convErr == nil {
-			if user, findErr := h.Models.Users.Find(id); findErr == nil {
+			if user, findErr := h.Models.Users.Find(ctx, id); findErr == nil {
 				h.sendActivationLink(*user)
 			}
 		}
@@ -193,7 +192,7 @@ func (h *Handlers) PostUserLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Models.Users.Find(id)
+	user, err := h.Models.Users.Find(ctx, id)
 	if err != nil {
 		h.App.Logging.Error.Println("error loading the authenticated user:", err)
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
@@ -298,13 +297,13 @@ func (h *Handlers) ActivateUserAccount(w http.ResponseWriter, r *http.Request) {
 
 	email := r.URL.Query().Get("email")
 
-	user, err := h.Models.Users.ByEmail(email)
+	user, err := h.Models.Users.ByEmail(r.Context(), email)
 	if err != nil {
 		h.App.ErrorStatus(w, http.StatusNotFound)
 		return
 	}
 
-	err = user.Activate(*user)
+	err = h.Models.Users.Activate(r.Context(), *user)
 	if err != nil {
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
@@ -370,8 +369,7 @@ func (h *Handlers) PostForgot(w http.ResponseWriter, r *http.Request) {
 	//
 	// The work still happens for a known address; it is only the response that
 	// is constant.
-	var user *data.User
-	found, err := user.ByEmail(emailAddress)
+	found, err := h.Models.Users.ByEmail(r.Context(), emailAddress)
 	if err == nil && found != nil {
 		h.sendPasswordResetLink(found)
 	}
@@ -508,8 +506,7 @@ func (h *Handlers) PostResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var user *data.User
-	if err := user.SetPasswordHash(id, hash); err != nil {
+	if err := h.Models.Users.SetPasswordHash(ctx, id, hash); err != nil {
 		h.App.Logging.Error.Println("error storing the new password:", err)
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return

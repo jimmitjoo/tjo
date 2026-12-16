@@ -9,7 +9,7 @@ import (
 
 // PostsIndex displays all posts
 func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
-	posts, err := h.Models.Posts.GetAll()
+	posts, err := h.Models.Posts.GetAll(r.Context())
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.Error500(w, r)
@@ -33,7 +33,7 @@ func (h *Handlers) PostsShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	post, err := h.Models.Posts.Get(id)
+	post, err := h.Models.Posts.Get(r.Context(), id)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.Error404(w, r)
@@ -72,7 +72,7 @@ func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 		Content: r.Form.Get("content"),
 	}
 
-	_, err = h.Models.Posts.Insert(post)
+	_, err = h.Models.Posts.Insert(r.Context(), post)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.Error500(w, r)
@@ -91,7 +91,7 @@ func (h *Handlers) PostsEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	post, err := h.Models.Posts.Get(id)
+	post, err := h.Models.Posts.Get(r.Context(), id)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.Error404(w, r)
@@ -129,7 +129,7 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 		Content: r.Form.Get("content"),
 	}
 
-	err = h.Models.Posts.Update(post)
+	err = h.Models.Posts.Update(r.Context(), post)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.Error500(w, r)
@@ -148,7 +148,7 @@ func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = h.Models.Posts.Delete(id)
+	err = h.Models.Posts.Delete(r.Context(), id)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.Error500(w, r)

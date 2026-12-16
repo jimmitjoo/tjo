@@ -1,2 +1,2 @@
-Teams Team
-Subscriptions Subscription
+Teams TeamModel
+Subscriptions SubscriptionModel

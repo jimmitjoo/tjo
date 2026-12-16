@@ -1,9 +1,10 @@
 package data
 
 import (
+	"context"
 	"time"
 
-	up "github.com/upper/db/v4"
+	"github.com/jimmitjoo/tjo/database"
 )
 
 // Subscription represents a team's subscription
@@ -68,59 +69,48 @@ func AvailablePlans() []Plan {
 	}
 }
 
-// Table returns the table name
-func (s *Subscription) Table() string {
-	return "subscriptions"
+// SubscriptionModel reads and writes the subscriptions table.
+type SubscriptionModel struct {
+	db DB
+}
+
+func (m SubscriptionModel) table() *database.QueryBuilder {
+	return m.db.Table("subscriptions")
 }
 
 // GetByTeam returns a team's subscription
-func (s *Subscription) GetByTeam(teamID int) (*Subscription, error) {
-	collection := upper.Collection(s.Table())
-
-	var sub Subscription
-	res := collection.Find(up.Cond{"team_id": teamID})
-	err := res.One(&sub)
-	if err != nil {
-		return nil, err
-	}
-
-	return &sub, nil
+func (m SubscriptionModel) GetByTeam(ctx context.Context, teamID int) (*Subscription, error) {
+	return database.One[*Subscription](ctx, m.table().Where("team_id", "=", teamID))
 }
 
 // Insert creates a new subscription
-func (s *Subscription) Insert(sub Subscription) (int, error) {
+func (m SubscriptionModel) Insert(ctx context.Context, sub Subscription) (int, error) {
 	sub.CreatedAt = time.Now()
-	sub.UpdatedAt = time.Now()
+	sub.UpdatedAt = sub.CreatedAt
 
-	collection := upper.Collection(s.Table())
-	res, err := collection.Insert(&sub)
-	if err != nil {
-		return 0, err
-	}
-
-	return getInsertID(res.ID())
+	id, err := m.table().InsertGetID(ctx, database.Values(sub))
+	return int(id), err
 }
 
-// Update updates a subscription
-func (s *Subscription) Update(sub Subscription) error {
+// Update updates a subscription, leaving created_at alone
+func (m SubscriptionModel) Update(ctx context.Context, sub Subscription) error {
 	sub.UpdatedAt = time.Now()
 
-	collection := upper.Collection(s.Table())
-	res := collection.Find(up.Cond{"id": sub.ID})
-	return res.Update(&sub)
+	values := database.Values(sub)
+	delete(values, "created_at")
+	_, err := m.table().Where("id", "=", sub.ID).Update(ctx, values)
+	return err
 }
 
 // Cancel cancels a subscription
-func (s *Subscription) Cancel(id int) error {
-	collection := upper.Collection(s.Table())
-	res := collection.Find(up.Cond{"id": id})
-
+func (m SubscriptionModel) Cancel(ctx context.Context, id int) error {
 	now := time.Now()
-	return res.Update(map[string]interface{}{
+	_, err := m.table().Where("id", "=", id).Update(ctx, map[string]interface{}{
 		"status":      "canceled",
 		"canceled_at": now,
 		"updated_at":  now,
 	})
+	return err
 }
 
 // IsActive returns true if the subscription is active

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -105,5 +106,58 @@ func TestQueryBuilderDollarPlaceholdersAgainstPostgres(t *testing.T) {
 
 	if len(names) != 2 || names[0] != "beta" || names[1] != "gamma" {
 		t.Fatalf("got %v, want [beta gamma]", names)
+	}
+}
+
+// The PostgreSQL drivers do not implement LastInsertId, so InsertGetID has to
+// get the id from RETURNING. Generated models create users through it; on
+// this dialect a missing RETURNING is a registration that writes the row and
+// then reports failure.
+func TestInsertGetIDAndScanAgainstPostgres(t *testing.T) {
+	db := postgresDB(t)
+	ctx := context.Background()
+
+	if _, err := db.Exec(`DROP TABLE IF EXISTS tjo_qb_gadgets`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE tjo_qb_gadgets (id serial primary key, name text not null, note text, created_at timestamp)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS tjo_qb_gadgets`) })
+
+	type gadget struct {
+		ID        int64     `db:"id,omitempty"`
+		Name      string    `db:"name"`
+		Note      string    `db:"note"`
+		CreatedAt time.Time `db:"created_at"`
+	}
+
+	qb := func() *QueryBuilder { return NewQueryBuilder(db).WithDialect(DialectDollar).Table("tjo_qb_gadgets") }
+
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i, name := range []string{"first", "second"} {
+		id, err := qb().InsertGetID(ctx, Values(gadget{Name: name, CreatedAt: at}))
+		if err != nil {
+			t.Fatalf("InsertGetID: %v", err)
+		}
+		if id != int64(i+1) {
+			t.Fatalf("InsertGetID returned %d, want %d", id, i+1)
+		}
+	}
+	if _, err := db.Exec(`UPDATE tjo_qb_gadgets SET note = NULL`); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := All[gadget](ctx, qb().OrderBy("id", "ASC"))
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(got) != 2 || got[1].Name != "second" || got[1].Note != "" || !got[1].CreatedAt.Equal(at) {
+		t.Fatalf("got %+v", got)
+	}
+
+	one, err := One[*gadget](ctx, qb().Where("name", "=", "first"))
+	if err != nil || one.ID != 1 {
+		t.Fatalf("One: %+v, %v", one, err)
 	}
 }
