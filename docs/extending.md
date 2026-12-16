@@ -168,13 +168,32 @@ app.Background.Jobs.RegisterHandlerFunc("notify_user", func(ctx context.Context,
 })
 ```
 
-**Dispatching jobs:**
+**Enqueueing jobs:**
 ```go
-job := jobs.NewJob("send_email", map[string]interface{}{
+job := jobs.NewJob("send_email", "", map[string]interface{}{
     "email":   "user@example.com",
     "subject": "Welcome!",
 })
-app.Background.Jobs.Dispatch(job)
+err := app.Background.Jobs.Enqueue(job)
+```
+
+With a database configured the job is a row in it and survives a restart.
+Workers start with the server, so register handlers before `ListenAndServe`.
+
+**Workflows** need that database, and are registered as workflows so a queue
+that cannot park them refuses them at enqueue rather than losing them at the
+first `Sleep`:
+```go
+app.Background.Jobs.RegisterWorkflow("onboard", func(ctx context.Context, job *jobs.Job) error {
+    wf := app.Background.Workflows.For(job)
+    if err := jobs.Do(ctx, wf, "welcome", sendWelcome); err != nil {
+        return err // including *jobs.Parked: return it unchanged
+    }
+    if err := wf.Sleep(ctx, "wait", 24*time.Hour); err != nil {
+        return err
+    }
+    return jobs.Do(ctx, wf, "follow-up", sendFollowUp)
+})
 ```
 
 ---

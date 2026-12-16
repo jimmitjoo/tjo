@@ -131,7 +131,8 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			locked_by    VARCHAR(191) NULL,
 			last_error   TEXT NULL,
 			created_at   DATETIME NOT NULL,
-			updated_at   DATETIME NOT NULL
+			updated_at   DATETIME NOT NULL,
+			INDEX tjo_jobs_claim (queue, status, priority, created_at)
 		)`}
 	default:
 		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
@@ -154,8 +155,15 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 
 	// Claiming orders by priority then age within a queue, so the index has to
 	// match or every Pop is a table scan once the table is large.
-	stmts = append(stmts,
-		`CREATE INDEX IF NOT EXISTS tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`)
+	//
+	// MySQL has no CREATE INDEX IF NOT EXISTS, so there the index is part of
+	// the table above. The statement used to run on MySQL too and failed every
+	// time, which went unnoticed while nothing called Migrate; tjo.New calls it
+	// on every start.
+	if q.dialect != DialectMySQL {
+		stmts = append(stmts,
+			`CREATE INDEX IF NOT EXISTS tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`)
+	}
 
 	for _, s := range stmts {
 		if _, err := q.db.ExecContext(ctx, s); err != nil {
@@ -299,7 +307,9 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, workerID string, now, stale 
 		return nil, ErrNoJob
 	}
 
-	row := q.db.QueryRowContext(ctx,
+	// The claim is committed. Cancelling now would leave the row locked and an
+	// attempt spent until LockTimeout, so the read-back ignores cancellation.
+	row := q.db.QueryRowContext(context.WithoutCancel(ctx),
 		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
 		 WHERE locked_by = ? AND status = 'running' ORDER BY locked_at DESC LIMIT 1`, workerID)
 
@@ -518,8 +528,14 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 
+	// A claimant name of its own, per call. The SQLite claim reads its row
+	// back by this name, and with one shared name two workers could each read
+	// back the row the other had claimed: one job ran twice and the other sat
+	// locked until LockTimeout.
+	claimant := "pop-" + generateJobID()
+
 	for {
-		job, err := q.TryPop(ctx, "pop")
+		job, err := q.TryPop(ctx, claimant)
 		if err == nil {
 			return job, nil
 		}

@@ -50,7 +50,6 @@ With SQLite and a relative `DATABASE_NAME`, the database lives in
 directory therefore started on a new, empty database each time without saying
 so. `New` now stops with an error naming the missing directory; point
 `DATABASE_NAME` at an absolute path outside the release.
-||||||| 4066378
 
 ### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
 
@@ -93,6 +92,54 @@ with an empty secret, so anyone could forge them. An application with an empty
 variable (`Config.RequireEncryptionKey`). The CLI loads the same configuration
 and does not refuse, so `tjo make key` and `tjo migrate` work in a project that
 has no key yet. `tjo new` has always generated one.
+
+### Breaking: with a database, the job queue is the database
+
+`tjo.New` wired the in-memory `JobManager` whatever was configured, while
+`jobs.SQLQueue`, the queue with transactional enqueue, settling and parking
+that the readme describes, was wired by nothing (#98). Queued jobs died with
+the process, and a durable workflow was lost at its first `Sleep`.
+
+- With a database configured, `New` creates `tjo_jobs` and the workflow
+  tables, and every queue name is an `SQLQueue`. `app.Background.Queue` is the
+  default queue (for `PushTx` and the ops dashboard) and
+  `app.Background.Workflows` the checkpoint store. `MemoryQueue` remains for
+  applications without a database.
+- `JobManager.RegisterWorkflow` registers a handler as a workflow. `Enqueue`
+  refuses one onto a queue that cannot park, with `jobs.ErrCannotPark`, instead
+  of losing it at its first `Sleep`.
+- `ManagerConfig.NewQueue` chooses the queue behind a name.
+- **Workers start with `Start`**, which `ListenAndServe` calls, not in
+  `NewJobManager`. On a durable queue a worker started in the constructor
+  claimed last run's jobs before the application had registered their
+  handlers, and failed them.
+- A queue that settles keeps failed jobs at status `failed`, so it gets no
+  `dead_letter` queue.
+- Each worker polls the table once a second while idle, so an application with
+  a database issues `JOB_WORKERS` small claim queries per second from
+  `ListenAndServe` on, handlers registered or not. Lower `JOB_WORKERS` if that
+  matters.
+- `JOB_ENABLE_PERSISTENCE` and `JobManager.SetPersistence` are deprecated and
+  ignored by `New`. They copied in-memory jobs to a table and never read them
+  back; with a database the table is now the queue.
+
+### Fixed
+
+- `SQLQueue.Pop` claimed under one fixed name, and the SQLite claim reads its
+  row back by that name. With several workers one job ran twice and another
+  stayed claimed until its lock went stale: 17 distinct jobs out of 40 in the
+  new test against the old code.
+- SQLite connections from `OpenDB` had no busy timeout, so two simultaneous
+  writes failed at once with `SQLITE_BUSY`. A worker that could not record a
+  completed job left it claimed, to run again. `OpenDB` now sets
+  `busy_timeout(5000)` unless the DSN sets one.
+- `SQLQueue.Migrate` failed on MySQL, which has no `CREATE INDEX IF NOT
+  EXISTS`; the claim index is now part of the MySQL table. Checked against
+  MySQL 8.4 and Postgres 17, migrating twice.
+- A claim whose context was cancelled between the claiming `UPDATE` and the
+  read-back stayed locked, with an attempt spent, until `LockTimeout`.
+- `Shutdown` wrote `Background.Mail.Jobs` while the mail listener read it, a
+  data race.
 
 ## [0.14.0] - 2026-08-14
 

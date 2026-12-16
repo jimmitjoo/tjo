@@ -360,3 +360,70 @@ func TestPostgresPushTxRollbackDoesNotEnqueue(t *testing.T) {
 		t.Fatalf("%d jobs survived a rolled-back transaction", n)
 	}
 }
+
+// TestConcurrentPopsAreExclusive is TestConcurrentClaimsAreExclusive through
+// Pop, the path Worker takes. Pop claimed under one fixed name, "pop", and the
+// SQLite claim reads its row back by that name, so a worker could read back
+// the row another worker had just claimed: one job ran twice and the other sat
+// claimed until its lock went stale. Harmless with one worker, and the
+// default once tjo.New staffs an SQLQueue with five (issue #98).
+func TestConcurrentPopsAreExclusive(t *testing.T) {
+	q := sqliteQueue(t)
+
+	const jobs = 40
+	for i := 0; i < jobs; i++ {
+		if err := q.Push(NewJob("work", "default", map[string]any{"n": i})); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu     sync.Mutex
+		claims = map[string]int{}
+		total  int
+		wg     sync.WaitGroup
+	)
+
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				done := total >= jobs
+				mu.Unlock()
+				if done {
+					return
+				}
+
+				// Short, so some deadlines land between a claim and its
+				// read-back. That used to strand the claimed row until
+				// LockTimeout, and it would count here as missing.
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				job, err := q.Pop(ctx)
+				cancel()
+				if err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
+						return
+					}
+					t.Errorf("Pop: %v", err)
+					return
+				}
+				mu.Lock()
+				claims[job.ID]++
+				total++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(claims) != jobs {
+		t.Errorf("claimed %d distinct jobs, want %d", len(claims), jobs)
+	}
+	for id, n := range claims {
+		if n > 1 {
+			t.Errorf("job %s was claimed %d times", id, n)
+		}
+	}
+}

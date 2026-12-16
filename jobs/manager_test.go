@@ -65,8 +65,10 @@ func TestJobManagerEnqueueIn(t *testing.T) {
 	require.NoError(t, err)
 	defer manager.Stop()
 
-	time.Sleep(100 * time.Millisecond)
-	assert.True(t, handlerCalled.Load())
+	// Workers start with Start now, so the first poll that can see the job
+	// is up to one poll interval after it. Waiting for the outcome rather
+	// than a fixed sleep keeps this about behaviour, not scheduling.
+	assert.Eventually(t, handlerCalled.Load, time.Second, 10*time.Millisecond)
 }
 
 func TestJobManagerEnqueueAt(t *testing.T) {

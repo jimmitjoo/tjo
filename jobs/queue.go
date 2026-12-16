@@ -261,13 +261,15 @@ func (dq *DelayedQueue) Push(job *Job) error {
 }
 
 type QueueManager struct {
-	queues map[string]Queue
-	mutex  sync.RWMutex
+	queues   map[string]Queue
+	newQueue func(name string) Queue
+	mutex    sync.RWMutex
 }
 
 func NewQueueManager() *QueueManager {
 	return &QueueManager{
-		queues: make(map[string]Queue),
+		queues:   make(map[string]Queue),
+		newQueue: func(name string) Queue { return NewMemoryQueue(name) },
 	}
 }
 
@@ -297,7 +299,7 @@ func (qm *QueueManager) GetOrCreateQueue(name string) Queue {
 		return queue
 	}
 
-	queue := NewMemoryQueue(name)
+	queue := qm.newQueue(name)
 	qm.queues[name] = queue
 	return queue
 }
