@@ -146,8 +146,14 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		// had a directory, and a deploy into a fresh release directory got a
 		// new, empty database there without a word. SQLite's own error for a
 		// missing directory is "unable to open database file", so name it.
+		//
+		// Only for a name resolved under RootPath/data, the case New used to
+		// create a directory for. An absolute path or a file: URI is the
+		// application's own choice, and filepath.Dir of "file:/x/app.db" is
+		// not a directory anyone could create.
 		if t := g.Config.Database.Type; t == "sqlite" || t == "sqlite3" {
-			if dir := filepath.Dir(strings.SplitN(dsn, "?", 2)[0]); dir != "" {
+			if name := g.Config.Database.Name; !strings.HasPrefix(name, "/") && !strings.Contains(name, ":") {
+				dir := filepath.Join(rootPath, "data")
 				if _, statErr := os.Stat(dir); statErr != nil {
 					return fmt.Errorf("SQLite database directory %s does not exist: create it, or set DATABASE_NAME to an absolute path outside the release", dir)
 				}

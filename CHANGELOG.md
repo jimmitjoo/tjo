@@ -72,6 +72,17 @@ read-only root filesystem was out of the question.
   directive in the project names the directory.
 - The skeleton embeds both.
 
+**Upgrading:** an application that relied on `New` creating `migrations/`,
+`email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
+The `tjo make` commands now create the folders they write into; `tjo make mail`
+did not, and failed in a project that had never booted.
+
+With SQLite and a relative `DATABASE_NAME`, the database lives in
+`RootPath/data`, which `New` used to create. A deploy into a fresh release
+directory therefore started on a new, empty database each time without saying
+so. `New` now stops with an error naming the missing directory; point
+`DATABASE_NAME` at an absolute path outside the release.
+
 ### Added: `tjotest`, an application inside a test
 
 The framework's rule is to test through the router, and applications had no
@@ -86,17 +97,6 @@ in-memory session store and capturing mail and SMS fakes, shut down by
 the real router and keep cookies between requests. `tjo make handler` and
 `tjo make controller` generate tests that use it and are not skipped; the API
 controller's drift test still calls handlers directly, which is its purpose.
-
-**Upgrading:** an application that relied on `New` creating `migrations/`,
-`email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
-The `tjo make` commands now create the folders they write into; `tjo make mail`
-did not, and failed in a project that had never booted.
-
-With SQLite and a relative `DATABASE_NAME`, the database lives in
-`RootPath/data`, which `New` used to create. A deploy into a fresh release
-directory therefore started on a new, empty database each time without saying
-so. `New` now stops with an error naming the missing directory; point
-`DATABASE_NAME` at an absolute path outside the release.
 
 ### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
 

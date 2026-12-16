@@ -130,4 +130,12 @@ func TestMissingSQLiteDirectoryIsNamed(t *testing.T) {
 		t.Fatalf("New() with the directory present: %v", err)
 	}
 	g.Data.DB.Pool.Close()
+
+	// A file: URI is the application's own path, and is not checked.
+	t.Setenv("DATABASE_NAME", "file:"+filepath.Join(t.TempDir(), "uri.db"))
+	g = &Tjo{}
+	if err := g.New(t.TempDir()); err != nil {
+		t.Fatalf("New() with a file: DSN: %v", err)
+	}
+	g.Data.DB.Pool.Close()
 }
