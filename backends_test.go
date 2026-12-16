@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/filesystems"
 )
 
@@ -39,8 +40,9 @@ func (m *providerModule) Initialize(app any) error {
 	return nil
 }
 
-// nopFS satisfies filesystems.FS and stores nothing.
+// nopFS and nopCache satisfy their interfaces and store nothing.
 type nopFS struct{ filesystems.FS }
+type nopCache struct{ cache.Cache }
 
 // TestNewRefusesAConfiguredBackendNobodyProvides is the upgrade path for #97.
 //
@@ -50,23 +52,49 @@ type nopFS struct{ filesystems.FS }
 // is the outcome this repository keeps deciding against: "misconfigured" has
 // to be an error at startup, not an absence discovered in production.
 func TestNewRefusesAConfiguredBackendNobodyProvides(t *testing.T) {
-	root := newTestRoot(t)
-	t.Setenv("S3_BUCKET", "uploads")
+	tests := []struct {
+		name     string
+		env      map[string]string
+		register string
+		module   string
+		provide  func(*Tjo)
+	}{
+		{
+			name:     "s3",
+			env:      map[string]string{"S3_BUCKET": "uploads"},
+			register: "s3filesystem.NewModule()",
+			module:   "s3filesystem",
+			provide:  func(g *Tjo) { g.Data.Files.Register("s3", nopFS{}) },
+		},
+		{
+			name:     "badger",
+			env:      map[string]string{"CACHE": "badger"},
+			register: "badgercache.NewModule()",
+			module:   "badgercache",
+			provide:  func(g *Tjo) { g.Data.Cache = nopCache{} },
+		},
+	}
 
-	err := (&Tjo{}).New(root)
-	if err == nil {
-		t.Fatal("S3_BUCKET is set and nothing registered an s3 file system, but New succeeded")
-	}
-	if !strings.Contains(err.Error(), "s3filesystem.NewModule()") {
-		t.Errorf("the error does not say what to register: %v", err)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := newTestRoot(t)
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
 
-	provider := &providerModule{
-		testModule: testModule{name: "s3filesystem"},
-		provide:    func(g *Tjo) { g.Data.Files.Register("s3", nopFS{}) },
-	}
-	if err := (&Tjo{}).New(root, provider); err != nil {
-		t.Errorf("New failed although a module provided the s3 file system: %v", err)
+			err := (&Tjo{}).New(root)
+			if err == nil {
+				t.Fatalf("%v is set and no module provides it, but New succeeded", tt.env)
+			}
+			if !strings.Contains(err.Error(), tt.register) {
+				t.Errorf("the error does not say what to register: %v", err)
+			}
+
+			provider := &providerModule{testModule: testModule{name: tt.module}, provide: tt.provide}
+			if err := (&Tjo{}).New(root, provider); err != nil {
+				t.Errorf("New failed although a module provided the backend: %v", err)
+			}
+		})
 	}
 }
 

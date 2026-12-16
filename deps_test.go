@@ -30,6 +30,7 @@ func TestCoreLinksNoOptInBackend(t *testing.T) {
 		"github.com/jimmitjoo/tjo/filesystems/",
 		"github.com/aws/",
 		"github.com/minio/",
+		"github.com/dgraph-io/",
 	}
 
 	for _, pkg := range strings.Fields(string(out)) {

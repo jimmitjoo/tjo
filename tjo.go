@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/CloudyKit/jet/v6"
-	"github.com/dgraph-io/badger/v4"
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/config"
@@ -173,25 +172,6 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		g.Data.redisPool = g.Data.redisCache.Conn
 	}
 
-	// connect to badger
-	if g.Config.App.Cache == "badger" || g.Config.Session.Type == "badger" {
-		badgerCache, err := g.createClientBadgerCache()
-		if err != nil {
-			return fmt.Errorf("failed to create badger cache: %w", err)
-		}
-		g.Data.badgerCache = badgerCache
-		g.Data.Cache = g.Data.badgerCache
-		g.Data.badgerConn = g.Data.badgerCache.Conn
-
-		// start badger garbage collector
-		_, err = g.Background.Scheduler.AddFunc("@daily", func() {
-			_ = g.Data.badgerCache.Conn.RunValueLogGC(0.7)
-		})
-		if err != nil {
-			return err
-		}
-	}
-
 	// Structured logging registers health checks against the database and
 	// Redis handles, so it has to run after both are connected -- otherwise
 	// the nil guards inside it are always false and /health reports an empty
@@ -298,6 +278,11 @@ func (g *Tjo) requireConfiguredBackends() error {
 	if storage.IsS3Enabled() && !g.Data.Files.Has("s3") {
 		return errors.New("S3_BUCKET is set but no \"s3\" file system is registered: " +
 			"pass s3filesystem.NewModule() to New (github.com/jimmitjoo/tjo/filesystems/s3filesystem), or unset S3_BUCKET")
+	}
+
+	if g.Config.App.Cache == "badger" && g.Data.Cache == nil {
+		return errors.New("CACHE=badger but nothing provided a cache: " +
+			"pass badgercache.NewModule() to New (github.com/jimmitjoo/tjo/cache/badgercache), or unset CACHE")
 	}
 
 	// A warning, not an error, and only for this one. Every generated .env
@@ -706,17 +691,6 @@ func (g *Tjo) createClientRedisCache() *cache.RedisCache {
 	return &cacheClient
 }
 
-func (g *Tjo) createClientBadgerCache() (*cache.BadgerCache, error) {
-	conn, err := g.createBadgerConn()
-	if err != nil {
-		return nil, err
-	}
-	cacheClient := cache.BadgerCache{
-		Conn: conn,
-	}
-	return &cacheClient, nil
-}
-
 func (g *Tjo) createRedisPool() *redis.Pool {
 	return &redis.Pool{
 		MaxIdle:     3,
@@ -747,15 +721,6 @@ func (g *Tjo) createRedisPool() *redis.Pool {
 			return err
 		},
 	}
-}
-
-func (g *Tjo) createBadgerConn() (*badger.DB, error) {
-	db, err := badger.Open(badger.DefaultOptions(fmt.Sprintf("%s/tmp/badger", g.RootPath)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to open badger database: %w", err)
-	}
-
-	return db, nil
 }
 
 // BuildDSN returns the database connection string.
@@ -813,13 +778,6 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 	if g.Data.redisPool != nil {
 		if err := g.Data.redisPool.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("redis close: %w", err))
-		}
-	}
-
-	// Close Badger connection
-	if g.Data.badgerConn != nil {
-		if err := g.Data.badgerConn.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("badger close: %w", err))
 		}
 	}
 

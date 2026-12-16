@@ -1,4 +1,4 @@
-package cache
+package badgercache
 
 import (
 	"fmt"
@@ -6,13 +6,13 @@ import (
 	"testing"
 )
 
-func TestBadgerCache_Has(t *testing.T) {
-	err := testBadgerCache.Forget("foo")
+func TestCache_Has(t *testing.T) {
+	err := testCache.Forget("foo")
 	if err != nil {
 		t.Error(err)
 	}
 
-	inCache, err := testBadgerCache.Has("foo")
+	inCache, err := testCache.Has("foo")
 	if err != nil {
 		t.Error(err)
 	}
@@ -21,12 +21,12 @@ func TestBadgerCache_Has(t *testing.T) {
 		t.Error("foo should not be in cache")
 	}
 
-	err = testBadgerCache.Set("foo", "bar")
+	err = testCache.Set("foo", "bar")
 	if err != nil {
 		t.Error(err)
 	}
 
-	inCache, err = testBadgerCache.Has("foo")
+	inCache, err = testCache.Has("foo")
 	if err != nil {
 		t.Error(err)
 	}
@@ -36,23 +36,23 @@ func TestBadgerCache_Has(t *testing.T) {
 	}
 }
 
-func TestBadgerCache_Get(t *testing.T) {
-	err := testBadgerCache.Forget("foo")
+func TestCache_Get(t *testing.T) {
+	err := testCache.Forget("foo")
 	if err != nil {
 		t.Error(err)
 	}
 
-	_, err = testBadgerCache.Get("foo")
+	_, err = testCache.Get("foo")
 	if err == nil {
 		t.Error("foo should not be in cache")
 	}
 
-	err = testBadgerCache.Set("foo", "bar")
+	err = testCache.Set("foo", "bar")
 	if err != nil {
 		t.Error(err)
 	}
 
-	val, err := testBadgerCache.Get("foo")
+	val, err := testCache.Get("foo")
 	if err != nil {
 		t.Error(err)
 	}
@@ -62,18 +62,18 @@ func TestBadgerCache_Get(t *testing.T) {
 	}
 }
 
-func TestBadgerCache_Set(t *testing.T) {
-	err := testBadgerCache.Forget("foo")
+func TestCache_Set(t *testing.T) {
+	err := testCache.Forget("foo")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.Set("foo", "bar")
+	err = testCache.Set("foo", "bar")
 	if err != nil {
 		t.Error(err)
 	}
 
-	val, err := testBadgerCache.Get("foo")
+	val, err := testCache.Get("foo")
 	if err != nil {
 		t.Error(err)
 	}
@@ -83,12 +83,12 @@ func TestBadgerCache_Set(t *testing.T) {
 	}
 
 	// Test setting with expiration
-	err = testBadgerCache.Set("time", "exp", 1)
+	err = testCache.Set("time", "exp", 1)
 	if err != nil {
 		t.Error(err)
 	}
 
-	val, err = testBadgerCache.Get("time")
+	val, err = testCache.Get("time")
 	if err != nil {
 		t.Error(err)
 	}
@@ -98,83 +98,83 @@ func TestBadgerCache_Set(t *testing.T) {
 	}
 }
 
-func TestBadgerCache_Forget(t *testing.T) {
-	err := testBadgerCache.Set("foo", "bar")
+func TestCache_Forget(t *testing.T) {
+	err := testCache.Set("foo", "bar")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.Forget("foo")
+	err = testCache.Forget("foo")
 	if err != nil {
 		t.Error(err)
 	}
 
-	_, err = testBadgerCache.Get("foo")
+	_, err = testCache.Get("foo")
 	if err == nil {
 		t.Error("foo should not be in cache")
 	}
 }
 
-func TestBadgerCache_Flush(t *testing.T) {
-	err := testBadgerCache.Set("foo", "bar")
+func TestCache_Flush(t *testing.T) {
+	err := testCache.Set("foo", "bar")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.Flush()
+	err = testCache.Flush()
 	if err != nil {
 		t.Error(err)
 	}
 
-	_, err = testBadgerCache.Get("foo")
+	_, err = testCache.Get("foo")
 	if err == nil {
 		t.Error("foo should not be in cache")
 	}
 }
 
-func TestBadgerCache_EmptyByMatch(t *testing.T) {
-	err := testBadgerCache.Forget("foo")
+func TestCache_EmptyByMatch(t *testing.T) {
+	err := testCache.Forget("foo")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.Set("foo", "bar")
+	err = testCache.Set("foo", "bar")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.Set("bar", "baz")
+	err = testCache.Set("bar", "baz")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.Set("foo:bar", "baz")
+	err = testCache.Set("foo:bar", "baz")
 	if err != nil {
 		t.Error(err)
 	}
 
-	err = testBadgerCache.EmptyByMatch("foo*")
+	err = testCache.EmptyByMatch("foo*")
 	if err != nil {
 		t.Error(err)
 	}
 
-	_, err = testBadgerCache.Get("foo")
+	_, err = testCache.Get("foo")
 	if err == nil {
 		t.Error("foo should not be in cache")
 	}
 
-	_, err = testBadgerCache.Get("foo:bar")
+	_, err = testCache.Get("foo:bar")
 	if err == nil {
 		t.Error("foo:bar should not be in cache")
 	}
 
-	_, err = testBadgerCache.Get("bar")
+	_, err = testCache.Get("bar")
 	if err != nil {
 		t.Error("bar should be in cache")
 	}
 }
 
-// TestBadgerCache_EmptyByMatchDoesNotAliasIteratorBuffers is the real guard for
+// TestCache_EmptyByMatchDoesNotAliasIteratorBuffers is the real guard for
 // issue #21. badger reuses the buffer behind Item.Key() on the next iteration,
 // so collecting Key() rather than KeyCopy(nil) leaves the accumulated slice
 // pointing at memory that later keys overwrite -- deleting whatever the buffer
@@ -188,7 +188,7 @@ func TestBadgerCache_EmptyByMatch(t *testing.T) {
 // This one interleaves 200 keys across two prefixes with varying lengths, so an
 // aliased key read after the loop resolves to a different key than the one that
 // matched. Verified to fail with Key() and pass with KeyCopy(nil).
-func TestBadgerCache_EmptyByMatchDoesNotAliasIteratorBuffers(t *testing.T) {
+func TestCache_EmptyByMatchDoesNotAliasIteratorBuffers(t *testing.T) {
 	const n = 100
 
 	for i := 0; i < n; i++ {
@@ -196,25 +196,25 @@ func TestBadgerCache_EmptyByMatchDoesNotAliasIteratorBuffers(t *testing.T) {
 		// leaves the tail of the previous key visible in the reused buffer.
 		pad := strings.Repeat("x", i%17)
 
-		if err := testBadgerCache.Set(fmt.Sprintf("doomed:%d%s", i, pad), "gone"); err != nil {
+		if err := testCache.Set(fmt.Sprintf("doomed:%d%s", i, pad), "gone"); err != nil {
 			t.Fatal(err)
 		}
-		if err := testBadgerCache.Set(fmt.Sprintf("keeper:%d%s", i, pad), "kept"); err != nil {
+		if err := testCache.Set(fmt.Sprintf("keeper:%d%s", i, pad), "kept"); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if err := testBadgerCache.EmptyByMatch("doomed:*"); err != nil {
+	if err := testCache.EmptyByMatch("doomed:*"); err != nil {
 		t.Fatal(err)
 	}
 
 	for i := 0; i < n; i++ {
 		pad := strings.Repeat("x", i%17)
 
-		if _, err := testBadgerCache.Get(fmt.Sprintf("doomed:%d%s", i, pad)); err == nil {
+		if _, err := testCache.Get(fmt.Sprintf("doomed:%d%s", i, pad)); err == nil {
 			t.Errorf("doomed:%d%s survived EmptyByMatch", i, pad)
 		}
-		if _, err := testBadgerCache.Get(fmt.Sprintf("keeper:%d%s", i, pad)); err != nil {
+		if _, err := testCache.Get(fmt.Sprintf("keeper:%d%s", i, pad)); err != nil {
 			t.Errorf("keeper:%d%s was deleted by EmptyByMatch(\"doomed:*\")", i, pad)
 		}
 	}

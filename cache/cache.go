@@ -24,7 +24,9 @@ type RedisCache struct {
 
 type Entry map[string]interface{}
 
-func encode(item Entry) ([]byte, error) {
+// Encode serializes an entry the way every backend in this repository stores
+// one. Exported for the backends that live in their own packages.
+func Encode(item Entry) ([]byte, error) {
 	b := bytes.Buffer{}
 	e := gob.NewEncoder(&b)
 	err := e.Encode(item)
@@ -35,7 +37,8 @@ func encode(item Entry) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-func decode(str string) (Entry, error) {
+// Decode is the inverse of Encode.
+func Decode(str string) (Entry, error) {
 	b := bytes.Buffer{}
 	b.WriteString(str)
 	d := gob.NewDecoder(&b)
@@ -66,7 +69,7 @@ func (c *RedisCache) Get(str string) (interface{}, error) {
 		return nil, err
 	}
 
-	decoded, err := decode(string(cacheEntry))
+	decoded, err := Decode(string(cacheEntry))
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +85,7 @@ func (c *RedisCache) Set(str string, value interface{}, ttl ...int) error {
 	entry := Entry{}
 	entry[key] = value
 
-	encoded, err := encode(entry)
+	encoded, err := Encode(entry)
 	if err != nil {
 		return err
 	}

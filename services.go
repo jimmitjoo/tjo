@@ -10,7 +10,6 @@ import (
 
 	"github.com/CloudyKit/jet/v6"
 	"github.com/alexedwards/scs/v2"
-	"github.com/dgraph-io/badger/v4"
 	"github.com/go-chi/chi/v5"
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
@@ -45,13 +44,11 @@ type HTTPService struct {
 
 // DataService handles database, caching, and file storage
 type DataService struct {
-	DB          Database
-	Cache       cache.Cache
-	Files       *FileSystemRegistry
-	redisCache  *cache.RedisCache
-	badgerCache *cache.BadgerCache
-	redisPool   *redis.Pool
-	badgerConn  *badger.DB
+	DB         Database
+	Cache      cache.Cache
+	Files      *FileSystemRegistry
+	redisCache *cache.RedisCache
+	redisPool  *redis.Pool
 }
 
 // NewDataService creates a new data service

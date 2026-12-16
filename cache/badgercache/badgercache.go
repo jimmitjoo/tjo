@@ -1,18 +1,25 @@
-package cache
+// Package badgercache is the badger-backed cache.
+//
+// It is its own package so that importing it is what links badger. While it
+// lived in package cache, naming the cache.Cache interface was enough to put
+// badger, ristretto and their dependencies into every application (#97).
+package badgercache
 
 import (
 	"path"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/jimmitjoo/tjo/cache"
 )
 
-type BadgerCache struct {
+// Cache implements cache.Cache on a badger database.
+type Cache struct {
 	Conn   *badger.DB
 	Prefix string
 }
 
-func (b *BadgerCache) Has(str string) (bool, error) {
+func (b *Cache) Has(str string) (bool, error) {
 	key := b.Prefix + str
 	_, err := b.Get(key)
 	if err != nil {
@@ -21,7 +28,7 @@ func (b *BadgerCache) Has(str string) (bool, error) {
 	return err == nil, err
 }
 
-func (b *BadgerCache) Get(str string) (interface{}, error) {
+func (b *Cache) Get(str string) (interface{}, error) {
 	key := b.Prefix + str
 	var fromCache []byte
 	err := b.Conn.View(func(txn *badger.Txn) error {
@@ -38,7 +45,7 @@ func (b *BadgerCache) Get(str string) (interface{}, error) {
 		return nil, err
 	}
 
-	decoded, err := decode(string(fromCache))
+	decoded, err := cache.Decode(string(fromCache))
 	if err != nil {
 		return nil, err
 	}
@@ -46,9 +53,9 @@ func (b *BadgerCache) Get(str string) (interface{}, error) {
 	return decoded[str], nil
 }
 
-func (b *BadgerCache) Set(str string, value interface{}, ttl ...int) error {
+func (b *Cache) Set(str string, value interface{}, ttl ...int) error {
 	key := b.Prefix + str
-	encoded, err := encode(Entry{str: value})
+	encoded, err := cache.Encode(cache.Entry{str: value})
 	if err != nil {
 		return err
 	}
@@ -71,14 +78,14 @@ func (b *BadgerCache) Set(str string, value interface{}, ttl ...int) error {
 	return nil
 }
 
-func (b *BadgerCache) Forget(str string) error {
+func (b *Cache) Forget(str string) error {
 	key := b.Prefix + str
 	return b.Conn.Update(func(txn *badger.Txn) error {
 		return txn.Delete([]byte(key))
 	})
 }
 
-func (b *BadgerCache) EmptyByMatch(str string) error {
+func (b *Cache) EmptyByMatch(str string) error {
 	opts := badger.DefaultIteratorOptions
 	opts.PrefetchValues = false
 
@@ -117,6 +124,6 @@ func (b *BadgerCache) EmptyByMatch(str string) error {
 	return err
 }
 
-func (b *BadgerCache) Flush() error {
+func (b *Cache) Flush() error {
 	return b.EmptyByMatch("*")
 }
