@@ -21,6 +21,7 @@ import (
 type Module struct {
 	Provider SMSProvider
 	config   *Config
+	opts     []Option
 }
 
 // Config holds SMS module configuration
@@ -48,32 +49,39 @@ type TwilioConfig struct {
 // Option is a function that configures the SMS module
 type Option func(*Module)
 
-// NewModule creates a new SMS module with default configuration from environment.
-// By default, it reads configuration from environment variables.
-// Use WithConfig to override.
+// NewModule creates a new SMS module, configured from the environment and
+// then by the options.
 func NewModule(opts ...Option) *Module {
-	m := &Module{
-		config: &Config{
-			Provider: os.Getenv("SMS_PROVIDER"),
-			Vonage: VonageConfig{
-				APIKey:     os.Getenv("VONAGE_API_KEY"),
-				APISecret:  os.Getenv("VONAGE_API_SECRET"),
-				FromNumber: os.Getenv("VONAGE_FROM_NUMBER"),
-			},
-			Twilio: TwilioConfig{
-				AccountSid: os.Getenv("TWILIO_ACCOUNT_SID"),
-				APIKey:     os.Getenv("TWILIO_API_KEY"),
-				APISecret:  os.Getenv("TWILIO_API_SECRET"),
-				FromNumber: os.Getenv("TWILIO_FROM_NUMBER"),
-			},
+	m := &Module{opts: opts}
+	m.configure()
+	return m
+}
+
+// configure reads the environment and applies the options on top.
+//
+// It runs twice, in NewModule and again in Initialize, and the second run is
+// the one that counts. A module is constructed as an argument to tjo.New,
+// before New has loaded .env, so the first read sees only what the process
+// was started with.
+func (m *Module) configure() {
+	m.config = &Config{
+		Provider: os.Getenv("SMS_PROVIDER"),
+		Vonage: VonageConfig{
+			APIKey:     os.Getenv("VONAGE_API_KEY"),
+			APISecret:  os.Getenv("VONAGE_API_SECRET"),
+			FromNumber: os.Getenv("VONAGE_FROM_NUMBER"),
+		},
+		Twilio: TwilioConfig{
+			AccountSid: os.Getenv("TWILIO_ACCOUNT_SID"),
+			APIKey:     os.Getenv("TWILIO_API_KEY"),
+			APISecret:  os.Getenv("TWILIO_API_SECRET"),
+			FromNumber: os.Getenv("TWILIO_FROM_NUMBER"),
 		},
 	}
 
-	for _, opt := range opts {
+	for _, opt := range m.opts {
 		opt(m)
 	}
-
-	return m
 }
 
 // WithConfig sets custom configuration for the SMS module
@@ -123,6 +131,8 @@ func (m *Module) Name() string {
 // Initialize sets up the SMS provider based on configuration.
 // This is called automatically during app.New().
 func (m *Module) Initialize(g interface{}) error {
+	m.configure()
+
 	switch m.config.Provider {
 	case "vonage":
 		m.Provider = &Vonage{

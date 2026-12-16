@@ -22,7 +22,6 @@ import (
 	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/session"
-	"github.com/jimmitjoo/tjo/sms"
 	"github.com/joho/godotenv"
 	"github.com/robfig/cron/v3"
 )
@@ -240,10 +239,6 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		registered[m.Name()] = true
 	}
 
-	if !registered["sms"] {
-		g.Background.SMS = sms.CreateSMSProvider(g.Config.App.SMSProvider)
-	}
-
 	if !registered["email"] {
 		g.Background.Mail = g.createMailer()
 		go g.Background.Mail.ListenForMail()
@@ -283,6 +278,11 @@ func (g *Tjo) requireConfiguredBackends() error {
 	if g.Config.App.Cache == "badger" && g.Data.Cache == nil {
 		return errors.New("CACHE=badger but nothing provided a cache: " +
 			"pass badgercache.NewModule() to New (github.com/jimmitjoo/tjo/cache/badgercache), or unset CACHE")
+	}
+
+	if g.Config.App.SMSProvider != "" && !g.Modules.Has("sms") {
+		return fmt.Errorf("SMS_PROVIDER=%s but the sms module is not registered: "+
+			"pass sms.NewModule() to New (github.com/jimmitjoo/tjo/sms), or unset SMS_PROVIDER", g.Config.App.SMSProvider)
 	}
 
 	// A warning, not an error, and only for this one. Every generated .env

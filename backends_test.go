@@ -21,7 +21,7 @@ func newTestRoot(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, ".env"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"DATABASE_TYPE", "CACHE", "S3_BUCKET", "MINIO_SECRET"} {
+	for _, key := range []string{"DATABASE_TYPE", "CACHE", "S3_BUCKET", "MINIO_SECRET", "SMS_PROVIDER"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("SESSION_TYPE", "cookie")
@@ -72,6 +72,13 @@ func TestNewRefusesAConfiguredBackendNobodyProvides(t *testing.T) {
 			register: "badgercache.NewModule()",
 			module:   "badgercache",
 			provide:  func(g *Tjo) { g.Data.Cache = nopCache{} },
+		},
+		{
+			name:     "sms",
+			env:      map[string]string{"SMS_PROVIDER": "twilio"},
+			register: "sms.NewModule()",
+			module:   "sms",
+			provide:  func(*Tjo) {},
 		},
 	}
 

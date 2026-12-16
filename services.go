@@ -19,7 +19,6 @@ import (
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
-	"github.com/jimmitjoo/tjo/sms"
 	"github.com/robfig/cron/v3"
 )
 
@@ -58,12 +57,11 @@ func NewDataService() *DataService {
 	}
 }
 
-// BackgroundService handles background jobs, scheduling, mail, and SMS
+// BackgroundService handles background jobs, scheduling and mail
 type BackgroundService struct {
 	Jobs        *jobs.JobManager
 	Scheduler   *cron.Cron
 	Mail        email.Mail
-	SMS         sms.SMSProvider
 	cronEntries map[string]cron.EntryID
 	cronRuns    map[string]*CronRun
 	cronMu      sync.RWMutex
