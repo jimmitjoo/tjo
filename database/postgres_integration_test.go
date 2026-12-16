@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"testing"
@@ -83,7 +84,7 @@ func TestQueryBuilderDollarPlaceholdersAgainstPostgres(t *testing.T) {
 		Table("tjo_qb_widgets").
 		Where("qty", ">", 1).
 		OrderBy("qty", "asc").
-		Get()
+		Get(context.Background())
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}

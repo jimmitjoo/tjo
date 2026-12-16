@@ -50,7 +50,7 @@ func OrganizationFrom(ctx context.Context) (string, error) {
 //	if err != nil {
 //	    return err
 //	}
-//	rows, err := qb.Where("status", "=", "unpaid").Get()
+//	invoices, err := database.All[Invoice](ctx, qb.Where("status", "=", "unpaid"))
 //
 // It returns an error rather than an unscoped builder when no organization is
 // active, so the mistake is loud.

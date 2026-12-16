@@ -123,7 +123,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 			require.NoError(t, err)
 
 			// Insert with query builder
-			result, err := qb.Table("integration_users").Insert(map[string]interface{}{
+			result, err := qb.Table("integration_users").Insert(context.Background(), map[string]interface{}{
 				"name":  "Integration User",
 				"email": "integration@example.com",
 			})
@@ -204,7 +204,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 		require.NoError(t, err)
 
 		qb := NewQueryBuilder(db)
-		result, err := qb.Table("memory_test").Insert(map[string]interface{}{
+		result, err := qb.Table("memory_test").Insert(context.Background(), map[string]interface{}{
 			"data": "memory test data",
 		})
 		require.NoError(t, err)

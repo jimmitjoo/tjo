@@ -105,7 +105,7 @@ func (p *Panel) query(r *Resource, params listParams) *database.QueryBuilder {
 
 // list fetches one page and the total.
 func (p *Panel) list(ctx context.Context, r *Resource, params listParams) (rows []map[string]any, total int64, err error) {
-	total, err = p.query(r, params).Count()
+	total, err = p.query(r, params).Count(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -118,7 +118,7 @@ func (p *Panel) list(ctx context.Context, r *Resource, params listParams) (rows 
 	result, err := p.query(r, params).
 		OrderBy(params.Sort, direction).
 		Paginate(params.Page, params.PerPage).
-		Get()
+		Get(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -131,7 +131,7 @@ func (p *Panel) list(ctx context.Context, r *Resource, params listParams) (rows 
 // find returns one record, or (nil, nil) when there is none.
 func (p *Panel) find(ctx context.Context, r *Resource, id string) (map[string]any, error) {
 	result, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-		Table(r.Table).Where(r.key(), "=", id).Limit(1).Get()
+		Table(r.Table).Where(r.key(), "=", id).Limit(1).Get(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (p *Panel) options(ctx context.Context, rel *BelongsTo) ([]Choice, error) {
 	const limit = 500
 
 	result, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-		Table(rel.Table).Select(rel.Key, rel.Label).OrderBy(rel.Label, "ASC").Limit(limit).Get()
+		Table(rel.Table).Select(rel.Key, rel.Label).OrderBy(rel.Label, "ASC").Limit(limit).Get(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +202,7 @@ func (p *Panel) related(ctx context.Context, h HasMany, id string) ([]map[string
 		qb = qb.Select(columns...)
 	}
 
-	result, err := qb.Where(h.ForeignKey, "=", id).Limit(limit).Get()
+	result, err := qb.Where(h.ForeignKey, "=", id).Limit(limit).Get(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
