@@ -27,6 +27,7 @@ func TestCoreLinksNoOptInBackend(t *testing.T) {
 	}
 
 	forbidden := []string{
+		"github.com/jimmitjoo/tjo/email",
 		"github.com/jimmitjoo/tjo/sms",
 		"github.com/jimmitjoo/tjo/filesystems/",
 		"github.com/aws/",

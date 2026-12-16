@@ -1,12 +1,14 @@
 package tjo
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jimmitjoo/tjo/cache"
+	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/filesystems"
 )
 
@@ -21,7 +23,7 @@ func newTestRoot(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, ".env"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"DATABASE_TYPE", "CACHE", "S3_BUCKET", "MINIO_SECRET", "SMS_PROVIDER"} {
+	for _, key := range []string{"DATABASE_TYPE", "CACHE", "S3_BUCKET", "MINIO_SECRET", "SMS_PROVIDER", "SMTP_HOST", "MAILER_API"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("SESSION_TYPE", "cookie")
@@ -74,6 +76,20 @@ func TestNewRefusesAConfiguredBackendNobodyProvides(t *testing.T) {
 			provide:  func(g *Tjo) { g.Data.Cache = nopCache{} },
 		},
 		{
+			name:     "email over smtp",
+			env:      map[string]string{"SMTP_HOST": "smtp.example.com"},
+			register: "email.NewModule()",
+			module:   "email",
+			provide:  func(*Tjo) {},
+		},
+		{
+			name:     "email over an api",
+			env:      map[string]string{"MAILER_API": "mailgun"},
+			register: "email.NewModule()",
+			module:   "email",
+			provide:  func(*Tjo) {},
+		},
+		{
 			name:     "sms",
 			env:      map[string]string{"SMS_PROVIDER": "twilio"},
 			register: "sms.NewModule()",
@@ -116,5 +132,40 @@ func TestNewStartsWithTheMinIOSettingsEveryEnvShips(t *testing.T) {
 
 	if err := (&Tjo{}).New(root); err != nil {
 		t.Errorf("New failed on the MinIO settings every generated .env contains: %v", err)
+	}
+}
+
+// TestEmailModuleIsConfiguredFromDotEnv runs the real module through the real
+// New, with the setting arriving the way it does in an application: from .env,
+// which New loads after the module has been constructed.
+//
+// The module's own tests imitate that order. This one does not imitate it, and
+// is here because the bug it guards was invisible from inside either package:
+// the module passed its tests and the core passed its own, and together they
+// produced a mailer with no host.
+func TestEmailModuleIsConfiguredFromDotEnv(t *testing.T) {
+	root := newTestRoot(t)
+
+	// Unset rather than emptied, or godotenv will not load it, and unset again
+	// afterwards, or it stays in the process for every later test.
+	os.Unsetenv("SMTP_HOST")
+	t.Cleanup(func() { os.Unsetenv("SMTP_HOST") })
+
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("SMTP_HOST=smtp.dotenv.example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	module := email.NewModule()
+	app := &Tjo{}
+	if err := app.New(root, module); err != nil {
+		t.Fatal(err)
+	}
+	defer app.Shutdown(context.Background())
+
+	if module.Mail == nil || module.Mail.Host != "smtp.dotenv.example" {
+		t.Errorf("mailer = %+v, want the host .env configured", module.Mail)
+	}
+	if !module.IsConfigured() {
+		t.Error("the module reports itself unconfigured")
 	}
 }

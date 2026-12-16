@@ -35,6 +35,21 @@ func doAuth() error {
 		}
 	}
 
+	// Before anything is written, so that a bootstrap.go this cannot patch
+	// stops the command with the project untouched and nothing to undo.
+	bootstrapFile := rootPath + "/bootstrap.go"
+	bootstrapContent, err := os.ReadFile(bootstrapFile)
+	if err != nil {
+		return err
+	}
+	bootstrapOutput, err := registerEmailModule(bootstrapContent)
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(bootstrapFile, bootstrapOutput, 0644); err != nil {
+		return err
+	}
+
 	// migrations
 	fileName := fmt.Sprintf("%d_create_auth_tables", time.Now().UnixMicro())
 	var pathBuilder strings.Builder
@@ -304,6 +319,42 @@ func doAuth() error {
 	color.Yellow("To enable 2FA for a user, direct them to /user/2fa/setup")
 
 	return nil
+}
+
+// registerEmailModule adds the email module to the app.New call in
+// bootstrap.go.
+//
+// The generated handlers send the activation and password-reset mail through
+// it. The framework used to build a mailer for every application, which is why
+// one that sent no mail linked three mail vendors' libraries (#97); it is a
+// module now, so generating code that needs it means registering it.
+//
+// Fails loudly when it cannot find the call, for the reason the routes marker
+// below does: handlers that compile and cannot send are not a result worth
+// reporting as done.
+func registerEmailModule(bootstrap []byte) ([]byte, error) {
+	const (
+		newMarker    = "app.New(path)"
+		importMarker = "\"github.com/jimmitjoo/tjo\"\n"
+		registration = `app.New(path,
+		// Sends the activation and password-reset mail. The framework has no
+		// mailer of its own: this module is what links the mail libraries.
+		email.NewModule(email.WithTemplates(path+"/email")),
+	)`
+	)
+
+	if bytes.Contains(bootstrap, []byte("email.NewModule(")) {
+		return bootstrap, nil
+	}
+
+	if !bytes.Contains(bootstrap, []byte(newMarker)) || !bytes.Contains(bootstrap, []byte(importMarker)) {
+		return nil, fmt.Errorf("could not find %q in bootstrap.go, so the email module was not registered and nothing was generated -- "+
+			"pass email.NewModule(email.WithTemplates(path+\"/email\")) to app.New yourself (import github.com/jimmitjoo/tjo/email) and run make auth again", newMarker)
+	}
+
+	out := bytes.Replace(bootstrap, []byte(importMarker),
+		[]byte("\"github.com/jimmitjoo/tjo\"\n\t\"github.com/jimmitjoo/tjo/email\"\n"), 1)
+	return bytes.Replace(out, []byte(newMarker), []byte(registration), 1), nil
 }
 
 // migrationDialect maps a driver name to the migration file family it shares.

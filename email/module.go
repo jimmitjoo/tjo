@@ -22,6 +22,7 @@ import (
 type Module struct {
 	Mail   *Mail
 	config *Config
+	opts   []Option
 }
 
 // Config holds email module configuration
@@ -49,36 +50,60 @@ type Config struct {
 // Option is a function that configures the email module
 type Option func(*Module)
 
-// NewModule creates a new email module with default configuration from environment.
+// NewModule creates a new email module, configured from the environment and
+// then by the options.
 func NewModule(opts ...Option) *Module {
-	port, _ := strconv.Atoi(os.Getenv("SMTP_PORT"))
+	m := &Module{opts: opts}
+	m.configure()
+	return m
+}
 
-	m := &Module{
-		config: &Config{
-			Templates:  os.Getenv("EMAIL_TEMPLATES"),
-			Host:       os.Getenv("SMTP_HOST"),
-			Port:       port,
-			Username:   os.Getenv("SMTP_USERNAME"),
-			Password:   os.Getenv("SMTP_PASSWORD"),
-			Encryption: os.Getenv("SMTP_ENCRYPTION"),
-			Domain:     os.Getenv("MAIL_DOMAIN"),
-			From:       os.Getenv("MAIL_FROM_ADDRESS"),
-			FromName:   os.Getenv("MAIL_FROM_NAME"),
-			// MAILER_*, not MAIL_API_*: these are the names the scaffolded
-			// .env ships and the framework's own config reads. The module
-			// used to read a different set, so registering it gave you two
-			// mail paths configured by two spellings of the same setting.
-			API:    os.Getenv("MAILER_API"),
-			APIKey: os.Getenv("MAILER_KEY"),
-			APIURL: os.Getenv("MAILER_URL"),
-		},
+// configure reads the environment and applies the options on top.
+//
+// It runs twice, in NewModule and again in Initialize, and the second run is
+// the one that counts. A module is constructed as an argument to tjo.New,
+// before New has loaded .env, so the first read sees only what the process
+// was started with.
+//
+// The defaults are the ones the framework's own mailer had before it was
+// removed in favour of this module: port 587, TLS, and templates in the
+// application's email directory. They are applied here, under the options, so
+// that an explicit choice still wins.
+func (m *Module) configure() {
+	port, err := strconv.Atoi(os.Getenv("SMTP_PORT"))
+	if err != nil {
+		port = 587
 	}
 
-	for _, opt := range opts {
+	m.config = &Config{
+		Templates:  envOr("EMAIL_TEMPLATES", "email"),
+		Host:       os.Getenv("SMTP_HOST"),
+		Port:       port,
+		Username:   os.Getenv("SMTP_USERNAME"),
+		Password:   os.Getenv("SMTP_PASSWORD"),
+		Encryption: envOr("SMTP_ENCRYPTION", "tls"),
+		Domain:     os.Getenv("MAIL_DOMAIN"),
+		From:       os.Getenv("MAIL_FROM_ADDRESS"),
+		FromName:   os.Getenv("MAIL_FROM_NAME"),
+		// MAILER_*, not MAIL_API_*: these are the names the scaffolded
+		// .env ships and the framework's own config reads. The module
+		// used to read a different set, so registering it gave you two
+		// mail paths configured by two spellings of the same setting.
+		API:    os.Getenv("MAILER_API"),
+		APIKey: os.Getenv("MAILER_KEY"),
+		APIURL: os.Getenv("MAILER_URL"),
+	}
+
+	for _, opt := range m.opts {
 		opt(m)
 	}
+}
 
-	return m
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
 
 // WithConfig sets custom configuration for the email module
@@ -132,6 +157,8 @@ func (m *Module) Name() string {
 // Initialize sets up the email service.
 // This is called automatically during app.New().
 func (m *Module) Initialize(g interface{}) error {
+	m.configure()
+
 	m.Mail = &Mail{
 		Templates:  m.config.Templates,
 		Host:       m.config.Host,

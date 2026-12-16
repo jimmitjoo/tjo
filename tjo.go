@@ -16,7 +16,6 @@ import (
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/config"
-	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/otel"
@@ -34,7 +33,7 @@ var version = "dev"
 // - Logging: structured logging, metrics, and health monitoring
 // - HTTP: routing, sessions, and template rendering
 // - Data: database, caching, and file storage
-// - Background: job processing, scheduling, mail, and SMS
+// - Background: job processing and scheduling
 // - Modules: optional components (SMS, Email, WebSocket, OTel, etc.)
 type Tjo struct {
 	// Core configuration
@@ -230,20 +229,6 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	g.createRenderer()
 
-	// The core used to build an SMS provider and a mailer unconditionally,
-	// including for apps that had passed the corresponding module -- so
-	// registering the email module gave you two mail pipelines. A registered
-	// module now owns its subsystem outright.
-	registered := make(map[string]bool, len(modules))
-	for _, m := range modules {
-		registered[m.Name()] = true
-	}
-
-	if !registered["email"] {
-		g.Background.Mail = g.createMailer()
-		go g.Background.Mail.ListenForMail()
-	}
-
 	// Register and initialize user-provided modules
 	for _, m := range modules {
 		if err := g.Modules.Register(m); err != nil {
@@ -278,6 +263,11 @@ func (g *Tjo) requireConfiguredBackends() error {
 	if g.Config.App.Cache == "badger" && g.Data.Cache == nil {
 		return errors.New("CACHE=badger but nothing provided a cache: " +
 			"pass badgercache.NewModule() to New (github.com/jimmitjoo/tjo/cache/badgercache), or unset CACHE")
+	}
+
+	if mail := g.Config.Mail; (mail.SMTPHost != "" || mail.API != "") && !g.Modules.Has("email") {
+		return errors.New("SMTP_HOST or MAILER_API is set but the email module is not registered: " +
+			"pass email.NewModule() to New (github.com/jimmitjoo/tjo/email), or unset them")
 	}
 
 	if g.Config.App.SMSProvider != "" && !g.Modules.Has("sms") {
@@ -659,30 +649,6 @@ func (g *Tjo) createRenderer() {
 	g.HTTP.Render = &myRenderer
 }
 
-func (g *Tjo) createMailer() email.Mail {
-	m := email.Mail{
-		Templates: g.RootPath + "/email",
-
-		Host:       g.Config.Mail.SMTPHost,
-		Username:   g.Config.Mail.SMTPUsername,
-		Password:   g.Config.Mail.SMTPPassword,
-		Encryption: g.Config.Mail.SMTPEncryption,
-		Port:       g.Config.Mail.SMTPPort,
-
-		Domain:   g.Config.Mail.Domain,
-		From:     g.Config.Mail.FromAddress,
-		FromName: g.Config.Mail.FromName,
-
-		Jobs:    make(chan email.Message, 20),
-		Results: make(chan email.Result, 20),
-
-		API:    g.Config.Mail.API,
-		APIKey: g.Config.Mail.APIKey,
-		APIUrl: g.Config.Mail.APIURL,
-	}
-	return m
-}
-
 func (g *Tjo) createClientRedisCache() *cache.RedisCache {
 	cacheClient := cache.RedisCache{
 		Conn:   g.createRedisPool(),
@@ -744,13 +710,6 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 	// Stop cron scheduler
 	if g.Background.Scheduler != nil {
 		g.Background.Scheduler.Stop()
-	}
-
-	// Stop the mail listener started in New(). Nothing closed it before, so
-	// the goroutine outlived every shutdown.
-	if g.Background.Mail.Jobs != nil {
-		close(g.Background.Mail.Jobs)
-		g.Background.Mail.Jobs = nil
 	}
 
 	// Shutdown modules in reverse order

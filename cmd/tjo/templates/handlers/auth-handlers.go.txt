@@ -101,12 +101,25 @@ func (h *Handlers) sendActivationLink(user data.User) {
 		From:     os.Getenv("MAIL_FROM_ADDRESS"),
 	}
 
-	h.App.Background.Mail.Jobs <- msg
-	res := <-h.App.Background.Mail.Results
-	if res.Error != nil {
-		h.App.Logging.Error.Println("error sending email:", res.Error)
+	if err := h.sendMail(msg); err != nil {
+		h.App.Logging.Error.Println("error sending email:", err)
 		return
 	}
+}
+
+// sendMail sends through the email module, which make auth registers in
+// bootstrap.go. The framework has no mailer of its own: the module is what
+// links the mail libraries, so an application without it does not carry them.
+//
+// It sends and waits, rather than queueing on the module's Jobs channel and
+// reading Results. With two requests in flight that pairing is a race, and
+// each handler can read the other's result.
+func (h *Handlers) sendMail(msg email.Message) error {
+	mailer, ok := h.App.GetModule("email").(*email.Module)
+	if !ok {
+		return errors.New("the email module is not registered: pass email.NewModule() to app.New in bootstrap.go")
+	}
+	return mailer.Send(msg)
 }
 
 func (h *Handlers) UserLogin(w http.ResponseWriter, r *http.Request) {
@@ -413,9 +426,8 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 		From:     os.Getenv("MAIL_FROM_ADDRESS"),
 	}
 
-	h.App.Background.Mail.Jobs <- msg
-	if res := <-h.App.Background.Mail.Results; res.Error != nil {
-		h.App.Logging.Error.Println("error sending email:", res.Error)
+	if err := h.sendMail(msg); err != nil {
+		h.App.Logging.Error.Println("error sending email:", err)
 	}
 }
 

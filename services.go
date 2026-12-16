@@ -13,7 +13,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
-	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/filesystems"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
@@ -57,11 +56,10 @@ func NewDataService() *DataService {
 	}
 }
 
-// BackgroundService handles background jobs, scheduling and mail
+// BackgroundService handles background jobs and scheduling
 type BackgroundService struct {
 	Jobs        *jobs.JobManager
 	Scheduler   *cron.Cron
-	Mail        email.Mail
 	cronEntries map[string]cron.EntryID
 	cronRuns    map[string]*CronRun
 	cronMu      sync.RWMutex
