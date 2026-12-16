@@ -12,7 +12,6 @@ import (
 	"testing/fstest"
 
 	"github.com/jimmitjoo/tjo"
-	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
@@ -52,11 +51,8 @@ func TestPostWithoutTheTokenIsRefused(t *testing.T) {
 func TestMailAndSMSAreCaptured(t *testing.T) {
 	app := tjotest.New(t)
 	app.Router().Get("/notify", func(w http.ResponseWriter, r *http.Request) {
-		// The way the generated auth handlers send: a message on Jobs, then
-		// a wait for its Result.
-		app.Background.Mail.Jobs <- email.Message{To: "ada@example.com", Subject: "Hello"}
-		if res := <-app.Background.Mail.Results; res.Error != nil {
-			t.Error(res.Error)
+		if err := app.Background.Mail.Send(r.Context(), tjo.MailMessage{To: "ada@example.com", Subject: "Hello"}); err != nil {
+			t.Error(err)
 		}
 		if err := app.Background.SMS.Send("+4670000000", "Hello", false); err != nil {
 			t.Error(err)

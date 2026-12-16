@@ -3,6 +3,8 @@ package sms
 import (
 	"context"
 	"os"
+
+	"github.com/jimmitjoo/tjo"
 )
 
 // Module implements the tjo.Module interface for SMS functionality.
@@ -120,9 +122,15 @@ func (m *Module) Name() string {
 	return "sms"
 }
 
-// Initialize sets up the SMS provider based on configuration.
-// This is called automatically during app.New().
-func (m *Module) Initialize(g interface{}) error {
+// Initialize sets up the SMS provider based on configuration and makes the
+// module app.Background.SMS. A provider not given to the module falls back to
+// the application's SMS_PROVIDER.
+func (m *Module) Initialize(app *tjo.Tjo) error {
+	if m.config.Provider == "" && app.Config != nil {
+		m.config.Provider = app.Config.App.SMSProvider
+	}
+	app.Background.SMS = m
+
 	switch m.config.Provider {
 	case "vonage":
 		m.Provider = &Vonage{
@@ -164,3 +172,8 @@ func (m *Module) Send(to, message string, unicode bool) error {
 func (m *Module) IsConfigured() bool {
 	return m.Provider != nil
 }
+
+var (
+	_ tjo.Module    = (*Module)(nil)
+	_ tjo.SMSSender = (*Module)(nil)
+)

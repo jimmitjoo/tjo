@@ -8,6 +8,27 @@ the framework. The rule for what becomes a module is dependency weight: a module
 exists when it would otherwise put a vendor SDK in the graph of every
 application that does not use it.
 
+The core imports none of them. It declares what it needs (`tjo.Mailer`,
+`tjo.SMSSender`, `tjo.Tracer`, `cache.Cache`, `filesystems.FS`), and a module
+you register plugs in an implementation. Anything you do not register is never
+linked: an application that renders a page does not carry the AWS SDK. Sending
+mail or SMS without the module returns `tjo.ErrNoMailer` or
+`tjo.ErrNoSMSSender`, and configuration that selects a service without its
+module (`CACHE=badger`, `S3_*`, `MINIO_*`, `SMS_PROVIDER`, `OTEL_ENABLED=true`)
+stops `New` with an error naming the line to add.
+
+| Service | Module | Provides |
+|---|---|---|
+| Mail | `email.NewModule()` | `app.Background.Mail` |
+| SMS | `sms.NewModule()` | `app.Background.SMS` |
+| Tracing | `otel.NewModule()` | `app.Logging.Tracer` |
+| Badger cache | `badgercache.NewModule()` (`cache/badgercache`) | `app.Data.Cache` |
+| S3 | `s3filesystem.NewModule()` | `app.Data.Files` "s3" |
+| MinIO | `miniofilesystem.NewModule()` | `app.Data.Files` "minio" |
+
+The Redis cache stays in the core, because the Redis session store needs the
+same client.
+
 ## Quick Start
 
 ```go
@@ -157,20 +178,17 @@ app.New(rootPath, email.NewModule(
     email.WithAPI("mailgun", "api_key", "https://api.mailgun.net/v3", "example.com"),
 ))
 
-// Send email
+// Send email: the module is app.Background.Mail
+err := app.Background.Mail.Send(ctx, tjo.MailMessage{
+    To:       "user@example.com",
+    Subject:  "Welcome!",
+    Data:     map[string]interface{}{"name": "John"},
+    Template: "welcome", // Uses ./email/welcome.html.tmpl
+})
+
+// Async send (queued), through the module itself
 if m := app.GetModule("email"); m != nil {
-    emailModule := m.(*email.Module)
-
-    // Simple send
-    err := emailModule.Send(email.Message{
-        To:      "user@example.com",
-        Subject: "Welcome!",
-        Data:    map[string]interface{}{"name": "John"},
-        Template: "welcome",  // Uses ./email/welcome.html.tmpl
-    })
-
-    // Async send (queued)
-    emailModule.Queue(email.Message{
+    m.(*email.Module).Queue(email.Message{
         To:      "user@example.com",
         Subject: "Newsletter",
     })

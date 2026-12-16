@@ -14,17 +14,14 @@ type Module interface {
 	Name() string
 
 	// Initialize sets up the module with access to the framework.
-	// Called during app.New() after core services are ready.
+	// Called during app.New() after core services are ready, which is where a
+	// module plugs in what it provides: app.Background.Mail,
+	// app.Background.SMS, app.Data.Cache, app.Data.Files, app.Logging.Tracer.
 	//
-	// app is the *Tjo instance. The parameter is any rather than *Tjo because
-	// the shipped modules (email, sms, otel, websocket) are separate Go
-	// modules that tjo imports, so they cannot import tjo back to name the
-	// concrete type. A module that needs something from the framework should
-	// declare the narrow interface it wants and assert against it:
-	//
-	//	type mailer interface{ SendEmail(to, subject, body string) error }
-	//	if m, ok := app.(mailer); ok { ... }
-	Initialize(app any) error
+	// This took any until the core stopped importing the shipped modules
+	// (issue #97). They were separate Go modules that tjo imported, so they
+	// could not import tjo back to name the type.
+	Initialize(app *Tjo) error
 
 	// Shutdown gracefully stops the module.
 	// Called during graceful shutdown with a context for timeout control.

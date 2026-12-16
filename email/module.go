@@ -2,6 +2,9 @@ package email
 
 import (
 	"context"
+	"path/filepath"
+
+	"github.com/jimmitjoo/tjo"
 	"os"
 	"strconv"
 )
@@ -14,11 +17,8 @@ import (
 //	app := tjo.Tjo{}
 //	app.New(rootPath, email.NewModule())
 //
-//	// Later, send email:
-//	if emailModule := app.Modules.Get("email"); emailModule != nil {
-//	    m := emailModule.(*email.Module)
-//	    m.Send(email.Message{To: "user@example.com", Subject: "Hello"})
-//	}
+//	// Later, send email. The module is app.Background.Mail:
+//	err := app.Background.Mail.Send(ctx, email.Message{To: "user@example.com", Subject: "Hello"})
 type Module struct {
 	Mail   *Mail
 	config *Config
@@ -129,30 +129,61 @@ func (m *Module) Name() string {
 	return "email"
 }
 
-// Initialize sets up the email service.
-// This is called automatically during app.New().
-func (m *Module) Initialize(g interface{}) error {
+// Initialize sets up the email service and makes it app.Background.Mail.
+// Settings the module was not given fall back to the application's MAIL_*
+// and SMTP_* configuration, and templates to RootPath/email, which is what the
+// mailer tjo.New used to build itself did.
+func (m *Module) Initialize(app *tjo.Tjo) error {
+	c := m.config
+	if app.Config != nil {
+		mc := app.Config.Mail
+		c.Host = or(c.Host, mc.SMTPHost)
+		c.Username = or(c.Username, mc.SMTPUsername)
+		c.Password = or(c.Password, mc.SMTPPassword)
+		c.Encryption = or(c.Encryption, mc.SMTPEncryption)
+		c.Domain = or(c.Domain, mc.Domain)
+		c.From = or(c.From, mc.FromAddress)
+		c.FromName = or(c.FromName, mc.FromName)
+		c.API = or(c.API, mc.API)
+		c.APIKey = or(c.APIKey, mc.APIKey)
+		c.APIURL = or(c.APIURL, mc.APIURL)
+		if c.Port == 0 {
+			c.Port = mc.SMTPPort
+		}
+	}
+	if c.Templates == "" {
+		c.Templates = filepath.Join(app.RootPath, "email")
+	}
+
 	m.Mail = &Mail{
-		Templates:  m.config.Templates,
-		Host:       m.config.Host,
-		Port:       m.config.Port,
-		Username:   m.config.Username,
-		Password:   m.config.Password,
-		Encryption: m.config.Encryption,
-		Domain:     m.config.Domain,
-		From:       m.config.From,
-		FromName:   m.config.FromName,
-		API:        m.config.API,
-		APIKey:     m.config.APIKey,
-		APIUrl:     m.config.APIURL,
+		Templates:  c.Templates,
+		Host:       c.Host,
+		Port:       c.Port,
+		Username:   c.Username,
+		Password:   c.Password,
+		Encryption: c.Encryption,
+		Domain:     c.Domain,
+		From:       c.From,
+		FromName:   c.FromName,
+		API:        c.API,
+		APIKey:     c.APIKey,
+		APIUrl:     c.APIURL,
 		Jobs:       make(chan Message, 20),
 		Results:    make(chan Result, 20),
 	}
 
-	// Start the mail listener goroutine
+	// Queue sends through this listener.
 	go m.Mail.ListenForMail()
 
+	app.Background.Mail = m
 	return nil
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // Shutdown gracefully stops the email module.
@@ -164,10 +195,17 @@ func (m *Module) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// Send sends an email message using the configured provider.
-func (m *Module) Send(msg Message) error {
+// Send sends an email message using the configured provider, and is what
+// makes the module a tjo.Mailer.
+func (m *Module) Send(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return m.Mail.Send(msg)
 }
+
+var _ tjo.Mailer = (*Module)(nil)
+var _ tjo.Module = (*Module)(nil)
 
 // Queue adds an email message to the job queue for async sending.
 func (m *Module) Queue(msg Message) {

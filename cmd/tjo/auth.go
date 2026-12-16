@@ -8,6 +8,8 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -271,6 +273,22 @@ func doAuth() error {
 		return err
 	}
 
+	// The handlers send activation and reset links through
+	// app.Background.Mail, which the core no longer fills by itself (issue
+	// #97). Without the module every link would fail with tjo.ErrNoMailer.
+	bootstrapFile := filepath.Join(rootPath, "bootstrap.go")
+	bootstrapContent, err := os.ReadFile(bootstrapFile)
+	if err != nil {
+		return err
+	}
+	bootstrapOutput, err := registerEmailModule(bootstrapContent)
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(bootstrapFile, bootstrapOutput, 0644); err != nil {
+		return err
+	}
+
 	color.Yellow("  - users and tokens migrations created and ran")
 	color.Yellow("  - user and token models created")
 	color.Yellow("  - auth middleware created")
@@ -367,4 +385,36 @@ func routesBodyStart(src []byte) (int, error) {
 		}
 	}
 	return 0, errors.New("could not find the routes method in routes.go")
+}
+
+// registerEmailModule passes email.NewModule() to app.New in a bootstrap.go.
+func registerEmailModule(bootstrap []byte) ([]byte, error) {
+	const (
+		tjoImport   = `"github.com/jimmitjoo/tjo"`
+		emailImport = `"github.com/jimmitjoo/tjo/email"`
+		module      = "email.NewModule()"
+	)
+
+	call := regexp.MustCompile(`app\.New\(path(, )?`)
+	loc := call.FindIndex(bootstrap)
+	if loc == nil || !bytes.Contains(bootstrap, []byte(tjoImport)) {
+		return nil, fmt.Errorf("could not find app.New(path...) in bootstrap.go, so the email module was not registered -- pass %s to app.New, or sign-up and password-reset mail fails with tjo.ErrNoMailer", module)
+	}
+
+	// Already registered, judged by the call itself: the skeleton names the
+	// module in a comment, which is not a registration.
+	if line, _, _ := bytes.Cut(bootstrap[loc[0]:], []byte("\n")); bytes.Contains(line, []byte(module)) {
+		return bootstrap, nil
+	}
+
+	var out []byte
+	out = append(out, bootstrap[:loc[1]]...)
+	if loc[1]-loc[0] == len("app.New(path") {
+		out = append(out, ", "+module...)
+	} else {
+		out = append(out, module+", "...)
+	}
+	out = append(out, bootstrap[loc[1]:]...)
+
+	return bytes.Replace(out, []byte(tjoImport), []byte(tjoImport+"\n\t"+emailImport), 1), nil
 }

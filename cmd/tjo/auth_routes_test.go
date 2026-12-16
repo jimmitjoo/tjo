@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"go/format"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 const legacySkeletonRoutes = `package main
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -34,6 +36,7 @@ func (a *application) routes() *chi.Mux {
 const skeletonRoutes = `package main
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -132,4 +135,55 @@ func TestAuthMiddlewareLandsAboveTheFirstRoute(t *testing.T) {
 			t.Error("expected an error rather than a routes.go without the middleware")
 		}
 	})
+}
+
+// TestAuthRegistersTheEmailModule: the generated handlers send through
+// app.Background.Mail, which the core no longer fills itself (issue #97).
+func TestAuthRegistersTheEmailModule(t *testing.T) {
+	const bootstrap = `package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/jimmitjoo/tjo"
+)
+
+func initApplication() {
+	// The skeleton lists the modules in a comment:
+	//	email.NewModule()           app.Background.Mail
+	path, _ := os.Getwd()
+	app := &tjo.Tjo{}
+	err := app.New(path%s)
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+`
+	for name, c := range map[string]struct{ in, want string }{
+		"no modules":    {"", "app.New(path, email.NewModule())"},
+		"other modules": {", sms.NewModule()", "app.New(path, email.NewModule(), sms.NewModule())"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := registerEmailModule([]byte(fmt.Sprintf(bootstrap, c.in)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(out), c.want) || !strings.Contains(string(out), `"github.com/jimmitjoo/tjo/email"`) {
+				t.Errorf("got:\n%s", out)
+			}
+			if _, err := format.Source(out); err != nil {
+				t.Errorf("does not parse: %v", err)
+			}
+			again, _ := registerEmailModule(out)
+			if string(again) != string(out) {
+				t.Error("registering twice changed the file")
+			}
+		})
+	}
+
+	if _, err := registerEmailModule([]byte("package main\n")); err == nil {
+		t.Error("expected an error for a bootstrap.go without app.New")
+	}
 }

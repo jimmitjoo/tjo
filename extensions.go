@@ -1,0 +1,92 @@
+package tjo
+
+import (
+	"context"
+	"errors"
+	"net/http"
+)
+
+// The services an application plugs in. The core declares what it needs from
+// each and imports no implementation, so an application links the AWS SDK, a
+// mail vendor or the OpenTelemetry SDK only if it registers the module that
+// uses one (issue #97). Before, the core imported them all, and an application
+// that rendered one page linked 701 packages.
+
+// MailMessage is one email. Template names the templates a Mailer renders, as
+// <Template>.html.tmpl and <Template>.plain.tmpl.
+type MailMessage struct {
+	From        string
+	FromName    string
+	To          string
+	Subject     string
+	Template    string
+	Attachments []string
+	Data        any
+}
+
+// Mailer sends email. The email module is one: app.New(root, email.NewModule()).
+type Mailer interface {
+	Send(ctx context.Context, msg MailMessage) error
+}
+
+// SMSSender sends text messages. The sms module is one.
+type SMSSender interface {
+	Send(to, message string, unicode bool) error
+}
+
+// Tracer wraps every request in a trace. The otel module is one.
+type Tracer interface {
+	Middleware() func(http.Handler) http.Handler
+}
+
+// ErrNoMailer and ErrNoSMSSender are what sending returns when no module
+// provides the service. An error rather than a silent no-op: mail that is
+// dropped without a word is found by the user who never got it.
+var (
+	ErrNoMailer    = errors.New("tjo: no mailer is registered; pass email.NewModule() to New")
+	ErrNoSMSSender = errors.New("tjo: no SMS sender is registered; pass sms.NewModule() to New")
+)
+
+type noMailer struct{}
+
+func (noMailer) Send(context.Context, MailMessage) error { return ErrNoMailer }
+
+type noSMSSender struct{}
+
+func (noSMSSender) Send(string, string, bool) error { return ErrNoSMSSender }
+
+// requireConfiguredServices refuses configuration that selects a service no
+// module provides. CACHE=badger without the badger module, or S3 credentials
+// without the S3 module, used to work because the core built them itself.
+// Silently doing without would turn a missing line into a missing cache or a
+// lost upload, so it is an error that names the line.
+func (g *Tjo) requireConfiguredServices() error {
+	var missing []string
+
+	if g.Config.App.Cache == "badger" && g.Data.Cache == nil {
+		missing = append(missing, "CACHE=badger needs badgercache.NewModule()")
+	}
+	if g.Config.Storage.IsS3Enabled() && !g.Data.Files.Has("s3") {
+		missing = append(missing, "S3_* is set and needs s3filesystem.NewModule()")
+	}
+	if g.Config.Storage.IsMinIOEnabled() && !g.Data.Files.Has("minio") {
+		missing = append(missing, "MINIO_* is set and needs miniofilesystem.NewModule()")
+	}
+	if g.Config.App.SMSProvider != "" {
+		if _, none := g.Background.SMS.(noSMSSender); none {
+			missing = append(missing, "SMS_PROVIDER is set and needs sms.NewModule()")
+		}
+	}
+	if g.Config.OTel.IsEnabled() && g.Logging.Tracer == nil {
+		missing = append(missing, "OTEL_ENABLED=true needs otel.NewModule()")
+	}
+
+	if len(missing) == 0 {
+		return nil
+	}
+	msg := "configuration selects services no registered module provides:"
+	for _, m := range missing {
+		msg += "\n  - " + m
+	}
+	return errors.New(msg)
+}
