@@ -5,6 +5,66 @@ All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/). While the
 major version is 0, breaking changes may land in a minor release.
 
+## [Unreleased]
+
+### Breaking: one way to query, and it takes a context (#94)
+
+The readme taught the query builder, `tjo make model` generated upper/db, and
+`database.Model` was a third, map-based API. No request deadline or
+cancellation reached any of them. There is now one path: build with
+`QueryBuilder`, read with `database.All` / `database.One`, and pass the
+request's context to every call.
+
+- **Every executing method takes `ctx context.Context` first:** `Get`, `Count`,
+  `Exists`, `Insert`, `Update`, `Delete`, `SoftDelete`, `Restore`,
+  `ForceDelete`, `Raw`, `RawExec`, `Chunk`, `ChunkByID` and `Transaction`
+  (which now uses `BeginTx`). Add `ctx` (`r.Context()` in a handler) at each
+  call; the compiler finds them all.
+- **The `DB` interface** is now `QueryContext`, `QueryRowContext` and
+  `ExecContext`. `Prepare` and the unused `TxBeginner` are gone. `*sql.DB` and
+  `*sql.Tx` satisfy it as before.
+- **`QueryBuilder.First` is removed.** It returned a `*sql.Row` and discarded
+  the builder's validation error, so a rejected identifier ran whatever SQL
+  was left. Use `database.One[T](ctx, qb)`, which returns `sql.ErrNoRows` when
+  there is no row.
+- **`database.Model` is removed** (`NewModel`, `Find`, `All`, `Create`,
+  `Update`, `Delete`, `Query`). It had no callers in the framework. Its
+  automatic `deleted_at IS NULL` filter is now written where you read:
+  `.WhereNull("deleted_at")`, or a scope.
+- **Generated code no longer uses upper/db**, and `go.mod.txt` no longer
+  requires it. Each model is a row struct plus a `<Name>Model` that holds the
+  application's `data.DB`; every method takes `ctx` first. In an existing
+  project, the generated `data/*.go` files and their call sites change: see
+  `docs/query-builder.md#models-in-an-application`. The project skeleton
+  (tjo-bare) replaces its package-global upper/db session with `data.DB`,
+  built by `data.NewDB(pool, databaseType)` and passed to `data.New`, so
+  `bootstrap.go` no longer has a setup step that has to be fatal.
+
+### Added
+
+- `database.All[T]` and `database.One[T]` scan rows into structs by `db` tag,
+  into pointers to structs, or into single-column values. Unknown columns are
+  ignored, so a migration that adds one does not break the binary deployed
+  before it; NULL becomes the zero value. Standard library reflection, no new
+  dependency.
+- `database.Values(v)` turns a tagged struct into the column map `Insert` and
+  `Update` take, leaving out `omitempty` fields that hold their zero value.
+- `QueryBuilder.InsertGetID(ctx, data)` returns the new row's id, with
+  `RETURNING id` on PostgreSQL, whose drivers do not implement
+  `LastInsertId`.
+- A builder created with a nil `*sql.DB` fails its queries with
+  `database.ErrNoConnection` instead of panicking. It still builds SQL.
+
+### Verification
+
+A test runs every executing method with a cancelled context and requires
+`context.Canceled` with the table untouched, and another cancels a `Count`
+over a view that would run for minutes. Pointing `Count` back at
+`context.Background()` makes the first fail and the second hang. The generated
+user, token and post models were run against PostgreSQL 17 and SQLite; all
+four starters were scaffolded, extended with `make auth`, `model`,
+`controller`, `handler` and `api-controller`, and built, vetted and tested.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login

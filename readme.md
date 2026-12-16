@@ -28,6 +28,7 @@ macOS binaries are unsigned, so Gatekeeper will ask before the first run.
 - Chi Router - Fast and lightweight HTTP router
 - HTTPS from the binary - Let's Encrypt with a required host policy, or your own certificate; off unless configured ([docs](docs/tls.md))
 - OpenAPI 3.1 - Described in Go beside the route, no build step, with a test that fails when a handler drifts from its declaration ([docs](docs/openapi.md))
+- Query Builder - One way to read and write rows: a context on every query, scanned into your structs with `database.All` and `database.One`, and generated models built on it ([docs](docs/query-builder.md))
 - Multi-Database Support - PostgreSQL, MySQL, MariaDB, SQLite (PostgreSQL needs `WithDialect`, see [query builder docs](docs/query-builder.md#database-dialects))
 - Internationalisation - CLDR plurals, locale negotiation, right-to-left, and the framework's own strings translatable ([docs](docs/i18n.md))
 - Admin Panel - Model-driven CRUD over your own structs, server-rendered, no build step ([docs](docs/admin.md))
@@ -313,6 +314,7 @@ resolution, err := auth.Resolve(ctx, identities, identity, auth.ResolveOptions{
 // Organizations, which is where multi-tenancy lives.
 err = auth.Authorize(ctx, orgs, perms, orgID, accountID, auth.PermManageMembers)
 qb, err := auth.ScopeTo(ctx, database.NewQueryBuilder(db).Table("invoices"), "organization_id")
+invoices, err := database.All[Invoice](ctx, qb.Where("status", "=", "unpaid"))
 ```
 
 `SQLResetStore` ships for PostgreSQL, MySQL and SQLite because token consumption
