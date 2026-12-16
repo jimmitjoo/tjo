@@ -5,6 +5,30 @@ All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/). While the
 major version is 0, breaking changes may land in a minor release.
 
+## [Unreleased]
+
+### Breaking: `New` creates nothing, and views and migrations can come from the binary
+
+A tjo application could not run from its binary alone (#95). `New` created nine
+folders and an empty `.env` in its root, then required that `.env` even when
+systemd or a container had already set every variable, and read views and
+migrations from disk. `tjo deploy` had to copy them beside the binary, and a
+read-only root filesystem was out of the question.
+
+- `Tjo.Views` and `Tjo.Migrations` are `fs.FS` fields. Set before `New`, Jet,
+  Go templates and `MigrateUp`/`MigrateDownAll`/`Steps`/`MigrateForce` read from
+  them; left nil, they read `RootPath/views` and `RootPath/migrations` as
+  before. Migrations run through golang-migrate's `iofs` source.
+- `New` no longer creates directories or `.env`. A missing `.env` is not an
+  error.
+- `tjo deploy` stops copying `views` or `migrations` when a `//go:embed`
+  directive in the project names the directory.
+- The skeleton embeds both.
+
+**Upgrading:** an application that relied on `New` creating `migrations/`,
+`email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
+The `tjo make` commands create the folders they write into.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login

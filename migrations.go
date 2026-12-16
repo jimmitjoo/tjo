@@ -2,28 +2,39 @@ package tjo
 
 import (
 	"log"
-	"strings"
+	"os"
+	"path/filepath"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/golang-migrate/migrate/v4"
 	_ "github.com/golang-migrate/migrate/v4/database/mysql"
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
 	_ "github.com/golang-migrate/migrate/v4/database/sqlite"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
 )
 
+// migrator reads migrations from g.Migrations, which New defaults to
+// RootPath/migrations on disk and an application may point at files compiled
+// into the binary.
+func (g *Tjo) migrator(dsn string) (*migrate.Migrate, error) {
+	fsys := g.Migrations
+	if fsys == nil {
+		fsys = os.DirFS(filepath.Join(g.RootPath, "migrations"))
+	}
+
+	source, err := iofs.New(fsys, ".")
+	if err != nil {
+		return nil, err
+	}
+
+	return migrate.NewWithSourceInstance("iofs", source, dsn)
+}
+
 func (g *Tjo) MigrateUp(dsn string) error {
-	var pathBuilder strings.Builder
-	pathBuilder.WriteString("file://")
-	pathBuilder.WriteString(g.RootPath)
-	pathBuilder.WriteString("/migrations")
-
-	m, err := migrate.New(pathBuilder.String(), dsn)
-
+	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
-
 	defer m.Close()
 
 	if err = m.Up(); err != nil {
@@ -35,64 +46,31 @@ func (g *Tjo) MigrateUp(dsn string) error {
 }
 
 func (g *Tjo) MigrateDownAll(dsn string) error {
-	var pathBuilder strings.Builder
-	pathBuilder.WriteString("file://")
-	pathBuilder.WriteString(g.RootPath)
-	pathBuilder.WriteString("/migrations")
-
-	m, err := migrate.New(pathBuilder.String(), dsn)
-
+	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
-
 	defer m.Close()
 
-	if err = m.Down(); err != nil {
-		return err
-	}
-
-	return nil
+	return m.Down()
 }
 
 func (g *Tjo) Steps(steps int, dsn string) error {
-	var pathBuilder strings.Builder
-	pathBuilder.WriteString("file://")
-	pathBuilder.WriteString(g.RootPath)
-	pathBuilder.WriteString("/migrations")
-
-	m, err := migrate.New(pathBuilder.String(), dsn)
-
+	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
-
 	defer m.Close()
 
-	if err = m.Steps(steps); err != nil {
-		return err
-	}
-
-	return nil
+	return m.Steps(steps)
 }
 
 func (g *Tjo) MigrateForce(dsn string) error {
-	var pathBuilder strings.Builder
-	pathBuilder.WriteString("file://")
-	pathBuilder.WriteString(g.RootPath)
-	pathBuilder.WriteString("/migrations")
-
-	m, err := migrate.New(pathBuilder.String(), dsn)
-
+	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
-
 	defer m.Close()
 
-	if err = m.Force(-1); err != nil {
-		return err
-	}
-
-	return nil
+	return m.Force(-1)
 }

@@ -127,3 +127,48 @@ func write(t *testing.T, dir, content string) {
 		t.Fatal(err)
 	}
 }
+
+// TestDeployLeavesEmbeddedDirectoriesBehind covers issue #95. Deploy copied
+// views and migrations beside the binary because the application read them
+// from disk. A project that compiles them in does not need them shipped, and
+// one that does not still does, so deploy has to tell the two apart.
+func TestDeployLeavesEmbeddedDirectoriesBehind(t *testing.T) {
+	project := func(t *testing.T, mainGo string) string {
+		dir := t.TempDir()
+		for _, d := range []string{"views", "migrations", "public"} {
+			if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("PORT=4000\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	cases := []struct {
+		name   string
+		mainGo string
+		want   string
+	}{
+		{"reads from disk", "package main\n", ".env views public migrations"},
+		{"embeds both", "package main\n\n//go:embed views all:migrations\nvar files embed.FS\n", ".env public"},
+		{"embeds views only", "package main\n\n//go:embed \"views\"\nvar views embed.FS\n", ".env public migrations"},
+		// A pattern inside the directory may leave templates out, so the
+		// directory still ships. Shipping too much costs bytes; shipping too
+		// little costs the site.
+		{"embeds part of views", "package main\n\n//go:embed views/*.jet\nvar views embed.FS\n", ".env views public migrations"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := strings.Join(deployExtras(project(t, c.mainGo)), " ")
+			if got != c.want {
+				t.Errorf("ships %q, want %q", got, c.want)
+			}
+		})
+	}
+}

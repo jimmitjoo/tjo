@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/CloudyKit/jet/v6"
@@ -15,9 +18,13 @@ import (
 )
 
 type Render struct {
-	Renderer   string
-	RootPath   string
-	Secure     bool
+	Renderer string
+	RootPath string
+	Secure   bool
+
+	// Views is where GoPage reads templates. Nil means RootPath/views on disk.
+	Views fs.FS
+
 	Port       string
 	ServerName string
 	JetViews   *jet.Set
@@ -124,7 +131,12 @@ func (g *Render) Page(w http.ResponseWriter, r *http.Request, view string, varia
 // GoPage renders a standard Go template
 func (g *Render) GoPage(w http.ResponseWriter, r *http.Request, view string, data interface{}) error {
 
-	tmpl, err := template.ParseFiles(fmt.Sprintf("%s/views/%s.page.tmpl", g.RootPath, view))
+	views := g.Views
+	if views == nil {
+		views = os.DirFS(filepath.Join(g.RootPath, "views"))
+	}
+
+	tmpl, err := template.ParseFS(views, view+".page.tmpl")
 
 	if err != nil {
 		return err

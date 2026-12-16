@@ -282,39 +282,6 @@ func TestTjo_SessionManager(t *testing.T) {
 	}
 }
 
-func TestCheckDotEnv(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "tjo_env_test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	g := &Tjo{}
-
-	// Test when .env doesn't exist (should create it)
-	err = g.checkDotEnv(tempDir)
-	if err != nil {
-		t.Errorf("Expected no error, got %v", err)
-	}
-
-	// Check if .env was created
-	envPath := filepath.Join(tempDir, ".env")
-	if _, err := os.Stat(envPath); os.IsNotExist(err) {
-		t.Error("Expected .env file to be created")
-	}
-
-	// Test when .env exists (should not error)
-	err = g.checkDotEnv(tempDir)
-	if err != nil {
-		t.Errorf("Expected no error for existing .env, got %v", err)
-	}
-}
-
-// TestNewRegistersHealthChecks guards the initialisation order in New().
-// setupStructuredLogging used to run before the database connected and before
-// AppName/Version were assigned, so its nil guards were always false: /health
-// reported an empty check set no matter what, and every log line carried an
-// empty service name. See issue #9.
 func TestNewRegistersHealthChecks(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "tjo_health_test")
 	if err != nil {

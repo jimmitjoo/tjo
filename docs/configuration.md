@@ -458,6 +458,31 @@ You can use different `.env` files for different environments:
 .env.production # Production (use with caution)
 ```
 
+`.env` is optional. When it is missing, the process environment is the whole
+configuration, which is what systemd units and containers provide. `New` reads
+`.env` if it is there and creates nothing.
+
+## Running From the Binary
+
+Views and migrations can be compiled into the binary. Set them on the
+application before `New`; each file system is rooted at the directory itself:
+
+```go
+//go:embed views all:migrations
+var files embed.FS
+
+views, _ := fs.Sub(files, "views")
+migrations, _ := fs.Sub(files, "migrations")
+app := &tjo.Tjo{Views: views, Migrations: migrations}
+err := app.New(rootPath)
+```
+
+Left unset, `New` reads `RootPath/views` and `RootPath/migrations` from disk.
+The skeleton embeds both, so a deploy is the binary, its environment and
+`public/`; `tjo deploy` stops copying a directory once a `//go:embed` directive
+in the project names it. `all:` keeps a `.gitkeep`, without which an empty
+`migrations/` cannot be embedded.
+
 ---
 
 ## Validation
