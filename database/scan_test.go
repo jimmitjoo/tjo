@@ -222,3 +222,134 @@ func (r *recordingDB) QueryRowContext(ctx context.Context, query string, args ..
 func (r *recordingDB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return nil, errors.New("not implemented")
 }
+
+// TestAllRefusesAColumnThatAppearsTwice: a JOIN without aliases returns two
+// columns called id. Both were scanned into the same field and the last one
+// won, so a post came back carrying its author's id and nothing said so.
+func TestAllRefusesAColumnThatAppearsTwice(t *testing.T) {
+	db := openMemory(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`CREATE TABLE owners (id INTEGER PRIMARY KEY, thing_id INTEGER, label TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO owners (id, thing_id, label) VALUES (40, 1, 'x')`); err != nil {
+		t.Fatal(err)
+	}
+
+	joined := func() *QueryBuilder {
+		return NewQueryBuilder(db).Table("things").Join("owners", "owners.thing_id = things.id")
+	}
+
+	got, err := All[scanThing](ctx, joined())
+	if err == nil {
+		t.Fatalf("two id columns were scanned into one field without an error: %+v", got)
+	}
+	if !strings.Contains(err.Error(), "id") {
+		t.Errorf("the error does not name the column: %v", err)
+	}
+
+	// Naming the columns is the way out, and a duplicate nothing asks for is
+	// not an error: label has no field in scanThing, and neither would a second
+	// one.
+	got, err = All[scanThing](ctx, joined().Select("things.id", "things.name", "owners.label", "owners.label"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != 1 || got[0].Name != "a" {
+		t.Errorf("got %+v, want the thing with its own id", got)
+	}
+}
+
+type untagged struct {
+	ID   int64
+	Name string
+}
+
+// TestAllRefusesAStructThatCanReceiveNothing: without a single db tag no
+// column has anywhere to go. Every row came back as a zero value, with a nil
+// error, which reads as "the table is full of empty rows".
+func TestAllRefusesAStructThatCanReceiveNothing(t *testing.T) {
+	db := openMemory(t)
+
+	got, err := All[untagged](context.Background(), NewQueryBuilder(db).Table("things"))
+	if err == nil {
+		t.Fatalf("a struct with no db tags was filled with zero values: %+v", got)
+	}
+	if !strings.Contains(err.Error(), "db tag") {
+		t.Errorf("the error does not say what is missing: %v", err)
+	}
+}
+
+// Base is what a model embeds to share its key.
+type Base struct {
+	ID int64 `db:"id,omitempty"`
+}
+
+type embedsPointer struct {
+	*Base
+	Name string `db:"name"`
+}
+
+type hidden struct {
+	ID int64 `db:"id"`
+}
+
+type embedsUnexportedPointer struct {
+	*hidden
+	Name string `db:"name"`
+}
+
+// TestAllFillsAnEmbeddedPointer: a model that embeds *Base failed every scan
+// with reflect's "indirection through nil pointer to embedded struct", because
+// nothing allocated the embedded struct before its field was addressed.
+func TestAllFillsAnEmbeddedPointer(t *testing.T) {
+	db := openMemory(t)
+	ctx := context.Background()
+
+	got, err := All[embedsPointer](ctx, NewQueryBuilder(db).Table("things"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Base == nil || got[0].ID != 1 || got[0].Name != "a" {
+		t.Fatalf("got %+v", got)
+	}
+
+	// An embedded pointer to an unexported type cannot be allocated from
+	// outside its package. That is reported as what it is, not as a panic.
+	if _, err := All[embedsUnexportedPointer](ctx, NewQueryBuilder(db).Table("things")); err == nil {
+		t.Error("expected an error for an embedded pointer that cannot be set")
+	}
+
+	// Values reads the same struct without one: there is nothing to write.
+	if got := Values(embedsPointer{Name: "a"}); !reflect.DeepEqual(got, map[string]any{"name": "a"}) {
+		t.Errorf("Values with a nil embedded pointer = %v", got)
+	}
+}
+
+// TestValuesOfNothingIsRefusedByTheStatement: Values(nil) and Values of a nil
+// pointer panicked inside reflect. Values has no error to return, so it gives
+// an empty map, and the statement that would have been built from it refuses:
+// an INSERT with no columns is a row of defaults on MySQL, and an UPDATE with
+// none is not SQL.
+func TestValuesOfNothingIsRefusedByTheStatement(t *testing.T) {
+	db := openMemory(t)
+	ctx := context.Background()
+
+	for name, v := range map[string]any{"nil": nil, "nil pointer": (*scanThing)(nil), "not a struct": 42} {
+		t.Run(name, func(t *testing.T) {
+			got := Values(v)
+			if len(got) != 0 {
+				t.Fatalf("Values = %v, want nothing", got)
+			}
+			if _, err := NewQueryBuilder(db).Table("things").Insert(ctx, got); err == nil {
+				t.Error("Insert accepted a row with no columns")
+			}
+			if _, err := NewQueryBuilder(db).Table("things").InsertGetID(ctx, got); err == nil {
+				t.Error("InsertGetID accepted a row with no columns")
+			}
+			if _, err := NewQueryBuilder(db).Table("things").Where("id", "=", 1).Update(ctx, got); err == nil {
+				t.Error("Update accepted a change with no columns")
+			}
+		})
+	}
+}

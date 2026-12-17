@@ -760,6 +760,12 @@ func (qb *QueryBuilder) insertSQL(data map[string]interface{}) (string, []interf
 		return "", nil, fmt.Errorf("table name is required")
 	}
 
+	// MySQL accepts INSERT INTO t () VALUES () and writes a row of defaults,
+	// so an empty map from a nil model must stop here and not there.
+	if len(data) == 0 {
+		return "", nil, fmt.Errorf("Insert needs at least one column")
+	}
+
 	var columns []string
 	var placeholders []string
 	var values []interface{}
@@ -790,6 +796,10 @@ func (qb *QueryBuilder) Update(ctx context.Context, data map[string]interface{})
 	}
 	if qb.table == "" {
 		return nil, fmt.Errorf("table name is required")
+	}
+
+	if len(data) == 0 {
+		return nil, fmt.Errorf("Update needs at least one column")
 	}
 
 	var setParts []string
