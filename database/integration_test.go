@@ -11,7 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 // MockTjo simulates the Tjo struct for testing
@@ -26,7 +26,7 @@ func (g *MockTjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 	} else if dbType == "mysql" || dbType == "mariadb" {
 		dbType = "mysql"
 	} else if dbType == "sqlite" || dbType == "sqlite3" {
-		dbType = "sqlite3"
+		dbType = "sqlite"
 	}
 
 	db, err := sql.Open(dbType, dsn)
@@ -53,7 +53,7 @@ func (g *MockTjo) BuildDSN() string {
 		if dbPath == "" {
 			dbPath = "test.db"
 		}
-		
+
 		if !strings.HasPrefix(dbPath, "/") && !strings.Contains(dbPath, ":") {
 			// Relative path - put it in the data directory
 			dsn = fmt.Sprintf("%s/data/%s", g.RootPath, dbPath)
@@ -72,7 +72,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 	// Create a temporary directory structure
 	tempDir := "/tmp/tjo_test"
 	dataDir := tempDir + "/data"
-	
+
 	// Clean up after test
 	defer func() {
 		os.RemoveAll(tempDir)
@@ -112,7 +112,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 		// Test basic operations with all our database components
 		t.Run("query builder integration", func(t *testing.T) {
 			qb := NewQueryBuilder(db)
-			
+
 			// Create table
 			_, err := db.Exec(`CREATE TABLE integration_users (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,7 +128,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 				"email": "integration@example.com",
 			})
 			require.NoError(t, err)
-			
+
 			id, err := result.LastInsertId()
 			require.NoError(t, err)
 			assert.Greater(t, id, int64(0))
@@ -137,7 +137,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 		t.Run("health checker integration", func(t *testing.T) {
 			hc := NewHealthChecker(db, 5*time.Second)
 			ctx := context.Background()
-			
+
 			status := hc.Check(ctx)
 			assert.Equal(t, "healthy", status.Status)
 			assert.Equal(t, "SQLite", status.DatabaseType)
@@ -156,23 +156,23 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 
 			// Test seeder
 			seeder := &BaseSeeder{TableName: "integration_products"}
-			
+
 			// Use factory to create test data
 			factory := NewFactory()
 			faker := NewFaker()
-			
+
 			template := map[string]interface{}{
 				"name":     faker.Sequence("Product-%d"),
 				"price":    faker.RandomInt(10, 100),
 				"category": "Test Category",
 			}
-			
+
 			factory.Create(3, template)
 			data := factory.GetData()
-			
+
 			err = seeder.BulkInsert(db, data)
 			require.NoError(t, err)
-			
+
 			// Verify data was inserted
 			var count int
 			err = db.QueryRow("SELECT COUNT(*) FROM integration_products").Scan(&count)
