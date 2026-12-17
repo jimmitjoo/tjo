@@ -9,7 +9,7 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Changed
 
-- **The Go floor is 1.26** (was 1.25), in the framework, the four modules and
+- **The Go floor is 1.26** (was 1.25), in the framework, the five modules and
   the `go.mod` that `tjo new` writes. Go 1.25 left upstream support when 1.27
   was released, and `golang.org/x/net`, `golang.org/x/crypto` and OpenTelemetry
   now declare `go 1.26.0` in every release that carries their security fixes.
