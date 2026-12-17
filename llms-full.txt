@@ -90,24 +90,32 @@ provider.TracerProvider().RegisterSpanProcessor(recorder)
 
 panel.AddPage(ops.Page(ops.Config{
     Recorder: recorder,
-    Queues:   []*jobs.SQLQueue{queue},
+    Queues:   []*jobs.SQLQueue{app.Background.Queue},
     Health:   database.NewHealthChecker(db, 2*time.Second),
 }))
 ```
 
 ## jobs
 
+With a database configured, `tjo.New` wires an `SQLQueue` and `Workflows`
+and creates their tables. Without one the queue is in memory.
+
+Workers start with `ListenAndServe` (or `app.Background.Jobs.Start()`).
+Delivery is at least once: a handler may run again after a crash, so make it
+idempotent and return when `ctx` is done. Payload numbers come back as
+`float64` (stored as JSON): use `job.GetPayloadInt`, and pass integers above
+2^53 as strings. A job whose worker dies on its last attempt becomes `failed`.
+Completed rows are not pruned.
+
 ```go
-queue := jobs.NewSQLQueue(db, "default", jobs.DialectPostgres)
-queue.Migrate(ctx)
-queue.PushTx(ctx, tx, job)   // enqueue inside the transaction that motivated it
+app.Background.Jobs.Enqueue(job)                   // a row in tjo_jobs
+app.Background.Queue.PushTx(ctx, tx, job)          // inside the transaction that motivated it
 
 // Durable steps. A step runs once; a replay returns the stored result.
-workflows := jobs.NewWorkflows(db, jobs.DialectPostgres)
-workflows.Migrate(ctx)
+app.Background.Jobs.RegisterWorkflow("charge", handle) // refused by a queue that cannot park
 
 func handle(ctx context.Context, job *jobs.Job) error {
-    wf := workflows.For(job)
+    wf := app.Background.Workflows.For(job)
 
     charge, err := jobs.Step(ctx, wf, "charge", chargeCard)
     if err != nil {

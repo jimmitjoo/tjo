@@ -90,7 +90,10 @@ func (s *Signer) verifyAndTimestamp(token string) (time.Time, error) {
 	signed := token[:dot]
 	macPart := token[dot+1:]
 
-	gotMAC, err := base64.RawURLEncoding.DecodeString(macPart)
+	// Strict: the last of the 43 characters carries two bits that are not part
+	// of the MAC, and a lenient decode ignores them, so four spellings of each
+	// signature verified. One signed link must have one spelling.
+	gotMAC, err := strictBase64.DecodeString(macPart)
 	if err != nil || len(gotMAC) != sha256.Size {
 		return time.Time{}, ErrInvalidToken
 	}
@@ -104,13 +107,16 @@ func (s *Signer) verifyAndTimestamp(token string) (time.Time, error) {
 		return time.Time{}, ErrInvalidToken
 	}
 
-	tsBytes, err := base64.RawURLEncoding.DecodeString(signed[idx+len("hash="):])
+	tsBytes, err := strictBase64.DecodeString(signed[idx+len("hash="):])
 	if err != nil || len(tsBytes) != 8 {
 		return time.Time{}, ErrInvalidToken
 	}
 
 	return time.Unix(0, int64(binary.BigEndian.Uint64(tsBytes))), nil
 }
+
+// strictBase64 decodes what GenerateTokenFromString encodes and nothing else.
+var strictBase64 = base64.RawURLEncoding.Strict()
 
 func computeMAC(secret []byte, message string) []byte {
 	mac := hmac.New(sha256.New, secret)

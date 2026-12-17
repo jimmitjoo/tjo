@@ -15,7 +15,7 @@ GOTEST := $(GOCMD) test
 GOTOOL := $(GOCMD) tool
 GOMOD := $(GOCMD) mod
 BINARY_NAME := main
-BINARY_PATH := ./cmd/web
+BINARY_PATH := .
 
 # Docker variables
 DOCKER_IMAGE := $(APP_NAME):latest
