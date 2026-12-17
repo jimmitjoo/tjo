@@ -2,8 +2,10 @@ package tjo
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -45,7 +47,7 @@ func TestTjo_OpenDB(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			db, err := g.OpenDB(tt.dbType, tt.dsn)
-			
+
 			if tt.wantError {
 				if err == nil {
 					t.Error("Expected error but got none")
@@ -90,6 +92,7 @@ func TestDatabaseTypeConversion(t *testing.T) {
 		})
 	}
 }
+
 // TestOpenDBResolvesSQLiteUnderBothSpellings pins the driver-name normalisation
 // that the modernc swap depends on.
 //
@@ -131,6 +134,17 @@ func TestSQLiteDriverIsPureGo(t *testing.T) {
 
 	if !slices.Contains(sql.Drivers(), "sqlite") {
 		t.Fatalf(`no "sqlite" driver registered; have %v`, sql.Drivers())
+	}
+
+	// Checking sql.Drivers() only sees what the root package imports; test
+	// files in subpackages (database/, session/) kept mattn/go-sqlite3 in
+	// go.mod and broke CGO_ENABLED=0 go test. Guard go.mod directly too.
+	goMod, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	if strings.Contains(string(goMod), "github.com/mattn/go-sqlite3") {
+		t.Error("go.mod still requires github.com/mattn/go-sqlite3; all packages and tests must use modernc.org/sqlite")
 	}
 }
 

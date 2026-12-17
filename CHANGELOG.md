@@ -95,6 +95,25 @@ the process, and a durable workflow was lost at its first `Sleep`.
   keep whole seconds. It works, with jobs enqueued in the same second claimed
   in no particular order. New tables use `DATETIME(6)`.
 
+### Breaking: `urlsigner` moves to stdlib HMAC (#108)
+
+`urlsigner` no longer wraps `github.com/bwmarrin/go-alone` (unmaintained since
+2019) and is now implemented directly with stdlib `crypto/hmac` and
+`crypto/sha256`.
+
+- **Outstanding signed links are invalidated once on upgrade.** The token
+  format changed from `go-alone`'s `.timestamp.signature` to `?hash=<ts>.<mac>`
+  (URL-safe base64, unpadded), so activation and password-reset links issued
+  before upgrading to v0.15.0 will be rejected (generated activation links
+  normally live for 24 hours).
+- **`Signer.Verify(token, maxAge)`** is the new single check that verifies the
+  MAC in constant time before enforcing expiry, returning `ErrInvalidToken` or
+  `ErrExpiredToken`. Existing `VerifyToken` and `Expired` methods keep their
+  signatures so existing callers compile unchanged.
+- **`Expired` now verifies the MAC before trusting the timestamp**, and
+  verification fails closed (`ErrInvalidToken`) when `Signer.Secret` is empty.
+- `github.com/bwmarrin/go-alone` is removed from `go.mod` and `go.sum`.
+
 ### Breaking: one way to query, and it takes a context (#94)
 
 The readme taught the query builder, `tjo make model` generated upper/db, and
