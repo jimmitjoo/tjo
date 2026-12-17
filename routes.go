@@ -122,8 +122,8 @@ func (g *Tjo) securityMiddleware(next http.Handler) http.Handler {
 
 // defaultSecurityConfig is the policy New starts from: strict in production,
 // relaxed CSP and no HSTS in debug, and the trusted origins from
-// CORS_ALLOWED_ORIGINS, the variable CrossOriginProtection already reads. An
-// empty list blocks every cross-origin request, which is the intended default.
+// CORS_ALLOWED_ORIGINS. CrossOriginProtection trusts the same list. An empty
+// list blocks every cross-origin request, which is the intended default.
 func defaultSecurityConfig(debug bool) security.SecurityConfig {
 	config := security.ProductionSecurityConfig()
 	if debug {

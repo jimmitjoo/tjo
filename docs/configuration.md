@@ -317,6 +317,10 @@ request:
 app.HTTP.Security.ContentSecurityPolicy = "default-src 'self'; img-src 'self' https://cdn.example.com"
 ```
 
+`app.HTTP.Security.AllowedOrigins` is the one list of trusted origins. CORS
+answers from it and `CrossOriginProtection` trusts it, so an origin added there
+in code is allowed to preflight and to send the request that follows.
+
 Turning it off is a call, so it cannot happen by leaving a line out:
 
 ```go

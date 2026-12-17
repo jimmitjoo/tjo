@@ -2,8 +2,8 @@ package tjo
 
 import (
 	"net/http"
-	"os"
 	"strings"
+	"sync"
 )
 
 func (g *Tjo) SessionLoad(next http.Handler) http.Handler {
@@ -24,22 +24,36 @@ func (g *Tjo) SessionLoad(next http.Handler) http.Handler {
 // same-origin or not from a browser at all -- so it is not a replacement for
 // tokens either. The two cover different halves.
 //
-// Trusted origins come from CORS_ALLOWED_ORIGINS, the variable the security
-// package already documents for the same purpose, rather than inventing a
-// second list that can disagree with the first.
+// Trusted origins are app.HTTP.Security.AllowedOrigins, the list the CORS
+// layer answers from, which New fills from CORS_ALLOWED_ORIGINS. It used to
+// read the variable for itself, and that made two lists: an application that
+// set AllowedOrigins in code got a preflight that passed and a PATCH that was
+// rejected here. Like the security layer it reads the list at the first
+// request, so a change made after New is seen.
 func (g *Tjo) CrossOriginProtection(next http.Handler) http.Handler {
+	var (
+		once    sync.Once
+		handler http.Handler
+	)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { handler = g.crossOriginProtection(next) })
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func (g *Tjo) crossOriginProtection(next http.Handler) http.Handler {
 	protection := http.NewCrossOriginProtection()
 
-	for _, origin := range strings.Split(os.Getenv("CORS_ALLOWED_ORIGINS"), ",") {
-		origin = strings.TrimSpace(origin)
-		if origin == "" {
-			continue
-		}
+	var origins []string
+	if g.HTTP != nil {
+		origins = g.HTTP.Security.AllowedOrigins
+	}
+	for _, origin := range origins {
 		if err := protection.AddTrustedOrigin(origin); err != nil && g.Logging != nil && g.Logging.Error != nil {
 			// A malformed entry is a configuration error, not a reason to
 			// serve without the origin allowed. Say so rather than swallowing
 			// it: CORS_ALLOWED_ORIGINS being silently ignored was issue #16.
-			g.Logging.Error.Printf("CORS_ALLOWED_ORIGINS: ignoring %q: %v", origin, err)
+			g.Logging.Error.Printf("allowed origins: ignoring %q: %v", origin, err)
 		}
 	}
 

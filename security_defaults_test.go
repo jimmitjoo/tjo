@@ -215,6 +215,36 @@ func contains(values []string, want string) bool {
 	return false
 }
 
+// TestCrossOriginProtectionTrustsTheConfiguredOrigins: the framework kept two
+// lists. CORS answered from app.HTTP.Security.AllowedOrigins, and
+// CrossOriginProtection read CORS_ALLOWED_ORIGINS for itself. An application
+// that set the first in code, as the field's documentation says to, got a
+// preflight that passed and a PATCH that was rejected as cross-origin.
+func TestCrossOriginProtectionTrustsTheConfiguredOrigins(t *testing.T) {
+	g := newBareApp(t)
+	g.HTTP.Security.AllowedOrigins = []string{"https://app.example"}
+	g.HTTP.Router.Patch("/thing", func(w http.ResponseWriter, r *http.Request) {})
+
+	patch := func(origin string) string {
+		req := httptest.NewRequest(http.MethodPatch, "/thing", nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		w := httptest.NewRecorder()
+		g.HTTP.Router.ServeHTTP(w, req)
+		return w.Body.String()
+	}
+
+	// The request has no CSRF token and is refused for that further in. What
+	// matters here is which gate refused it.
+	const rejected = "cross-origin request rejected"
+	if body := patch("https://app.example"); strings.Contains(body, rejected) {
+		t.Errorf("a configured origin was rejected as cross-origin: %q", body)
+	}
+	if body := patch("https://attacker.example"); !strings.Contains(body, rejected) {
+		t.Errorf("an unknown origin got past CrossOriginProtection: %q", body)
+	}
+}
+
 // TestNewRefusesAnEmptyKeyOutsideDebug: the start-up half of issue #93.
 func TestNewRefusesAnEmptyKeyOutsideDebug(t *testing.T) {
 	newBareApp(t) // sets the environment
