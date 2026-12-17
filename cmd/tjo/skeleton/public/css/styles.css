@@ -924,8 +924,8 @@ select {
     padding-bottom: 8rem;
   }
 
-  .sm\:pr-3\.5 {
-    padding-right: 0.875rem;
+  .sm\:pe-3\.5 {
+    padding-inline-end: 0.875rem;
   }
 
   .sm\:text-4xl {
@@ -940,7 +940,7 @@ select {
     padding-right: 2rem;
   }
 
-  .lg\:pl-8 {
-    padding-left: 2rem;
+  .lg\:ps-8 {
+    padding-inline-start: 2rem;
   }
 }
