@@ -9,6 +9,31 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Breaking Changes
 
+- **`html/template` replaces Jet (`#111`)**: removed
+  `github.com/CloudyKit/jet/v6` (and its indirect `fastprinter` dependency)
+  from `go.mod`, along with `HTTPService.JetViews`, `Render.JetViews`,
+  `Render.JetPage`, `Render.GoPage`, and the legacy untyped `TemplateData` maps
+  (`IntMap`, `StringMap`, `FloatMap`).
+  - `Render.Page(w, r, view, data any) error` replaces the five-argument `Page`
+    signature and accepts typed Go structs directly (exposed under `.Data`
+    alongside request-derived `CSRFToken`, `Flash`, `Error`, `IsAuthenticated`,
+    `Lang`, and `Dir`).
+  - Templates are read from `fs.FS` (`.html` views with automatic
+    `layouts/*.html` and `partials/*.html` loading), cached in memory when
+    `DEBUG=false`, and reloaded on every request when `DEBUG=true`.
+  - Per-request i18n helpers `{{ t "key" }}` and `{{ n "key" .Count }}` work in
+    cached templates via safe per-request cloning.
+  - All embedded skeleton, auth, blog, and saas views were converted from
+    `.jet` to `.html`, and `tjo make locale` now extracts `{{ t "..." }}` and
+    `{{ n "..." }}` from `.html` views.
+  - Jet's `| raw` filter is gone; the blog starter's `posts/show.html` now
+    escapes post content where `posts/show.jet` previously printed it raw. Use
+    `template.HTML` in Go only for trusted, sanitized HTML.
+  - Existing projects must rename and convert `.jet` views to `.html` and
+    update `Render.Page` calls; any leftover `.jet` file produces an explicit
+    error naming the view and file. See
+    [docs/migrating-from-jet.md](docs/migrating-from-jet.md) for the syntax
+    table and before/after examples.
 - **Single context-aware `filesystems.FS` interface (`#109`)**: `ContextFS`
   and the context-less `FS` shims (`PutContext`, `GetContext`, `ListContext`,
   `DeleteContext` and the old bool-returning `Delete`) have been removed.

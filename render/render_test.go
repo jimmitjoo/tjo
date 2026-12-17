@@ -45,6 +45,43 @@ func TestRender_Page(t *testing.T) {
 	})
 }
 
+// TestRender_MissingViewErrorNamesTheView verifies that rendering a view absent
+// from fs.FS returns an error wrapping fs.ErrNotExist and naming the view, and
+// that a leftover .jet file from before v0.17.0 is explicitly named so an
+// upgrading project sees which file still needs converting.
+func TestRender_MissingViewErrorNamesTheView(t *testing.T) {
+	t.Run("missing view from fs.FS names the view", func(t *testing.T) {
+		renderer := &Render{
+			Views: fstest.MapFS{
+				"home.html": {Data: []byte(`<p>ok</p>`)},
+			},
+		}
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
+		err := renderer.Page(w, r, "orders/show", nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+		assert.Contains(t, err.Error(), "orders/show")
+	})
+
+	t.Run("leftover .jet view is explicitly named", func(t *testing.T) {
+		renderer := &Render{
+			Views: fstest.MapFS{
+				"orders/show.jet": {Data: []byte(`<h1>legacy</h1>`)},
+			},
+		}
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
+		err := renderer.Page(w, r, "orders/show", nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+		assert.Contains(t, err.Error(), "orders/show.jet")
+		assert.Contains(t, err.Error(), "orders/show.html")
+	})
+}
+
 // TestRender_EscapesOutput guards against a regression to text/template,
 // which performs no contextual escaping and made every interpolated value an
 // XSS sink. See GHSA-2w6x-c7q3-qcgr.

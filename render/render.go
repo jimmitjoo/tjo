@@ -277,6 +277,14 @@ func resolveViewPath(views fs.FS, name string) (string, error) {
 		}
 	}
 
+	if path.Ext(name) == "" {
+		legacy := name + ".jet"
+		if info, err := fs.Stat(views, legacy); err == nil && !info.IsDir() {
+			return "", fmt.Errorf("render: view %q not found as %s.html, found legacy %s (Jet was removed in v0.17.0; convert it to %s.html): %w",
+				name, name, legacy, name, fs.ErrNotExist)
+		}
+	}
+
 	return "", fmt.Errorf("render: view %q not found: %w", name, fs.ErrNotExist)
 }
 
