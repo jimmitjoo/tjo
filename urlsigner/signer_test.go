@@ -2,6 +2,7 @@ package urlsigner
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -336,5 +337,36 @@ func TestNoGoAloneDependency(t *testing.T) {
 	}
 	if strings.Contains(string(data), "github.com/bwmarrin/go-alone") {
 		t.Error("go.mod still requires github.com/bwmarrin/go-alone")
+	}
+}
+
+// TestASignatureHasOneSpelling: a SHA-256 MAC is 32 bytes, which is 43 base64
+// characters carrying 258 bits, so the last character holds two bits that are
+// not part of the MAC. Decoding ignored them, and four different last
+// characters verified as the same signature. The tampering test above flipped
+// the last character and passed or failed depending on the MAC it got, which
+// is how this was found: it failed in CI on an unrelated change.
+//
+// Every character of every signed link is checked here, against every other
+// character it could be.
+func TestASignatureHasOneSpelling(t *testing.T) {
+	signer := &Signer{Secret: []byte("0123456789abcdef0123456789abcdef")}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+	for i := 0; i < 50; i++ {
+		token := signer.GenerateTokenFromString(fmt.Sprintf("https://example.com/reset?email=user%d@example.com", i))
+		dot := strings.LastIndexByte(token, '.')
+
+		for pos := dot + 1; pos < len(token); pos++ {
+			for _, c := range []byte(alphabet) {
+				if c == token[pos] {
+					continue
+				}
+				altered := token[:pos] + string(c) + token[pos+1:]
+				if signer.VerifyToken(altered) {
+					t.Fatalf("token %d: changing position %d from %q to %q still verifies", i, pos-dot-1, token[pos], c)
+				}
+			}
+		}
 	}
 }

@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -177,4 +178,61 @@ func TestOldestReportsHowLongTheQueueHasBeenWaiting(t *testing.T) {
 	if got < 80*time.Minute || got > 100*time.Minute {
 		t.Fatalf("Oldest = %v, want about 90 minutes", got)
 	}
+}
+
+// A handler that panics must cost one attempt, not the process.
+//
+// There was no recover anywhere between the handler and the top of the worker
+// goroutine, so the panic ended the program. The row stayed claimed, and the
+// next start ran the same job into the same panic.
+func TestAPanickingHandlerIsAFailedAttemptAndTheWorkerKeepsRunning(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		proc := NewJobProcessor(DefaultRetryConfig())
+		proc.RegisterHandlerFunc("boom", func(context.Context, *Job) error {
+			panic("kaboom")
+		})
+		ran := make(chan struct{}, 1)
+		proc.RegisterHandlerFunc("after", func(context.Context, *Job) error {
+			ran <- struct{}{}
+			return nil
+		})
+
+		boom := NewJob("boom", "default", nil)
+		if err := q.Push(boom); err != nil {
+			t.Fatal(err)
+		}
+
+		w := NewWorker("panic-test", q, proc)
+		w.Start()
+		defer w.Stop()
+
+		waitFor(t, "the panic to be recorded as a retry", func() bool {
+			return q.CountByStatus(JobStatusRetrying) == 1
+		})
+
+		var (
+			attempts  int
+			lastError sql.NullString
+		)
+		if err := q.db.QueryRow(q.rebind(`SELECT attempts, last_error FROM tjo_jobs WHERE id = ?`), boom.ID).
+			Scan(&attempts, &lastError); err != nil {
+			t.Fatal(err)
+		}
+		if attempts != 1 {
+			t.Errorf("attempts = %d, want 1", attempts)
+		}
+		if lastError.String != "panic: kaboom" {
+			t.Errorf("last_error = %q, want the panic text", lastError.String)
+		}
+
+		// The same worker, still alive.
+		if err := q.Push(NewJob("after", "default", nil)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the worker did not run another job after the panic")
+		}
+	})
 }

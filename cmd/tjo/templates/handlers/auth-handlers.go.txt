@@ -15,7 +15,6 @@ import (
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/i18n"
-	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/urlsigner"
 )
 
@@ -94,7 +93,7 @@ func (h *Handlers) sendActivationLink(user data.User) {
 	data.Link = signedLink
 
 	// send email to user with activation link
-	msg := email.Message{
+	msg := tjo.MailMessage{
 		To:       user.Email,
 		Subject:  "Welcome to " + os.Getenv("APP_NAME"),
 		Template: "welcome",
@@ -102,10 +101,10 @@ func (h *Handlers) sendActivationLink(user data.User) {
 		From:     os.Getenv("MAIL_FROM_ADDRESS"),
 	}
 
-	h.App.Background.Mail.Jobs <- msg
-	res := <-h.App.Background.Mail.Results
-	if res.Error != nil {
-		h.App.Logging.Error.Println("error sending email:", res.Error)
+	// Through the email module registered in bootstrap.go. Without one this
+	// returns tjo.ErrNoMailer rather than dropping the link.
+	if err := h.App.Background.Mail.Send(context.Background(), msg); err != nil {
+		h.App.Logging.Error.Println("error sending email:", err)
 		return
 	}
 }
@@ -405,7 +404,7 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 	var body struct{ Link string }
 	body.Link = fmt.Sprintf("%s/reset-password?token=%s", h.App.Server.URL, token.PlainText)
 
-	msg := email.Message{
+	msg := tjo.MailMessage{
 		To:       user.Email,
 		Subject:  "Reset Password",
 		Template: "password-reset",
@@ -413,9 +412,8 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 		From:     os.Getenv("MAIL_FROM_ADDRESS"),
 	}
 
-	h.App.Background.Mail.Jobs <- msg
-	if res := <-h.App.Background.Mail.Results; res.Error != nil {
-		h.App.Logging.Error.Println("error sending email:", res.Error)
+	if err := h.App.Background.Mail.Send(context.Background(), msg); err != nil {
+		h.App.Logging.Error.Println("error sending email:", err)
 	}
 }
 

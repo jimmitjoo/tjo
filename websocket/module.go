@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"sync"
+
+	"github.com/jimmitjoo/tjo"
 )
 
 // Module implements the tjo.Module interface for WebSocket functionality.
@@ -46,16 +48,7 @@ func (m *Module) Name() string {
 
 // Initialize creates the Hub and starts its run loop.
 // This is called automatically during app.New().
-// Structural check against tjo.Module. This package cannot import tjo (tjo
-// imports it), so the shape is spelled out rather than asserted against the
-// named interface. See issue #6 for what drifting apart cost last time.
-var _ interface {
-	Name() string
-	Initialize(app any) error
-	Shutdown(ctx context.Context) error
-} = (*Module)(nil)
-
-func (m *Module) Initialize(g interface{}) error {
+func (m *Module) Initialize(*tjo.Tjo) error {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.Hub = NewHub(m.config)
 
@@ -119,3 +112,5 @@ func (m *Module) GetClientCount() int {
 	}
 	return 0
 }
+
+var _ tjo.Module = (*Module)(nil)

@@ -7,6 +7,165 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking: the core imports no opt-in module (#97)
+
+The readme said "import only what you need", and the core imported every
+opt-in module itself. The core package linked 656 packages and a freshly
+generated default application 661, among them the AWS SDK, MinIO, three mail
+vendors, Badger and the OpenTelemetry SDK, whether the application used them
+or not. The core now links 312 and the generated default application 317.
+`TestCoreLinksNoOptInModule` fails if a package under `github.com/aws/`,
+`github.com/minio/`, `github.com/dgraph-io/`, `go.opentelemetry.io/`, a mail
+vendor, or one of the opt-in modules comes back.
+
+The core declares what it needs (`tjo.Mailer`, `tjo.SMSSender`, `tjo.Tracer`,
+`cache.Cache`, `filesystems.FS`) and a module passed to `New` provides it.
+`Module.Initialize` takes `*tjo.Tjo` instead of `any`.
+
+**Upgrading:** for each service the application uses, add the import and pass
+the module to `New` in `bootstrap.go`. A generated `bootstrap.go` lists these
+lines in a comment.
+
+| Service | Import | Pass to `app.New` | Provides | Without it |
+|---|---|---|---|---|
+| Mail | `github.com/jimmitjoo/tjo/email` | `email.NewModule()` | `app.Background.Mail` | `SMTP_HOST` or `MAILER_API` set: `New` fails. Otherwise sending returns `tjo.ErrNoMailer` |
+| SMS | `github.com/jimmitjoo/tjo/sms` | `sms.NewModule()` | `app.Background.SMS` | `SMS_PROVIDER` set: `New` fails. Otherwise sending returns `tjo.ErrNoSMSSender` |
+| Tracing | `github.com/jimmitjoo/tjo/otel` | `otel.NewModule()` | `app.Logging.Tracer` | `OTEL_ENABLED=true`: `New` fails |
+| S3 | `github.com/jimmitjoo/tjo/filesystems/s3filesystem` | `s3filesystem.NewModule()` | `app.Data.Files` `"s3"` | `S3_BUCKET` set: `New` fails |
+| MinIO | `github.com/jimmitjoo/tjo/filesystems/miniofilesystem` | `miniofilesystem.NewModule()` | `app.Data.Files` `"minio"` | `MINIO_SECRET` set: a warning at startup |
+| Badger cache | `github.com/jimmitjoo/tjo/cache/badgercache` | `badgercache.NewModule()` | `app.Data.Cache` | `CACHE=badger`: `New` fails, also beside `SESSION_TYPE=redis` |
+
+For example:
+
+```go
+app.New(path, email.NewModule(), badgercache.NewModule())
+```
+
+- MinIO is a warning rather than an error because every `.env` that `tjo new`
+  generated until now carries live `MINIO_*` values for the container in
+  `docker-compose.yml`, used or not. New projects get those lines commented
+  out, and `MINIO_USESSL` in the generated `.env` is corrected to
+  `MINIO_USE_SSL`, the name the configuration reads.
+- `app.Background.Mail` is a `tjo.Mailer`: code that wrote to
+  `app.Background.Mail.Jobs` and read `Results` calls
+  `app.Background.Mail.Send(ctx, msg)`. `email.Message` is an alias of
+  `tjo.MailMessage`, and `email.Module.Send` takes a context first.
+- `app.Logging.OTel` is gone; keep a reference to the module and use
+  `module.Provider`. The module builds a tracer only when tracing is enabled,
+  so a service name without `OTEL_ENABLED=true` needs no collector, and it
+  reads settings that are only in `.env`. Both `OTEL_ENABLE_METRICS` and the
+  module's old `OTEL_METRICS_ENABLED` enable metrics.
+- `cache.BadgerCache` moved to `badgercache.Cache`. Its `Set` returns the
+  error of a failed write; it returned nil.
+- `tjo make auth` passes `email.NewModule()` to `app.New` in `bootstrap.go`,
+  because the handlers it writes send mail.
+- The Redis cache stays in the core, because the Redis session store needs the
+  same client.
+
+**Release order:** the email, sms, otel and websocket modules now require the
+root module, which no longer requires them. Tag and push the root first, then
+bump each submodule's `github.com/jimmitjoo/tjo` requirement to that tag, run
+`go mod tidy` in each, and tag them. Until then they require v0.14.0, which
+still carries its own copy of the old dependency set.
+
+### Breaking: with a database, the job queue is the database
+
+`tjo.New` wired the in-memory `JobManager` whatever was configured, while
+`jobs.SQLQueue`, the queue with transactional enqueue, settling and parking
+that the readme describes, was wired by nothing (#98). Queued jobs died with
+the process, and a durable workflow was lost at its first `Sleep`.
+
+- With a database configured, `New` creates `tjo_jobs` and the workflow
+  tables, and every queue name is an `SQLQueue`. `app.Background.Queue` is the
+  default queue (for `PushTx` and the ops dashboard) and
+  `app.Background.Workflows` the checkpoint store. `MemoryQueue` remains for
+  applications without a database.
+- `JobManager.RegisterWorkflow` registers a handler as a workflow. `Enqueue`
+  refuses one onto a queue that cannot park, with `jobs.ErrCannotPark`, instead
+  of losing it at its first `Sleep`.
+- `ManagerConfig.NewQueue` chooses the queue behind a name.
+- **Workers start with `Start`**, which `ListenAndServe` calls, not in
+  `NewJobManager`. On a durable queue a worker started in the constructor
+  claimed last run's jobs before the application had registered their
+  handlers, and failed them.
+- A queue that settles keeps failed jobs at status `failed`, so it gets no
+  `dead_letter` queue.
+- Each worker polls the table once a second while idle, so an application with
+  a database issues `JOB_WORKERS` small claim queries per second from
+  `ListenAndServe` on, handlers registered or not. Lower `JOB_WORKERS` if that
+  matters.
+- `JOB_ENABLE_PERSISTENCE` and `JobManager.SetPersistence` are deprecated and
+  ignored by `New`. They copied in-memory jobs to a table and never read them
+  back; with a database the table is now the queue.
+- **`Settler.Complete` and `Parker.Park` take the job, not its ID**, and return
+  `jobs.ErrLeaseLost` when the caller no longer holds it. An ID cannot say
+  which claim is asking, so a call by ID could not be fenced. Code that calls
+  `queue.Complete(ctx, job.ID)` stops compiling: pass the job `TryPop` or `Pop`
+  returned.
+- `jobs.Leaser` is new: `Lease`, `Extend` and `Release`. `Worker` uses it to
+  keep a claim while a handler runs and to give a job back at shutdown.
+  `JobManager.Shutdown(ctx)` and `WorkerPool.Shutdown(ctx)` are new, and
+  `Tjo.Shutdown` passes its context on.
+
+#### Upgrade notes for an application that gets the SQL queue by this change
+
+- **Nothing runs until `Start`.** `ListenAndServe` calls it. An application
+  that serves some other way, or a command-line program that only enqueues,
+  has to call `app.Background.Jobs.Start()` itself, after registering its
+  handlers, or jobs wait in the table.
+- **Payload numbers come back as `float64`.** The payload is stored as JSON, so
+  an `int` put in is a `float64` taken out: `job.Payload["n"].(int)` panics and
+  `jobs.GetPayload[int]` returns an error, where the in-memory queue handed
+  back the value it was given. `job.GetPayloadInt` accepts both. An integer
+  above 2^53 (a snowflake ID, `UnixNano`) does not survive at all: it is
+  rounded. Put those in the payload as strings.
+- **Delivery is at least once, and a handler has to honour its context.** A
+  claim lasts `LockTimeout` (five minutes) and the worker extends it every
+  third of that while the handler runs. If it cannot, because the database was
+  unreachable for most of five minutes or the process was frozen, the
+  handler's context is cancelled with `jobs.ErrLeaseLost` as its cause and
+  another worker runs the job. Nothing the first handler reports afterwards is
+  written, but what it did elsewhere before it noticed is done. Make handlers
+  idempotent, and stop when `ctx` is done.
+- **A job abandoned on its last attempt is `failed`, not run again.** When a
+  worker dies mid-job the attempt it was on counts. A job with attempts left
+  goes back to the queue after `LockTimeout`; one with none, which is every
+  job enqueued with `MaxAttempts = 1` whose worker crashed, becomes `failed`
+  with `last_error` saying it was abandoned, and waits for `Retry` in the ops
+  dashboard. A clean shutdown is different: it gives jobs in flight the
+  remaining shutdown time, then returns what is still running to the queue
+  without counting the attempt.
+- **Completed rows are kept.** Nothing prunes `tjo_jobs`, or the checkpoints in
+  `tjo_workflow_steps` and `tjo_workflow_events`. Polling does not read
+  settled rows, so the cost is disk and the ops dashboard's counts, not
+  throughput. Delete them on your own schedule, for example
+  `DELETE FROM tjo_jobs WHERE status = 'completed' AND updated_at < ?`.
+- **A backlog is claimed slowly on MySQL.** Each claim sorts the waiting rows
+  of its queue, and on MySQL the locking read holds every row it sorted, so
+  other workers find nothing to claim and wait a second. Eight workers drained
+  2000 no-op jobs in 0.8 s on SQLite, 1.2 s on Postgres 16 and 15 s on MySQL
+  8.4. Each job still ran exactly once. Fixing it needs a schema change (one
+  claimable status and an index in claim order) and is not in this release.
+- **Instances sharing a queue need clocks that agree** to well within
+  `LockTimeout`: a claim is timed by the instance that writes it.
+- **A role without schema rights can run the application** once the tables
+  exist: no DDL is sent when `tjo_jobs`, its index `tjo_jobs_claim` and the
+  two workflow tables are there. If the role may not create them, the error
+  from `New` carries the statement to run as one that may.
+- A MySQL `tjo_jobs` created before this release has `DATETIME` columns, which
+  keep whole seconds. It works, with jobs enqueued in the same second claimed
+  in no particular order. New tables use `DATETIME(6)`.
+
+### Fixed: `Delete` on S3 emptied the bucket
+
+`s3filesystem.S3.Delete(items)` ignored `items` and deleted every object in the
+bucket, and `DeleteContext` did the same when given an empty list. The MinIO
+implementation of the same interface has always removed only the named keys,
+so code that worked there, or a list that happened to be empty, cost the whole
+bucket on S3. Both now delete exactly what they are given, and nothing for an
+empty list. There is no call left that empties a bucket; list it and pass the
+keys if that is what you want.
+
 ### Breaking: `urlsigner` moves to stdlib HMAC (#108)
 
 `urlsigner` no longer wraps `github.com/bwmarrin/go-alone` (unmaintained since
@@ -261,6 +420,58 @@ has no key yet. `tjo new` has always generated one.
   back to the module version the go command records in the binary. A build from
   a checkout that is not exactly on a release tag is still `dev`. Binaries
   already installed are unchanged: reinstall to get the fix.
+- `SQLQueue.Pop` claimed under one fixed name, and the SQLite claim reads its
+  row back by that name. With several workers one job ran twice and another
+  stayed claimed until its lock went stale: 17 distinct jobs out of 40 in the
+  new test against the old code.
+- SQLite connections from `OpenDB` had no busy timeout, so two simultaneous
+  writes failed at once with `SQLITE_BUSY`. A worker that could not record a
+  completed job left it claimed, to run again. `OpenDB` now sets
+  `busy_timeout(5000)` unless the DSN sets one.
+- `SQLQueue.Migrate` failed on MySQL, which has no `CREATE INDEX IF NOT
+  EXISTS`, after creating the table. So every MySQL `tjo_jobs` made by it
+  lacks the claim index. `Migrate` now adds the index to a table that exists
+  without it.
+- **With a database, `EnqueueIn` and `EnqueueAt` enqueued jobs that never
+  ran.** `WithScheduledAt` marks a job `scheduled` and `SQLQueue` claimed only
+  `pending` and `retrying`. A delayed job is now stored as `pending` with a
+  `scheduled_at`; rows already stored as `scheduled` are claimed too.
+- On SQLite a delayed, retried or parked job came due by the text of its time
+  zone: stored in local time, compared against UTC. Every time the queue
+  writes is now UTC. Rows written before this in another zone come due off by
+  that zone's offset, once.
+- **A job that ran longer than `LockTimeout` ran several times at once**, on
+  every idle worker's next poll. `Worker` now extends the claim while the
+  handler runs.
+- **A worker that had lost its claim could still write the job's outcome.** A
+  late `Fail` turned a completed row back into `retrying`. Every write a
+  worker makes to a job it holds is now fenced on a token made for that
+  claim, and changes nothing once the claim is gone.
+- A settle the database refused over a lock (`SQLITE_BUSY`, a lock wait
+  timeout, MySQL's deadlock victim) was not tried again, the row stayed
+  claimed and the finished job ran again. It is now retried, which the fence
+  makes safe.
+- **A handler that panicked took the process down**, web server included, and
+  the restarted process ran the same job into the same panic. A panic is now
+  a failed attempt with the panic text in `last_error`.
+- **Shutting down failed every job that was running**, by cancelling its
+  handler and recording the cancellation as a failure. With `MaxAttempts = 1`
+  that was the end of the job.
+- A claim cut short by its caller's context (a worker being stopped is one)
+  could stay claimed in the database with nobody holding it, an attempt
+  spent, until `LockTimeout`. A claim now runs to its end once started, and
+  `Pop` returns a job claimed as its context ended.
+- A job abandoned on its last attempt was run again, at attempt 2 of 1, after
+  every crash.
+- **`New` failed at boot** when several instances started together on a new
+  Postgres (`pg_type` collision, 30 times out of 30 with four instances), and
+  on every start as a database role without schema rights. Both migrations
+  now look before they create.
+- On SQLite every poll read every row of the queue, completed ones included:
+  57 ms a poll at 200,000 completed rows, now 0.1 ms.
+- MySQL kept job and checkpoint times to the whole second.
+- `Shutdown` wrote `Background.Mail.Jobs` while the mail listener read it, a
+  data race.
 
 - **`Shutdown` left six goroutines running in an application that had not
   served.** The job manager starts its workers when it is built, and `Stop`

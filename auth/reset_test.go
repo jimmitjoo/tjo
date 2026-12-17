@@ -66,7 +66,13 @@ func (m *memStore) InvalidateUser(_ context.Context, userID string, purpose Rese
 }
 
 func TestResetTokenCarriesNoIdentity(t *testing.T) {
-	tok, err := NewResetToken("user-42", PurposePasswordReset, time.Hour)
+	// Long and distinctive, so that no part of it turns up in a random token
+	// by chance. This used "user-42" and failed whenever the 43 random
+	// characters of the token happened to contain "42", about one run in a
+	// hundred, in CI, on changes that had nothing to do with auth.
+	const userID = "user-7c1e9b2a4f6d"
+
+	tok, err := NewResetToken(userID, PurposePasswordReset, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,11 +81,14 @@ func TestResetTokenCarriesNoIdentity(t *testing.T) {
 	// server *was* the identity, encrypted with malleable AES-CFB, so flipping
 	// bits in it changed whose password was reset. The token must be an
 	// unguessable lookup key and nothing else.
-	if strings.Contains(tok.PlainText, "user-42") {
-		t.Error("the user id is recoverable from the token")
-	}
-	if strings.Contains(tok.PlainText, "42") {
-		t.Error("part of the user id appears in the token")
+	//
+	// Six characters of the id appear in a random token with a probability of
+	// about one in two million, so any window found here was put there.
+	const window = 6
+	for i := 0; i+window <= len(userID); i++ {
+		if part := userID[i : i+window]; strings.Contains(tok.PlainText, part) {
+			t.Errorf("part of the user id (%q) appears in the token", part)
+		}
 	}
 }
 

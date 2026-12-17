@@ -10,18 +10,14 @@ import (
 
 	"github.com/CloudyKit/jet/v6"
 	"github.com/alexedwards/scs/v2"
-	"github.com/dgraph-io/badger/v4"
 	"github.com/go-chi/chi/v5"
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
-	"github.com/jimmitjoo/tjo/email"
 	"github.com/jimmitjoo/tjo/filesystems"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
-	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/security"
-	"github.com/jimmitjoo/tjo/sms"
 	"github.com/robfig/cron/v3"
 )
 
@@ -33,7 +29,7 @@ type LoggingService struct {
 	Metrics *logging.MetricRegistry
 	Health  *logging.HealthMonitor
 	App     *logging.ApplicationMetrics
-	OTel    *otel.Provider // OpenTelemetry provider for distributed tracing
+	Tracer  Tracer // set by a tracing module such as otel
 }
 
 // HTTPService handles HTTP routing, sessions, and rendering
@@ -62,13 +58,11 @@ func (h *HTTPService) DisableSecurityMiddleware() {
 
 // DataService handles database, caching, and file storage
 type DataService struct {
-	DB          Database
-	Cache       cache.Cache
-	Files       *FileSystemRegistry
-	redisCache  *cache.RedisCache
-	badgerCache *cache.BadgerCache
-	redisPool   *redis.Pool
-	badgerConn  *badger.DB
+	DB         Database
+	Cache      cache.Cache
+	Files      *FileSystemRegistry
+	redisCache *cache.RedisCache
+	redisPool  *redis.Pool
 }
 
 // NewDataService creates a new data service
@@ -80,10 +74,22 @@ func NewDataService() *DataService {
 
 // BackgroundService handles background jobs, scheduling, mail, and SMS
 type BackgroundService struct {
-	Jobs        *jobs.JobManager
-	Scheduler   *cron.Cron
-	Mail        email.Mail
-	SMS         sms.SMSProvider
+	Jobs *jobs.JobManager
+
+	// Queue is the default job queue when a database is configured, and nil
+	// otherwise. Enqueue through Jobs; use Queue for PushTx, which enqueues in
+	// the caller's transaction, and to hand the queue to the ops dashboard.
+	Queue *jobs.SQLQueue
+
+	// Workflows stores the checkpoints of durable workflows, in the same
+	// database. Nil without one, because workflows need a queue that can park.
+	Workflows *jobs.Workflows
+
+	Scheduler *cron.Cron
+	// Mail and SMS send through the module that provides them. Without one
+	// they return ErrNoMailer and ErrNoSMSSender.
+	Mail        Mailer
+	SMS         SMSSender
 	cronEntries map[string]cron.EntryID
 	cronRuns    map[string]*CronRun
 	cronMu      sync.RWMutex

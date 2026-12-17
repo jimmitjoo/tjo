@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 type JobManager struct {
 	queueManager *QueueManager
+	workflows    map[string]bool
 	processor    *JobProcessor
 	workerPool   *WorkerPool
 	scheduler    *cron.Cron
@@ -25,8 +27,18 @@ type JobManager struct {
 }
 
 type ManagerConfig struct {
-	DefaultQueue          string
-	DefaultWorkers        int
+	DefaultQueue   string
+	DefaultWorkers int
+
+	// NewQueue builds the queue behind a name the first time it is used. Nil
+	// means MemoryQueue. tjo.New sets it to an SQLQueue when a database is
+	// configured, which is what makes queued jobs survive a restart and lets
+	// workflows park.
+	NewQueue func(name string) Queue
+
+	// Deprecated: EnablePersistence copies an in-memory queue to a table every
+	// PersistenceInterval and never reads it back. With a database configured,
+	// tjo.New uses SQLQueue, where the table is the queue.
 	EnablePersistence     bool
 	PersistenceInterval   time.Duration
 	SchedulerPollInterval time.Duration
@@ -60,6 +72,9 @@ func NewJobManager(config *ManagerConfig) *JobManager {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	queueManager := NewQueueManager()
+	if config.NewQueue != nil {
+		queueManager.newQueue = config.NewQueue
+	}
 	processor := NewJobProcessor(config.RetryConfig)
 	workerPool := NewWorkerPool(processor)
 
@@ -67,6 +82,7 @@ func NewJobManager(config *ManagerConfig) *JobManager {
 
 	jm := &JobManager{
 		queueManager: queueManager,
+		workflows:    make(map[string]bool),
 		processor:    processor,
 		workerPool:   workerPool,
 		scheduler:    scheduler,
@@ -75,16 +91,22 @@ func NewJobManager(config *ManagerConfig) *JobManager {
 		cancel:       cancel,
 	}
 
-	jm.startDefaultWorkers()
+	// Workers start in Start, not here. On a durable queue a worker started
+	// now would claim jobs left from the last run before the application had
+	// registered their handlers, and fail them as unhandled.
 
-	deadLetterQueue := queueManager.GetOrCreateQueue("dead_letter")
-	processor.SetDeadLetterQueue(deadLetterQueue)
+	// A queue that settles keeps a failed job's row at status failed, which is
+	// its dead letter. Only a queue that forgets a popped job needs a second
+	// queue to remember failures in.
+	if _, durable := queueManager.GetOrCreateQueue(config.DefaultQueue).(Settler); !durable {
+		processor.SetDeadLetterQueue(queueManager.GetOrCreateQueue("dead_letter"))
+	}
 
 	return jm
 }
 
-// startDefaultWorkers staffs the default queue. Called from NewJobManager and
-// again from Start when a previous Stop emptied the pool.
+// startDefaultWorkers staffs the default queue. Called from Start, the first
+// time and again when a previous Stop emptied the pool.
 func (jm *JobManager) startDefaultWorkers() {
 	defaultQueue := jm.queueManager.GetOrCreateQueue(jm.config.DefaultQueue)
 	for i := 0; i < jm.config.DefaultWorkers; i++ {
@@ -124,31 +146,57 @@ func (jm *JobManager) Start() error {
 	return nil
 }
 
+// Stop is Shutdown with ten seconds for the jobs in flight.
 func (jm *JobManager) Stop() error {
-	jm.mutex.Lock()
-	defer jm.mutex.Unlock()
+	return jm.Shutdown(context.Background())
+}
 
-	// NewJobManager starts the default workers, so a manager that was never
-	// started still holds goroutines. Refusing on !running alone left them
-	// behind in every application that was built and shut down without
-	// serving, and made Tjo.Shutdown report an error for it.
+// Shutdown stops the manager. Workers take no more jobs; the jobs they are
+// running get until ctx is done to finish, and what is still running then goes
+// back to its queue without the attempt being counted, where the queue can do
+// that (SQLQueue can). A ctx with no deadline gets ten seconds, so that one
+// stuck handler cannot hold a shutdown up for ever.
+func (jm *JobManager) Shutdown(ctx context.Context) error {
+	jm.mutex.Lock()
+	// Nothing to stop is not an error. Every application that is built and
+	// shut down without serving (a test, a migrate-and-exit command) has a
+	// manager that was never started, and Tjo.Shutdown used to report "job
+	// manager is not running" for each of them. A second Shutdown is the same
+	// case. Workers that are somehow running without Start are still stopped.
 	if !jm.running && jm.workerPool.GetActiveWorkers() == 0 {
-		return fmt.Errorf("job manager is not running")
+		jm.mutex.Unlock()
+		return nil
+	}
+	jm.running = false
+	jm.cancel()
+
+	// Unlocked before the wait, not after it. The jobs being waited for are
+	// still running, and a handler that enqueues its follow-up job takes this
+	// lock in Enqueue: held across the wait, it stopped every such handler
+	// until the deadline, which then gave up on a job that had only been
+	// waiting for the shutdown to let go.
+	jm.mutex.Unlock()
+
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, workerStopTimeout)
+		defer cancel()
 	}
 
-	jm.cancel()
 	jm.scheduler.Stop()
-	jm.workerPool.StopAll()
+	jm.workerPool.Shutdown(ctx)
 
 	if jm.persistence != nil {
 		jm.savePersistentJobs()
 	}
 
-	jm.running = false
 	log.Println("Job manager stopped")
 	return nil
 }
 
+// Deprecated: SetPersistence periodically copies in-memory jobs to a table and
+// never restores them. Give ManagerConfig.NewQueue an SQLQueue instead, as
+// tjo.New does when a database is configured.
 func (jm *JobManager) SetPersistence(db *sql.DB) error {
 	jm.persistence = &JobPersistence{
 		db:       db,
@@ -196,6 +244,12 @@ func (jm *JobManager) Enqueue(job *Job) error {
 
 	queue := jm.queueManager.GetOrCreateQueue(job.Queue)
 
+	if jm.isWorkflow(job.Type) {
+		if _, ok := queue.(Parker); !ok {
+			return fmt.Errorf("%w: workflow %q on queue %q", ErrCannotPark, job.Type, job.Queue)
+		}
+	}
+
 	if jm.config.MaxQueueSize > 0 && queue.Size() >= jm.config.MaxQueueSize {
 		return fmt.Errorf("queue %s is full (max size: %d)", job.Queue, jm.config.MaxQueueSize)
 	}
@@ -239,6 +293,35 @@ func (jm *JobManager) UnscheduleCron(entryID cron.EntryID) {
 
 func (jm *JobManager) RegisterHandler(jobType string, handler JobHandler) {
 	jm.processor.RegisterHandler(jobType, handler)
+}
+
+// ErrCannotPark is returned when a workflow is enqueued on a queue that cannot
+// suspend a job. On such a queue the workflow would run to its first Sleep or
+// WaitForEvent and be lost there, because the job was removed when it was
+// popped and there is no row to reschedule.
+var ErrCannotPark = errors.New("jobs: queue cannot park jobs, so a workflow on it would be lost at its first Sleep")
+
+// RegisterWorkflow registers a handler that uses Workflows: Step, Sleep or
+// WaitForEvent. It is RegisterHandler plus a promise Enqueue keeps: a job of
+// this type is refused by a queue that cannot park, instead of being lost at
+// its first Sleep.
+func (jm *JobManager) RegisterWorkflow(jobType string, handler JobHandlerFunc) error {
+	if jobType == "" {
+		return errors.New("jobs: workflow type is empty")
+	}
+
+	jm.mutex.Lock()
+	jm.workflows[jobType] = true
+	jm.mutex.Unlock()
+
+	jm.processor.RegisterHandler(jobType, handler)
+	return nil
+}
+
+func (jm *JobManager) isWorkflow(jobType string) bool {
+	jm.mutex.RLock()
+	defer jm.mutex.RUnlock()
+	return jm.workflows[jobType]
 }
 
 func (jm *JobManager) RegisterHandlerFunc(jobType string, handler JobHandlerFunc) {

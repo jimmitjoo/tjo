@@ -4,9 +4,34 @@ Tjo uses opt-in modules for SMS, Email, WebSocket, OpenTelemetry and LLMs.
 Import only what you need.
 
 Each is a **separate Go module** with its own `go.mod`, tagged in lockstep with
-the framework. The rule for what becomes a module is dependency weight: a module
+the framework. Each requires the framework, and the framework requires none of
+them, so the framework is tagged first and the modules after it. The rule for what becomes a module is dependency weight: a module
 exists when it would otherwise put a vendor SDK in the graph of every
 application that does not use it.
+
+The core imports none of them. It declares what it needs (`tjo.Mailer`,
+`tjo.SMSSender`, `tjo.Tracer`, `cache.Cache`, `filesystems.FS`), and a module
+you register plugs in an implementation. Anything you do not register is never
+linked: an application that renders a page does not carry the AWS SDK. Sending
+mail or SMS without the module returns `tjo.ErrNoMailer` or
+`tjo.ErrNoSMSSender`. Configuration that selects a service without its module
+(`SMTP_HOST` or `MAILER_API`, `SMS_PROVIDER`, `OTEL_ENABLED=true`, `S3_BUCKET`,
+`CACHE=badger`) stops `New` with an error naming the module and its import.
+`MINIO_SECRET` without the MinIO module is a warning only, because every `.env`
+generated before this change carries MinIO values whether the application uses
+MinIO or not.
+
+| Service | Import | Pass to `app.New` | Provides |
+|---|---|---|---|
+| Mail | `github.com/jimmitjoo/tjo/email` | `email.NewModule()` | `app.Background.Mail` |
+| SMS | `github.com/jimmitjoo/tjo/sms` | `sms.NewModule()` | `app.Background.SMS` |
+| Tracing | `github.com/jimmitjoo/tjo/otel` | `otel.NewModule()` | `app.Logging.Tracer` |
+| Badger cache | `github.com/jimmitjoo/tjo/cache/badgercache` | `badgercache.NewModule()` | `app.Data.Cache` |
+| S3 | `github.com/jimmitjoo/tjo/filesystems/s3filesystem` | `s3filesystem.NewModule()` | `app.Data.Files` "s3" |
+| MinIO | `github.com/jimmitjoo/tjo/filesystems/miniofilesystem` | `miniofilesystem.NewModule()` | `app.Data.Files` "minio" |
+
+The Redis cache stays in the core, because the Redis session store needs the
+same client.
 
 ## Quick Start
 
@@ -157,20 +182,17 @@ app.New(rootPath, email.NewModule(
     email.WithAPI("mailgun", "api_key", "https://api.mailgun.net/v3", "example.com"),
 ))
 
-// Send email
+// Send email: the module is app.Background.Mail
+err := app.Background.Mail.Send(ctx, tjo.MailMessage{
+    To:       "user@example.com",
+    Subject:  "Welcome!",
+    Data:     map[string]interface{}{"name": "John"},
+    Template: "welcome", // Uses ./email/welcome.html.tmpl
+})
+
+// Async send (queued), through the module itself
 if m := app.GetModule("email"); m != nil {
-    emailModule := m.(*email.Module)
-
-    // Simple send
-    err := emailModule.Send(email.Message{
-        To:      "user@example.com",
-        Subject: "Welcome!",
-        Data:    map[string]interface{}{"name": "John"},
-        Template: "welcome",  // Uses ./email/welcome.html.tmpl
-    })
-
-    // Async send (queued)
-    emailModule.Queue(email.Message{
+    m.(*email.Module).Queue(email.Message{
         To:      "user@example.com",
         Subject: "Newsletter",
     })
@@ -294,9 +316,14 @@ OTEL_INSECURE=true  # Set false for production
 OTEL_SAMPLER=always  # always, never, ratio, parent
 OTEL_SAMPLE_RATIO=0.1  # When using ratio sampler
 
-# Metrics (optional)
-OTEL_METRICS_ENABLED=true
+# Metrics (optional; OTEL_METRICS_ENABLED is accepted too)
+OTEL_ENABLE_METRICS=true
 ```
+
+The module builds a tracer only when it has a service name and tracing is
+enabled, by `OTEL_ENABLED=true` or an exporter option such as
+`WithOTLPExporter`. A service name alone builds nothing and needs no collector. Settings the module
+does not find in the process environment are taken from `.env`.
 
 ### Usage
 
@@ -411,9 +438,9 @@ func (m *Module) Name() string {
     return "mymodule"
 }
 
-func (m *Module) Initialize(app any) error {
-    // Setup your module
-    // g is *tjo.Tjo but typed as interface{} for decoupling
+func (m *Module) Initialize(app *tjo.Tjo) error {
+    // Set up the module. A module that provides a service plugs it in here,
+    // for example app.Background.Mail or app.Data.Files.Register.
     return nil
 }
 
