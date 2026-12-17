@@ -7,6 +7,16 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Fixed: `Delete` on S3 emptied the bucket
+
+`s3filesystem.S3.Delete(items)` ignored `items` and deleted every object in the
+bucket, and `DeleteContext` did the same when given an empty list. The MinIO
+implementation of the same interface has always removed only the named keys,
+so code that worked there, or a list that happened to be empty, cost the whole
+bucket on S3. Both now delete exactly what they are given, and nothing for an
+empty list. There is no call left that empties a bucket; list it and pass the
+keys if that is what you want.
+
 ### Breaking: one way to query, and it takes a context (#94)
 
 The readme taught the query builder, `tjo make model` generated upper/db, and

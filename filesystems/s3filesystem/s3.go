@@ -123,71 +123,37 @@ func (s *S3) ListContext(ctx context.Context, prefix string) ([]filesystems.List
 	return listing, nil
 }
 
-// Delete removes every object in the bucket.
+// Delete removes the named objects and nothing else.
 //
-// The signature takes items and ignores them. That is inherited behaviour, not
-// an oversight introduced here: the v1 implementation also built its iterator
-// from a bucket-wide ListObjects rather than from the argument. Preserved so an
-// SDK migration does not quietly change what Delete deletes -- DeleteContext is
-// where that is corrected.
+// It used to ignore items and empty the whole bucket, a behaviour carried over
+// from the v1 SDK, while the MinIO implementation of the same interface removed
+// only the named keys. Code written against one lost every object on the other.
 func (s *S3) Delete(items []string) bool {
-	return s.DeleteContext(context.Background(), nil) == nil
+	return s.DeleteContext(context.Background(), items) == nil
 }
 
-// DeleteContext removes the named items, or everything when none are given.
-//
-// v1 expressed the bucket-wide case as s3manager.NewDeleteListIterator fed into
-// NewBatchDeleteWithClient. Neither exists in v2, so the list-then-delete loop
-// and the 1000-key API limit are handled here.
+// DeleteContext removes the named objects, in batches of the API's limit. No
+// items means nothing is deleted: an empty list built by a caller is far more
+// likely than a wish to empty the bucket, and that used to be what it did.
 func (s *S3) DeleteContext(ctx context.Context, items []string) error {
-	client := s.client()
-
-	if len(items) > 0 {
-		batch := make([]types.ObjectIdentifier, 0, deleteBatchLimit)
-		for _, key := range items {
-			batch = append(batch, types.ObjectIdentifier{Key: aws.String(key)})
-			if len(batch) == deleteBatchLimit {
-				if err := s.deleteBatch(ctx, client, batch); err != nil {
-					return err
-				}
-				batch = batch[:0]
-			}
-		}
-		if len(batch) > 0 {
-			return s.deleteBatch(ctx, client, batch)
-		}
+	if len(items) == 0 {
 		return nil
 	}
+	client := s.client()
 
-	paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(s.Bucket),
-	})
-
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return err
-		}
-
-		batch := make([]types.ObjectIdentifier, 0, deleteBatchLimit)
-		for _, object := range page.Contents {
-			batch = append(batch, types.ObjectIdentifier{Key: object.Key})
-
-			if len(batch) == deleteBatchLimit {
-				if err := s.deleteBatch(ctx, client, batch); err != nil {
-					return err
-				}
-				batch = batch[:0]
-			}
-		}
-
-		if len(batch) > 0 {
+	batch := make([]types.ObjectIdentifier, 0, deleteBatchLimit)
+	for _, key := range items {
+		batch = append(batch, types.ObjectIdentifier{Key: aws.String(key)})
+		if len(batch) == deleteBatchLimit {
 			if err := s.deleteBatch(ctx, client, batch); err != nil {
 				return err
 			}
+			batch = batch[:0]
 		}
 	}
-
+	if len(batch) > 0 {
+		return s.deleteBatch(ctx, client, batch)
+	}
 	return nil
 }
 
