@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"strings"
 	"time"
@@ -298,13 +301,13 @@ func migrationDialect(dbType string) string {
 // is registered after a route, so it has to land above the first one.
 //
 // Skeletons up to v0.14.0 mounted security.SecureMiddleware at the top of
-// routes() and the middleware went after that line. From issue #93 the
-// framework mounts the security layer itself, the skeleton no longer has the
-// line, and the middleware goes above the "Public routes" comment instead. Both
-// are accepted, because a new CLI meets old projects.
+// routes() and the middleware goes after that line, so the security layer
+// stays outermost. From issue #93 the framework mounts the security layer
+// itself and the skeleton no longer has the line. There the middleware becomes
+// the first thing in routes(), found by parsing the file. Both are accepted,
+// because a new CLI meets old projects.
 const (
 	legacyMiddlewareMarker = "a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))"
-	middlewareMarker       = "// Public routes"
 	chiImport              = `"github.com/go-chi/chi/v5"`
 )
 
@@ -330,14 +333,38 @@ func insertAuthMiddleware(routes []byte) ([]byte, error) {
 	routes = bytes.Replace(routes, []byte(chiImport),
 		[]byte(chiImport+"\n\t\"github.com/jimmitjoo/tjo/i18n\""), 1)
 
-	switch {
-	case bytes.Contains(routes, []byte(legacyMiddlewareMarker)):
+	// Behind a line that is itself a middleware, nothing above can be a route:
+	// the application would not have started.
+	if bytes.Contains(routes, []byte(legacyMiddlewareMarker)) {
 		return bytes.Replace(routes, []byte(legacyMiddlewareMarker),
 			[]byte(legacyMiddlewareMarker+"\n\n\t"+authMiddleware), 1), nil
-	case bytes.Contains(routes, []byte(middlewareMarker)):
-		return bytes.Replace(routes, []byte(middlewareMarker),
-			[]byte(authMiddleware+"\n\n\t"+middlewareMarker), 1), nil
-	default:
-		return nil, fmt.Errorf("could not find %q in routes.go, so the remember-me middleware was not added -- add a.App.HTTP.Router.Use(a.Middleware.CheckRemember) above your first route", middlewareMarker)
 	}
+
+	// Otherwise first in the function. This used to go above the skeleton's
+	// "// Public routes" comment, which held only until somebody added a route
+	// above that comment: make auth succeeded, the project built, and the
+	// application panicked at start.
+	body, err := routesBodyStart(routes)
+	if err != nil {
+		return nil, fmt.Errorf("%w, so the remember-me middleware was not added -- add a.App.HTTP.Router.Use(a.Middleware.CheckRemember) above your first route", err)
+	}
+	out := append([]byte{}, routes[:body]...)
+	out = append(out, "\n\t"+authMiddleware+"\n"...)
+	return append(out, routes[body:]...), nil
+}
+
+// routesBodyStart returns the offset just past the opening brace of the routes
+// method.
+func routesBodyStart(src []byte) (int, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "routes.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		return 0, fmt.Errorf("could not parse routes.go: %w", err)
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && fn.Name.Name == "routes" && fn.Body != nil {
+			return fset.Position(fn.Body.Lbrace).Offset + 1, nil
+		}
+	}
+	return 0, errors.New("could not find the routes method in routes.go")
 }
