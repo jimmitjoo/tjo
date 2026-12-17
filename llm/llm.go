@@ -23,9 +23,9 @@
 // # It is opt-in, and that is a measurement rather than a preference
 //
 // The 2025 Go Developer Survey found 22% of Go developers building AI-powered
-// features. This is a separate module for the same reason `sms` and `email`
-// are: 78% of applications should not carry two vendor SDKs in their
-// dependency graph to get a router.
+// features. This is an opt-in package for the same reason `sms` and `email`
+// are: 78% of applications should not carry two vendor SDKs in their binary
+// to get a router.
 //
 // # Swapping providers is one line
 //

@@ -14,11 +14,10 @@ appear in generated code because the training data predates them.
 
 - **The import path is `github.com/jimmitjoo/tjo`**, with no version suffix.
   There is no `/v2`.
-- **`go test ./...` does not test this repository.** It is a Go workspace
-  (`go.work`). `email`, `otel`, `sms` and `websocket` are separate modules and
-  a root-level `./...` silently skips all four. Use `make test`, or loop over
-  the five module directories. The same applies to `go build`, `go vet`,
-  `go mod tidy` and `govulncheck`.
+- **One module.** `email`, `llm`, `otel`, `sms` and `websocket` are packages
+  of `github.com/jimmitjoo/tjo` since v0.15.0, not separate modules. Do not
+  `go get` them separately, and an application upgrading from v0.14.0 has to
+  drop their old requirements (see the changelog).
 - **Authentication logic does not belong in generated code.** Use the `auth`
   package: `auth.Authenticate`, `auth.ResetPassword`, `auth.VerifyTOTP`,
   `auth.Remember`, `auth.NewPasskeys`. As of v0.11.0 no template decides
