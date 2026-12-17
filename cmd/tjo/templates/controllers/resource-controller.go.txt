@@ -15,7 +15,7 @@ func (h *Handlers) $CONTROLLERNAME$Index(w http.ResponseWriter, r *http.Request)
 	// Example:
 	// $CONTROLLERNAME_LOWER$s, err := h.Models.$CONTROLLERNAME$s.All(r.Context())
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	//     return
 	// }
@@ -26,7 +26,7 @@ func (h *Handlers) $CONTROLLERNAME$Index(w http.ResponseWriter, r *http.Request)
 
 	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/index", nil, &render.TemplateData{Data: data})
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -36,7 +36,7 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 	idParam := chi.URLParam(r, "id")
 	id, err := strconv.Atoi(idParam)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
@@ -45,7 +45,7 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 	// Example:
 	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Find(r.Context(), id)
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     http.Error(w, "Not Found", http.StatusNotFound)
 	//     return
 	// }
@@ -57,7 +57,7 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 
 	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/show", nil, &render.TemplateData{Data: data})
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -69,7 +69,7 @@ func (h *Handlers) $CONTROLLERNAME$Create(w http.ResponseWriter, r *http.Request
 
 	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/create", nil, &render.TemplateData{Data: data})
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -78,7 +78,7 @@ func (h *Handlers) $CONTROLLERNAME$Create(w http.ResponseWriter, r *http.Request
 func (h *Handlers) $CONTROLLERNAME$Store(w http.ResponseWriter, r *http.Request) {
 	err := r.ParseForm()
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -92,7 +92,7 @@ func (h *Handlers) $CONTROLLERNAME$Store(w http.ResponseWriter, r *http.Request)
 	//
 	// _, err = h.Models.$CONTROLLERNAME$s.Create(r.Context(), $CONTROLLERNAME_LOWER$)
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "Failed to create $CONTROLLERNAME_LOWER$")
 	//     http.Redirect(w, r, "/$CONTROLLERNAME_LOWER$s/create", http.StatusSeeOther)
 	//     return
@@ -107,7 +107,7 @@ func (h *Handlers) $CONTROLLERNAME$Edit(w http.ResponseWriter, r *http.Request) 
 	idParam := chi.URLParam(r, "id")
 	id, err := strconv.Atoi(idParam)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
@@ -116,7 +116,7 @@ func (h *Handlers) $CONTROLLERNAME$Edit(w http.ResponseWriter, r *http.Request) 
 	// Example:
 	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Find(r.Context(), id)
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     http.Error(w, "Not Found", http.StatusNotFound)
 	//     return
 	// }
@@ -128,7 +128,7 @@ func (h *Handlers) $CONTROLLERNAME$Edit(w http.ResponseWriter, r *http.Request) 
 
 	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/edit", nil, &render.TemplateData{Data: data})
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -138,14 +138,14 @@ func (h *Handlers) $CONTROLLERNAME$Update(w http.ResponseWriter, r *http.Request
 	idParam := chi.URLParam(r, "id")
 	id, err := strconv.Atoi(idParam)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
 
 	err = r.ParseForm()
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -154,7 +154,7 @@ func (h *Handlers) $CONTROLLERNAME$Update(w http.ResponseWriter, r *http.Request
 	// Example:
 	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Find(r.Context(), id)
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "$CONTROLLERNAME$ not found")
 	//     http.Redirect(w, r, "/$CONTROLLERNAME_LOWER$s", http.StatusSeeOther)
 	//     return
@@ -166,7 +166,7 @@ func (h *Handlers) $CONTROLLERNAME$Update(w http.ResponseWriter, r *http.Request
 	//
 	// err = h.Models.$CONTROLLERNAME$s.Update(r.Context(), *$CONTROLLERNAME_LOWER$)
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "Failed to update $CONTROLLERNAME_LOWER$")
 	//     http.Redirect(w, r, fmt.Sprintf("/$CONTROLLERNAME_LOWER$s/%d/edit", id), http.StatusSeeOther)
 	//     return
@@ -184,7 +184,7 @@ func (h *Handlers) $CONTROLLERNAME$Destroy(w http.ResponseWriter, r *http.Reques
 	// implemented, and an unused variable does not compile. Capture it as
 	// `id, err :=` when you fill in the TODO.
 	if _, err := strconv.Atoi(idParam); err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
@@ -194,7 +194,7 @@ func (h *Handlers) $CONTROLLERNAME$Destroy(w http.ResponseWriter, r *http.Reques
 	// id, _ := strconv.Atoi(idParam)
 	// err = h.Models.$CONTROLLERNAME$s.Delete(r.Context(), id)
 	// if err != nil {
-	//     h.App.Logging.Error.Println(err)
+	//     h.App.Logging.Logger.Error(err.Error())
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "Failed to delete $CONTROLLERNAME_LOWER$")
 	//     http.Redirect(w, r, "/$CONTROLLERNAME_LOWER$s", http.StatusSeeOther)
 	//     return

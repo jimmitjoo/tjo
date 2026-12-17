@@ -2,10 +2,8 @@ package tjo
 
 import (
 	"errors"
-	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -101,7 +99,7 @@ func TestRoutesMiddleware(t *testing.T) {
 			Session: scs.New(),
 		},
 		Logging: &LoggingService{
-			Info: log.New(os.Stdout, "INFO\t", log.Ldate|log.Ltime),
+			Logger: createTestLogger(),
 		},
 		Debug: false,
 		Config: &config.Config{

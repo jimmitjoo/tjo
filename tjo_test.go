@@ -261,7 +261,7 @@ func TestTjo_SessionManager(t *testing.T) {
 			Session: scs.New(),
 		},
 		Logging: &LoggingService{
-			Info: createTestLogger(),
+			Logger: createTestLogger(),
 		},
 		Config: &config.Config{
 			Cookie: config.CookieConfig{

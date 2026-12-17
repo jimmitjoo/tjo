@@ -11,7 +11,7 @@ import (
 func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
 	posts, err := h.Models.Posts.GetAll(r.Context())
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}
@@ -21,7 +21,7 @@ func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "posts/index", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -36,7 +36,7 @@ func (h *Handlers) PostsShow(w http.ResponseWriter, r *http.Request) {
 
 	post, err := h.Models.Posts.Get(r.Context(), id)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error404(w, r)
 		return
 	}
@@ -46,7 +46,7 @@ func (h *Handlers) PostsShow(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "posts/show", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -55,7 +55,7 @@ func (h *Handlers) PostsShow(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) PostsNew(w http.ResponseWriter, r *http.Request) {
 	err := h.App.HTTP.Render.Page(w, r, "posts/new", nil, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -64,7 +64,7 @@ func (h *Handlers) PostsNew(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 	err := r.ParseForm()
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.ErrorStatus(w, http.StatusBadRequest)
 		return
 	}
@@ -77,7 +77,7 @@ func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 
 	_, err = h.Models.Posts.Insert(r.Context(), post)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}
@@ -96,7 +96,7 @@ func (h *Handlers) PostsEdit(w http.ResponseWriter, r *http.Request) {
 
 	post, err := h.Models.Posts.Get(r.Context(), id)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error404(w, r)
 		return
 	}
@@ -106,7 +106,7 @@ func (h *Handlers) PostsEdit(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "posts/edit", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -121,7 +121,7 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 
 	err = r.ParseForm()
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.ErrorStatus(w, http.StatusBadRequest)
 		return
 	}
@@ -135,7 +135,7 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 
 	err = h.Models.Posts.Update(r.Context(), post)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}
@@ -154,7 +154,7 @@ func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 
 	err = h.Models.Posts.Delete(r.Context(), id)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}

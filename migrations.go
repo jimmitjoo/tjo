@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"net"
 	"net/url"
 	"os"
@@ -148,7 +147,11 @@ func (g *Tjo) MigrateUp(dsn string) error {
 	defer m.Close()
 
 	if err = m.Up(); err != nil {
-		log.Println("Error while migrating up:", err)
+		if g.Logging != nil && g.Logging.Logger != nil {
+			g.Logging.Logger.Error("Error while migrating up", map[string]interface{}{
+				"error": err.Error(),
+			})
+		}
 		return err
 	}
 

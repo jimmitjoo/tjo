@@ -25,7 +25,7 @@ func (h *Handlers) UserRegister(w http.ResponseWriter, r *http.Request) {
 	err := h.App.HTTP.Render.Page(w, r, "register", nil, nil)
 
 	if err != nil {
-		h.App.Logging.Error.Println("error rendering register:", err)
+		h.App.Logging.Logger.Error("error rendering register", map[string]interface{}{"error": err.Error()})
 		h.App.Error500(w, r)
 	}
 }
@@ -36,7 +36,7 @@ func (h *Handlers) PostUserRegister(w http.ResponseWriter, r *http.Request) {
 
 	err := r.ParseForm()
 	if err != nil {
-		h.App.Logging.Error.Println("error parsing register form:", err)
+		h.App.Logging.Logger.Error("error parsing register form", map[string]interface{}{"error": err.Error()})
 	}
 
 	emailAddress := r.Form.Get("email")
@@ -57,7 +57,7 @@ func (h *Handlers) PostUserRegister(w http.ResponseWriter, r *http.Request) {
 	user.Validate(validator)
 
 	if !validator.Valid() {
-		h.App.Logging.Error.Println("error validating register form:", validator.Errors)
+		h.App.Logging.Logger.Error("error validating register form", map[string]interface{}{"errors": validator.Errors})
 		h.App.HTTP.Session.Put(r.Context(), "errors", validator.Errors)
 
 		http.Redirect(w, r, "/register", http.StatusSeeOther)
@@ -66,7 +66,7 @@ func (h *Handlers) PostUserRegister(w http.ResponseWriter, r *http.Request) {
 
 	_, err = h.Models.Users.Create(r.Context(), user)
 	if err != nil {
-		h.App.Logging.Error.Println("error creating user:", err)
+		h.App.Logging.Logger.Error("error creating user", map[string]interface{}{"error": err.Error()})
 		w.Write([]byte(err.Error()))
 		return
 	}
@@ -104,7 +104,7 @@ func (h *Handlers) sendActivationLink(user data.User) {
 	// Through the email module registered in bootstrap.go. Without one this
 	// returns tjo.ErrNoMailer rather than dropping the link.
 	if err := h.App.Background.Mail.Send(context.Background(), msg); err != nil {
-		h.App.Logging.Error.Println("error sending email:", err)
+		h.App.Logging.Logger.Error("error sending email", map[string]interface{}{"error": err.Error()})
 		return
 	}
 }
@@ -122,7 +122,7 @@ func (h *Handlers) UserLogin(w http.ResponseWriter, r *http.Request) {
 	err := h.App.HTTP.Render.Page(w, r, "login", vars, nil)
 
 	if err != nil {
-		h.App.Logging.Error.Println("error rendering login:", err)
+		h.App.Logging.Logger.Error("error rendering login", map[string]interface{}{"error": err.Error()})
 		h.App.Error500(w, r)
 	}
 }
@@ -139,7 +139,7 @@ func (h *Handlers) PostUserLogin(w http.ResponseWriter, r *http.Request) {
 	h.isAuthenticated(w, r)
 
 	if err := r.ParseForm(); err != nil {
-		h.App.Logging.Error.Println("error parsing login form:", err)
+		h.App.Logging.Logger.Error("error parsing login form", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
@@ -156,7 +156,7 @@ func (h *Handlers) PostUserLogin(w http.ResponseWriter, r *http.Request) {
 			if err := h.Models.Users.SetPasswordHash(ctx, id, newHash); err != nil {
 				// The user authenticated correctly. A storage problem is not
 				// their problem, so this is logged and the login proceeds.
-				h.App.Logging.Error.Println("error upgrading password hash:", err)
+				h.App.Logging.Logger.Error("error upgrading password hash", map[string]interface{}{"error": err.Error()})
 			}
 		})
 
@@ -188,14 +188,14 @@ func (h *Handlers) PostUserLogin(w http.ResponseWriter, r *http.Request) {
 
 	id, err := strconv.Atoi(account.AuthID())
 	if err != nil {
-		h.App.Logging.Error.Println("account has an unusable id:", err)
+		h.App.Logging.Logger.Error("account has an unusable id", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
 
 	user, err := h.Models.Users.Find(ctx, id)
 	if err != nil {
-		h.App.Logging.Error.Println("error loading the authenticated user:", err)
+		h.App.Logging.Logger.Error("error loading the authenticated user", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
@@ -235,7 +235,7 @@ func (h *Handlers) completeLogin(w http.ResponseWriter, r *http.Request, user *d
 	ctx := r.Context()
 
 	if err := h.App.HTTP.Session.RenewToken(ctx); err != nil {
-		h.App.Logging.Error.Println("error renewing session token on login:", err)
+		h.App.Logging.Logger.Error("error renewing session token on login", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
@@ -248,7 +248,7 @@ func (h *Handlers) completeLogin(w http.ResponseWriter, r *http.Request, user *d
 		// auth.Remember; this decides whether the box was ticked.
 		token, err := auth.Remember(ctx, h.ResetTokens(), strconv.Itoa(user.ID), auth.DefaultRememberTTL)
 		if err != nil {
-			h.App.Logging.Error.Println("error issuing remember token:", err)
+			h.App.Logging.Logger.Error("error issuing remember token", map[string]interface{}{"error": err.Error()})
 		} else {
 			http.SetCookie(w, auth.RememberCookie(
 				h.rememberCookieName(), token, auth.DefaultRememberTTL,
@@ -282,7 +282,7 @@ func (h *Handlers) ActivateUserAccount(w http.ResponseWriter, r *http.Request) {
 
 	valid := signer.VerifyToken(testUrl)
 	if !valid {
-		h.App.Logging.Error.Println("error validating url")
+		h.App.Logging.Logger.Error("error validating url")
 		h.App.ErrorUnauthorized(w, r)
 		return
 	}
@@ -291,7 +291,7 @@ func (h *Handlers) ActivateUserAccount(w http.ResponseWriter, r *http.Request) {
 	// is still current. Without this an activation URL leaked from an old
 	// mailbox stays valid forever.
 	if signer.Expired(testUrl, 60*24) {
-		h.App.Logging.Error.Println("activation link has expired")
+		h.App.Logging.Logger.Error("activation link has expired")
 		h.App.ErrorUnauthorized(w, r)
 		return
 	}
@@ -325,14 +325,14 @@ func (h *Handlers) UserLogout(w http.ResponseWriter, r *http.Request) {
 
 	if token, err := auth.RememberedToken(r, h.rememberCookieName()); err == nil {
 		if err := auth.ForgetOne(ctx, h.ResetTokens(), token); err != nil {
-			h.App.Logging.Error.Println("error invalidating remember token:", err)
+			h.App.Logging.Logger.Error("error invalidating remember token", map[string]interface{}{"error": err.Error()})
 		}
 	}
 	http.SetCookie(w, auth.ClearRememberCookie(h.rememberCookieName(), h.App.HTTP.Session.Cookie.Secure))
 
 	h.App.HTTP.Session.Destroy(ctx)
 	if err := h.App.HTTP.Session.RenewToken(ctx); err != nil {
-		h.App.Logging.Error.Println("error renewing session token on logout:", err)
+		h.App.Logging.Logger.Error("error renewing session token on logout", map[string]interface{}{"error": err.Error()})
 	}
 	tjo.RotateCSRFToken(h.App.HTTP.Session, r)
 
@@ -345,7 +345,7 @@ func (h *Handlers) Forgot(w http.ResponseWriter, r *http.Request) {
 	err := h.App.HTTP.Render.Page(w, r, "forgot", nil, nil)
 
 	if err != nil {
-		h.App.Logging.Error.Println("error rendering forget:", err)
+		h.App.Logging.Logger.Error("error rendering forget", map[string]interface{}{"error": err.Error()})
 		h.App.Error500(w, r)
 	}
 }
@@ -355,7 +355,7 @@ func (h *Handlers) PostForgot(w http.ResponseWriter, r *http.Request) {
 	h.isAuthenticated(w, r)
 
 	if err := r.ParseForm(); err != nil {
-		h.App.Logging.Error.Println("error parsing forgot form:", err)
+		h.App.Logging.Logger.Error("error parsing forgot form", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
@@ -392,12 +392,12 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 	token, err := auth.NewResetToken(
 		strconv.Itoa(user.ID), auth.PurposePasswordReset, 1*time.Hour)
 	if err != nil {
-		h.App.Logging.Error.Println("error creating reset token:", err)
+		h.App.Logging.Logger.Error("error creating reset token", map[string]interface{}{"error": err.Error()})
 		return
 	}
 
 	if err := h.ResetTokens().Save(ctx, token); err != nil {
-		h.App.Logging.Error.Println("error saving reset token:", err)
+		h.App.Logging.Logger.Error("error saving reset token", map[string]interface{}{"error": err.Error()})
 		return
 	}
 
@@ -413,7 +413,7 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 	}
 
 	if err := h.App.Background.Mail.Send(context.Background(), msg); err != nil {
-		h.App.Logging.Error.Println("error sending email:", err)
+		h.App.Logging.Logger.Error("error sending email", map[string]interface{}{"error": err.Error()})
 	}
 }
 
@@ -433,7 +433,7 @@ func (h *Handlers) ResetTokens() *auth.SQLResetStore {
 	resetStoreOnce.Do(func() {
 		resetStore = auth.NewSQLResetStore(h.App.Data.DB.Pool, resetDialect(h.App.Config.Database.Type))
 		if err := resetStore.Migrate(context.Background()); err != nil {
-			h.App.Logging.Error.Println("error preparing the reset token table:", err)
+			h.App.Logging.Logger.Error("error preparing the reset token table", map[string]interface{}{"error": err.Error()})
 		}
 	})
 	return resetStore
@@ -462,7 +462,7 @@ func (h *Handlers) ResetPasswordForm(w http.ResponseWriter, r *http.Request) {
 	vars.Set("token", r.URL.Query().Get("token"))
 
 	if err := h.App.HTTP.Render.Page(w, r, "reset-password", vars, nil); err != nil {
-		h.App.Logging.Error.Println("error rendering:", err)
+		h.App.Logging.Logger.Error("error rendering", map[string]interface{}{"error": err.Error()})
 		h.App.Error500(w, r)
 	}
 }
@@ -482,7 +482,7 @@ func (h *Handlers) PostResetPassword(w http.ResponseWriter, r *http.Request) {
 	h.isAuthenticated(w, r)
 
 	if err := r.ParseForm(); err != nil {
-		h.App.Logging.Error.Println("error parsing reset form:", err)
+		h.App.Logging.Logger.Error("error parsing reset form", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
@@ -502,13 +502,13 @@ func (h *Handlers) PostResetPassword(w http.ResponseWriter, r *http.Request) {
 
 	id, err := strconv.Atoi(userID)
 	if err != nil {
-		h.App.Logging.Error.Println("reset token has an unusable user id:", err)
+		h.App.Logging.Logger.Error("reset token has an unusable user id", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
 
 	if err := h.Models.Users.SetPasswordHash(ctx, id, hash); err != nil {
-		h.App.Logging.Error.Println("error storing the new password:", err)
+		h.App.Logging.Logger.Error("error storing the new password", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}

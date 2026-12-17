@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -133,10 +132,8 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	g.Data = NewDataService() // Has actual initialization logic
 	g.Background = &BackgroundService{}
 
-	// create loggers
-	infoLog, errorLog := g.startLoggers()
-	g.Logging.Error = errorLog
-	g.Logging.Info = infoLog
+	// Initialize structured logger early so startup warnings and errors use it
+	g.initLogger()
 
 	// connect to database
 	if g.Config.Database.IsEnabled() {
@@ -196,7 +193,7 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		}
 	}
 	if g.Config.Jobs.EnablePersistence {
-		g.Logging.Error.Println("JOB_ENABLE_PERSISTENCE is deprecated and ignored: with a database configured, jobs are stored in it")
+		g.Logging.Logger.Warn("JOB_ENABLE_PERSISTENCE is deprecated and ignored: with a database configured, jobs are stored in it")
 	}
 
 	g.Background.Jobs = jobs.NewJobManager(jobConfig)
@@ -342,7 +339,7 @@ func (g *Tjo) ListenAndServe() error {
 
 	srv := &http.Server{
 		Addr:        fmt.Sprintf(":%d", g.Config.Server.Port),
-		ErrorLog:    g.Logging.Error,
+		ErrorLog:    g.Logging.ErrorLog(),
 		Handler:     g.HTTP.Router,
 		Protocols:   protocols,
 		IdleTimeout: 30 * time.Second,
@@ -364,26 +361,18 @@ func (g *Tjo) ListenAndServe() error {
 
 	// Start job manager
 	if err := g.Background.Jobs.Start(); err != nil {
-		if g.Logging.Logger != nil {
-			g.Logging.Logger.Error("Failed to start job manager", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			g.Logging.Error.Printf("Failed to start job manager: %v", err)
-		}
+		g.Logging.Logger.Error("Failed to start job manager", map[string]interface{}{
+			"error": err.Error(),
+		})
 	}
 
 	// Start server in goroutine
 	go func() {
-		if g.Logging.Logger != nil {
-			g.Logging.Logger.Info("Starting server", map[string]interface{}{
-				"port":    g.Config.Server.Port,
-				"version": g.Version,
-				"debug":   g.Debug,
-			})
-		} else {
-			g.Logging.Info.Printf("Listening on port %d", g.Config.Server.Port)
-		}
+		g.Logging.Logger.Info("Starting server", map[string]interface{}{
+			"port":    g.Config.Server.Port,
+			"version": g.Version,
+			"debug":   g.Debug,
+		})
 
 		// Prefer a socket systemd already owns. That socket outlives the
 		// process, so connections arriving during a restart queue in the kernel
@@ -399,9 +388,7 @@ func (g *Tjo) ListenAndServe() error {
 		}
 
 		if len(listeners) > 0 {
-			if g.Logging.Info != nil {
-				g.Logging.Info.Printf("Serving on a socket passed by systemd")
-			}
+			g.Logging.Logger.Info("Serving on a socket passed by systemd")
 			notifyReady()
 			if err := srv.Serve(listeners[0]); err != nil && err != http.ErrServerClosed {
 				serverErr <- err
@@ -438,7 +425,10 @@ func (g *Tjo) ListenAndServe() error {
 
 			go func() {
 				if err := <-redirectFailed; err != nil {
-					g.Logging.Error.Printf("the plain-HTTP listener on %s stopped: %v", addr, err)
+					g.Logging.Logger.Error("Plain-HTTP listener stopped", map[string]interface{}{
+						"addr":  addr,
+						"error": err.Error(),
+					})
 				}
 			}()
 		}
@@ -449,29 +439,17 @@ func (g *Tjo) ListenAndServe() error {
 	select {
 	case err := <-serverErr:
 		serverFailed = fmt.Errorf("server error: %w", err)
-		if g.Logging.Logger != nil {
-			g.Logging.Logger.Error("Server error", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			g.Logging.Error.Printf("Server error: %v", err)
-		}
+		g.Logging.Logger.Error("Server error", map[string]interface{}{
+			"error": err.Error(),
+		})
 	case sig := <-quit:
-		if g.Logging.Logger != nil {
-			g.Logging.Logger.Info("Received shutdown signal", map[string]interface{}{
-				"signal": sig.String(),
-			})
-		} else {
-			g.Logging.Info.Printf("Received shutdown signal: %v", sig)
-		}
+		g.Logging.Logger.Info("Received shutdown signal", map[string]interface{}{
+			"signal": sig.String(),
+		})
 	}
 
 	// Begin graceful shutdown
-	if g.Logging.Logger != nil {
-		g.Logging.Logger.Info("Shutting down server...")
-	} else {
-		g.Logging.Info.Println("Shutting down server...")
-	}
+	g.Logging.Logger.Info("Shutting down server...")
 
 	// Create context with timeout for graceful shutdown
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -486,58 +464,39 @@ func (g *Tjo) ListenAndServe() error {
 
 	// Shutdown HTTP server first (waits for in-flight requests)
 	if err := srv.Shutdown(ctx); err != nil {
-		if g.Logging.Logger != nil {
-			g.Logging.Logger.Error("Server forced to shutdown", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			g.Logging.Error.Printf("Server forced to shutdown: %v", err)
-		}
+		g.Logging.Logger.Error("Server forced to shutdown", map[string]interface{}{
+			"error": err.Error(),
+		})
 	}
 
 	// Shutdown all other resources
 	if err := g.Shutdown(ctx); err != nil {
-		if g.Logging.Logger != nil {
-			g.Logging.Logger.Error("Error during shutdown", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			g.Logging.Error.Printf("Error during shutdown: %v", err)
-		}
+		g.Logging.Logger.Error("Error during shutdown", map[string]interface{}{
+			"error": err.Error(),
+		})
 	}
 
-	if g.Logging.Logger != nil {
-		g.Logging.Logger.Info("Server shutdown complete")
-	} else {
-		g.Logging.Info.Println("Server shutdown complete")
-	}
+	g.Logging.Logger.Info("Server shutdown complete")
 
 	return serverFailed
 }
 
-func (g *Tjo) startLoggers() (*log.Logger, *log.Logger) {
-	var infoLog *log.Logger
-	var errorLog *log.Logger
-
-	infoLog = log.New(os.Stdout, "INFO\t", log.Ldate|log.Ltime)
-	errorLog = log.New(os.Stdout, "ERROR\t", log.Ldate|log.Ltime|log.Lshortfile)
-
-	return infoLog, errorLog
-}
-
-func (g *Tjo) setupStructuredLogging() {
-	// Determine log level from config
+func (g *Tjo) initLogger() {
 	logLevel := logging.ParseLogLevel(g.Config.Logging.Level)
-
-	// Enable JSON logging based on config
 	enableJSON := g.Config.Logging.Format != "text"
 
-	// Create structured logger
 	g.Logging.Logger = logging.New(logging.Config{
 		Level:      logLevel,
 		Service:    g.AppName,
 		EnableJSON: enableJSON,
 	})
+	g.Logging.Error = g.Logging.Logger.StdLogger(logging.ErrorLevel)
+	g.Logging.Info = g.Logging.Logger.StdLogger(logging.InfoLevel)
+}
+
+func (g *Tjo) setupStructuredLogging() {
+	logLevel := logging.ParseLogLevel(g.Config.Logging.Level)
+	enableJSON := g.Config.Logging.Format != "text"
 
 	// Create metric registry and application metrics
 	g.Logging.Metrics = logging.NewMetricRegistry()

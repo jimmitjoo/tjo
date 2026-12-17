@@ -7,6 +7,20 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Single structured logging pipeline (`#110`)**: removed `startLoggers()` and
+  all dual-logger fallback branches in `tjo.go`, removed the noisy
+  `"SessionLoad called"` log line in `middleware.go`, replaced global
+  `log.Println` in `migrations.go`, and routed `http.Server.ErrorLog` through
+  `LoggingService.Logger` via `(*logging.Logger).StdLogger` and
+  `(*LoggingService).ErrorLog()`.
+- **Deprecated `LoggingService.Info` and `LoggingService.Error` (`#110`)**:
+  kept as `*log.Logger` adapters that forward directly to
+  `LoggingService.Logger` at `INFO` and `ERROR` levels so handlers generated
+  before v0.16.0 keep compiling while emitting structured logs. All embedded
+  skeleton and code-generation templates now call `Logging.Logger` directly.
+
 ## [0.15.0] - 2026-12-17
 
 A release about the core rather than features. The core no longer links what

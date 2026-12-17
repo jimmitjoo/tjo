@@ -65,7 +65,7 @@ func (m *Middleware) CheckRemember(next http.Handler) http.Handler {
 		// handler gives: a new session id, and a CSRF token that did not exist
 		// while the session was anonymous.
 		if err := m.App.HTTP.Session.RenewToken(ctx); err != nil {
-			m.App.Logging.Error.Println("error renewing session token from remember cookie:", err)
+			m.App.Logging.Logger.Error("error renewing session token from remember cookie", map[string]interface{}{"error": err.Error()})
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -103,7 +103,7 @@ func (m *Middleware) rememberStore() *auth.SQLResetStore {
 	rememberStoreOnce.Do(func() {
 		rememberStore = auth.NewSQLResetStore(m.App.Data.DB.Pool, rememberDialect(m.App.Config.Database.Type))
 		if err := rememberStore.Migrate(context.Background()); err != nil {
-			m.App.Logging.Error.Println("error preparing the token table:", err)
+			m.App.Logging.Logger.Error("error preparing the token table", map[string]interface{}{"error": err.Error()})
 		}
 	})
 	return rememberStore

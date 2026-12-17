@@ -23,7 +23,7 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
@@ -38,7 +38,7 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "billing/plans", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -50,7 +50,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
@@ -72,7 +72,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.HTTP.Session.Put(r.Context(), "error", "Failed to update subscription")
 	} else {
 		h.App.HTTP.Session.Put(r.Context(), "flash", "Subscription updated successfully!")
@@ -87,7 +87,7 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
@@ -102,7 +102,7 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 	// TODO: Cancel with Stripe
 	err = h.Models.Subscriptions.Cancel(r.Context(), currentSub.ID)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.HTTP.Session.Put(r.Context(), "error", "Failed to cancel subscription")
 	} else {
 		h.App.HTTP.Session.Put(r.Context(), "flash", "Subscription canceled")
@@ -117,7 +117,7 @@ func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
@@ -129,7 +129,7 @@ func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "billing/invoices", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
