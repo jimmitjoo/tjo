@@ -198,8 +198,11 @@ func (g *Tjo) csrfExempt(path string) bool {
 }
 
 func (g *Tjo) csrfFailed(w http.ResponseWriter, r *http.Request) {
-	if g.Logging != nil && g.Logging.Info != nil {
-		g.Logging.Info.Printf("CSRF check failed for %s %s", r.Method, r.URL.Path)
+	if g.Logging != nil && g.Logging.Logger != nil {
+		g.Logging.Logger.Warn("CSRF check failed", map[string]interface{}{
+			"method": r.Method,
+			"path":   r.URL.Path,
+		})
 	}
 
 	if strings.Contains(r.Header.Get("Accept"), "application/json") ||

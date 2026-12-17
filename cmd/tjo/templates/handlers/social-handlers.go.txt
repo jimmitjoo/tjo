@@ -120,7 +120,7 @@ func (h *Handlers) loadSocialProviders() {
 			// who clicks its button.
 			o, err := auth.NewOAuth(context.Background(), provider)
 			if err != nil {
-				h.App.Logging.Error.Printf("social login: %s is configured but unusable: %v", provider.Name, err)
+				h.App.Logging.Logger.Error("social login provider unusable", map[string]interface{}{"provider": provider.Name, "error": err.Error()})
 				continue
 			}
 			socialProviders[provider.Name] = o
@@ -139,7 +139,7 @@ func (h *Handlers) Identities() *auth.SQLIdentityStore {
 	identityStoreOnce.Do(func() {
 		identityStore = auth.NewSQLIdentityStore(h.App.Data.DB.Pool, resetDialect(h.App.Config.Database.Type))
 		if err := identityStore.Migrate(context.Background()); err != nil {
-			h.App.Logging.Error.Println("error preparing the identity table:", err)
+			h.App.Logging.Logger.Error("error preparing the identity table", map[string]interface{}{"error": err.Error()})
 		}
 	})
 	return identityStore
@@ -162,7 +162,7 @@ func (h *Handlers) SocialBegin(w http.ResponseWriter, r *http.Request) {
 
 	ceremony, err := o.Begin(r.Context())
 	if err != nil {
-		h.App.Logging.Error.Println("error beginning a social sign-in:", err)
+		h.App.Logging.Logger.Error("error beginning a social sign-in", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	}
@@ -325,7 +325,7 @@ func (h *Handlers) SocialUnlink(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, auth.ErrLastIdentity):
 		h.App.HTTP.Session.Put(ctx, "error", i18n.From(ctx).T("auth.social.last_identity"))
 	case err != nil:
-		h.App.Logging.Error.Println("error unlinking a provider:", err)
+		h.App.Logging.Logger.Error("error unlinking a provider", map[string]interface{}{"error": err.Error()})
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return
 	default:
@@ -343,7 +343,7 @@ func (h *Handlers) SocialUnlink(w http.ResponseWriter, r *http.Request) {
 // measuring.
 func (h *Handlers) socialFailure(w http.ResponseWriter, r *http.Request, key string, err error) {
 	if err != nil {
-		h.App.Logging.Error.Println("social sign-in failed:", err)
+		h.App.Logging.Logger.Error("social sign-in failed", map[string]interface{}{"error": err.Error()})
 	}
 	h.App.HTTP.Session.Put(r.Context(), "error", i18n.From(r.Context()).T(key))
 	http.Redirect(w, r, "/login", http.StatusSeeOther)

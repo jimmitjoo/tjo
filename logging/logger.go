@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"runtime"
 	"strings"
@@ -366,6 +367,29 @@ func (l *Logger) Errorf(format string, args ...interface{}) {
 // Fatalf logs a formatted fatal message and exits
 func (l *Logger) Fatalf(format string, args ...interface{}) {
 	l.log(FatalLevel, fmt.Sprintf(format, args...), nil)
+}
+
+// StdLogger returns a standard library *log.Logger that forwards each line
+// through l at the given level, for APIs such as http.Server.ErrorLog.
+// Calling StdLogger on a nil receiver returns nil.
+func (l *Logger) StdLogger(level LogLevel) *log.Logger {
+	if l == nil {
+		return nil
+	}
+	return log.New(&stdLogWriter{logger: l, level: level}, "", 0)
+}
+
+type stdLogWriter struct {
+	logger *Logger
+	level  LogLevel
+}
+
+func (w *stdLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\r\n")
+	if msg != "" {
+		w.logger.log(w.level, msg, nil)
+	}
+	return len(p), nil
 }
 
 // Default logger instance

@@ -24,7 +24,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	// Get user's teams
 	teams, err := h.Models.Teams.GetUserTeams(r.Context(), userID)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 	}
 
 	vars := make(map[string]interface{})
@@ -32,7 +32,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "dashboard/index", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -47,7 +47,7 @@ func (h *Handlers) TeamDashboard(w http.ResponseWriter, r *http.Request) {
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
@@ -65,7 +65,7 @@ func (h *Handlers) TeamDashboard(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "dashboard/team", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }
@@ -80,7 +80,7 @@ func (h *Handlers) Settings(w http.ResponseWriter, r *http.Request) {
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
@@ -90,7 +90,7 @@ func (h *Handlers) Settings(w http.ResponseWriter, r *http.Request) {
 
 	err = h.App.HTTP.Render.Page(w, r, "dashboard/settings", vars, nil)
 	if err != nil {
-		h.App.Logging.Error.Println(err)
+		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
 }

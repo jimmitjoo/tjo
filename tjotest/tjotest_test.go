@@ -188,7 +188,7 @@ func TestAViewThatCannotBeRenderedFailsTheTest(t *testing.T) {
 		// As generated.
 		err := app.HTTP.Render.Page(w, r, "widgets/index", nil, nil)
 		if err != nil {
-			app.Logging.Error.Println(err)
+			app.Logging.Logger.Error(err.Error())
 		}
 	})
 

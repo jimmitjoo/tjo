@@ -1,16 +1,17 @@
 package tjo
 
 import (
-	"log"
-	"os"
+	"io"
+
+	"github.com/jimmitjoo/tjo/logging"
 )
 
-// createTestLogger creates a logger for testing
-func createTestLogger() *log.Logger {
-	return log.New(os.Stdout, "TEST: ", log.Ldate|log.Ltime)
-}
-
-// createTestErrorLogger creates an error logger for testing
-func createTestErrorLogger() *log.Logger {
-	return log.New(os.Stderr, "ERROR: ", log.Ldate|log.Ltime|log.Lshortfile)
+// createTestLogger creates a quiet structured logger for testing.
+func createTestLogger() *logging.Logger {
+	return logging.New(logging.Config{
+		Level:      logging.InfoLevel,
+		Writer:     io.Discard,
+		Service:    "test",
+		EnableJSON: true,
+	})
 }

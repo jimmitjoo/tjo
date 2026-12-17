@@ -13,5 +13,10 @@ func (g *Tjo) LoadTime(start time.Time) {
 	funcObj := runtime.FuncForPC(pc)
 	funcName := regexp.MustCompile(`\.(.*)$`).ReplaceAllString(funcObj.Name(), "$1")
 
-	g.Logging.Info.Printf("%s took %s", funcName, elapsed)
+	if g.Logging != nil && g.Logging.Logger != nil {
+		g.Logging.Logger.Info("load time", map[string]interface{}{
+			"func":     funcName,
+			"duration": elapsed.String(),
+		})
+	}
 }

@@ -450,6 +450,34 @@ func TestTemplatesUseOneDataAccessLibrary(t *testing.T) {
 	}
 }
 
+// Generated code and skeleton files must log through Logging.Logger, never the
+// removed legacy Logging.Info / Logging.Error *log.Logger fields (issue #110).
+func TestTemplatesUseSingleStructuredLogger(t *testing.T) {
+	legacy := regexp.MustCompile(`Logging\.(Info|Error)\b`)
+	checkFS := func(fsys fs.FS, root string) {
+		t.Helper()
+		err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := fs.ReadFile(fsys, p)
+			if err != nil {
+				return err
+			}
+			if m := legacy.Find(data); m != nil {
+				t.Errorf("%s still references legacy %s", p, m)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkFS(templateFS, "templates")
+	checkFS(skeletonFS, "skeleton")
+}
+
 // skeletonDataDB mirrors data/db.go in jimmitjoo/tjo-bare: the handle every
 // generated model is given. The scaffold job in CI builds against the real
 // one; this copy lets the test below run without cloning it.

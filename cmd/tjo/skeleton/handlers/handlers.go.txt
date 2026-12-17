@@ -20,7 +20,7 @@ func (h *Handlers) Home(w http.ResponseWriter, r *http.Request) {
 	defer h.App.LoadTime(time.Now())
 	err := h.App.HTTP.Render.Page(w, r, "home", nil, nil)
 	if err != nil {
-		h.App.Logging.Error.Println("error rendering:", err)
+		h.App.Logging.Logger.Error("error rendering", map[string]interface{}{"error": err.Error()})
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}
 }

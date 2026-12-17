@@ -23,13 +23,20 @@ import (
 
 // LoggingService handles all logging, metrics, and health monitoring
 type LoggingService struct {
-	Error   *log.Logger
-	Info    *log.Logger
 	Logger  *logging.Logger
 	Metrics *logging.MetricRegistry
 	Health  *logging.HealthMonitor
 	App     *logging.ApplicationMetrics
 	Tracer  Tracer // set by a tracing module such as otel
+}
+
+// ErrorLog returns a *log.Logger that routes lines through Logger at ErrorLevel,
+// for APIs such as http.Server.ErrorLog. Returns nil when Logger is nil.
+func (s *LoggingService) ErrorLog() *log.Logger {
+	if s == nil || s.Logger == nil {
+		return nil
+	}
+	return s.Logger.StdLogger(logging.ErrorLevel)
 }
 
 // HTTPService handles HTTP routing, sessions, and rendering

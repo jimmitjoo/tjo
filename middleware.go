@@ -7,9 +7,6 @@ import (
 )
 
 func (g *Tjo) SessionLoad(next http.Handler) http.Handler {
-	if g.Logging != nil && g.Logging.Info != nil {
-		g.Logging.Info.Println("SessionLoad called")
-	}
 	return g.HTTP.Session.LoadAndSave(next)
 }
 
@@ -49,11 +46,14 @@ func (g *Tjo) crossOriginProtection(next http.Handler) http.Handler {
 		origins = g.HTTP.Security.AllowedOrigins
 	}
 	for _, origin := range origins {
-		if err := protection.AddTrustedOrigin(origin); err != nil && g.Logging != nil && g.Logging.Error != nil {
+		if err := protection.AddTrustedOrigin(origin); err != nil && g.Logging != nil && g.Logging.Logger != nil {
 			// A malformed entry is a configuration error, not a reason to
 			// serve without the origin allowed. Say so rather than swallowing
 			// it: CORS_ALLOWED_ORIGINS being silently ignored was issue #16.
-			g.Logging.Error.Printf("allowed origins: ignoring %q: %v", origin, err)
+			g.Logging.Logger.Error("allowed origins: ignoring invalid origin", map[string]interface{}{
+				"origin": origin,
+				"error":  err.Error(),
+			})
 		}
 	}
 

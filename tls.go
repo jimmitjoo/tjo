@@ -242,7 +242,7 @@ func (g *Tjo) serveRedirect(addr string, challenge http.Handler, failed chan<- e
 		Addr:              addr,
 		Handler:           redirectHandler(challenge),
 		ReadHeaderTimeout: 10 * time.Second,
-		ErrorLog:          g.Logging.Error,
+		ErrorLog:          g.Logging.ErrorLog(),
 	}
 
 	go func() {
