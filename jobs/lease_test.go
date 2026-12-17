@@ -318,3 +318,62 @@ func TestAClaimCutShortByItsDeadlineIsNotLeftClaimed(t *testing.T) {
 		}
 	})
 }
+
+// A job whose worker disappeared goes back to the queue while it has attempts
+// left, and fails, visibly, when it has none.
+//
+// Recovery took an expired claim whatever its attempts said. A job enqueued
+// with max_attempts = 1 ran again after every crash (attempt 2 of 1, then 3 of
+// 1), and a job that took its worker down with it was handed to the next
+// worker for ever.
+func TestAnAbandonedJobWithNoAttemptsLeftFailsAndIsNotRunAgain(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+		clock := time.Now()
+		q.now = func() time.Time { return clock }
+
+		job := NewJob("payout", "default", nil)
+		job.MaxAttempts = 2
+		if err := q.Push(job); err != nil {
+			t.Fatal(err)
+		}
+
+		// The first worker takes it and is never heard from again.
+		if _, err := q.TryPop(ctx, "w1"); err != nil {
+			t.Fatal(err)
+		}
+		clock = clock.Add(q.LockTimeout + time.Second)
+
+		// One attempt left: back in the queue, and the lost attempt counted.
+		second, err := q.TryPop(ctx, "w2")
+		if err != nil {
+			t.Fatalf("an abandoned job with an attempt left was not recovered: %v", err)
+		}
+		if second.Attempts != 2 {
+			t.Errorf("Attempts = %d, want 2: the abandoned run was an attempt", second.Attempts)
+		}
+
+		// That worker is lost too, and there are no attempts left.
+		clock = clock.Add(q.LockTimeout + time.Second)
+		if again, err := q.TryPop(ctx, "w3"); !errors.Is(err, ErrNoJob) {
+			t.Fatalf("a job abandoned on its last attempt was handed out again: %+v, %v", again, err)
+		}
+
+		var lastError sql.NullString
+		status, attempts, _ := lockOf(t, q, job.ID)
+		if err := q.db.QueryRow(q.rebind(`SELECT last_error FROM tjo_jobs WHERE id = ?`), job.ID).Scan(&lastError); err != nil {
+			t.Fatal(err)
+		}
+		if status != "failed" || attempts != 2 || lastError.String != abandoned {
+			t.Errorf("row is %s, %d attempts, last_error %q; want failed, 2 and the reason", status, attempts, lastError.String)
+		}
+
+		// Failed is where an operator can find it and decide.
+		if err := q.Retry(ctx, job.ID); err != nil {
+			t.Errorf("Retry: %v", err)
+		}
+		if _, err := q.TryPop(ctx, "w4"); err != nil {
+			t.Errorf("a retried job was not claimable: %v", err)
+		}
+	})
+}

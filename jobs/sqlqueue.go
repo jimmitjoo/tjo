@@ -395,14 +395,28 @@ const maxSweepEvery = 15 * time.Second
 // when this process started: a claim made before either may be held by a
 // worker in another instance that is extending it right now.
 //
-// The attempt the lost worker spent stays spent.
+// The attempt the lost worker spent stays spent, and a job with none left
+// fails here instead of going back. Recovery used to hand an expired claim to
+// the next worker whatever its count said, so a job enqueued with one attempt
+// ran a second time after a crash, a third after the next, and a job that
+// killed its worker (out of memory, say) did so on every instance in turn, for
+// good. An abandoned run may have done its work before it died. Whoever wrote
+// max_attempts = 1 said not to try that twice unasked, so the row is left at
+// 'failed' with the reason, where an operator can see it and retry it.
 func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
 	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'pending', locked_at = NULL, locked_by = NULL, updated_at = ?
+		`UPDATE tjo_jobs SET
+			status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+			last_error = CASE WHEN attempts >= max_attempts THEN ? ELSE last_error END,
+			locked_at = NULL, locked_by = NULL, updated_at = ?
 		 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
-		now, q.name, now.Add(-q.LockTimeout))
+		abandoned, now, q.name, now.Add(-q.LockTimeout))
 	return err
 }
+
+// abandoned is the last_error of a job that failed because its worker
+// disappeared on its last attempt.
+const abandoned = "abandoned: the worker running this job stopped extending its claim, and the job has no attempts left"
 
 // nextJob is the FROM, WHERE, ORDER BY and LIMIT shared by both claim
 // strategies: this queue, waiting, due to run, best first.
