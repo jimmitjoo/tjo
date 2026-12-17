@@ -4,8 +4,13 @@ The CLI, the project templates, and the MCP server.
 
 ## Templates are the product
 
-`templates/` is embedded at build time. Editing generated output in a scaffolded
-project changes nothing; edit the template.
+`templates/` and `skeleton/` are embedded at build time. Editing generated
+output in a scaffolded project changes nothing; edit the template or skeleton.
+
+Watch out for `skeleton/.gitignore`: it is a live ignore file for `cmd/tjo/skeleton/`
+in this repository as well. Any skeleton file added later that matches one of
+its patterns (`.env`, `/tmp`, `/logs`, `/db-data`) will be skipped silently by
+`git add` unless force-added or excluded.
 
 The generated project must **compile**, which is not something `go build ./...`
 in this repository checks. CI has a `scaffold` job that generates all four

@@ -1,0 +1,116 @@
+package main
+
+import (
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSkeletonGoTemplatesParse(t *testing.T) {
+	var count int
+	err := fs.WalkDir(skeletonFS, "skeleton", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(p, ".go.txt") {
+			return nil
+		}
+		count++
+		data, err := skeletonFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if _, err := parser.ParseFile(token.NewFileSet(), p, string(data), parser.AllErrors); err != nil {
+			t.Errorf("%s does not parse as Go: %v", p, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count == 0 {
+		t.Fatal("no .go.txt files found in skeletonFS")
+	}
+}
+
+func TestExtractSkeleton(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "myapp")
+
+	if err := extractSkeleton(dest); err != nil {
+		t.Fatalf("extractSkeleton failed: %v", err)
+	}
+
+	// Expected files including dotfiles, stripped .go files, templates, Makefiles and assets.
+	wantFiles := []string{
+		".air.toml",
+		".env.example",
+		".gitignore",
+		"LICENSE",
+		"Makefile.mac",
+		"Makefile.windows",
+		"bootstrap.go",
+		"data/db.go",
+		"data/db_test.go",
+		"data/models.go",
+		"docker-compose.yml",
+		"handlers/handlers.go",
+		"main.go",
+		"middleware/middleware.go",
+		"package.json",
+		"public/css/styles.css",
+		"public/images/tjo-logo.webp",
+		"routes.go",
+		"views/home.jet",
+		"views/layouts/base.jet",
+	}
+
+	for _, rel := range wantFiles {
+		full := filepath.Join(dest, filepath.FromSlash(rel))
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Errorf("expected %s to be extracted: %v", rel, err)
+			continue
+		}
+		if info.IsDir() || info.Size() == 0 {
+			t.Errorf("expected %s to be a non-empty file", rel)
+		}
+	}
+
+	// No raw .go.txt or .git / .github / go.mod files should land in the extracted tree.
+	err := filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasSuffix(p, ".go.txt") {
+			t.Errorf("unstripped .go.txt file extracted: %s", p)
+		}
+		base := path.Base(filepath.ToSlash(p))
+		if base == ".git" || base == ".github" || base == "go.mod" || base == "go.sum" {
+			t.Errorf("unexpected file/dir in extracted skeleton: %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Extracting into an existing directory must fail rather than clobbering it.
+	if err := extractSkeleton(dest); err == nil {
+		t.Error("expected extractSkeleton to fail when destination already exists")
+	}
+}
+
+func TestRootGoModHasNoGoGit(t *testing.T) {
+	data, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "github.com/go-git/go-git") {
+		t.Error("root go.mod still requires go-git after embedding the skeleton")
+	}
+}

@@ -61,6 +61,15 @@ has no key yet. `tjo new` has always generated one.
 
 ### Changed
 
+- **The project skeleton is now embedded in the `tjo` CLI.** `tjo new` extracts
+  the skeleton directly from the binary instead of cloning
+  `github.com/jimmitjoo/tjo-bare` over the network, so scaffolding works offline
+  and always matches the CLI's framework version. `github.com/go-git/go-git/v5`
+  and fifteen transitive indirect dependencies have been removed from the root
+  `go.mod`. Generated projects no longer include `tjo-bare`'s internal
+  `.github/workflows/build.yml` drift-check workflow; its smoke test and CSS
+  sync check now run in this repository's `scaffold` CI job.
+
 - **The Go floor is 1.26** (was 1.25), in the framework, the five modules and
   the `go.mod` that `tjo new` writes. Go 1.25 left upstream support when 1.27
   was released, and `golang.org/x/net`, `golang.org/x/crypto` and OpenTelemetry

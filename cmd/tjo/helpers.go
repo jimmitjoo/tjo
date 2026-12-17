@@ -122,12 +122,21 @@ Examples:
 	`)
 }
 
+func isBinaryAsset(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".webp", ".ico", ".jpg", ".jpeg", ".gif", ".woff", ".woff2":
+		return true
+	default:
+		return false
+	}
+}
+
 func updateSourceFiles(path string, fi os.FileInfo, err error) error {
 	if err != nil {
 		return err
 	}
 
-	if fi.IsDir() {
+	if fi.IsDir() || isBinaryAsset(path) {
 		return nil
 	}
 
@@ -141,9 +150,12 @@ func updateSourceFiles(path string, fi os.FileInfo, err error) error {
 	}
 
 	newContents := string(read)
-	newContents = strings.Replace(newContents, "myapp", appUrl, -1)
+	if !strings.Contains(newContents, "myapp") {
+		return nil
+	}
+	newContents = strings.ReplaceAll(newContents, "myapp", appUrl)
 
-	err = os.WriteFile(path, []byte(newContents), 0)
+	err = os.WriteFile(path, []byte(newContents), 0644)
 	if err != nil {
 		exitGracefully(err)
 	}
