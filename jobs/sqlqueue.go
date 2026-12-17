@@ -117,6 +117,10 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			updated_at   TIMESTAMPTZ NOT NULL
 		)`}
 	case DialectMySQL:
+		// DATETIME(6), not DATETIME. Without a precision MySQL rounds to the
+		// whole second, so every job enqueued in the same second had the same
+		// created_at and came out in no particular order, and a delay or a
+		// backoff could fire up to half a second early.
 		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           VARCHAR(191) PRIMARY KEY,
 			queue        VARCHAR(191) NOT NULL,
@@ -126,12 +130,12 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			status       VARCHAR(32) NOT NULL,
 			attempts     INT NOT NULL DEFAULT 0,
 			max_attempts INT NOT NULL DEFAULT 3,
-			scheduled_at DATETIME NULL,
-			locked_at    DATETIME NULL,
+			scheduled_at DATETIME(6) NULL,
+			locked_at    DATETIME(6) NULL,
 			locked_by    VARCHAR(191) NULL,
 			last_error   TEXT NULL,
-			created_at   DATETIME NOT NULL,
-			updated_at   DATETIME NOT NULL,
+			created_at   DATETIME(6) NOT NULL,
+			updated_at   DATETIME(6) NOT NULL,
 			INDEX tjo_jobs_claim (queue, status, priority, created_at)
 		)`}
 	default:

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
@@ -62,6 +63,53 @@ func postgresQueue(t *testing.T) *SQLQueue {
 		t.Fatal(err)
 	}
 	return q
+}
+
+// mysqlQueue is postgresQueue for MySQL. CI has no MySQL, so this only runs
+// where TJO_TEST_MYSQL_DSN is set, for example
+//
+//	TJO_TEST_MYSQL_DSN='root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC'
+//
+// parseTime and loc=UTC are what the framework's own DSN sets.
+func mysqlQueue(t *testing.T) *SQLQueue {
+	t.Helper()
+
+	dsn := os.Getenv("TJO_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TJO_TEST_MYSQL_DSN is not set")
+	}
+
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Ping(); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	t.Cleanup(func() {
+		db.Exec("DROP TABLE IF EXISTS tjo_jobs")
+		db.Close()
+	})
+
+	q := NewSQLQueue(db, "default", DialectMySQL)
+	if _, err := db.Exec("DROP TABLE IF EXISTS tjo_jobs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+// eachSQLQueue runs fn against SQLite, PostgreSQL and MySQL. The two servers
+// skip unless their DSN is set. A guarantee about claiming or settling that is
+// only tested on SQLite is tested on the one database that gets it from a
+// single writer instead of from row locks.
+func eachSQLQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
+	t.Helper()
+	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteQueue(t)) })
+	t.Run("postgres", func(t *testing.T) { fn(t, postgresQueue(t)) })
+	t.Run("mysql", func(t *testing.T) { fn(t, mysqlQueue(t)) })
 }
 
 // TestPushTxRollbackDoesNotEnqueue is the whole reason this queue exists.
@@ -426,4 +474,36 @@ func TestConcurrentPopsAreExclusive(t *testing.T) {
 			t.Errorf("job %s was claimed %d times", id, n)
 		}
 	}
+}
+
+// Jobs of one priority run in the order they were enqueued. MySQL's DATETIME
+// without a precision keeps whole seconds, so jobs enqueued within one second
+// shared a created_at and were claimed in whatever order the index held them.
+func TestJobsEnqueuedInTheSameSecondAreClaimedInOrder(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+
+		// Start of a second, so that a few milliseconds cannot straddle one.
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+
+		var want []string
+		for i := 0; i < 20; i++ {
+			job := NewJob("work", "default", nil)
+			job.CreatedAt = base.Add(time.Duration(i) * time.Millisecond)
+			if err := q.Push(job); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, job.ID)
+		}
+
+		for i, id := range want {
+			got, err := q.TryPop(ctx, "w1")
+			if err != nil {
+				t.Fatalf("claim %d: %v", i, err)
+			}
+			if got.ID != id {
+				t.Fatalf("claim %d returned a job enqueued out of turn", i)
+			}
+		}
+	})
 }

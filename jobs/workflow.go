@@ -162,6 +162,8 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 			)`,
 		}
 	case DialectMySQL:
+		// DATETIME(6): Steps orders by updated_at, and at whole seconds two
+		// checkpoints written in the same second came back in either order.
 		stmts = []string{
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_steps (
 				job_id     VARCHAR(191) NOT NULL,
@@ -170,14 +172,14 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 				result     TEXT,
 				attempts   INT NOT NULL DEFAULT 0,
 				last_error TEXT,
-				updated_at DATETIME NOT NULL,
+				updated_at DATETIME(6) NOT NULL,
 				PRIMARY KEY (job_id, name)
 			)`,
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_events (
 				job_id     VARCHAR(191) NOT NULL,
 				name       VARCHAR(191) NOT NULL,
 				payload    TEXT,
-				created_at DATETIME NOT NULL,
+				created_at DATETIME(6) NOT NULL,
 				PRIMARY KEY (job_id, name)
 			)`,
 		}
