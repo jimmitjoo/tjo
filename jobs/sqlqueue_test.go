@@ -65,8 +65,8 @@ func postgresQueue(t *testing.T) *SQLQueue {
 	return q
 }
 
-// mysqlQueue is postgresQueue for MySQL. CI has no MySQL, so this only runs
-// where TJO_TEST_MYSQL_DSN is set, for example
+// mysqlQueue is postgresQueue for MySQL. It runs where TJO_TEST_MYSQL_DSN is
+// set, which CI does for the root module, for example
 //
 //	TJO_TEST_MYSQL_DSN='root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC'
 //

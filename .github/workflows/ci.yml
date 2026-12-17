@@ -46,6 +46,25 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
+      # MySQL is what applications run in production as often as PostgreSQL,
+      # and the SQL job queue behaves differently on it: locking reads hold
+      # every row they sorted, DATETIME keeps whole seconds unless declared
+      # otherwise, and deadlock victims are picked among concurrent settles.
+      # Those were all found by running the queue's tests against MySQL by
+      # hand. Only the root module reads the DSN, so the others start nothing.
+      mysql:
+        image: ${{ matrix.module == '.' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: tjotest
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -psecret"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
     steps:
       - uses: actions/checkout@v7
 
@@ -74,6 +93,7 @@ jobs:
         working-directory: ${{ matrix.module }}
         env:
           TJO_TEST_POSTGRES_DSN: ${{ matrix.module == '.' && 'postgres://tjo:secret@localhost:5432/tjotest?sslmode=disable' || '' }}
+          TJO_TEST_MYSQL_DSN: ${{ matrix.module == '.' && 'root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC' || '' }}
         run: go test -short -race -timeout 5m ./...
 
   # Scorecard rates the repository against automated supply-chain checks and

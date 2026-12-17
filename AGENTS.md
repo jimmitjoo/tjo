@@ -53,9 +53,8 @@ changing the template, not the output.
 - `-race` is not optional. Several fixed bugs were data races.
 - Tests that need a service skip when its environment variable is unset:
   `TJO_TEST_POSTGRES_DSN`, `TJO_TEST_MYSQL_DSN`, `TJO_TEST_S3_ENDPOINT`.
-  CI sets the Postgres one only, so a change to `jobs/sqlqueue.go` or
-  `jobs/workflow.go` is not verified on MySQL until someone runs it locally
-  against a MySQL 8 (`parseTime=true&loc=UTC` in the DSN).
+  CI sets the Postgres and MySQL ones for the root module (MySQL 8.4, with
+  `parseTime=true&loc=UTC` in the DSN as the framework's own DSN has it).
 - No test may call a live third-party API. Two did, asserted only that
   something failed — equally true with no network — and were replaced with
   `httptest`.
