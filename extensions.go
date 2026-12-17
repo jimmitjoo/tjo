@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+
+	"github.com/jimmitjoo/tjo/cache"
 )
 
 // The services an application plugs in. The core declares what it needs from
@@ -63,7 +65,10 @@ func (noSMSSender) Send(string, string, bool) error { return ErrNoSMSSender }
 func (g *Tjo) requireConfiguredServices() error {
 	var missing []string
 
-	if g.Config.App.Cache == "badger" && g.Data.Cache == nil {
+	// Whether a cache exists is the wrong question: with SESSION_TYPE=redis
+	// the core sets its Redis cache as Data.Cache, so CACHE=badger without the
+	// module started and silently cached in Redis.
+	if g.Config.App.Cache == "badger" && (g.Data.Cache == nil || g.Data.Cache == cache.Cache(g.Data.redisCache)) {
 		missing = append(missing, "CACHE=badger needs badgercache.NewModule()")
 	}
 	if g.Config.Storage.IsS3Enabled() && !g.Data.Files.Has("s3") {

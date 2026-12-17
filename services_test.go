@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/jimmitjoo/tjo/cache"
 )
 
 // setServiceEnv configures an application through the environment only.
@@ -69,21 +71,27 @@ func TestServicesComeFromModules(t *testing.T) {
 // make the core build a service now needs the module that builds it. Going on
 // without would turn a missing line into a missing cache or a lost upload.
 func TestConfiguredServiceWithoutItsModuleIsAnError(t *testing.T) {
-	cases := map[string]map[string]string{
-		"badgercache.NewModule()":  {"CACHE": "badger"},
-		"s3filesystem.NewModule()": {"S3_KEY": "k", "S3_SECRET": "s", "S3_BUCKET": "b"},
-		"sms.NewModule()":          {"SMS_PROVIDER": "twilio"},
-		"otel.NewModule()":         {"OTEL_ENABLED": "true", "OTEL_SERVICE_NAME": "svc", "OTEL_EXPORTER": "none"},
+	cases := []struct {
+		name, want string
+		env        map[string]string
+	}{
+		{"badger", "badgercache.NewModule()", map[string]string{"CACHE": "badger"}},
+		// Redis sessions give the application a Redis cache, so "is there a
+		// cache" is the wrong question: there is one, and it is not Badger.
+		{"badger beside redis sessions", "badgercache.NewModule()", map[string]string{"CACHE": "badger", "SESSION_TYPE": "redis", "REDIS_HOST": "127.0.0.1"}},
+		{"s3", "s3filesystem.NewModule()", map[string]string{"S3_KEY": "k", "S3_SECRET": "s", "S3_BUCKET": "b"}},
+		{"sms", "sms.NewModule()", map[string]string{"SMS_PROVIDER": "twilio"}},
+		{"otel", "otel.NewModule()", map[string]string{"OTEL_ENABLED": "true", "OTEL_SERVICE_NAME": "svc", "OTEL_EXPORTER": "none"}},
 	}
-	for want, env := range cases {
-		t.Run(want, func(t *testing.T) {
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			setServiceEnv(t)
-			for k, v := range env {
+			for k, v := range c.env {
 				t.Setenv(k, v)
 			}
 			err := (&Tjo{}).New(t.TempDir())
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Errorf("New() = %v, want an error naming %s", err, want)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("New() = %v, want an error naming %s", err, c.want)
 			}
 		})
 	}
@@ -128,5 +136,34 @@ func TestMinIOSettingsWithoutTheModuleWarn(t *testing.T) {
 	}
 	if !strings.Contains(logged, "miniofilesystem.NewModule()") {
 		t.Errorf("no warning naming miniofilesystem.NewModule(); logged:\n%s", logged)
+	}
+}
+
+// cacheModule provides a cache, the way badgercache does.
+type cacheModule struct{ cache.Cache }
+
+func (cacheModule) Name() string                   { return "badger-cache" }
+func (cacheModule) Shutdown(context.Context) error { return nil }
+func (m cacheModule) Initialize(app *Tjo) error {
+	app.Data.Cache = m
+	return nil
+}
+
+// TestBadgerModuleBesideRedisSessionsStarts is the other half of the
+// "badger beside redis sessions" case: with the module, the cache is the
+// module's and New starts.
+func TestBadgerModuleBesideRedisSessionsStarts(t *testing.T) {
+	setServiceEnv(t)
+	t.Setenv("CACHE", "badger")
+	t.Setenv("SESSION_TYPE", "redis")
+	t.Setenv("REDIS_HOST", "127.0.0.1")
+
+	m := cacheModule{}
+	app := &Tjo{}
+	if err := app.New(t.TempDir(), m); err != nil {
+		t.Fatalf("New() = %v with a module providing the cache", err)
+	}
+	if app.Data.Cache != cache.Cache(m) {
+		t.Errorf("Data.Cache = %T, want the module's", app.Data.Cache)
 	}
 }
