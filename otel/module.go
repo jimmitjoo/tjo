@@ -202,11 +202,16 @@ func (m *Module) fillFrom(c config.OTelConfig) {
 	cfg.ServiceName = or(cfg.ServiceName, c.ServiceName)
 	cfg.ServiceVersion = or(cfg.ServiceVersion, c.ServiceVersion)
 	cfg.Environment = or(cfg.Environment, c.Environment)
-	cfg.Endpoint = or(cfg.Endpoint, c.Endpoint)
+	// Insecure belongs to the endpoint: taken from c only with the endpoint,
+	// so WithOTLPExporter(endpoint, false) keeps TLS whatever OTEL_INSECURE
+	// says.
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = c.Endpoint
+		cfg.Insecure = c.Insecure
+	}
 	if cfg.Exporter == "" {
 		cfg.Exporter = ExporterType(c.Exporter)
 	}
-	cfg.Insecure = cfg.Insecure || c.Insecure
 	cfg.EnableTracing = cfg.EnableTracing || c.Enabled
 	cfg.EnableMetrics = cfg.EnableMetrics || c.EnableMetrics
 	if cfg.Sampler == "" {

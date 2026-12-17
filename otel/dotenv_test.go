@@ -101,3 +101,21 @@ func TestModuleEnabledOnlyInDotEnv(t *testing.T) {
 		t.Error("no tracer, although OTEL_ENABLED=true in .env and the module is registered")
 	}
 }
+
+// TestAnOptionOutranksTheEnvironmentOnTLS: completing the module's settings
+// from the configuration OR'ed the insecure flag, so
+// WithOTLPExporter(endpoint, false) with OTEL_INSECURE=true in the environment
+// exported spans without TLS, against what the code asked for.
+func TestAnOptionOutranksTheEnvironmentOnTLS(t *testing.T) {
+	t.Setenv("OTEL_INSECURE", "true")
+	t.Setenv("OTEL_ENABLED", "false")
+
+	m := otel.NewModule(otel.WithServiceName("svc"), otel.WithOTLPExporter("collector.example:4317", false))
+	newFromDotEnv(t, m, nil)
+	if m.Provider == nil {
+		t.Fatal("no provider, although the exporter option enables tracing")
+	}
+	if m.Provider.Config().Insecure {
+		t.Error("the exporter option asked for TLS and the provider exports without it")
+	}
+}
