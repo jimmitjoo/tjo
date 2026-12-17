@@ -1,2 +1,2 @@
-	Users:  User{},
-		Tokens: Token{},
+	Users:  UserModel{db: db},
+		Tokens: TokenModel{db: db},

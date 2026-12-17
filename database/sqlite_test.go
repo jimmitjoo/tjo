@@ -50,7 +50,7 @@ func TestSQLiteIntegration(t *testing.T) {
 
 		// Test insert
 		result, err := qb.Table("users").
-			Insert(map[string]interface{}{
+			Insert(context.Background(), map[string]interface{}{
 				"name":  "John Doe",
 				"email": "john@example.com",
 				"age":   30,
@@ -64,7 +64,7 @@ func TestSQLiteIntegration(t *testing.T) {
 		// Test select
 		rows, err := qb.Table("users").
 			Where("email", "=", "john@example.com").
-			Get()
+			Get(context.Background())
 		require.NoError(t, err)
 		defer rows.Close()
 
@@ -102,7 +102,7 @@ func TestSQLiteIntegration(t *testing.T) {
 		// Test update
 		result, err = qb.Table("users").
 			Where("email", "=", "john@example.com").
-			Update(map[string]interface{}{
+			Update(context.Background(), map[string]interface{}{
 				"age": 31,
 			})
 		require.NoError(t, err)
@@ -208,12 +208,12 @@ func TestSQLiteIntegration(t *testing.T) {
 
 		// Test insert and select
 		_, err = qb.Table("memory_test").
-			Insert(map[string]interface{}{
+			Insert(context.Background(), map[string]interface{}{
 				"data": "test data",
 			})
 		require.NoError(t, err)
 
-		rows, err := qb.Table("memory_test").Get()
+		rows, err := qb.Table("memory_test").Get(context.Background())
 		require.NoError(t, err)
 		defer rows.Close()
 
@@ -298,7 +298,7 @@ func TestSQLiteConnectionPooling(t *testing.T) {
 			go func(threadID int) {
 				qb := NewQueryBuilder(db)
 				_, err := qb.Table("concurrent_test").
-					Insert(map[string]interface{}{
+					Insert(context.Background(), map[string]interface{}{
 						"thread_id": threadID,
 						"data":      "concurrent data",
 					})

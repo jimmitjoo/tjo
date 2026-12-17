@@ -87,7 +87,7 @@ order:
 ```go
 resolution, err := auth.Resolve(ctx, identities, identity, auth.ResolveOptions{
     CurrentAccountID: currentlySignedIn,   // "" when nobody is
-    Accounts:         data.Accounts{},
+    Accounts:         data.Accounts{Users: h.Models.Users},
 })
 
 switch resolution.Outcome {

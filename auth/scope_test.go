@@ -69,7 +69,7 @@ func TestScopeToSeparatesTenantsInSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		rows, err := qb.Get()
+		rows, err := qb.Get(ctx)
 		if err != nil {
 			t.Fatalf("Get: %v", err)
 		}

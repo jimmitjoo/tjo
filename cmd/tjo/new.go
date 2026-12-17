@@ -369,7 +369,7 @@ func injectModels(templateDir string) error {
 		modelsContent = []byte(strings.Replace(
 			string(modelsContent),
 			"return Models{",
-			"return Models{\n\t\t"+modelPlural+": "+modelSingular+"{},",
+			"return Models{\n\t\t"+modelPlural+": "+modelSingular+"{db: db},",
 			1,
 		))
 	}

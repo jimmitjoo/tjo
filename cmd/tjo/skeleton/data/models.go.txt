@@ -1,9 +1,5 @@
 package data
 
-import (
-	"database/sql"
-)
-
 // Models holds all application data models.
 // Add your models here after generating them with: tjo make model <name>
 type Models struct {
@@ -11,8 +7,8 @@ type Models struct {
 	// Users UserModel
 }
 
-// New creates a new Models instance with the given database pool.
+// New creates the application's models, each holding db.
 // Returns the Models and any error that occurred during setup.
-func New(databasePool *sql.DB) (Models, error) {
+func New(db DB) (Models, error) {
 	return Models{}, nil
 }

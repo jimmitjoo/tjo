@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -111,7 +112,24 @@ func updateEnvDatabase(dbType string) error {
 	return os.WriteFile(envFile, []byte(strings.Join(lines, "\n")), 0644)
 }
 
+// writesFrameworkCode lists the generators whose output is Go written against
+// the framework. key, migration, locale, docker and deploy write nothing that
+// a framework version can break.
+var writesFrameworkCode = map[string]bool{
+	"auth": true, "mail": true, "handler": true, "model": true, "session": true,
+	"api-controller": true, "controller": true, "middleware": true, "test": true,
+}
+
 func doMake(arg2, arg3 string) error {
+	if writesFrameworkCode[arg2] {
+		pinned, err := pinnedFrameworkVersion()
+		if err != nil {
+			return err
+		}
+		if err := requireFrameworkAtLeast(getRootPath(), pinned); err != nil {
+			return err
+		}
+	}
 
 	switch arg2 {
 	case "key":
@@ -254,12 +272,12 @@ func doMigration(name string) error {
 	migrationUpFile := rootPath + "/migrations/" + fileName + ".up.sql"
 	migrationDownFile := rootPath + "/migrations/" + fileName + ".down.sql"
 
-	err = copyFileFromTemplate("templates/migrations/migration."+dbType+".up.sql", migrationUpFile)
+	err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".up.sql", migrationUpFile)
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/migrations/migration."+dbType+".down.sql", migrationDownFile)
+	err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".down.sql", migrationDownFile)
 	if err != nil {
 		return err
 	}
@@ -346,17 +364,23 @@ func doModel(name string) error {
 		return nil
 	}
 
+	// A project that has not run yet has no migrations directory: before
+	// issue #95 it was tjo.New that created it, on first boot.
+	if err := os.MkdirAll(rootPath+"/migrations", 0755); err != nil {
+		return err
+	}
+
 	migrationFileName := fmt.Sprintf("%d_%s.%s", time.Now().UnixMicro(), "create_"+tableName+"_table", dbType)
 
 	migrationUpFile := rootPath + "/migrations/" + migrationFileName + ".up.sql"
 	migrationDownFile := rootPath + "/migrations/" + migrationFileName + ".down.sql"
 
-	err = copyFileFromTemplate("templates/migrations/migration."+dbType+".up.sql", migrationUpFile)
+	err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".up.sql", migrationUpFile)
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/migrations/migration."+dbType+".down.sql", migrationDownFile)
+	err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".down.sql", migrationDownFile)
 	if err != nil {
 		return err
 	}
@@ -384,8 +408,8 @@ func doModel(name string) error {
 		return errors.New(modelCamelName + " already exists in models.go")
 	}
 
-	modelsContent = bytes.Replace(modelsContent, []byte("type Models struct {"), []byte("type Models struct {\n\t"+modelCamelNamePlural+" "+modelCamelName+"\n"), 1)
-	modelsContent = bytes.Replace(modelsContent, []byte("return Models{"), []byte("return Models{\n\t\t"+modelCamelNamePlural+": "+modelCamelName+"{},\n"), 1)
+	modelsContent = bytes.Replace(modelsContent, []byte("type Models struct {"), []byte("type Models struct {\n\t"+modelCamelNamePlural+" "+modelCamelName+"Model\n"), 1)
+	modelsContent = bytes.Replace(modelsContent, []byte("return Models{"), []byte("return Models{\n\t\t"+modelCamelNamePlural+": "+modelCamelName+"Model{db: db},\n"), 1)
 	if err = os.WriteFile(rootPath+"/data/models.go", modelsContent, 0644); err != nil {
 		return err
 	}
@@ -671,5 +695,66 @@ func doMakeDeployScripts() error {
 		color.Green("Deploy file created: %s", fileName)
 	}
 
+	return nil
+}
+
+// frameworkRequirement matches the framework's own line in a go.mod, in a
+// require block or on its own, and not a submodule's.
+var frameworkRequirement = regexp.MustCompile(`(?m)^\s*(?:require\s+)?github\.com/jimmitjoo/tjo\s+(v\d+\.\d+\.\d+)`)
+
+// frameworkReplaced matches a replace directive for the framework itself.
+var frameworkReplaced = regexp.MustCompile(`(?m)^\s*(?:replace\s+)?github\.com/jimmitjoo/tjo\s+(?:v\S+\s+)?=>`)
+
+// pinnedFrameworkVersion is the framework version this binary generates code
+// for: the one its embedded go.mod template requires.
+func pinnedFrameworkVersion() (string, error) {
+	template, err := templateFS.ReadFile("templates/go.mod.txt")
+	if err != nil {
+		return "", err
+	}
+	m := frameworkRequirement.FindSubmatch(template)
+	if m == nil {
+		return "", errors.New("templates/go.mod.txt does not require the framework")
+	}
+	return string(m[1]), nil
+}
+
+// requireFrameworkAtLeast refuses a project whose go.mod requires a framework
+// older than pinned.
+//
+// Generated code is written for one framework version and compiled against
+// whichever the project has. A CLI one release ahead of the project wrote a
+// model against an API the project's framework did not have, exited 0, and
+// left a package that did not build. Stopping before anything is written is
+// the only place the two can be connected.
+//
+// A newer project is let through, because this binary cannot know what changed
+// after it was built. So is a replaced framework: the requirement says nothing
+// about the code a replace directive points at, which is how CI and a local
+// checkout build. A directory without a go.mod is not judged at all.
+func requireFrameworkAtLeast(rootPath, pinned string) error {
+	goMod, err := os.ReadFile(rootPath + "/go.mod")
+	if err != nil || frameworkReplaced.Match(goMod) {
+		return nil
+	}
+	m := frameworkRequirement.FindSubmatch(goMod)
+	if m == nil {
+		return nil
+	}
+	have := string(m[1])
+
+	var h, p [3]int
+	fmt.Sscanf(have, "v%d.%d.%d", &h[0], &h[1], &h[2])
+	fmt.Sscanf(pinned, "v%d.%d.%d", &p[0], &p[1], &p[2])
+	for i := range h {
+		if h[i] > p[i] {
+			return nil
+		}
+		if h[i] < p[i] {
+			return fmt.Errorf("this tjo generates code for framework %s and this project requires %s, so what it writes here would not build. "+
+				"Upgrade the project (go get github.com/jimmitjoo/tjo@%s) or install the CLI that matches it (go install github.com/jimmitjoo/tjo/cmd/tjo@%s)",
+				pinned, have, pinned, have)
+		}
+	}
 	return nil
 }

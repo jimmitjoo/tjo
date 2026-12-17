@@ -1,9 +1,10 @@
 package data
 
 import (
+	"context"
 	"time"
 
-	up "github.com/upper/db/v4"
+	"github.com/jimmitjoo/tjo/database"
 )
 
 // Post represents a blog post
@@ -17,107 +18,57 @@ type Post struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
-// Table returns the table name
-func (p *Post) Table() string {
-	return "posts"
+// PostModel reads and writes the posts table.
+type PostModel struct {
+	db DB
 }
 
-// GetAll returns all posts
-func (p *Post) GetAll() ([]*Post, error) {
-	collection := upper.Collection(p.Table())
-
-	var posts []*Post
-	res := collection.Find().OrderBy("-created_at")
-	err := res.All(&posts)
-	if err != nil {
-		return nil, err
-	}
-
-	return posts, nil
+func (m PostModel) table() *database.QueryBuilder {
+	return m.db.Table("posts")
 }
 
-// GetPublished returns all published posts
-func (p *Post) GetPublished() ([]*Post, error) {
-	collection := upper.Collection(p.Table())
+// GetAll returns all posts, newest first
+func (m PostModel) GetAll(ctx context.Context) ([]*Post, error) {
+	return database.All[*Post](ctx, m.table().OrderBy("created_at", "DESC"))
+}
 
-	var posts []*Post
-	res := collection.Find(up.Cond{"published": true}).OrderBy("-created_at")
-	err := res.All(&posts)
-	if err != nil {
-		return nil, err
-	}
-
-	return posts, nil
+// GetPublished returns all published posts, newest first
+func (m PostModel) GetPublished(ctx context.Context) ([]*Post, error) {
+	return database.All[*Post](ctx, m.table().Where("published", "=", true).OrderBy("created_at", "DESC"))
 }
 
 // Get returns a post by ID
-func (p *Post) Get(id int) (*Post, error) {
-	collection := upper.Collection(p.Table())
-
-	var post Post
-	res := collection.Find(up.Cond{"id": id})
-	err := res.One(&post)
-	if err != nil {
-		return nil, err
-	}
-
-	return &post, nil
+func (m PostModel) Get(ctx context.Context, id int) (*Post, error) {
+	return database.One[*Post](ctx, m.table().Where("id", "=", id))
 }
 
 // GetBySlug returns a post by slug
-func (p *Post) GetBySlug(slug string) (*Post, error) {
-	collection := upper.Collection(p.Table())
-
-	var post Post
-	res := collection.Find(up.Cond{"slug": slug})
-	err := res.One(&post)
-	if err != nil {
-		return nil, err
-	}
-
-	return &post, nil
+func (m PostModel) GetBySlug(ctx context.Context, slug string) (*Post, error) {
+	return database.One[*Post](ctx, m.table().Where("slug", "=", slug))
 }
 
 // Insert creates a new post
-func (p *Post) Insert(post Post) (int, error) {
+func (m PostModel) Insert(ctx context.Context, post Post) (int, error) {
 	post.CreatedAt = time.Now()
-	post.UpdatedAt = time.Now()
+	post.UpdatedAt = post.CreatedAt
 
-	collection := upper.Collection(p.Table())
-	res, err := collection.Insert(&post)
-	if err != nil {
-		return 0, err
-	}
-
-	id, err := getInsertID(res.ID())
-	if err != nil {
-		return 0, err
-	}
-	return id, nil
+	id, err := m.table().InsertGetID(ctx, database.Values(post))
+	return int(id), err
 }
 
-// Update updates an existing post
-func (p *Post) Update(post Post) error {
+// Update updates an existing post. created_at is left alone: the handler
+// builds the Post from the form, so it holds the zero time.
+func (m PostModel) Update(ctx context.Context, post Post) error {
 	post.UpdatedAt = time.Now()
 
-	collection := upper.Collection(p.Table())
-	res := collection.Find(up.Cond{"id": post.ID})
-	err := res.Update(&post)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	values := database.Values(post)
+	delete(values, "created_at")
+	_, err := m.table().Where("id", "=", post.ID).Update(ctx, values)
+	return err
 }
 
 // Delete removes a post
-func (p *Post) Delete(id int) error {
-	collection := upper.Collection(p.Table())
-	res := collection.Find(up.Cond{"id": id})
-	err := res.Delete()
-	if err != nil {
-		return err
-	}
-
-	return nil
+func (m PostModel) Delete(ctx context.Context, id int) error {
+	_, err := m.table().Where("id", "=", id).Delete(ctx)
+	return err
 }

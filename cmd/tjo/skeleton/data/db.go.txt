@@ -2,74 +2,31 @@ package data
 
 import (
 	"database/sql"
-	"fmt"
 
-	up "github.com/upper/db/v4"
-	"github.com/upper/db/v4/adapter/mysql"
-	"github.com/upper/db/v4/adapter/postgresql"
-	"github.com/upper/db/v4/adapter/sqlite"
+	"github.com/jimmitjoo/tjo/database"
 )
 
-// upper is the database session used by all models
-var upper up.Session
-
-// InitDB initializes the upper/db session from an existing *sql.DB connection.
-// This should be called during application startup after the database connection is established.
+// DB is the connection every model queries through.
 //
-// dbType comes from the framework's resolved config rather than being read from
-// the environment again here: two independent readings of DATABASE_TYPE is how a
-// driver alias added upstream silently stops working in this package.
-func InitDB(db *sql.DB, dbType string) error {
-	if db == nil {
-		return fmt.Errorf("database connection is nil")
-	}
-
-	var err error
-
-	switch dbType {
-	case "postgres", "postgresql", "pgx":
-		upper, err = postgresql.New(db)
-	case "mysql", "mariadb":
-		upper, err = mysql.New(db)
-	case "sqlite", "sqlite3":
-		upper, err = sqlite.New(db)
-	default:
-		return fmt.Errorf("unsupported database type: %s", dbType)
-	}
-
-	if err != nil {
-		return fmt.Errorf("failed to initialize upper/db session: %w", err)
-	}
-
-	return nil
+// New hands it to each model rather than keeping it in a package variable.
+// The upper/db session this replaces was a global that every generated model
+// dereferenced, so a failed setup became a nil-pointer panic on the first
+// query, and bootstrap had to treat it as fatal.
+type DB struct {
+	pool    *sql.DB
+	dialect database.Dialect
 }
 
-// getInsertID extracts the integer ID from an insert result.
-// upper/db returns different types depending on the database driver,
-// so this helper normalizes the result.
-// Returns 0 and an error if the ID is out of range or unsupported type.
-func getInsertID(id interface{}) (int, error) {
-	const maxInt = int(^uint(0) >> 1) // max int value for current platform
+// NewDB wraps a connection pool. databaseType is the framework's resolved
+// DATABASE_TYPE rather than a second reading of the environment: two readings
+// is how a driver alias added upstream silently stops working here. It picks
+// the placeholder syntax, since PostgreSQL rejects ?.
+func NewDB(pool *sql.DB, databaseType string) DB {
+	return DB{pool: pool, dialect: database.DialectFor(databaseType)}
+}
 
-	switch v := id.(type) {
-	case int64:
-		if v < 0 || v > int64(maxInt) {
-			return 0, fmt.Errorf("insert ID %d is out of range for int", v)
-		}
-		return int(v), nil
-	case int:
-		return v, nil
-	case uint64:
-		if v > uint64(maxInt) {
-			return 0, fmt.Errorf("insert ID %d is out of range for int", v)
-		}
-		return int(v), nil
-	case uint:
-		if v > uint(maxInt) {
-			return 0, fmt.Errorf("insert ID %d is out of range for int", v)
-		}
-		return int(v), nil
-	default:
-		return 0, fmt.Errorf("unsupported insert ID type: %T", id)
-	}
+// Table starts a query on one table. A builder collects one query and is then
+// spent, so every query starts here.
+func (db DB) Table(name string) *database.QueryBuilder {
+	return database.NewQueryBuilder(db.pool).WithDialect(db.dialect).Table(name)
 }

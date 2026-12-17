@@ -1,105 +1,58 @@
 package data
 
 import (
-    up "github.com/upper/db/v4"
-    "time"
+	"context"
+	"time"
+
+	"github.com/jimmitjoo/tjo/database"
 )
 
-// $MODELNAME$ struct
+// $MODELNAME$ is one row of $TABLENAME$. Columns map to fields by their db tag.
 type $MODELNAME$ struct {
-    ID        int       `db:"id,omitempty"`
-    CreatedAt time.Time `db:"created_at"`
-    UpdatedAt time.Time `db:"updated_at"`
+	ID        int       `db:"id,omitempty"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
 }
 
-// Table returns the table name
-func (t *$MODELNAME$) Table() string {
-    return "$TABLENAME$"
+// $MODELNAME$Model reads and writes $TABLENAME$.
+type $MODELNAME$Model struct {
+	db DB
 }
 
-// All gets all records from the database, using upper
-func (t *$MODELNAME$) All(condition up.Cond) ([]*$MODELNAME$, error) {
-    collection := upper.Collection(t.Table())
-    var all []*$MODELNAME$
-
-    res := collection.Find(condition)
-    err := res.All(&all)
-    if err != nil {
-        return nil, err
-    }
-
-    return all, err
+func (m $MODELNAME$Model) table() *database.QueryBuilder {
+	return m.db.Table("$TABLENAME$")
 }
 
-// Find gets one record from the database, by id, using upper
-func (t *$MODELNAME$) Find(id int) (*$MODELNAME$, error) {
-    var one $MODELNAME$
-    collection := upper.Collection(t.Table())
-
-    res := collection.Find(up.Cond{"id": id})
-    err := res.One(&one)
-    if err != nil {
-        return nil, err
-    }
-    return &one, nil
+// All returns every row, oldest first.
+func (m $MODELNAME$Model) All(ctx context.Context) ([]*$MODELNAME$, error) {
+	return database.All[*$MODELNAME$](ctx, m.table().OrderBy("id", "ASC"))
 }
 
-// Update updates a record in the database, using upper
-func (t *$MODELNAME$) Update(m $MODELNAME$) error {
-    m.UpdatedAt = time.Now()
-    collection := upper.Collection(t.Table())
-    res := collection.Find(m.ID)
-    err := res.Update(&m)
-    if err != nil {
-        return err
-    }
-    return nil
+// Find returns one row by id, or sql.ErrNoRows.
+func (m $MODELNAME$Model) Find(ctx context.Context, id int) (*$MODELNAME$, error) {
+	return database.One[*$MODELNAME$](ctx, m.table().Where("id", "=", id))
 }
 
-// Delete deletes a record from the database by id, using upper
-func (t *$MODELNAME$) Delete(id int) error {
-    collection := upper.Collection(t.Table())
-    res := collection.Find(id)
-    err := res.Delete()
-    if err != nil {
-        return err
-    }
-    return nil
+// Create inserts a row and returns its id.
+func (m $MODELNAME$Model) Create(ctx context.Context, row $MODELNAME$) (int, error) {
+	row.CreatedAt = time.Now()
+	row.UpdatedAt = row.CreatedAt
+	id, err := m.table().InsertGetID(ctx, database.Values(row))
+	return int(id), err
 }
 
-// Create inserts a model into the database, using upper
-func (t *$MODELNAME$) Create(m $MODELNAME$) (int, error) {
-    m.CreatedAt = time.Now()
-    m.UpdatedAt = time.Now()
-    collection := upper.Collection(t.Table())
-    res, err := collection.Insert(m)
-    if err != nil {
-        return 0, err
-    }
-
-    id, err := getInsertID(res.ID())
-    if err != nil {
-        return 0, err
-    }
-
-    return id, nil
+// Update writes every column of row except created_at, so a row built from a
+// form rather than loaded first does not erase when it was created.
+func (m $MODELNAME$Model) Update(ctx context.Context, row $MODELNAME$) error {
+	row.UpdatedAt = time.Now()
+	values := database.Values(row)
+	delete(values, "created_at")
+	_, err := m.table().Where("id", "=", row.ID).Update(ctx, values)
+	return err
 }
 
-// Builder is an example of using upper's sql builder
-func (t *$MODELNAME$) Builder(id int) ([]*$MODELNAME$, error) {
-    collection := upper.Collection(t.Table())
-
-    var result []*$MODELNAME$
-
-    err := collection.Session().
-        SQL().
-        SelectFrom(t.Table()).
-        Where("id > ?", id).
-        OrderBy("id").
-        All(&result)
-    if err != nil {
-        return nil, err
-    }
-    return result, nil
+// Delete removes a row by id.
+func (m $MODELNAME$Model) Delete(ctx context.Context, id int) error {
+	_, err := m.table().Where("id", "=", id).Delete(ctx)
+	return err
 }
-

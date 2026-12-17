@@ -7,6 +7,105 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking: one way to query, and it takes a context (#94)
+
+The readme taught the query builder, `tjo make model` generated upper/db, and
+`database.Model` was a third, map-based API. No request deadline or
+cancellation reached any of them. There is now one path: build with
+`QueryBuilder`, read with `database.All` / `database.One`, and pass the
+request's context to every call.
+
+- **Every executing method takes `ctx context.Context` first:** `Get`, `Count`,
+  `Exists`, `Insert`, `Update`, `Delete`, `SoftDelete`, `Restore`,
+  `ForceDelete`, `Raw`, `RawExec`, `Chunk`, `ChunkByID` and `Transaction`
+  (which now uses `BeginTx`). Add `ctx` (`r.Context()` in a handler) at each
+  call; the compiler finds them all.
+- **The `DB` interface** is now `QueryContext`, `QueryRowContext` and
+  `ExecContext`. `Prepare` and the unused `TxBeginner` are gone. `*sql.DB` and
+  `*sql.Tx` satisfy it as before.
+- **`QueryBuilder.First` is removed.** It returned a `*sql.Row` and discarded
+  the builder's validation error, so a rejected identifier ran whatever SQL
+  was left. Use `database.One[T](ctx, qb)`, which returns `sql.ErrNoRows` when
+  there is no row.
+- **`database.Model` is removed** (`NewModel`, `Find`, `All`, `Create`,
+  `Update`, `Delete`, `Query`). It had no callers in the framework. Its
+  automatic `deleted_at IS NULL` filter is now written where you read:
+  `.WhereNull("deleted_at")`, or a scope.
+- **Generated code no longer uses upper/db**, and `go.mod.txt` no longer
+  requires it. Each model is a row struct plus a `<Name>Model` that holds the
+  application's `data.DB`; every method takes `ctx` first (see
+  `docs/query-builder.md#models-in-an-application`). The project skeleton
+  (tjo-bare) replaces its package-global upper/db session with `data.DB`,
+  built by `data.NewDB(pool, databaseType)` and passed to `data.New`, so
+  `bootstrap.go` no longer has a setup step that has to be fatal.
+- **Existing projects:** code already generated keeps working on upper/db;
+  nothing rewrites it. Before running `tjo make model` or `tjo make auth`
+  from this CLI in a project created by v0.14.0 or earlier, copy the new
+  skeleton's `data/db.go` (keep the old session alongside it while old models
+  still use it), change `data.New` to take a `data.DB`, and in
+  `bootstrap.go` call `data.New(data.NewDB(app.Data.DB.Pool,
+  app.Config.Database.Type))`. Otherwise the generated code references a
+  `DB` the project does not have and does not compile.
+
+### Added
+
+- `database.All[T]` and `database.One[T]` scan rows into structs by `db` tag,
+  into pointers to structs, or into single-column values. Unknown columns are
+  ignored, so a migration that adds one does not break the binary deployed
+  before it; NULL becomes the zero value. Standard library reflection, no new
+  dependency.
+- `database.Values(v)` turns a tagged struct into the column map `Insert` and
+  `Update` take, leaving out `omitempty` fields that hold their zero value.
+- `QueryBuilder.InsertGetID(ctx, data)` returns the new row's id, with
+  `RETURNING id` on PostgreSQL, whose drivers do not implement
+  `LastInsertId`.
+- A builder created with a nil `*sql.DB` fails its queries with
+  `database.ErrNoConnection` instead of panicking. It still builds SQL.
+
+### Verification
+
+A test runs every executing method with a cancelled context and requires
+`context.Canceled` with the table untouched, and another cancels a `Count`
+over a view that would run for minutes. Pointing `Count` back at
+`context.Background()` makes the first fail and the second hang. The generated
+user, token and post models were run against PostgreSQL 17 (create, activate,
+lookup with token, TOTP, password hash, update, token insert and validation,
+post CRUD). On SQLite only the user model ran clean: see Known gaps. All four
+starters were scaffolded, extended with `make auth`, `model`, `controller`,
+`handler` and `api-controller`, and built, vetted and tested. MySQL was not
+run.
+
+### Fixed along the way
+
+- **`Table` on a builder that already has a table starts a new statement.** The
+  builder kept its conditions, so the second `tx.Table(...).Where(...)` inside
+  `Transaction` matched nothing and returned no error. The transfer example in
+  the query builder documentation debited one account and credited none.
+- `All` refuses a result where one column name appears twice for the same
+  field (a JOIN without aliases let the last one win), and a struct with no
+  `db` tag at all. A model that embeds `*Base` scans. `Values(nil)` no longer
+  panics, and `Insert` and `Update` refuse a statement with no columns.
+- `tjo make model` and `tjo make migration` work in a project that has not run
+  yet, on SQLite and MariaDB as well: there was no SQLite migration template,
+  the MySQL one held PostgreSQL syntax, and the template was looked up by
+  driver name.
+- The MySQL and SQLite auth migrations call the tokens column `first_name`, as
+  the PostgreSQL one and the `Token` model do. Inserting a token failed on
+  both.
+- A `tjo` that pins a newer framework than the project requires refuses to
+  generate Go code there, and says which of the two to upgrade. It used to
+  write code that did not build and exit 0.
+
+### Known gaps, found while doing this and not fixed here
+
+All predate this change; upper/db hit the same ones.
+
+- The blog starter's generic posts migration uses `id SERIAL PRIMARY KEY`,
+  which on SQLite is not an alias for the rowid: `id` stays NULL.
+- `SoftDelete` binds the string `"NOW()"` as a parameter rather than a
+  timestamp. `Chunk` and `ChunkByID` drop the dialect (and so emit `?` on
+  PostgreSQL), and `ChunkByID` never advances past the first chunk.
+
 ### Breaking: `New` creates nothing, and views and migrations can come from the binary
 
 A tjo application could not run from its binary alone (#95). `New` created nine
