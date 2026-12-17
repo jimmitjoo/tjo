@@ -505,3 +505,36 @@ func TestSkeletonRef(t *testing.T) {
 		})
 	}
 }
+
+// TestCLIVersion pins which version a binary believes it is. Only the release
+// build injects one, and the documented install is `go install ...@latest`, so
+// every binary installed that way called itself "dev" and cloned the skeleton's
+// default branch: `go install ...cmd/tjo@v0.14.0 && tjo version` printed "dev"
+// while `go version -m` on the same file showed v0.14.0.
+func TestCLIVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		injected string // core.Version: what -ldflags set, "dev" when nothing did
+		module   string // the main module's version in the build info
+		want     string
+	}{
+		{"go install of a release", "dev", "v0.14.0", "v0.14.0"},
+		{"release build", "v0.14.0", "(devel)", "v0.14.0"},
+		{"release build wins over the build info", "v0.14.0", "v0.13.0", "v0.14.0"},
+		// Everything below is a build of something that was never released, and
+		// has no skeleton tag to match.
+		{"go run and go test", "dev", "(devel)", "dev"},
+		{"no build info", "dev", "", "dev"},
+		{"checkout past the last tag", "dev", "v0.14.1-0.20260814182539-4066378db6a0", "dev"},
+		{"checkout with local changes", "dev", "v0.14.0+dirty", "dev"},
+		{"go install of a branch", "dev", "v0.14.1-0.20260814182539-4066378db6a0+incompatible", "dev"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := cliVersion(tt.injected, tt.module); got != tt.want {
+				t.Errorf("cliVersion(%q, %q) = %q, want %q", tt.injected, tt.module, got, tt.want)
+			}
+		})
+	}
+}

@@ -98,5 +98,7 @@ Two recurring failure modes in this codebase, both of which have shipped:
 - Commit messages describe the defect and the evidence, not the diff.
 - Prefer the standard library. v0.9.0 removed four dependencies by replacing
   them with stdlib calls or forty lines.
-- Go 1.25 is the language floor (`go.mod`), 1.26 the toolchain. Do not raise the
-  floor without a reason that names the feature.
+- Go 1.26 is the language floor (`go.mod`) and the toolchain line. Do not raise
+  the floor without a reason that names the feature, or the fix that cannot be
+  taken under the current one: it moved from 1.25 because golang.org/x/net,
+  golang.org/x/crypto and OpenTelemetry stopped shipping security fixes for it.

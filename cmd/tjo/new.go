@@ -105,7 +105,7 @@ func doNew(appName string, template string, dbType string) error {
 		Depth:    1,
 	}
 
-	if ref := skeletonRef(core.Version); ref != "" {
+	if ref := skeletonRef(version); ref != "" {
 		opts.ReferenceName = plumbing.NewTagReferenceName(ref)
 		opts.SingleBranch = true
 		color.Green("\tCloning skeleton application (%s)...", ref)
