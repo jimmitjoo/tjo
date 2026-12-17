@@ -48,9 +48,9 @@ myapp/
 ├── handlers/            # HTTP handlers
 ├── data/                # Models
 ├── middleware/          # Middleware
-├── views/               # Jet templates
+├── views/               # Jet templates, compiled into the binary
 ├── public/              # Static assets
-├── migrations/          # DB migrations (created by tjo make migration)
+├── migrations/          # DB migrations, compiled into the binary
 ├── .env.example         # Config template
 └── docker-compose.yml   # Dev services
 ```

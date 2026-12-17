@@ -7,7 +7,7 @@ tmp_dir = "tmp"
   delay = 500
   exclude_dir = ["tmp", "vendor", "node_modules", ".git"]
   exclude_regex = ["_test\\.go$"]
-  include_ext = ["go", "jet", "html"]
+  include_ext = ["go", "jet", "html", "tmpl", "sql"]
   kill_delay = "0s"
 
 [log]
