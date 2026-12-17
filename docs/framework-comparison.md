@@ -140,7 +140,7 @@ point of re-checking.
 | **GitHub Stars** | New | 89.0k | 32.6k | 40.0k | 8.4k | 32.4k | 13.2k | 25.6k |
 | **Type** | Full-stack | Minimalist | Minimalist | Minimalist | Full-stack | Full-stack | Full-stack | Feature-rich |
 | **Philosophy** | Laravel for Go | Express for Go | Balanced | Express for Go | Rails for Go | Django for Go | Play for Go | All-in-one |
-| **Go Version** | 1.25+ | 1.20+ | 1.18+ | 1.25+ | Latest 2 | 1.20+ | 1.18+ | 1.20+ |
+| **Go Version** | 1.26+ | 1.20+ | 1.18+ | 1.25+ | Latest 2 | 1.20+ | 1.18+ | 1.20+ |
 | **HTTP Engine** | net/http (Chi) | net/http | net/http | fasthttp | net/http | net/http | net/http | net/http |
 | **Last push** | Active | 2026-08-04 | 2026-08-04 | 2026-08-05 | 2026-03-21 | 2026-07-28 | **2023-10-28** | 2026-07-27 |
 
@@ -300,7 +300,7 @@ point of re-checking.
   the vector search
 - **Security first** - CSRF, rate limiting, validation, XSS built-in
 - **OpenTelemetry built-in** - Observability without extra work
-- **Modern stack** - Go 1.25, latest best practices
+- **Modern stack** - Go 1.26, latest best practices
 - **Admin panel** - Model-driven CRUD over your own structs, no build step. The
   thing that usually makes people pick Django, in Go
 - **Ops dashboard** - Errors, slow queries, queue and cron on a page you host,
