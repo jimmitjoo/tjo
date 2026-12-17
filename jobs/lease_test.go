@@ -2,7 +2,9 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -165,6 +167,93 @@ func TestExtendKeepsAClaimPastTheLockTimeout(t *testing.T) {
 		}
 		if err := q.Extend(ctx, taken); err != nil {
 			t.Errorf("extending the live claim: %v", err)
+		}
+	})
+}
+
+// impatient returns a queue on q's database whose connections give up on a
+// lock quickly, and how long a lock has to be held to make one write fail.
+// A production connection waits longer, and fails the same way when the wait
+// runs out or the database picks it as a deadlock victim.
+func impatient(t *testing.T, q *SQLQueue) (*SQLQueue, time.Duration) {
+	t.Helper()
+
+	var (
+		db   *sql.DB
+		err  error
+		hold time.Duration
+	)
+	switch q.dialect {
+	case DialectPostgres:
+		db, err = sql.Open("pgx", os.Getenv("TJO_TEST_POSTGRES_DSN")+"&lock_timeout=200")
+		hold = 300 * time.Millisecond
+	case DialectMySQL:
+		// One second is the shortest wait InnoDB can be given.
+		db, err = sql.Open("mysql", os.Getenv("TJO_TEST_MYSQL_DSN")+"&innodb_lock_wait_timeout=1")
+		hold = 1200 * time.Millisecond
+	default:
+		// No busy_timeout, so SQLITE_BUSY at once.
+		var seq int
+		var name, file string
+		if err := q.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &file); err != nil {
+			t.Fatal(err)
+		}
+		db, err = sql.Open("sqlite", file)
+		hold = 100 * time.Millisecond
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	return NewSQLQueue(db, q.name, q.dialect), hold
+}
+
+// A settle that the database refuses because of a lock must end where an
+// unrefused one would have: with the outcome written.
+//
+// Complete ran its UPDATE once. SQLITE_BUSY from SQLite's single writer, a lock
+// wait that timed out, or MySQL choosing the statement as a deadlock victim
+// ("Error 1213 (40001): Deadlock found when trying to get lock; try restarting
+// transaction", seen with workers claiming and settling at once) all ended it
+// there. The worker logged the error, the row stayed claimed, and a job that
+// had finished ran again when its lock went stale.
+func TestASettleRefusedOverALockIsTriedAgain(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+
+		if err := q.Push(NewJob("work", "default", nil)); err != nil {
+			t.Fatal(err)
+		}
+		job, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		settler, hold := impatient(t, q)
+
+		// Somebody else has the row locked, for longer than one try waits.
+		tx, err := q.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, q.rebind(`UPDATE tjo_jobs SET updated_at = updated_at WHERE id = ?`), job.ID); err != nil {
+			t.Fatal(err)
+		}
+		released := make(chan error, 1)
+		go func() {
+			time.Sleep(hold)
+			released <- tx.Commit()
+		}()
+
+		if err := settler.Complete(ctx, job); err != nil {
+			t.Errorf("Complete gave up on a lock that was released %s later: %v", hold, err)
+		}
+		if err := <-released; err != nil {
+			t.Fatal(err)
+		}
+		if status, _, _ := lockOf(t, q, job.ID); status != "completed" {
+			t.Errorf("row is %s, want completed", status)
 		}
 	})
 }

@@ -316,7 +316,11 @@ const claimable = `queue = ?
 const waiting = `('pending', 'retrying', 'scheduled')`
 
 func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now, stale time.Time) (*Job, error) {
-	tx, err := q.db.BeginTx(ctx, nil)
+	// READ COMMITTED, which is Postgres's default and not MySQL's. Under
+	// REPEATABLE READ InnoDB locks the gaps of the index range the SELECT
+	// scans as well as the row it takes, and concurrent claims and settles
+	// deadlock on those.
+	tx, err := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
 	}
@@ -424,21 +428,51 @@ func (q *SQLQueue) fenced(ctx context.Context, job *Job, set string, args ...any
 		return ErrLeaseLost
 	}
 
-	res, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET `+set+` WHERE id = ? AND status = 'running' AND locked_by = ?`),
-		append(args, job.ID, job.lease)...)
-	if err != nil {
-		return err
+	query := q.rebind(`UPDATE tjo_jobs SET ` + set + ` WHERE id = ? AND status = 'running' AND locked_by = ?`)
+	args = append(args, job.ID, job.lease)
+
+	// Tried again when it fails, whatever the failure. The databases refuse a
+	// write for reasons that have nothing to do with it: MySQL picks a
+	// deadlock victim (error 1213) among workers settling and claiming at the
+	// same moment, SQLite gives up waiting for its one writer. A settle that
+	// stopped there left the row claimed, and a job that had finished ran
+	// again once its lock went stale. Trying again is safe for the reason
+	// above, so there is no list of error codes to keep per driver.
+	var failed error
+	for try := 0; ; try++ {
+		res, err := q.db.ExecContext(ctx, query, args...)
+		if err == nil {
+			n, err := res.RowsAffected()
+			switch {
+			case err != nil:
+				return err
+			case n > 0:
+				return nil
+			case failed != nil:
+				// Either the claim is gone, or the try that failed had been
+				// applied after all. The row is right in both cases; which
+				// one it was cannot be told from here.
+				return fmt.Errorf("%w (an earlier try failed: %v)", ErrLeaseLost, failed)
+			default:
+				return ErrLeaseLost
+			}
+		}
+
+		failed = err
+		if try == settleRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(10<<try) * time.Millisecond):
+		}
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrLeaseLost
-	}
-	return nil
 }
+
+// settleRetries is how many more times a refused write is tried: after 10, 20,
+// 40, 80 and 160 ms, a third of a second in all.
+const settleRetries = 5
 
 // Lease is how long a claim lasts when it is not extended: LockTimeout.
 func (q *SQLQueue) Lease() time.Duration { return q.LockTimeout }
