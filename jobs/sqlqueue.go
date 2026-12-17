@@ -187,8 +187,12 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 		return nil, err
 	}
 
+	// A delayed job is pending with a scheduled_at, which is also how Park
+	// leaves one. WithScheduledAt marks the job 'scheduled', the in-memory
+	// queue's word for it, and stored as that the row matched no claim: with a
+	// database, EnqueueIn and EnqueueAt enqueued jobs that never ran.
 	status := job.Status
-	if status == "" {
+	if status == "" || status == JobStatusScheduled {
 		status = JobStatusPending
 	}
 
@@ -260,9 +264,16 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 const claimable = `queue = ?
 	AND (scheduled_at IS NULL OR scheduled_at <= ?)
 	AND (
-		status IN ('pending', 'retrying')
+		status IN ` + waiting + `
 		OR (status = 'running' AND locked_at IS NOT NULL AND locked_at < ?)
 	)`
+
+// waiting is every status a job has while it is in the queue and not claimed.
+//
+// 'scheduled' is no longer written, but rows written before that was fixed are
+// still in tables, and during a rolling deploy an older binary still writes
+// them. Leaving it out would strand those jobs for good.
+const waiting = `('pending', 'retrying', 'scheduled')`
 
 func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, stale time.Time) (*Job, error) {
 	tx, err := q.db.BeginTx(ctx, nil)
@@ -408,7 +419,7 @@ func (q *SQLQueue) Park(ctx context.Context, jobID string, until time.Time) erro
 func (q *SQLQueue) Size() int {
 	var n int
 	_ = q.db.QueryRow(q.rebind(
-		`SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status IN ('pending', 'retrying')`), q.name).Scan(&n)
+		`SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status IN `+waiting), q.name).Scan(&n)
 	return n
 }
 
@@ -513,7 +524,7 @@ func (q *SQLQueue) Oldest(ctx context.Context) (time.Duration, error) {
 	// while three jobs sat in the queue.
 	var created sql.NullTime
 	err := q.db.QueryRowContext(ctx, q.rebind(
-		`SELECT created_at FROM tjo_jobs WHERE queue = ? AND status IN ('pending', 'retrying')
+		`SELECT created_at FROM tjo_jobs WHERE queue = ? AND status IN ` + waiting + `
 		 ORDER BY created_at ASC LIMIT 1`),
 		q.name).Scan(&created)
 	switch {
@@ -570,7 +581,7 @@ func (q *SQLQueue) Peek() (*Job, error) {
 	now := time.Now().UTC()
 	row := q.db.QueryRow(q.rebind(
 		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE queue = ? AND status IN ('pending', 'retrying')
+		 WHERE queue = ? AND status IN ` + waiting + `
 		   AND (scheduled_at IS NULL OR scheduled_at <= ?)
 		 ORDER BY priority DESC, created_at ASC LIMIT 1`), q.name, now)
 	return q.scanClaim(row)

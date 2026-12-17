@@ -318,18 +318,96 @@ func TestCompleteRemovesTheJobFromTheQueue(t *testing.T) {
 	}
 }
 
-func TestScheduledJobsAreNotClaimedEarly(t *testing.T) {
-	q := sqliteQueue(t)
-	ctx := context.Background()
+// A delayed job waits for its time and then runs.
+//
+// This used to assert only the first half, with a job an hour away, and that
+// half passed for the wrong reason: WithScheduledAt marks the job 'scheduled',
+// the claim took 'pending' and 'retrying', so the job was not claimed early
+// because it was never going to be claimed at all.
+func TestADelayedJobIsClaimedWhenItsTimeComesAndNotBefore(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
 
-	job := NewJob("work", "default", nil).WithScheduledAt(time.Now().Add(time.Hour))
-	if err := q.Push(job); err != nil {
-		t.Fatal(err)
-	}
+		due := time.Now().Add(400 * time.Millisecond)
+		job := NewJob("work", "default", nil).WithScheduledAt(due)
+		if err := q.Push(job); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
-		t.Error("a job scheduled for the future was claimed now")
-	}
+		if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
+			t.Fatalf("a job scheduled for later was claimed now: %v", err)
+		}
+		if n := q.Size(); n != 1 {
+			t.Errorf("Size() = %d, want 1: a delayed job is waiting", n)
+		}
+
+		time.Sleep(time.Until(due) + 100*time.Millisecond)
+
+		got, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatalf("a delayed job was not claimable after its time: %v", err)
+		}
+		if got.ID != job.ID {
+			t.Errorf("claimed %s, want %s", got.ID, job.ID)
+		}
+	})
+}
+
+// The same through the path an application takes: JobManager.EnqueueIn and a
+// worker. With a database this job stayed at 'scheduled' and never ran; it was
+// still there six seconds after a 10 ms delay.
+func TestEnqueueInRunsTheJobOnAnSQLQueue(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		cfg := DefaultManagerConfig()
+		cfg.DefaultWorkers = 2
+		cfg.MaxQueueSize = 0
+		cfg.NewQueue = func(string) Queue { return q }
+		jm := NewJobManager(cfg)
+
+		ran := make(chan struct{}, 1)
+		jm.RegisterHandlerFunc("later", func(context.Context, *Job) error {
+			ran <- struct{}{}
+			return nil
+		})
+		if err := jm.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer jm.Stop()
+
+		if err := jm.EnqueueIn(NewJob("later", "", nil), 10*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a job enqueued with a 10 ms delay had not run after 5 s")
+		}
+	})
+}
+
+// Rows written as 'scheduled' before the fix, or by an older binary during a
+// rolling deploy, must still run.
+func TestARowStoredAsScheduledIsStillClaimed(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		job := NewJob("work", "default", nil)
+		if err := q.Push(job); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.db.Exec(q.rebind(
+			`UPDATE tjo_jobs SET status = 'scheduled', scheduled_at = ? WHERE id = ?`),
+			time.Now().UTC().Add(-time.Minute), job.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := q.TryPop(context.Background(), "w1")
+		if err != nil {
+			t.Fatalf("a due row at status 'scheduled' was not claimed: %v", err)
+		}
+		if got.ID != job.ID {
+			t.Errorf("claimed %s, want %s", got.ID, job.ID)
+		}
+	})
 }
 
 // SQLQueue must satisfy the existing Queue interface, so it drops into the
