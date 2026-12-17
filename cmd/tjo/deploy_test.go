@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jimmitjoo/tjo/core"
 )
 
 func TestLoadDeployConfig(t *testing.T) {
@@ -173,11 +175,37 @@ func TestDeployLeavesEmbeddedDirectoriesBehind(t *testing.T) {
 	}
 }
 
-// TestGeneratorsCreateTheirFolder: tjo make mail wrote into email/ and relied
-// on tjo.New having created it on some earlier boot (issue #95).
-func TestGeneratorsCreateTheirFolder(t *testing.T) {
-	target := filepath.Join(t.TempDir(), "email", "welcome.html.tmpl")
-	if err := copyDataToFile([]byte("hi"), target); err != nil {
+// TestMakeMailCreatesItsFolder: tjo make mail writes into email/, which
+// tjo.New used to create on boot and no longer does (issue #95). The first
+// fix put the MkdirAll in copyDataToFile and tested that helper, while mail
+// goes through copyFileFromTemplate, so the command still failed in every
+// project. This runs the command.
+func TestMakeMailCreatesItsFolder(t *testing.T) {
+	previous := cfg
+	cfg = &core.CLIConfig{RootPath: t.TempDir()}
+	t.Cleanup(func() { cfg = previous })
+
+	if err := doMake("mail", "Welcome"); err != nil {
+		t.Fatalf("tjo make mail in a project without email/: %v", err)
+	}
+	for _, name := range []string{"welcome.html.tmpl", "welcome.plain.tmpl"} {
+		if _, err := os.Stat(filepath.Join(cfg.RootPath, "email", name)); err != nil {
+			t.Error(err)
+		}
+	}
+
+	// Creating the folder must not turn the generator into one that
+	// overwrites: a second run still refuses.
+	if err := doMake("mail", "Welcome"); err == nil {
+		t.Error("a second tjo make mail overwrote the existing template")
+	}
+}
+
+// TestCopyDataToFileCreatesItsFolder: the other helper generators write
+// through, for content that does not come from a template file.
+func TestCopyDataToFileCreatesItsFolder(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "migrations", "1_sessions.down.sql")
+	if err := copyDataToFile([]byte("DROP TABLE sessions;"), target); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(target); err != nil {
