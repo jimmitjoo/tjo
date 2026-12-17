@@ -20,6 +20,7 @@ import (
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/otel"
 	"github.com/jimmitjoo/tjo/render"
+	"github.com/jimmitjoo/tjo/security"
 	"github.com/jimmitjoo/tjo/sms"
 	"github.com/robfig/cron/v3"
 )
@@ -41,6 +42,22 @@ type HTTPService struct {
 	Session  *scs.SessionManager
 	Render   *render.Render
 	JetViews *jet.Set
+
+	// Security is the header and CORS policy the router applies to every
+	// response. New fills it from DEBUG and CORS_ALLOWED_ORIGINS; change its
+	// fields before the server starts. It is read once, at the first request.
+	Security security.SecurityConfig
+
+	securityDisabled bool
+}
+
+// DisableSecurityMiddleware takes the security headers and CORS off the
+// router. They used to be one line in the skeleton's routes.go, which made
+// leaving them out the default for anything not built from the skeleton
+// (issue #93). Turning them off is now this call, so it cannot happen by
+// omission. Call it before the server starts.
+func (h *HTTPService) DisableSecurityMiddleware() {
+	h.securityDisabled = true
 }
 
 // DataService handles database, caching, and file storage
