@@ -27,6 +27,7 @@ func (h *Handlers) $CONTROLLERNAME$Index(w http.ResponseWriter, r *http.Request)
 	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/index", nil, &render.TemplateData{Data: data})
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -57,6 +58,7 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/show", nil, &render.TemplateData{Data: data})
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -68,6 +70,7 @@ func (h *Handlers) $CONTROLLERNAME$Create(w http.ResponseWriter, r *http.Request
 	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/create", nil, &render.TemplateData{Data: data})
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -126,6 +129,7 @@ func (h *Handlers) $CONTROLLERNAME$Edit(w http.ResponseWriter, r *http.Request) 
 	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/edit", nil, &render.TemplateData{Data: data})
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
