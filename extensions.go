@@ -69,18 +69,26 @@ func (g *Tjo) requireConfiguredServices() error {
 	// the core sets its Redis cache as Data.Cache, so CACHE=badger without the
 	// module started and silently cached in Redis.
 	if g.Config.App.Cache == "badger" && (g.Data.Cache == nil || g.Data.Cache == cache.Cache(g.Data.redisCache)) {
-		missing = append(missing, "CACHE=badger needs badgercache.NewModule()")
+		missing = append(missing, "CACHE=badger needs badgercache.NewModule() (github.com/jimmitjoo/tjo/cache/badgercache)")
 	}
 	if g.Config.Storage.IsS3Enabled() && !g.Data.Files.Has("s3") {
-		missing = append(missing, "S3_* is set and needs s3filesystem.NewModule()")
+		missing = append(missing, "S3_* is set and needs s3filesystem.NewModule() (github.com/jimmitjoo/tjo/filesystems/s3filesystem)")
+	}
+	// Mail settings used to make the core build a mailer. Without this check
+	// an application that upgraded without the module started normally and
+	// found out at its first send, from ErrNoMailer.
+	if g.Config.Mail.SMTPHost != "" || g.Config.Mail.API != "" {
+		if _, none := g.Background.Mail.(noMailer); none {
+			missing = append(missing, "SMTP_HOST or MAILER_API is set and needs email.NewModule() (github.com/jimmitjoo/tjo/email)")
+		}
 	}
 	if g.Config.App.SMSProvider != "" {
 		if _, none := g.Background.SMS.(noSMSSender); none {
-			missing = append(missing, "SMS_PROVIDER is set and needs sms.NewModule()")
+			missing = append(missing, "SMS_PROVIDER is set and needs sms.NewModule() (github.com/jimmitjoo/tjo/sms)")
 		}
 	}
 	if g.Config.OTel.IsEnabled() && g.Logging.Tracer == nil {
-		missing = append(missing, "OTEL_ENABLED=true needs otel.NewModule()")
+		missing = append(missing, "OTEL_ENABLED=true needs otel.NewModule() (github.com/jimmitjoo/tjo/otel)")
 	}
 
 	// A warning, not an error, for MinIO alone. Every .env that tjo new

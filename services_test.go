@@ -19,6 +19,7 @@ func setServiceEnv(t *testing.T) {
 		"SESSION_TYPE": "cookie", "COOKIE_NAME": "tjo", "COOKIE_LIFETIME": "1440",
 		"DATABASE_TYPE": "", "CACHE": "", "SMS_PROVIDER": "", "OTEL_ENABLED": "false",
 		"S3_KEY": "", "S3_SECRET": "", "S3_BUCKET": "", "MINIO_ENDPOINT": "", "MINIO_SECRET": "", "MINIO_BUCKET": "",
+		"SMTP_HOST": "", "MAILER_API": "",
 		"KEY": "12345678901234567890123456789012",
 	} {
 		t.Setenv(k, v)
@@ -80,6 +81,8 @@ func TestConfiguredServiceWithoutItsModuleIsAnError(t *testing.T) {
 		// cache" is the wrong question: there is one, and it is not Badger.
 		{"badger beside redis sessions", "badgercache.NewModule()", map[string]string{"CACHE": "badger", "SESSION_TYPE": "redis", "REDIS_HOST": "127.0.0.1"}},
 		{"s3", "s3filesystem.NewModule()", map[string]string{"S3_KEY": "k", "S3_SECRET": "s", "S3_BUCKET": "b"}},
+		{"email over smtp", "email.NewModule()", map[string]string{"SMTP_HOST": "smtp.example.com"}},
+		{"email over an api", "email.NewModule()", map[string]string{"MAILER_API": "mailgun"}},
 		{"sms", "sms.NewModule()", map[string]string{"SMS_PROVIDER": "twilio"}},
 		{"otel", "otel.NewModule()", map[string]string{"OTEL_ENABLED": "true", "OTEL_SERVICE_NAME": "svc", "OTEL_EXPORTER": "none"}},
 	}
