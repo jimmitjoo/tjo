@@ -5,6 +5,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/api"
 )
 
 // newBareApp builds an application with nothing but New: no skeleton, no
@@ -160,6 +163,56 @@ func TestConfiguredOriginsArePreflightedWithPATCH(t *testing.T) {
 	if !strings.Contains(w.Header().Get("Access-Control-Allow-Methods"), "PATCH") {
 		t.Errorf("Access-Control-Allow-Methods = %q, want PATCH in it", w.Header().Get("Access-Control-Allow-Methods"))
 	}
+}
+
+// TestPreflightForAnotherOriginReachesTheApplication: with origins configured,
+// the root CORS layer answered every preflight, including those for an origin
+// it does not list. An API group that allows more than the root does, here
+// api.CORS("*"), then never saw its own preflights: the browser got a 204
+// without Access-Control-Allow-Origin and refused the real request.
+func TestPreflightForAnotherOriginReachesTheApplication(t *testing.T) {
+	g := newBareApp(t)
+	g.HTTP.Security.AllowedOrigins = []string{"https://app.example"}
+	g.HTTP.Router.Route("/api", func(r chi.Router) {
+		r.Use(api.CORS([]string{"*"}))
+		r.Get("/thing", func(w http.ResponseWriter, r *http.Request) {})
+	})
+
+	preflight := func(origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodOptions, "/api/thing", nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Access-Control-Request-Method", "GET")
+		w := httptest.NewRecorder()
+		g.HTTP.Router.ServeHTTP(w, req)
+		return w
+	}
+
+	if got := preflight("https://partner.example").Header().Get("Access-Control-Allow-Origin"); got != "https://partner.example" {
+		t.Errorf("an origin only the API allows: Access-Control-Allow-Origin = %q, the API's CORS did not answer", got)
+	}
+
+	// The origin the framework does list is still answered by the framework,
+	// and a cache has to key on Origin either way.
+	w := preflight("https://app.example")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Errorf("a configured origin: Access-Control-Allow-Origin = %q", got)
+	}
+	for _, origin := range []string{"https://partner.example", "https://app.example"} {
+		if got := preflight(origin).Header().Values("Vary"); !contains(got, "Origin") {
+			t.Errorf("%s: Vary = %q, want Origin in it", origin, got)
+		}
+	}
+}
+
+func contains(values []string, want string) bool {
+	for _, v := range values {
+		for _, part := range strings.Split(v, ",") {
+			if strings.TrimSpace(part) == want {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // TestNewRefusesAnEmptyKeyOutsideDebug: the start-up half of issue #93.

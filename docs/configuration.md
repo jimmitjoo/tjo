@@ -305,8 +305,10 @@ CORS when `CORS_ALLOWED_ORIGINS` names at least one origin. The policy is
 `security.ProductionSecurityConfig()`, or `security.DevelopmentSecurityConfig()`
 when `DEBUG=true`, with the origins above.
 
-With no origins configured the framework leaves CORS alone, so `OPTIONS`
-preflights reach `api.CORS` or an application's own CORS middleware.
+The framework answers CORS only for the origins in that list. A request from
+any other origin passes through untouched, so its `OPTIONS` preflight reaches
+`api.CORS` or an application's own CORS middleware further in. An API group can
+therefore allow more origins than the application as a whole.
 
 Adjust it after `New`, before the server starts. It is read at the first
 request:

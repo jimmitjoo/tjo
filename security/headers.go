@@ -372,15 +372,28 @@ func ContentTypeMiddleware(allowedTypes map[string][]string) func(next http.Hand
 // likewise refuse the admin panel's 32 MiB uploads. Both are per-route
 // decisions; mount RequestSizeMiddleware and TimeoutMiddleware where they fit.
 //
-// CORS is applied only when AllowedOrigins is non-empty. CORSMiddleware
-// answers every OPTIONS request itself, so at the root with nothing to allow
-// it would only intercept preflights meant for api.CORS or an application's
-// own CORS handler further in, and answer them without their headers.
+// CORS is applied only to requests from an origin in AllowedOrigins.
+// CORSMiddleware answers every OPTIONS request itself, so at the root it would
+// also take the preflights meant for api.CORS or an application's own CORS
+// handler further in, for origins those allow and this list does not, and
+// answer them without their headers. For any other origin this layer stands
+// aside: whatever is mounted further in decides, and if nothing is, the
+// request gets no CORS headers, which is the refusal it would have got here.
 func HeadersAndCORS(config SecurityConfig) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		handler := SecurityHeadersMiddleware(config)(next)
 		if len(config.AllowedOrigins) > 0 {
-			handler = CORSMiddleware(config)(handler)
+			headers, cors := handler, CORSMiddleware(config)(handler)
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if isOriginAllowed(r.Header.Get("Origin"), config.AllowedOrigins) {
+					cors.ServeHTTP(w, r)
+					return
+				}
+				// Still varies by Origin: a cache must not hand this answer,
+				// which has no Access-Control-Allow-Origin, to a listed origin.
+				w.Header().Add("Vary", "Origin")
+				headers.ServeHTTP(w, r)
+			})
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), securedKey{}, true)))
