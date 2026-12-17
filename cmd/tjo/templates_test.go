@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -252,6 +253,110 @@ func TestTheLoginViewIsTranslatable(t *testing.T) {
 		if bytes.Contains(content, []byte(english)) {
 			t.Errorf("login.jet still contains the literal %q", english)
 		}
+	}
+}
+
+// TestGeneratedHandlersAnswer500OnRenderError verifies that every generated
+// handler calling Render.Page responds with an HTTP 500 error (via Error500
+// or http.Error) when rendering fails, instead of logging and returning an
+// empty 200. See issue #122.
+func TestGeneratedHandlersAnswer500OnRenderError(t *testing.T) {
+	hasErrorResponse := func(block *ast.BlockStmt) bool {
+		found := false
+		ast.Inspect(block, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if sel.Sel.Name == "Error500" {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	callsRenderPage := func(node ast.Node) bool {
+		found := false
+		ast.Inspect(node, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Page" {
+				return true
+			}
+			if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "Render" {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	checked := 0
+	for _, file := range goTemplateFiles(t) {
+		data, err := templateFS.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(data, []byte("Render.Page(")) {
+			continue
+		}
+
+		src := substitutePlaceholders(string(data))
+		// Starter templates also use ${APP_NAME}.
+		src = strings.ReplaceAll(src, "${APP_NAME}", "example.com/app")
+
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, file, src, 0)
+		if err != nil {
+			t.Fatalf("%s failed to parse: %v", file, err)
+		}
+
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			block, ok := n.(*ast.BlockStmt)
+			if !ok {
+				return true
+			}
+			for i, stmt := range block.List {
+				// Case 1: if err := h.App.HTTP.Render.Page(...); err != nil { ... }
+				if ifStmt, ok := stmt.(*ast.IfStmt); ok && ifStmt.Init != nil && callsRenderPage(ifStmt.Init) {
+					checked++
+					if !hasErrorResponse(ifStmt.Body) {
+						pos := fset.Position(ifStmt.Pos())
+						t.Errorf("%s:%d: Render.Page error branch does not write a 500 response", file, pos.Line)
+					}
+					continue
+				}
+				// Case 2: err := h.App.HTTP.Render.Page(...)\n if err != nil { ... }
+				if assign, ok := stmt.(*ast.AssignStmt); ok && callsRenderPage(assign) {
+					checked++
+					if i+1 >= len(block.List) {
+						pos := fset.Position(assign.Pos())
+						t.Errorf("%s:%d: Render.Page error is not checked", file, pos.Line)
+						continue
+					}
+					ifStmt, ok := block.List[i+1].(*ast.IfStmt)
+					if !ok || !hasErrorResponse(ifStmt.Body) {
+						pos := fset.Position(assign.Pos())
+						t.Errorf("%s:%d: Render.Page error branch does not write a 500 response", file, pos.Line)
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	if checked == 0 {
+		t.Fatal("checked 0 Render.Page call sites; test is asserting nothing")
 	}
 }
 

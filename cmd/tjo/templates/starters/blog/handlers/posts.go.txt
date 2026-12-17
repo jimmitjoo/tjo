@@ -22,6 +22,7 @@ func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
 	err = h.App.HTTP.Render.Page(w, r, "posts/index", vars, nil)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -46,6 +47,7 @@ func (h *Handlers) PostsShow(w http.ResponseWriter, r *http.Request) {
 	err = h.App.HTTP.Render.Page(w, r, "posts/show", vars, nil)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -54,6 +56,7 @@ func (h *Handlers) PostsNew(w http.ResponseWriter, r *http.Request) {
 	err := h.App.HTTP.Render.Page(w, r, "posts/new", nil, nil)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -104,6 +107,7 @@ func (h *Handlers) PostsEdit(w http.ResponseWriter, r *http.Request) {
 	err = h.App.HTTP.Render.Page(w, r, "posts/edit", vars, nil)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
+		h.App.Error500(w, r)
 	}
 }
 
