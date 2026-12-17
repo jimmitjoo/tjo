@@ -270,8 +270,18 @@ func (qb *QueryBuilder) Transaction(ctx context.Context, fn func(tx *QueryBuilde
 	return nil
 }
 
-// Table sets the table name for the query
+// Table names the table, and on a builder that already has one it starts a new
+// statement: the conditions, columns, joins, ordering and limits of the last
+// one are dropped, and the connection and dialect are kept.
+//
+// The builder used to keep everything. Inside Transaction there is one builder
+// for the whole callback, so the second tx.Table("accounts").Where(...) of a
+// transfer read "WHERE id = 1 AND id = 2", updated nothing and returned no
+// error. What is set before the first Table still applies to it.
 func (qb *QueryBuilder) Table(table string) *QueryBuilder {
+	if qb.table != "" {
+		*qb = QueryBuilder{db: qb.db, rawDB: qb.rawDB, dialect: qb.dialect}
+	}
 	if !isValidIdentifier(table) {
 		qb.err = fmt.Errorf("invalid table name: %q", table)
 		return qb

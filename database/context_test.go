@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,5 +177,79 @@ func TestCancellingTheContextStopsARunningQuery(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("the query ran for %s after its context was cancelled", elapsed)
+	}
+}
+
+// TestTableStartsANewStatement runs the transfer from docs/query-builder.md.
+//
+// The builder kept its conditions when Table was called again, so the second
+// update inside a transaction read "WHERE id = 1 AND id = 2", matched nothing,
+// and reported no error: the money left one account and reached none. Every
+// example that names a table twice on one builder had the same fault, and the
+// transaction callback hands out exactly one builder.
+func TestTableStartsANewStatement(t *testing.T) {
+	db := openMemory(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 100)`); err != nil {
+		t.Fatal(err)
+	}
+
+	err := NewQueryBuilder(db).Transaction(ctx, func(tx *QueryBuilder) error {
+		if _, err := tx.Table("accounts").Where("id", "=", 1).Update(ctx, map[string]interface{}{"balance": 70}); err != nil {
+			return err
+		}
+		res, err := tx.Table("accounts").Where("id", "=", 2).Update(ctx, map[string]interface{}{"balance": 130})
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Errorf("the second update changed %d rows, want 1", n)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	balances := map[int64]int64{}
+	rows, err := db.Query(`SELECT id, balance FROM accounts`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, balance int64
+		if err := rows.Scan(&id, &balance); err != nil {
+			t.Fatal(err)
+		}
+		balances[id] = balance
+	}
+	if balances[1] != 70 || balances[2] != 130 {
+		t.Errorf("balances = %v, want 1:70 2:130", balances)
+	}
+
+	// Everything a statement collected goes with it, not only the conditions,
+	// and what was set before the first Table still applies to it.
+	qb := NewQueryBuilder(db).WithDialect(DialectDollar)
+	first, _, err := qb.Where("id", "=", 1).Table("accounts").OrderBy("id", "DESC").Limit(1).ToSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(first, "WHERE") {
+		t.Errorf("a condition set before the first Table was dropped: %s", first)
+	}
+	second, params, err := qb.Table("things").ToSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(second, "WHERE") || strings.Contains(second, "ORDER BY") || strings.Contains(second, "LIMIT") || len(params) != 0 {
+		t.Errorf("the second statement inherited from the first: %s %v", second, params)
+	}
+	third, _, _ := qb.Table("things").Where("id", "=", 1).ToSQL()
+	if !strings.Contains(third, "$1") {
+		t.Errorf("the dialect did not carry over to the next statement: %s", third)
 	}
 }

@@ -365,6 +365,9 @@ result, err := qb.Table("users").Where("id", "=", 1).Delete(ctx)
 The transaction is bound to `ctx`: if it is cancelled before the function
 returns, the transaction is rolled back.
 
+`tx` is one builder for the whole function. Each `tx.Table(...)` starts a new
+statement, so the conditions of one do not carry into the next.
+
 ```go
 err := qb.Transaction(ctx, func(tx *database.QueryBuilder) error {
     // All operations use the same transaction
