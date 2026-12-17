@@ -402,6 +402,10 @@ func deployExtras(root string) []string {
 func embeds(root, dir string) bool {
 	files, _ := filepath.Glob(filepath.Join(root, "*.go"))
 	for _, file := range files {
+		// A test file's embeds are compiled into the test binary only.
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
 		data, err := os.ReadFile(file)
 		if err != nil {
 			continue

@@ -174,6 +174,19 @@ func TestDeployLeavesEmbeddedDirectoriesBehind(t *testing.T) {
 			}
 		})
 	}
+
+	// A directive in a test file embeds into the test binary. The one that is
+	// deployed still reads the directory from disk.
+	t.Run("embeds in a test file only", func(t *testing.T) {
+		dir := project(t, "package main\n")
+		test := "package main\n\n//go:embed views all:migrations\nvar fixtures embed.FS\n"
+		if err := os.WriteFile(filepath.Join(dir, "main_test.go"), []byte(test), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(deployExtras(dir), " "); got != ".env views public migrations" {
+			t.Errorf("ships %q, want everything", got)
+		}
+	})
 }
 
 // TestMakeMailCreatesItsFolder: tjo make mail writes into email/, which
