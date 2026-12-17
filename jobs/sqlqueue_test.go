@@ -507,3 +507,44 @@ func TestJobsEnqueuedInTheSameSecondAreClaimedInOrder(t *testing.T) {
 		}
 	})
 }
+
+// When a job comes due must not depend on the zone its time was written in.
+//
+// SQLite stores a time as the text it was given and compares text. Jobs were
+// stored in local time and the claim compared against UTC, so a job due a
+// minute ago in +02:00 was two hours from running, and one due in a minute in
+// -05:00 ran now. The zones are explicit because CI runs in UTC, where local
+// time and UTC are the same text and a test relying on the machine's zone
+// could not fail.
+func TestWhenAJobIsDueDoesNotDependOnItsTimeZone(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+		east := time.FixedZone("east", 2*60*60)
+		west := time.FixedZone("west", -5*60*60)
+
+		notYet := NewJob("work", "default", nil)
+		at := time.Now().In(west).Add(time.Minute)
+		notYet.ScheduledAt = &at
+		if err := q.Push(notYet); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
+			t.Fatalf("a job due in a minute, written in -05:00, was claimed now: %v, %v", got, err)
+		}
+
+		due := NewJob("work", "default", nil)
+		at = time.Now().In(east).Add(-time.Minute)
+		due.ScheduledAt = &at
+		due.CreatedAt = time.Now().In(east)
+		if err := q.Push(due); err != nil {
+			t.Fatal(err)
+		}
+		got, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatalf("a job due a minute ago, written in +02:00, was not claimable: %v", err)
+		}
+		if got.ID != due.ID {
+			t.Errorf("claimed %s, want %s", got.ID, due.ID)
+		}
+	})
+}

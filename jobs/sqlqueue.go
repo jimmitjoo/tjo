@@ -192,10 +192,20 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 		status = JobStatusPending
 	}
 
+	// UTC, every time that is bound. SQLite has no time type: the driver
+	// stores the text of the value it is given, zone and all, and compares
+	// text. NewJob and EnqueueIn use local time and the claim compares against
+	// UTC, so east of Greenwich a job waited out its UTC offset before it ran,
+	// and west of it a delayed job ran that much early.
+	var scheduledAt any
+	if job.ScheduledAt != nil {
+		scheduledAt = job.ScheduledAt.UTC()
+	}
+
 	return []any{
 		job.ID, q.name, job.Type, int(job.Priority), string(payload),
 		string(status), job.Attempts, job.MaxAttempts,
-		job.ScheduledAt, job.CreatedAt, job.UpdatedAt,
+		scheduledAt, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
 	}, nil
 }
 
@@ -390,7 +400,7 @@ func (q *SQLQueue) Park(ctx context.Context, jobID string, until time.Time) erro
 	_, err := q.db.ExecContext(ctx, q.rebind(
 		`UPDATE tjo_jobs SET status = 'pending', scheduled_at = ?, locked_at = NULL, locked_by = NULL,
 		 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?
-		 WHERE id = ?`), until, time.Now().UTC(), jobID)
+		 WHERE id = ?`), until.UTC(), time.Now().UTC(), jobID)
 	return err
 }
 
