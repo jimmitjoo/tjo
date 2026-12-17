@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/). While the
 major version is 0, breaking changes may land in a minor release.
 
+## [Unreleased]
+
+### Fixed
+
+- **A `tjo` installed with `go install` did not know its own version.** Only the
+  release build injected one, so `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.14.0`
+  produced a binary that printed `dev` for `tjo version` and had `tjo new` clone
+  the skeleton's default branch instead of the matching tag. The CLI now falls
+  back to the module version the go command records in the binary. A build from
+  a checkout that is not exactly on a release tag is still `dev`. Binaries
+  already installed are unchanged: reinstall to get the fix.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login
