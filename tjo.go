@@ -490,6 +490,8 @@ func (g *Tjo) initLogger() {
 		Service:    g.AppName,
 		EnableJSON: enableJSON,
 	})
+	g.Logging.Error = g.Logging.Logger.StdLogger(logging.ErrorLevel)
+	g.Logging.Info = g.Logging.Logger.StdLogger(logging.InfoLevel)
 }
 
 func (g *Tjo) setupStructuredLogging() {
