@@ -10,14 +10,13 @@ package badgercache
 import (
 	"context"
 	"fmt"
-	"path/filepath"
-
-	"github.com/jimmitjoo/tjo"
-	"github.com/jimmitjoo/tjo/cache"
 	"path"
+	"path/filepath"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/cache"
 )
 
 // Cache is a cache.Cache on Badger.
@@ -67,22 +66,15 @@ func (b *Cache) Set(str string, value interface{}, ttl ...int) error {
 		return err
 	}
 
-	// Handle expiry
+	e := badger.NewEntry([]byte(key), encoded)
 	if len(ttl) > 0 {
-		b.Conn.Update(func(txn *badger.Txn) error {
-			e := badger.NewEntry([]byte(key), encoded).WithTTL(time.Second * time.Duration(ttl[0]))
-			err = txn.SetEntry(e)
-			return err
-		})
-	} else {
-		b.Conn.Update(func(txn *badger.Txn) error {
-			e := badger.NewEntry([]byte(key), encoded)
-			err = txn.SetEntry(e)
-			return err
-		})
+		e = e.WithTTL(time.Second * time.Duration(ttl[0]))
 	}
-
-	return nil
+	// Update's error is the write's outcome. It used to be discarded, so a
+	// write that failed (a closed database, a full disk) returned nil.
+	return b.Conn.Update(func(txn *badger.Txn) error {
+		return txn.SetEntry(e)
+	})
 }
 
 func (b *Cache) Forget(str string) error {

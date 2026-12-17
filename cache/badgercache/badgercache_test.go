@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/dgraph-io/badger/v4"
 )
 
 func TestBadgerCache_Has(t *testing.T) {
@@ -217,5 +219,27 @@ func TestBadgerCache_EmptyByMatchDoesNotAliasIteratorBuffers(t *testing.T) {
 		if _, err := testBadgerCache.Get(fmt.Sprintf("keeper:%d%s", i, pad)); err != nil {
 			t.Errorf("keeper:%d%s was deleted by EmptyByMatch(\"doomed:*\")", i, pad)
 		}
+	}
+}
+
+// TestBadgerCache_SetReportsAFailedWrite: Set discarded the error from
+// Update and returned nil, so a write that did not happen (here, to a closed
+// database) looked like one that did, and the caller went on to read a value
+// that was never stored.
+func TestBadgerCache_SetReportsAFailedWrite(t *testing.T) {
+	db, err := badger.Open(badger.DefaultOptions(t.TempDir()).WithLogger(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Cache{Conn: db}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Set("key", "value"); err == nil {
+		t.Error("Set without a TTL on a closed database returned nil")
+	}
+	if err := c.Set("key", "value", 60); err == nil {
+		t.Error("Set with a TTL on a closed database returned nil")
 	}
 }
