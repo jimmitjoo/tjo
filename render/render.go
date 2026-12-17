@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -136,7 +137,12 @@ func (g *Render) GoPage(w http.ResponseWriter, r *http.Request, view string, dat
 		views = os.DirFS(filepath.Join(g.RootPath, "views"))
 	}
 
-	tmpl, err := template.ParseFS(views, view+".page.tmpl")
+	// An fs.FS name is unrooted: "/home" and "./home" are invalid there, and
+	// both worked while this built an OS path with Sprintf. Jet's loader
+	// (fsLoader in the root package) normalises the same way.
+	name := strings.TrimPrefix(path.Clean("/"+view), "/")
+
+	tmpl, err := template.ParseFS(views, name+".page.tmpl")
 
 	if err != nil {
 		return err
