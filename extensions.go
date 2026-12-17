@@ -69,9 +69,6 @@ func (g *Tjo) requireConfiguredServices() error {
 	if g.Config.Storage.IsS3Enabled() && !g.Data.Files.Has("s3") {
 		missing = append(missing, "S3_* is set and needs s3filesystem.NewModule()")
 	}
-	if g.Config.Storage.IsMinIOEnabled() && !g.Data.Files.Has("minio") {
-		missing = append(missing, "MINIO_* is set and needs miniofilesystem.NewModule()")
-	}
 	if g.Config.App.SMSProvider != "" {
 		if _, none := g.Background.SMS.(noSMSSender); none {
 			missing = append(missing, "SMS_PROVIDER is set and needs sms.NewModule()")
@@ -79,6 +76,17 @@ func (g *Tjo) requireConfiguredServices() error {
 	}
 	if g.Config.OTel.IsEnabled() && g.Logging.Tracer == nil {
 		missing = append(missing, "OTEL_ENABLED=true needs otel.NewModule()")
+	}
+
+	// A warning, not an error, for MinIO alone. Every .env that tjo new
+	// generated before this check carried live MINIO_* values for a MinIO
+	// nobody had set up, so MINIO_SECRET being set says nothing about whether
+	// the application stores files there, and refusing to start broke every
+	// one of those projects on upgrade.
+	if g.Config.Storage.IsMinIOEnabled() && !g.Data.Files.Has("minio") {
+		g.Logging.Logger.Warn("MINIO_* is set but no module provides MinIO storage: pass " +
+			"miniofilesystem.NewModule() to New (github.com/jimmitjoo/tjo/filesystems/miniofilesystem) " +
+			"to store files there, or remove the MINIO_* settings")
 	}
 
 	if len(missing) == 0 {

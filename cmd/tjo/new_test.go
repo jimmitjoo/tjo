@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/jimmitjoo/tjo"
+	"github.com/joho/godotenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -510,6 +514,44 @@ func TestCLIVersion(t *testing.T) {
 			if got := cliVersion(tt.injected, tt.module); got != tt.want {
 				t.Errorf("cliVersion(%q, %q) = %q, want %q", tt.injected, tt.module, got, tt.want)
 			}
+		})
+	}
+}
+
+// TestGeneratedEnvStarts covers a defect of issue #97: the generated .env and
+// .env.example carried live MINIO_* values for a MinIO nobody had set up, and
+// once the core stopped building a MinIO client itself, New refused to start
+// for lack of the module. A project fresh out of tjo new did not run.
+//
+// The files are read through the environment rather than written as a .env
+// for New to load: godotenv never unsets a variable, so a loaded file would
+// leak PORT, MINIO_* and the rest into every later test in this binary.
+func TestGeneratedEnvStarts(t *testing.T) {
+	files := map[string]func() ([]byte, error){
+		"templates/env.txt":     func() ([]byte, error) { return templateFS.ReadFile("templates/env.txt") },
+		"skeleton/.env.example": func() ([]byte, error) { return skeletonFS.ReadFile("skeleton/.env.example") },
+	}
+	for name, read := range files {
+		t.Run(name, func(t *testing.T) {
+			data, err := read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := strings.ReplaceAll(string(data), "${APP_NAME}", "demo")
+			env = strings.ReplaceAll(env, "${KEY}", "12345678901234567890123456789012")
+			vars, err := godotenv.Unmarshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range vars {
+				t.Setenv(k, v)
+			}
+
+			app := &tjo.Tjo{}
+			if err := app.New(t.TempDir()); err != nil {
+				t.Fatalf("a project with the generated %s does not start: %v", name, err)
+			}
+			_ = app.Shutdown(context.Background())
 		})
 	}
 }

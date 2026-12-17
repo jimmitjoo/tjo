@@ -3,6 +3,8 @@ package tjo
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -84,5 +86,47 @@ func TestConfiguredServiceWithoutItsModuleIsAnError(t *testing.T) {
 				t.Errorf("New() = %v, want an error naming %s", err, want)
 			}
 		})
+	}
+}
+
+// captureStdout returns what f wrote to os.Stdout, where the structured
+// logger writes by default.
+func captureStdout(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	out := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		out <- string(b)
+	}()
+	defer func() { os.Stdout = orig }()
+	f()
+	w.Close()
+	return <-out
+}
+
+// TestMinIOSettingsWithoutTheModuleWarn: every .env that tjo new generated
+// before #97 carries live MINIO_* values for a MinIO the application never
+// used, so MinIO configured without its module is not evidence of a lost
+// upload. Refusing to start broke every existing project on upgrade; it is a
+// warning that names the line to add.
+func TestMinIOSettingsWithoutTheModuleWarn(t *testing.T) {
+	setServiceEnv(t)
+	t.Setenv("MINIO_ENDPOINT", "127.0.0.1:9000")
+	t.Setenv("MINIO_SECRET", "password")
+	t.Setenv("MINIO_BUCKET", "testbucket")
+
+	var err error
+	logged := captureStdout(t, func() { err = (&Tjo{}).New(t.TempDir()) })
+	if err != nil {
+		t.Fatalf("New() = %v, want it to start", err)
+	}
+	if !strings.Contains(logged, "miniofilesystem.NewModule()") {
+		t.Errorf("no warning naming miniofilesystem.NewModule(); logged:\n%s", logged)
 	}
 }
