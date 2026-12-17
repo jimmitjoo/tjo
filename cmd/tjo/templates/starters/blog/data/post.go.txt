@@ -18,6 +18,15 @@ type Post struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
+// Excerpt returns at most limit runes of the post content, appending "..." when truncated.
+func (p Post) Excerpt(limit int) string {
+	runes := []rune(p.Content)
+	if len(runes) <= limit {
+		return p.Content
+	}
+	return string(runes[:limit]) + "..."
+}
+
 // PostModel reads and writes the posts table.
 type PostModel struct {
 	db DB

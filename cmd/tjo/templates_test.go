@@ -5,7 +5,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"html/template"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path"
@@ -13,8 +16,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/fstest"
+	"time"
 
 	"github.com/jimmitjoo/tjo/core"
+	"github.com/jimmitjoo/tjo/render"
 )
 
 // Template .go.txt files are never compiled: they are embedded data, so neither
@@ -238,20 +244,20 @@ func TestGeneratedAuthHandlersContainNoEnglishMessages(t *testing.T) {
 // The login view is what #83's definition of done is measured on, so its
 // labels are keys rather than words.
 func TestTheLoginViewIsTranslatable(t *testing.T) {
-	content, err := templateFS.ReadFile("templates/views/login.jet")
+	content, err := templateFS.ReadFile("templates/views/login.html")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	for _, key := range []string{"login.title", "login.email", "login.password", "login.submit"} {
 		if !bytes.Contains(content, []byte(key)) {
-			t.Errorf("login.jet does not use %q", key)
+			t.Errorf("login.html does not use %q", key)
 		}
 	}
 	// The English that used to be in it.
 	for _, english := range []string{">Sign in<", ">Email address<", ">Password<"} {
 		if bytes.Contains(content, []byte(english)) {
-			t.Errorf("login.jet still contains the literal %q", english)
+			t.Errorf("login.html still contains the literal %q", english)
 		}
 	}
 }
@@ -476,6 +482,193 @@ func TestTemplatesUseSingleStructuredLogger(t *testing.T) {
 
 	checkFS(templateFS, "templates")
 	checkFS(skeletonFS, "skeleton")
+}
+
+// TestNoJetTemplatesOrImportsRemain guards issue #111: all embedded skeleton
+// and generated templates must use html/template (.html) without Jet.
+func TestNoJetTemplatesOrImportsRemain(t *testing.T) {
+	checkFS := func(fsys fs.FS, root string) {
+		t.Helper()
+		err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			if strings.HasSuffix(p, ".jet") {
+				t.Errorf("%s is a legacy .jet template", p)
+			}
+			data, err := fs.ReadFile(fsys, p)
+			if err != nil {
+				return err
+			}
+			if bytes.Contains(data, []byte("github.com/CloudyKit/jet")) {
+				t.Errorf("%s still imports CloudyKit/jet", p)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkFS(templateFS, "templates")
+	checkFS(skeletonFS, "skeleton")
+}
+
+// TestUsedKeysExtractsHTMLTemplateI18n verifies that `tjo make locale` finds
+// html/template translation calls (`{{ t "key" }}` and `{{ n "key" ... }}`).
+func TestUsedKeysExtractsHTMLTemplateI18n(t *testing.T) {
+	dir := t.TempDir()
+	viewDir := filepath.Join(dir, "views")
+	if err := os.MkdirAll(viewDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	html := `<h1>{{ t "login.title" }}</h1><p>{{ n "cart.items" .Data.Count "count" .Data.Count }}</p>`
+	if err := os.WriteFile(filepath.Join(viewDir, "login.html"), []byte(html), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	keys, err := usedKeys(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"login.title": false, "cart.items": false}
+	for _, k := range keys {
+		if _, ok := want[k]; ok {
+			want[k] = true
+		}
+	}
+	for k, found := range want {
+		if !found {
+			t.Errorf("usedKeys missed %q from html/template view (got %v)", k, keys)
+		}
+	}
+}
+
+type samplePost struct {
+	ID        int
+	Title     string
+	Slug      string
+	Content   string
+	CreatedAt time.Time
+}
+
+func (p samplePost) Excerpt(limit int) string { return p.Content }
+
+type samplePlan struct {
+	ID          string
+	Name        string
+	Description string
+	PriceMonth  int
+	Features    []string
+}
+
+func (p samplePlan) MonthlyDollars() int { return p.PriceMonth / 100 }
+
+// TestAllEmbeddedHTMLViewsRender renders every skeleton, auth, blog, and saas
+// view through render.Render against skeleton/views/layouts/base.html. This
+// catches syntax errors, broken block names, and html/template escaping bugs
+// (such as data: URLs turning into #ZgotmplZ in 2fa-setup.html).
+func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
+	baseHTML, err := skeletonFS.ReadFile("skeleton/views/layouts/base.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeHTML, err := skeletonFS.ReadFile("skeleton/views/home.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fsys := fstest.MapFS{
+		"layouts/base.html": {Data: baseHTML},
+		"home.html":         {Data: homeHTML},
+	}
+
+	addFromTemplates := func(src, dst string) {
+		t.Helper()
+		b, err := templateFS.ReadFile(src)
+		if err != nil {
+			t.Fatalf("read %s: %v", src, err)
+		}
+		fsys[dst] = &fstest.MapFile{Data: b}
+	}
+
+	for _, name := range []string{
+		"login.html", "register.html", "forgot.html", "reset-password.html",
+		"2fa-setup.html", "2fa-challenge.html", "2fa-disable.html", "2fa-recovery-codes.html",
+	} {
+		addFromTemplates("templates/views/"+name, name)
+	}
+	for _, name := range []string{"index.html", "show.html", "new.html", "edit.html"} {
+		addFromTemplates("templates/starters/blog/views/posts/"+name, "posts/"+name)
+	}
+	addFromTemplates("templates/starters/saas/views/billing/plans.html", "billing/plans.html")
+	addFromTemplates("templates/starters/saas/views/dashboard/index.html", "dashboard/index.html")
+
+	renderer := &render.Render{Views: fsys}
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	post := &samplePost{ID: 1, Title: "Hello", Slug: "hello", Content: "Body", CreatedAt: now}
+
+	cases := []struct {
+		view        string
+		data        any
+		wantContain string
+	}{
+		{"home", nil, "Go build something awesome"},
+		{"login", struct {
+			SocialProviders []struct{ Name, Label string }
+		}{SocialProviders: []struct{ Name, Label string }{{"github", "GitHub"}}}, "/auth/github"},
+		{"register", nil, "Sign up for an account"},
+		{"forgot", nil, "Forgot your password?"},
+		{"reset-password", struct{ Token string }{Token: "tok123"}, `value="tok123"`},
+		{"2fa-setup", struct {
+			QRCode template.URL
+			Secret string
+		}{QRCode: template.URL("data:image/png;base64,AAAA"), Secret: "JBSWY3DPEHPK3PXP"}, `src="data:image/png;base64,AAAA"`},
+		{"2fa-challenge", nil, "Two-Factor Authentication"},
+		{"2fa-disable", nil, "Disable Two-Factor Authentication"},
+		{"2fa-recovery-codes", struct{ Codes []string }{Codes: []string{"CODE-1", "CODE-2"}}, "CODE-1"},
+		{"posts/index", struct{ Posts []*samplePost }{Posts: []*samplePost{post}}, "Hello"},
+		{"posts/show", struct{ Post *samplePost }{Post: post}, "Hello"},
+		{"posts/new", nil, "Create Post"},
+		{"posts/edit", struct{ Post *samplePost }{Post: post}, `value="Hello"`},
+		{"billing/plans", struct {
+			Team                struct{ Slug string }
+			Plans               []samplePlan
+			CurrentSubscription *struct{ PlanID string }
+		}{
+			Team:                struct{ Slug string }{Slug: "acme"},
+			Plans:               []samplePlan{{ID: "pro", Name: "Pro", Description: "Grow", PriceMonth: 4900, Features: []string{"Unlimited"}}},
+			CurrentSubscription: &struct{ PlanID string }{PlanID: "pro"},
+		}, "$49"},
+		{"dashboard/index", struct {
+			Teams []struct {
+				Slug      string
+				Name      string
+				CreatedAt time.Time
+			}
+		}{Teams: []struct {
+			Slug      string
+			Name      string
+			CreatedAt time.Time
+		}{{Slug: "acme", Name: "Acme", CreatedAt: now}}}, "Acme"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.view, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if err := renderer.Page(rec, req, tc.view, tc.data); err != nil {
+				t.Fatalf("Page(%q): %v", tc.view, err)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "ZgotmplZ") {
+				t.Errorf("Page(%q) emitted #ZgotmplZ escaping sentinel:\n%s", tc.view, body)
+			}
+			if !strings.Contains(body, tc.wantContain) {
+				t.Errorf("Page(%q) missing %q", tc.view, tc.wantContain)
+			}
+		})
+	}
 }
 
 // skeletonDataDB mirrors data/db.go in jimmitjoo/tjo-bare: the handle every

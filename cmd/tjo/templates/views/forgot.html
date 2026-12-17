@@ -1,12 +1,6 @@
-{{extends "./layouts/base.jet"}}
+{{define "browserTitle"}}Forgot Password{{end}}
 
-{{block browserTitle()}}
-Forgot Password
-{{end}}
-
-{{block css()}} {{end}}
-
-{{block pageContent()}}
+{{define "pageContent"}}
     <div class="flex min-h-full flex-col justify-center py-12 sm:px-6 lg:px-8">
         <div class="sm:mx-auto sm:w-full sm:max-w-md">
             <img class="mx-auto h-12 w-auto" src="/public/images/tjo-logo.png" alt="Tjo">
@@ -19,12 +13,12 @@ Forgot Password
 
         <div class="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
             <div class="bg-white py-8 px-4 shadow sm:rounded-lg sm:px-10">
-                <form 
-                    class="space-y-6" 
-                    name="forgot-form" 
+                <form
+                    class="space-y-6"
+                    name="forgot-form"
                     id="forgot-form"
-                    autocomplete="off" 
-                    novalidate="" 
+                    autocomplete="off"
+                    novalidate=""
                     method="POST"
                     action="/forgot-password"
                     onkeydown="return event.key != 'Enter';"
@@ -54,7 +48,7 @@ Forgot Password
     </div>
 {{end}}
 
-{{ block js()}}
+{{define "js"}}
 <script>
     function val() {
         let form = document.getElementById("forgot-form");

@@ -11,7 +11,6 @@ import (
 	"$APPURL$/data"
 	"time"
 
-	"github.com/CloudyKit/jet/v6"
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/i18n"
@@ -22,7 +21,7 @@ func (h *Handlers) UserRegister(w http.ResponseWriter, r *http.Request) {
 
 	h.isAuthenticated(w, r)
 
-	err := h.App.HTTP.Render.Page(w, r, "register", nil, nil)
+	err := h.App.HTTP.Render.Page(w, r, "register", nil)
 
 	if err != nil {
 		h.App.Logging.Logger.Error("error rendering register", map[string]interface{}{"error": err.Error()})
@@ -116,10 +115,11 @@ func (h *Handlers) UserLogin(w http.ResponseWriter, r *http.Request) {
 	// The identity-provider buttons, which are the configured ones and no
 	// others -- a scaffolded project with no credentials in .env shows a plain
 	// password form rather than buttons that lead to a 404.
-	vars := make(jet.VarMap)
-	vars.Set("SocialProviders", h.SocialProviders())
-
-	err := h.App.HTTP.Render.Page(w, r, "login", vars, nil)
+	err := h.App.HTTP.Render.Page(w, r, "login", struct {
+		SocialProviders []SocialProvider
+	}{
+		SocialProviders: h.SocialProviders(),
+	})
 
 	if err != nil {
 		h.App.Logging.Logger.Error("error rendering login", map[string]interface{}{"error": err.Error()})
@@ -342,7 +342,7 @@ func (h *Handlers) UserLogout(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Forgot(w http.ResponseWriter, r *http.Request) {
 	h.isAuthenticated(w, r)
 
-	err := h.App.HTTP.Render.Page(w, r, "forgot", nil, nil)
+	err := h.App.HTTP.Render.Page(w, r, "forgot", nil)
 
 	if err != nil {
 		h.App.Logging.Logger.Error("error rendering forget", map[string]interface{}{"error": err.Error()})
@@ -458,10 +458,11 @@ func (h *Handlers) ResetPasswordForm(w http.ResponseWriter, r *http.Request) {
 
 	h.isAuthenticated(w, r)
 
-	vars := make(jet.VarMap)
-	vars.Set("token", r.URL.Query().Get("token"))
-
-	if err := h.App.HTTP.Render.Page(w, r, "reset-password", vars, nil); err != nil {
+	if err := h.App.HTTP.Render.Page(w, r, "reset-password", struct {
+		Token string
+	}{
+		Token: r.URL.Query().Get("token"),
+	}); err != nil {
 		h.App.Logging.Logger.Error("error rendering", map[string]interface{}{"error": err.Error()})
 		h.App.Error500(w, r)
 	}

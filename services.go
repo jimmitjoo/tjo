@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/CloudyKit/jet/v6"
 	"github.com/alexedwards/scs/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/gomodule/redigo/redis"
@@ -48,10 +47,9 @@ func (s *LoggingService) ErrorLog() *log.Logger {
 
 // HTTPService handles HTTP routing, sessions, and rendering
 type HTTPService struct {
-	Router   *chi.Mux
-	Session  *scs.SessionManager
-	Render   *render.Render
-	JetViews *jet.Set
+	Router  *chi.Mux
+	Session *scs.SessionManager
+	Render  *render.Render
 
 	// Security is the header and CORS policy the router applies to every
 	// response. New fills it from DEBUG and CORS_ALLOWED_ORIGINS; change its

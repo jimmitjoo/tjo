@@ -1,12 +1,6 @@
-{{extends "./layouts/base.jet"}}
+{{define "browserTitle"}}Two-Factor Authentication Setup{{end}}
 
-{{block browserTitle()}}
-Two-Factor Authentication Setup
-{{end}}
-
-{{block css()}} {{end}}
-
-{{block pageContent()}}
+{{define "pageContent"}}
     <div class="flex min-h-full flex-col justify-center py-12 sm:px-6 lg:px-8">
         <div class="sm:mx-auto sm:w-full sm:max-w-md">
             <img class="mx-auto h-12 w-auto" src="/public/images/tjo-logo.png" alt="Tjo">
@@ -21,13 +15,13 @@ Two-Factor Authentication Setup
                 <div class="space-y-6">
                     <!-- QR Code -->
                     <div class="flex justify-center">
-                        <img src="data:image/png;base64,{{qrCode}}" alt="2FA QR Code" class="border-2 border-gray-200 rounded-lg">
+                        <img src="{{.Data.QRCode}}" alt="2FA QR Code" class="border-2 border-gray-200 rounded-lg">
                     </div>
 
                     <!-- Manual entry secret -->
                     <div class="text-center">
                         <p class="text-sm text-gray-600 mb-2">Or enter this code manually:</p>
-                        <code class="bg-gray-100 px-3 py-2 rounded text-sm font-mono select-all">{{secret}}</code>
+                        <code class="bg-gray-100 px-3 py-2 rounded text-sm font-mono select-all">{{.Data.Secret}}</code>
                     </div>
 
                     <!-- Verification form -->
@@ -73,7 +67,7 @@ Two-Factor Authentication Setup
     </div>
 {{end}}
 
-{{block js()}}
+{{define "js"}}
 <script>
 // Auto-focus the code input
 document.getElementById('code').focus();

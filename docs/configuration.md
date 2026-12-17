@@ -23,7 +23,7 @@ KEY=your-32-character-encryption-key
 | `APP_URL` | Full application URL | - | No |
 | `DEBUG` | Enable debug mode | `false` | No |
 | `KEY` | 32-character encryption key; signs activation and password-reset links | - | Yes, unless `DEBUG=true` |
-| `RENDERER` | Template engine: `jet`, `go` | `jet` | No |
+| `RENDERER` | Template engine (`go`, standard `html/template`) | `go` | No |
 | `CACHE` | Cache driver: `redis`, `badger` (needs `badgercache.NewModule()`), or empty | - | No |
 
 ### Generating an Encryption Key
@@ -437,7 +437,7 @@ APP_NAME=MyApp
 APP_URL=https://myapp.com
 DEBUG=false
 KEY=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
-RENDERER=jet
+RENDERER=go
 
 # Server
 PORT=4000

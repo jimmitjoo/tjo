@@ -8,7 +8,6 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/CloudyKit/jet/v6"
 	"github.com/alexedwards/scs/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo/config"
@@ -294,59 +293,50 @@ func (failingTemplateValue) Boom() (string, error) {
 }
 
 // TestRenderHalfwayFailureAnswers500WithoutPartialOutput verifies through the
-// router that when a Go or Jet template fails after writing initial markup, the
-// response is a clean 500 with none of the partial output leaked into the body.
+// router that when a template fails after writing initial markup, the response
+// is a clean 500 with none of the partial output leaked into the body.
 // Without buffering in render/render.go, Execute writes 200 and the partial
 // HTML directly to w before returning the error, so Error500 cannot change the
 // status code. See issue #122.
 func TestRenderHalfwayFailureAnswers500WithoutPartialOutput(t *testing.T) {
 	const sentinel = "PARTIAL_HTML_BEFORE_ERROR"
 
-	goViews := fstest.MapFS{
-		"broken.page.tmpl": &fstest.MapFile{
-			Data: []byte("<h1>" + sentinel + "</h1>{{ .Data.v.Boom }}"),
+	views := fstest.MapFS{
+		"broken.html": &fstest.MapFile{
+			Data: []byte("<h1>" + sentinel + "</h1>{{ .Data.V.Boom }}"),
 		},
 	}
 
-	jetLoader := jet.NewInMemLoader()
-	jetLoader.Set("broken.jet", "<h1>"+sentinel+"</h1>{{ .Data.v.DoesNotExist() }}")
-	jetViews := jet.NewSet(jetLoader)
+	g := newRoutableApp(false)
+	g.Config = &config.Config{}
+	g.HTTP.Render = &render.Render{
+		Views:   views,
+		Session: g.HTTP.Session,
+	}
 
-	for _, engine := range []string{"go", "jet"} {
-		t.Run(engine, func(t *testing.T) {
-			g := newRoutableApp(false)
-			g.Config = &config.Config{}
-			g.HTTP.Render = &render.Render{
-				Renderer: engine,
-				Views:    goViews,
-				JetViews: jetViews,
-				Session:  g.HTTP.Session,
-			}
+	mux, err := g.routes()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			mux, err := g.routes()
-			if err != nil {
-				t.Fatal(err)
-			}
+	type brokenPage struct {
+		V failingTemplateValue
+	}
 
-			mux.Get("/broken", func(w http.ResponseWriter, r *http.Request) {
-				td := &render.TemplateData{
-					Data: map[string]interface{}{"v": failingTemplateValue{}},
-				}
-				if err := g.HTTP.Render.Page(w, r, "broken", nil, td); err != nil {
-					g.Error500(w, r)
-				}
-			})
+	mux.Get("/broken", func(w http.ResponseWriter, r *http.Request) {
+		if err := g.HTTP.Render.Page(w, r, "broken", brokenPage{}); err != nil {
+			g.Error500(w, r)
+		}
+	})
 
-			req := httptest.NewRequest(http.MethodGet, "/broken", nil)
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, req)
+	req := httptest.NewRequest(http.MethodGet, "/broken", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
 
-			if rec.Code != http.StatusInternalServerError {
-				t.Errorf("status = %d, want 500 (body: %q)", rec.Code, rec.Body.String())
-			}
-			if strings.Contains(rec.Body.String(), sentinel) {
-				t.Errorf("response body leaked partial output before error: %q", rec.Body.String())
-			}
-		})
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500 (body: %q)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), sentinel) {
+		t.Errorf("response body leaked partial output before error: %q", rec.Body.String())
 	}
 }

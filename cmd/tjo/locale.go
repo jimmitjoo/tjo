@@ -90,9 +90,9 @@ func doLocale(tag string) error {
 	return nil
 }
 
-// keyPattern matches the two ways a key is written: t("...") in a view, and
-// .T("...") or .N("...") in Go.
-var keyPattern = regexp.MustCompile(`(?:\bt\(|\bn\(|\.T\(|\.N\()\s*"([a-zA-Z0-9_.\-]+)"`)
+// keyPattern matches the ways a key is written: {{ t "..." }} / {{ n "..." }}
+// in html/template views, legacy t("...") / n("..."), and .T("...") / .N("...") in Go.
+var keyPattern = regexp.MustCompile(`(?:\b[tn]\(|\b[tn]\s+|\.[TN]\()\s*"([a-zA-Z0-9_.\-]+)"`)
 
 // usedKeys walks a project for translation keys.
 //
@@ -115,7 +115,7 @@ func usedKeys(root string) ([]string, error) {
 		}
 
 		switch filepath.Ext(d.Name()) {
-		case ".go", ".jet", ".html", ".gohtml":
+		case ".go", ".html", ".gohtml", ".tmpl":
 		default:
 			return nil
 		}

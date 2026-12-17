@@ -5,7 +5,6 @@ dist
 vendor
 cache/testdata
 email/testdata
-render/testdata
 
 # Badger database files
 *.vlog

@@ -1,0 +1,10 @@
+{{define "base"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>
+    <meta charset="UTF-8">
+    <title>{{block "browserTitle" .}}Test App{{end}}</title>
+</head>
+<body>
+    {{block "pageContent" .}}{{end}}
+</body>
+</html>{{end}}
