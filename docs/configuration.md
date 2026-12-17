@@ -24,7 +24,7 @@ KEY=your-32-character-encryption-key
 | `DEBUG` | Enable debug mode | `false` | No |
 | `KEY` | 32-character encryption key; signs activation and password-reset links | - | Yes, unless `DEBUG=true` |
 | `RENDERER` | Template engine: `jet`, `go` | `jet` | No |
-| `CACHE` | Cache driver: `redis`, `badger`, or empty | - | No |
+| `CACHE` | Cache driver: `redis`, `badger` (needs `badgercache.NewModule()`), or empty | - | No |
 
 ### Generating an Encryption Key
 
@@ -160,6 +160,9 @@ COOKIE_DOMAIN=.example.com
 
 ## Email Settings (SMTP)
 
+Mail is sent by the email module: pass `email.NewModule()` to `app.New`.
+`SMTP_HOST` or `MAILER_API` set without it stops `New` with an error.
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `SMTP_HOST` | SMTP server hostname | - | If sending email |
@@ -194,6 +197,10 @@ MAIL_FROM_NAME=MyApp
 ---
 
 ## File Storage Settings
+
+S3 needs `s3filesystem.NewModule()` passed to `app.New`; `S3_BUCKET` set
+without it stops `New` with an error. MinIO needs `miniofilesystem.NewModule()`;
+`MINIO_SECRET` set without it logs a warning.
 
 ### Amazon S3
 
@@ -351,6 +358,9 @@ long they take to answer.
 
 ## OpenTelemetry Settings
 
+Tracing is done by the otel module: pass `otel.NewModule()` to `app.New`.
+`OTEL_ENABLED=true` without it stops `New` with an error.
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `OTEL_ENABLED` | Enable OpenTelemetry tracing | `false` | No |
@@ -362,7 +372,7 @@ long they take to answer.
 | `OTEL_INSECURE` | Disable TLS for exporter | `false` | No |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` | No |
 | `OTEL_SAMPLE_RATIO` | Sample ratio (0.0-1.0) | `1.0` | No |
-| `OTEL_ENABLE_METRICS` | Enable OTel metrics | `false` | No |
+| `OTEL_ENABLE_METRICS` | Enable OTel metrics (`OTEL_METRICS_ENABLED` is accepted too) | `false` | No |
 
 ### Development Example (Jaeger)
 

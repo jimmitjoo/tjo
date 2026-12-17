@@ -61,10 +61,8 @@ Environment variables:
   TWILIO_API_SECRET=xxx
   TWILIO_FROM_NUMBER=+1234567890
 
-Usage:
-  if m := app.GetModule("sms"); m != nil {
-      m.(*sms.Module).Send("+46701234567", "Hello!", false)
-  }`
+Usage (the module is app.Background.SMS):
+  err := app.Background.SMS.Send("+46701234567", "Hello!", false)`
 
 	case "email":
 		return `Email Module - Send emails via SMTP or API providers
@@ -84,15 +82,13 @@ Environment variables:
   MAIL_FROM_ADDRESS=noreply@example.com
   MAIL_FROM_NAME=My App
 
-Usage:
-  if m := app.GetModule("email"); m != nil {
-      m.(*email.Module).Send(email.Message{
-          To:       "user@example.com",
-          Subject:  "Welcome!",
-          Template: "welcome",
-          Data:     map[string]interface{}{"name": "John"},
-      })
-  }`
+Usage (the module is app.Background.Mail):
+  err := app.Background.Mail.Send(ctx, tjo.MailMessage{
+      To:       "user@example.com",
+      Subject:  "Welcome!",
+      Template: "welcome",
+      Data:     map[string]interface{}{"name": "John"},
+  })`
 
 	case "websocket":
 		return `WebSocket Module - Real-time communication

@@ -304,8 +304,8 @@ Tjo includes these implementations out of the box:
 
 | Interface | Implementations |
 |-----------|----------------|
-| Cache | `RedisCache`, `BadgerCache` |
-| FS | `S3`, `MinIO` |
+| Cache | `RedisCache`, `badgercache.Cache` (with `badgercache.NewModule()`) |
+| FS | `S3`, `MinIO` (with `s3filesystem.NewModule()`, `miniofilesystem.NewModule()`) |
 | SMSProvider | `Vonage`, `Twilio` |
 | RateLimiter | `TokenBucket` |
 

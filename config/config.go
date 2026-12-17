@@ -234,7 +234,9 @@ func Load() (*Config, error) {
 	cfg.OTel.Insecure = envBool("OTEL_INSECURE", false)
 	cfg.OTel.Sampler = envDefault("OTEL_SAMPLER", "always")
 	cfg.OTel.SampleRatio = envFloat("OTEL_SAMPLE_RATIO", 1.0)
-	cfg.OTel.EnableMetrics = envBool("OTEL_ENABLE_METRICS", false)
+	// OTEL_METRICS_ENABLED is the otel module's old spelling, which its docs
+	// taught. The module now takes .env settings from here, so both count.
+	cfg.OTel.EnableMetrics = envBool("OTEL_ENABLE_METRICS", false) || envBool("OTEL_METRICS_ENABLED", false)
 
 	// Validate
 	if err := cfg.Validate(); err != nil {

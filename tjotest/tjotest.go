@@ -79,7 +79,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
-	"github.com/jimmitjoo/tjo/email"
 )
 
 // App is a started application and a client for it that keeps cookies
@@ -94,7 +93,7 @@ type App struct {
 	shutdownErr error
 
 	mu    sync.Mutex
-	mails []email.Message
+	mails []tjo.MailMessage
 	texts []Text
 }
 
@@ -299,10 +298,10 @@ func (a *App) sessionToken() string {
 }
 
 // Mails returns the mail the application has sent, in order.
-func (a *App) Mails() []email.Message {
+func (a *App) Mails() []tjo.MailMessage {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return append([]email.Message(nil), a.mails...)
+	return append([]tjo.MailMessage(nil), a.mails...)
 }
 
 // Texts returns the SMS the application has sent, in order.
@@ -312,47 +311,33 @@ func (a *App) Texts() []Text {
 	return append([]Text(nil), a.texts...)
 }
 
-// fakeMail takes the place of the mailer. Registering under the name "email"
-// is what tells tjo.New not to build the real one, so the fake is in place
-// before anything can send.
+// fakeMail is the application's Mailer. It is a module so that it is in place
+// before anything else can send.
 type fakeMail struct{ app *App }
 
 func (f fakeMail) Name() string                       { return "email" }
 func (f fakeMail) Shutdown(ctx context.Context) error { return nil }
 
-func (f fakeMail) Initialize(any) error {
-	jobs := make(chan email.Message)
-	results := make(chan email.Result, 20) // as buffered as the real mailer's
-	f.app.Background.Mail.Jobs = jobs
-	f.app.Background.Mail.Results = results
-
-	// Answers like the real listener, because the generated handlers wait for
-	// a Result after every send. Shutdown closes jobs, which ends this.
-	go func() {
-		for msg := range jobs {
-			f.app.mu.Lock()
-			f.app.mails = append(f.app.mails, msg)
-			f.app.mu.Unlock()
-			// Not every sender waits for a Result. Dropping one when the
-			// buffer is full keeps this goroutine taking mail rather than
-			// blocking the next sender forever.
-			select {
-			case results <- email.Result{Success: true}:
-			default:
-			}
-		}
-	}()
+func (f fakeMail) Initialize(app *tjo.Tjo) error {
+	app.Background.Mail = f
 	return nil
 }
 
-// fakeSMS takes the place of the SMS provider, by the same mechanism.
+func (f fakeMail) Send(_ context.Context, msg tjo.MailMessage) error {
+	f.app.mu.Lock()
+	defer f.app.mu.Unlock()
+	f.app.mails = append(f.app.mails, msg)
+	return nil
+}
+
+// fakeSMS is the application's SMS sender, by the same mechanism.
 type fakeSMS struct{ app *App }
 
 func (f fakeSMS) Name() string                       { return "sms" }
 func (f fakeSMS) Shutdown(ctx context.Context) error { return nil }
 
-func (f fakeSMS) Initialize(any) error {
-	f.app.Background.SMS = f
+func (f fakeSMS) Initialize(app *tjo.Tjo) error {
+	app.Background.SMS = f
 	return nil
 }
 

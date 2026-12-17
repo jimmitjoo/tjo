@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
 
@@ -77,7 +78,7 @@ func (r *recorder) runCleanups() {
 type failingModule struct{}
 
 func (failingModule) Name() string                   { return "failing" }
-func (failingModule) Initialize(any) error           { return nil }
+func (failingModule) Initialize(*tjo.Tjo) error      { return nil }
 func (failingModule) Shutdown(context.Context) error { return errors.New("could not flush") }
 
 // TestAFailedShutdownFailsTheTest: the cleanup discarded Shutdown's error. It

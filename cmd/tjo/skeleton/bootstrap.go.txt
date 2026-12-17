@@ -18,7 +18,19 @@ func initApplication() *application {
 
 	// Initialize Tjo framework, with views and migrations from the binary
 	// (see embed.go). Editing a template needs a rebuild; tjo run does that.
-	app := &tjo.Tjo{Views: sub("views"), Migrations: sub("migrations")}
+	//
+	// Services are modules, passed to New one line each, and a module that is
+	// not passed is not linked into the binary:
+	//
+	//	email.NewModule()           app.Background.Mail ("github.com/jimmitjoo/tjo/email")
+	//	sms.NewModule()             app.Background.SMS  ("github.com/jimmitjoo/tjo/sms")
+	//	otel.NewModule()            tracing             ("github.com/jimmitjoo/tjo/otel")
+	//	badgercache.NewModule()     CACHE=badger        ("github.com/jimmitjoo/tjo/cache/badgercache")
+	//	s3filesystem.NewModule()    S3_* storage        ("github.com/jimmitjoo/tjo/filesystems/s3filesystem")
+	//	miniofilesystem.NewModule() MINIO_* storage     ("github.com/jimmitjoo/tjo/filesystems/miniofilesystem")
+	//
+	// tjo make auth adds the email module, which its handlers send through.
+	app :=&tjo.Tjo{Views: sub("views"), Migrations: sub("migrations")}
 	err = app.New(path)
 	if err != nil {
 		log.Fatal(err)

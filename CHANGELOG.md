@@ -7,6 +7,67 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking: the core imports no opt-in module (#97)
+
+The readme said "import only what you need", and the core imported every
+opt-in module itself. The core package linked 656 packages and a freshly
+generated default application 661, among them the AWS SDK, MinIO, three mail
+vendors, Badger and the OpenTelemetry SDK, whether the application used them
+or not. The core now links 312 and the generated default application 317.
+`TestCoreLinksNoOptInModule` fails if a package under `github.com/aws/`,
+`github.com/minio/`, `github.com/dgraph-io/`, `go.opentelemetry.io/`, a mail
+vendor, or one of the opt-in modules comes back.
+
+The core declares what it needs (`tjo.Mailer`, `tjo.SMSSender`, `tjo.Tracer`,
+`cache.Cache`, `filesystems.FS`) and a module passed to `New` provides it.
+`Module.Initialize` takes `*tjo.Tjo` instead of `any`.
+
+**Upgrading:** for each service the application uses, add the import and pass
+the module to `New` in `bootstrap.go`. A generated `bootstrap.go` lists these
+lines in a comment.
+
+| Service | Import | Pass to `app.New` | Provides | Without it |
+|---|---|---|---|---|
+| Mail | `github.com/jimmitjoo/tjo/email` | `email.NewModule()` | `app.Background.Mail` | `SMTP_HOST` or `MAILER_API` set: `New` fails. Otherwise sending returns `tjo.ErrNoMailer` |
+| SMS | `github.com/jimmitjoo/tjo/sms` | `sms.NewModule()` | `app.Background.SMS` | `SMS_PROVIDER` set: `New` fails. Otherwise sending returns `tjo.ErrNoSMSSender` |
+| Tracing | `github.com/jimmitjoo/tjo/otel` | `otel.NewModule()` | `app.Logging.Tracer` | `OTEL_ENABLED=true`: `New` fails |
+| S3 | `github.com/jimmitjoo/tjo/filesystems/s3filesystem` | `s3filesystem.NewModule()` | `app.Data.Files` `"s3"` | `S3_BUCKET` set: `New` fails |
+| MinIO | `github.com/jimmitjoo/tjo/filesystems/miniofilesystem` | `miniofilesystem.NewModule()` | `app.Data.Files` `"minio"` | `MINIO_SECRET` set: a warning at startup |
+| Badger cache | `github.com/jimmitjoo/tjo/cache/badgercache` | `badgercache.NewModule()` | `app.Data.Cache` | `CACHE=badger`: `New` fails, also beside `SESSION_TYPE=redis` |
+
+For example:
+
+```go
+app.New(path, email.NewModule(), badgercache.NewModule())
+```
+
+- MinIO is a warning rather than an error because every `.env` that `tjo new`
+  generated until now carries live `MINIO_*` values for the container in
+  `docker-compose.yml`, used or not. New projects get those lines commented
+  out, and `MINIO_USESSL` in the generated `.env` is corrected to
+  `MINIO_USE_SSL`, the name the configuration reads.
+- `app.Background.Mail` is a `tjo.Mailer`: code that wrote to
+  `app.Background.Mail.Jobs` and read `Results` calls
+  `app.Background.Mail.Send(ctx, msg)`. `email.Message` is an alias of
+  `tjo.MailMessage`, and `email.Module.Send` takes a context first.
+- `app.Logging.OTel` is gone; keep a reference to the module and use
+  `module.Provider`. The module builds a tracer only when tracing is enabled,
+  so a service name without `OTEL_ENABLED=true` needs no collector, and it
+  reads settings that are only in `.env`. Both `OTEL_ENABLE_METRICS` and the
+  module's old `OTEL_METRICS_ENABLED` enable metrics.
+- `cache.BadgerCache` moved to `badgercache.Cache`. Its `Set` returns the
+  error of a failed write; it returned nil.
+- `tjo make auth` passes `email.NewModule()` to `app.New` in `bootstrap.go`,
+  because the handlers it writes send mail.
+- The Redis cache stays in the core, because the Redis session store needs the
+  same client.
+
+**Release order:** the email, sms, otel and websocket modules now require the
+root module, which no longer requires them. Tag and push the root first, then
+bump each submodule's `github.com/jimmitjoo/tjo` requirement to that tag, run
+`go mod tidy` in each, and tag them. Until then they require v0.14.0, which
+still carries its own copy of the old dependency set.
+
 ### Breaking: with a database, the job queue is the database
 
 `tjo.New` wired the in-memory `JobManager` whatever was configured, while
