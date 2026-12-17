@@ -75,17 +75,33 @@ starters were scaffolded, extended with `make auth`, `model`, `controller`,
 `handler` and `api-controller`, and built, vetted and tested. MySQL was not
 run.
 
+### Fixed along the way
+
+- **`Table` on a builder that already has a table starts a new statement.** The
+  builder kept its conditions, so the second `tx.Table(...).Where(...)` inside
+  `Transaction` matched nothing and returned no error. The transfer example in
+  the query builder documentation debited one account and credited none.
+- `All` refuses a result where one column name appears twice for the same
+  field (a JOIN without aliases let the last one win), and a struct with no
+  `db` tag at all. A model that embeds `*Base` scans. `Values(nil)` no longer
+  panics, and `Insert` and `Update` refuse a statement with no columns.
+- `tjo make model` and `tjo make migration` work in a project that has not run
+  yet, on SQLite and MariaDB as well: there was no SQLite migration template,
+  the MySQL one held PostgreSQL syntax, and the template was looked up by
+  driver name.
+- The MySQL and SQLite auth migrations call the tokens column `first_name`, as
+  the PostgreSQL one and the `Token` model do. Inserting a token failed on
+  both.
+- A `tjo` that pins a newer framework than the project requires refuses to
+  generate Go code there, and says which of the two to upgrade. It used to
+  write code that did not build and exit 0.
+
 ### Known gaps, found while doing this and not fixed here
 
 All predate this change; upper/db hit the same ones.
 
-- The SQLite and MySQL auth migrations name the tokens column `name`, the
-  PostgreSQL one and the `Token` model `first_name`, so inserting a token
-  fails on SQLite and MySQL.
 - The blog starter's generic posts migration uses `id SERIAL PRIMARY KEY`,
   which on SQLite is not an alias for the rowid: `id` stays NULL.
-- `tjo make model` in a SQLite project stops at the missing
-  `migration.sqlite.up.sql` template, before adding the model to `models.go`.
 - `SoftDelete` binds the string `"NOW()"` as a parameter rather than a
   timestamp. `Chunk` and `ChunkByID` drop the dialect (and so emit `?` on
   PostgreSQL), and `ChunkByID` never advances past the first chunk.
