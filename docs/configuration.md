@@ -503,6 +503,74 @@ You can use different `.env` files for different environments:
 .env.production # Production (use with caution)
 ```
 
+`.env` is optional. When it is missing, the process environment is the whole
+configuration, which is what systemd units and containers provide. `New` reads
+`.env` if it is there and creates nothing.
+
+## Running From the Binary
+
+Views and migrations can be compiled into the binary. Set them on the
+application before `New`; each file system is rooted at the directory itself:
+
+```go
+//go:embed views all:migrations
+var files embed.FS
+
+views, _ := fs.Sub(files, "views")
+migrations, _ := fs.Sub(files, "migrations")
+app := &tjo.Tjo{Views: views, Migrations: migrations}
+err := app.New(rootPath)
+```
+
+Left unset, `New` reads `RootPath/views` and `RootPath/migrations` from disk.
+The skeleton embeds both, so a deploy is the binary, its environment and
+`public/`; `tjo deploy` stops copying a directory once a `//go:embed` directive
+in the project names it. `all:` keeps a `.gitkeep`, without which an empty
+`migrations/` cannot be embedded.
+
+### Migrating on the server
+
+`tjo migrate` is the development command: it reads `RootPath/migrations` from
+disk, and a deploy of an application that embeds its migrations does not ship
+that directory. On the server the binary migrates itself, through
+`(*tjo.Tjo).Migrate`:
+
+```go
+func main() {
+	app := initApplication() // calls app.App.New
+
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := app.App.Migrate(); err != nil {
+			log.Fatalf("migrate: %v", err)
+		}
+		return
+	}
+
+	if err := app.App.ListenAndServe(); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}
+```
+
+`Migrate` applies what the configured database has not run yet, from
+`Tjo.Migrations`. Nothing pending is not an error, and neither is a
+`migrations/` that holds no migration yet, so the step can run on every deploy.
+With no database configured it returns an error.
+
+`tjo deploy` does not run this step, because it cannot tell a binary that
+understands `migrate` from one that ignores its arguments and starts serving.
+Run it from the new release directory, where `.env` and the `data` link are,
+after the copy and before the release is activated:
+
+```bash
+cd /opt/myapp/releases/<release> && ./myapp migrate
+```
+
+A failed health check rolls the binary back and leaves the schema where the new
+release put it. Write each migration so that the previous release still runs
+against it: add a column in one release, and drop the one it replaces in the
+next.
+
 ---
 
 ## Validation

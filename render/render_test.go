@@ -3,6 +3,7 @@ package render
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -160,4 +161,93 @@ func TestRender_GoPagePopulatesDefaultData(t *testing.T) {
 
 	assert.Equal(t, "probe-server", td.ServerName,
 		"GoPage did not run defaultData over the template data")
+}
+
+// TestRender_GoPageAcceptsARootedViewName: GoPage used to build the path with
+// Sprintf("%s/views/%s.page.tmpl"), so "/home" and "./home" named the same
+// file as "home". Reading through fs.FS (issue #95) made both an invalid
+// path, and a handler written against the old behaviour answered "pattern
+// matches no files" after an upgrade.
+func TestRender_GoPageAcceptsARootedViewName(t *testing.T) {
+	sources := map[string]Render{
+		"disk":  {Renderer: "go", RootPath: "./testdata"},
+		"fs.FS": {Renderer: "go", Views: os.DirFS("./testdata/views")},
+	}
+
+	for source, renderer := range sources {
+		for _, view := range []string{"home", "/home", "./home"} {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("GET", "/url", nil)
+
+			if err := renderer.GoPage(w, r, view, nil); err != nil {
+				t.Errorf("%s: GoPage(%q): %v", source, view, err)
+				continue
+			}
+			if w.Body.Len() == 0 {
+				t.Errorf("%s: GoPage(%q) rendered nothing", source, view)
+			}
+		}
+	}
+}
+
+// TestRender_OnErrorHearsEveryFailure: the generated handlers log a rendering
+// error and return, so the response is a 200 with nothing in it. OnError is
+// how a test, or an application, hears about it anyway. It must be told once
+// per failure whichever of the three entry points the handler used, and not
+// at all when the view rendered.
+func TestRender_OnErrorHearsEveryFailure(t *testing.T) {
+	var heard []string
+	renderer := Render{
+		RootPath: "./testdata",
+		JetViews: views,
+		OnError:  func(view string, err error) { heard = append(heard, view+": "+err.Error()) },
+	}
+	request := func() (*httptest.ResponseRecorder, *http.Request) {
+		return httptest.NewRecorder(), httptest.NewRequest("GET", "/url", nil)
+	}
+
+	calls := map[string]func(view string) error{
+		"Page, jet": func(view string) error {
+			renderer.Renderer = "jet"
+			w, r := request()
+			return renderer.Page(w, r, view, nil, nil)
+		},
+		"Page, go": func(view string) error {
+			renderer.Renderer = "go"
+			w, r := request()
+			return renderer.Page(w, r, view, nil, nil)
+		},
+		"Page, no engine": func(view string) error {
+			renderer.Renderer = ""
+			w, r := request()
+			return renderer.Page(w, r, view, nil, nil)
+		},
+		"JetPage": func(view string) error {
+			w, r := request()
+			return renderer.JetPage(w, r, view, nil, nil)
+		},
+		"GoPage": func(view string) error {
+			w, r := request()
+			return renderer.GoPage(w, r, view, nil)
+		},
+	}
+
+	for name, call := range calls {
+		heard = nil
+		err := call("no-such-view")
+		if err == nil {
+			t.Errorf("%s: a view that does not exist rendered", name)
+		}
+		if len(heard) != 1 || !strings.HasPrefix(heard[0], "no-such-view: ") {
+			t.Errorf("%s: OnError heard %q, want the one failure, naming the view", name, heard)
+		}
+
+		if name == "Page, no engine" {
+			continue
+		}
+		heard = nil
+		if err := call("home"); err != nil || len(heard) != 0 {
+			t.Errorf("%s: a view that rendered: err=%v, OnError heard %q", name, err, heard)
+		}
+	}
 }

@@ -106,6 +106,53 @@ All predate this change; upper/db hit the same ones.
   timestamp. `Chunk` and `ChunkByID` drop the dialect (and so emit `?` on
   PostgreSQL), and `ChunkByID` never advances past the first chunk.
 
+### Breaking: `New` creates nothing, and views and migrations can come from the binary
+
+A tjo application could not run from its binary alone (#95). `New` created nine
+folders and an empty `.env` in its root, then required that `.env` even when
+systemd or a container had already set every variable, and read views and
+migrations from disk. `tjo deploy` had to copy them beside the binary, and a
+read-only root filesystem was out of the question.
+
+- `Tjo.Views` and `Tjo.Migrations` are `fs.FS` fields. Set before `New`, Jet,
+  Go templates and `MigrateUp`/`MigrateDownAll`/`Steps`/`MigrateForce` read from
+  them; left nil, they read `RootPath/views` and `RootPath/migrations` as
+  before. Migrations run through golang-migrate's `iofs` source.
+- `New` no longer creates directories or `.env`. A missing `.env` is not an
+  error.
+- `tjo deploy` stops copying `views` or `migrations` when a `//go:embed`
+  directive in the project names the directory.
+- `Tjo.Migrate()` applies the pending migrations from `Tjo.Migrations` to the
+  configured database, so the binary can migrate itself on a server that has
+  no `migrations/` beside it: `./myapp migrate`, once `main` handles the
+  argument. `MigrateUp` could not be that call. It wants a golang-migrate URL
+  the application cannot build, and it returns an error when there is nothing
+  to do and when the directory holds no migration yet. `tjo migrate` still
+  reads from disk and stays the development command. `tjo deploy` does not run
+  the step; see [docs/configuration.md](docs/configuration.md#migrating-on-the-server).
+- The skeleton embeds both.
+
+**Upgrading:** an application that relied on `New` creating `migrations/`,
+`email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
+The `tjo make` commands now create the folders they write into; `tjo make mail`
+did not, and failed in a project that had never booted.
+
+With SQLite and a relative `DATABASE_NAME`, the database lives in
+`RootPath/data`, which `New` used to create. A deploy into a fresh release
+directory therefore started on a new, empty database each time without saying
+so. `New` now stops with an error naming the missing directory, and the two
+deploy paths provide it:
+
+- `tjo deploy` keeps one `shared/data` beside `releases/` and links it into
+  every release as `data`, so the database outlives the release that created
+  it. The first deploy with this version starts from an empty `shared/data`:
+  a database that an earlier release created in its own `data/` is still in
+  that release directory and has to be copied over by hand.
+- The generated `Dockerfile` creates `/root/data`, and `docker-compose.yml`
+  mounts the named volume `app_data` there.
+
+An absolute `DATABASE_NAME` is used as it is and needs neither.
+
 ### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
 
 Two controls existed only if the application remembered them (#93).
@@ -195,6 +242,40 @@ has no key yet. `tjo new` has always generated one.
   back to the module version the go command records in the binary. A build from
   a checkout that is not exactly on a release tag is still `dev`. Binaries
   already installed are unchanged: reinstall to get the fix.
+
+- **`Shutdown` left six goroutines running in an application that had not
+  served.** The job manager starts its workers when it is built, and `Stop`
+  refused to release them unless `Start` had run, which only `ListenAndServe`
+  does; `Shutdown` returned "job manager is not running" as well. The sixth was
+  the in-memory session store's sweep, which nothing stopped. scs offers a
+  `StopCleanup` for it that the race detector reports on every call, so
+  `SESSION_TYPE=cookie` now uses a store of the framework's own, and
+  `scs.New()` runs once per process and not once per application. Session
+  managers built by `session.InitSession` share a context key as a result: do
+  not pass one request through two of them. The MySQL and PostgreSQL session
+  stores have the same unstoppable sweep and are unchanged.
+
+### Added: `tjotest`, an application inside a test
+
+The framework's rule is to test through the router, and applications had no
+way to (#96). The generated handler test opened with `t.Skip` until someone
+wrote a `setupTestApp`, `tjo make handler` generated no test at all, and the
+tests that did run called handlers directly, with no session or CSRF on the
+path. The root cause was #95: `New` needed a directory and a `.env`.
+
+`tjotest.New(t)` returns a started application on a temporary SQLite file, the
+in-memory session store and capturing mail and SMS fakes, shut down by
+`t.Cleanup`. `Get`, `Post` (with the session's CSRF token) and `Do` go through
+the real router and keep cookies between requests. `tjo make handler` and
+`tjo make controller` generate tests that use it and are not skipped; the API
+controller's drift test still calls handlers directly, which is its purpose.
+
+The framework's middleware is on the request path, and the application's views
+are, read from `views/` beside the module's `go.mod`. The application's own
+`routes.go` is not, from a test in package `handlers`; the readme shows how a
+test in package `main` puts it there. `render.Render.OnError` is new: it is
+told about every view that failed to render, and `tjotest` uses it to fail the
+test where a generated handler would have answered 200 with an empty body.
 
 ## [0.14.0] - 2026-08-14
 

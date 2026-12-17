@@ -128,7 +128,11 @@ func (jm *JobManager) Stop() error {
 	jm.mutex.Lock()
 	defer jm.mutex.Unlock()
 
-	if !jm.running {
+	// NewJobManager starts the default workers, so a manager that was never
+	// started still holds goroutines. Refusing on !running alone left them
+	// behind in every application that was built and shut down without
+	// serving, and made Tjo.Shutdown report an error for it.
+	if !jm.running && jm.workerPool.GetActiveWorkers() == 0 {
 		return fmt.Errorf("job manager is not running")
 	}
 

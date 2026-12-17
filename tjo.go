@@ -2,12 +2,18 @@ package tjo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -57,6 +63,21 @@ type Tjo struct {
 
 	// Modules (opt-in components)
 	Modules *ModuleRegistry
+
+	// Views and Migrations are where templates and migrations are read from.
+	// Set them before New to compile both into the binary:
+	//
+	//	//go:embed views all:migrations
+	//	var files embed.FS
+	//
+	//	views, _ := fs.Sub(files, "views")
+	//	migrations, _ := fs.Sub(files, "migrations")
+	//	app := &tjo.Tjo{Views: views, Migrations: migrations}
+	//
+	// Left nil, New reads RootPath/views and RootPath/migrations from disk, as
+	// it always has. Each file system is rooted at the directory itself.
+	Views      fs.FS
+	Migrations fs.FS
 }
 
 type Server struct {
@@ -81,24 +102,14 @@ type Server struct {
 //	    email.NewModule(),
 //	)
 func (g *Tjo) New(rootPath string, modules ...Module) error {
-	pathConfig := initPaths{
-		rootPath:    rootPath,
-		folderNames: []string{"handlers", "migrations", "views", "email", "data", "public", "tmp", "logs", "middleware"},
-	}
-
-	err := g.Init(pathConfig)
-	if err != nil {
-		return err
-	}
-
-	err = g.checkDotEnv(rootPath)
-	if err != nil {
-		return err
-	}
-
-	// read .env
-	err = godotenv.Load(rootPath + "/.env")
-	if err != nil {
+	// New used to create nine folders and an empty .env here, and then
+	// required that .env even when systemd or a container had already set
+	// every variable. An application could not run from its binary alone, nor
+	// on a read-only root filesystem (issue #95). The skeleton ships the
+	// layout and each tjo make command creates the folder it writes into; a
+	// missing .env just means the environment is the configuration.
+	err := godotenv.Load(filepath.Join(rootPath, ".env"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
@@ -135,7 +146,27 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 	// connect to database
 	if g.Config.Database.IsEnabled() {
-		db, err := g.OpenDB(g.Config.Database.Type, g.Config.Database.DSN(rootPath))
+		dsn := g.Config.Database.DSN(rootPath)
+
+		// New used to create RootPath/data, so a relative SQLite name always
+		// had a directory, and a deploy into a fresh release directory got a
+		// new, empty database there without a word. SQLite's own error for a
+		// missing directory is "unable to open database file", so name it.
+		//
+		// Only for a name resolved under RootPath/data, the case New used to
+		// create a directory for. An absolute path or a file: URI is the
+		// application's own choice, and filepath.Dir of "file:/x/app.db" is
+		// not a directory anyone could create.
+		if t := g.Config.Database.Type; t == "sqlite" || t == "sqlite3" {
+			if name := g.Config.Database.Name; !strings.HasPrefix(name, "/") && !strings.Contains(name, ":") {
+				dir := filepath.Join(rootPath, "data")
+				if _, statErr := os.Stat(dir); statErr != nil {
+					return fmt.Errorf("SQLite database directory %s does not exist: create it, or set DATABASE_NAME to an absolute path outside the release", dir)
+				}
+			}
+		}
+
+		db, err := g.OpenDB(g.Config.Database.Type, dsn)
 		if err != nil {
 			return fmt.Errorf("failed to connect to database: %w", err)
 		}
@@ -242,16 +273,18 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	}
 
 	// Setup Jet template engine
+	if g.Views == nil {
+		g.Views = os.DirFS(filepath.Join(rootPath, "views"))
+	}
+	if g.Migrations == nil {
+		g.Migrations = os.DirFS(filepath.Join(rootPath, "migrations"))
+	}
+
 	var views *jet.Set
 	if g.Debug {
-		views = jet.NewSet(
-			jet.NewOSFileSystemLoader(fmt.Sprintf("%s/views", rootPath)),
-			jet.InDevelopmentMode(),
-		)
+		views = jet.NewSet(fsLoader{g.Views}, jet.InDevelopmentMode())
 	} else {
-		views = jet.NewSet(
-			jet.NewOSFileSystemLoader(fmt.Sprintf("%s/views", rootPath)),
-		)
+		views = jet.NewSet(fsLoader{g.Views})
 	}
 	g.HTTP.JetViews = views
 
@@ -511,16 +544,6 @@ func (g *Tjo) ListenAndServe() error {
 	return serverFailed
 }
 
-func (g *Tjo) checkDotEnv(path string) error {
-	err := g.CreateFileIfNotExists(fmt.Sprintf("%s/.env", path))
-
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
 func (g *Tjo) startLoggers() (*log.Logger, *log.Logger) {
 	var infoLog *log.Logger
 	var errorLog *log.Logger
@@ -646,6 +669,7 @@ func (g *Tjo) createRenderer() {
 	myRenderer := render.Render{
 		Renderer: g.Config.App.Renderer,
 		RootPath: g.RootPath,
+		Views:    g.Views,
 		Port:     strconv.Itoa(g.Config.Server.Port),
 		JetViews: g.HTTP.JetViews,
 		Session:  g.HTTP.Session,
@@ -808,6 +832,12 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 		}
 	}
 
+	// Stop the in-memory session store's sweep. Nothing did, so an
+	// application that had been shut down kept one goroutine running.
+	if g.HTTP != nil {
+		session.Stop(g.HTTP.Session)
+	}
+
 	// Close database connection
 	if g.Data.DB.Pool != nil {
 		if err := g.Data.DB.Pool.Close(); err != nil {
@@ -866,4 +896,21 @@ func (g *Tjo) HasModule(name string) bool {
 		return false
 	}
 	return g.Modules.Has(name)
+}
+
+// fsLoader serves Jet templates from an fs.FS. Jet asks for absolute,
+// slash-separated paths ("/layouts/base.jet"); fs.FS wants them unrooted.
+type fsLoader struct{ fsys fs.FS }
+
+func (l fsLoader) name(template string) string {
+	return strings.TrimPrefix(path.Clean("/"+template), "/")
+}
+
+func (l fsLoader) Exists(template string) bool {
+	info, err := fs.Stat(l.fsys, l.name(template))
+	return err == nil && !info.IsDir()
+}
+
+func (l fsLoader) Open(template string) (io.ReadCloser, error) {
+	return l.fsys.Open(l.name(template))
 }

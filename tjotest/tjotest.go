@@ -1,0 +1,364 @@
+// Package tjotest builds a real tjo application inside a test and sends
+// requests through its router.
+//
+// The framework's own rule is to test through the router: a fix verified at
+// the function it changed was defeated more than once by a middleware mounted
+// two lines earlier. Applications had no way to follow it, because tjo.New
+// needed a directory and a .env on disk, so the generated handler tests were
+// skipped and the ones that ran called handlers directly (issue #96).
+//
+//	app := tjotest.New(t)
+//	app.Router().Get("/things", h.Things)
+//	res := app.Get("/things")
+//
+// Each App has its own temporary root, an SQLite database in it, the in-memory
+// session store, and fakes for mail and SMS. It is configured through the
+// process environment with t.Setenv, so it cannot be used from parallel tests.
+//
+// # What is on the request path
+//
+// The router is the one tjo.New builds, so a request passes everything the
+// framework mounts on it, in the order production has them: request ID,
+// logging, panic recovery, the session, cross-origin protection and CSRF.
+// After those come the routes the test mounts.
+//
+// Views are the application's own. A test runs in its package's directory, so
+// New looks upward from there for go.mod and reads the views directory beside
+// it. Views set through an Option, such as the file system the application
+// embeds, take precedence. A view that fails to render fails the test.
+//
+// # What is not
+//
+// The application's routes file. In the skeleton, routes() is a method of the
+// application type in package main: it mounts the security headers and CORS
+// middleware, the application's own middleware and every route, and a test in
+// package handlers cannot call it. Such a test mounts the handler itself, and
+// what it proves is the handler behind the framework's middleware, not behind
+// the application's. To have those on the path too, test from package main
+// and let routes() mount everything on the test application's router:
+//
+//	func TestHome(t *testing.T) {
+//		app := tjotest.New(t)
+//		a := &application{
+//			App:        app.Tjo,
+//			Handlers:   &handlers.Handlers{App: app.Tjo},
+//			Middleware: &middleware.Middleware{App: app.Tjo},
+//		}
+//		a.routes()
+//
+//		res := app.Get("/")
+//	}
+//
+// Call routes() before mounting anything else: chi refuses middleware once a
+// router has a route.
+//
+// The application's migrations. They are run when given through an Option,
+// and not looked for on disk: migrations written for PostgreSQL or MySQL do
+// not run on the SQLite database a test application uses.
+//
+// The application's .env. Configuration comes from the environment of the
+// test process and from what New sets.
+//
+// Mail and SMS providers. Both are replaced by fakes that record what was
+// sent; see Mails and Texts.
+package tjotest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/email"
+)
+
+// App is a started application and a client for it that keeps cookies
+// between requests, as a browser would.
+type App struct {
+	*tjo.Tjo
+
+	t       testing.TB
+	cookies map[string]*http.Cookie
+
+	shutdown    sync.Once
+	shutdownErr error
+
+	mu    sync.Mutex
+	mails []email.Message
+	texts []Text
+}
+
+// Text is one SMS the application sent.
+type Text struct {
+	To      string
+	Message string
+	Unicode bool
+}
+
+// Option adjusts the application before tjo.New runs, for instance to give it
+// the views or migrations the real one embeds.
+type Option func(*tjo.Tjo)
+
+// New builds and returns an application, and shuts it down when the test
+// ends. Migrations given through an Option are run against the fresh database.
+//
+// Environment variables set with t.Setenv before New take part, except those
+// New sets itself: the database, session, key and debug settings.
+func New(t testing.TB, opts ...Option) *App {
+	t.Helper()
+
+	root := t.TempDir()
+	key := make([]byte, 16)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+
+	for k, v := range map[string]string{
+		"APP_NAME":        "tjotest",
+		"DEBUG":           "false",
+		"KEY":             hex.EncodeToString(key),
+		"SESSION_TYPE":    "cookie",
+		"COOKIE_NAME":     "tjotest",
+		"COOKIE_LIFETIME": "60",
+		"COOKIE_SECURE":   "false",
+		"CACHE":           "",
+		// A file, not :memory:. database/sql pools connections and each
+		// in-memory SQLite connection is a separate, empty database.
+		"DATABASE_TYPE": "sqlite",
+		"DATABASE_NAME": filepath.Join(root, "test.db"),
+	} {
+		t.Setenv(k, v)
+	}
+
+	app := &App{Tjo: &tjo.Tjo{}, t: t, cookies: map[string]*http.Cookie{}}
+	for _, opt := range opts {
+		opt(app.Tjo)
+	}
+	migrations := app.Migrations
+
+	// The root is an empty temporary directory, so left alone New would look
+	// for views in it and find none.
+	if app.Views == nil {
+		if views, ok := moduleViews(); ok {
+			app.Views = views
+		}
+	}
+
+	if err := app.Tjo.New(root, fakeMail{app}, fakeSMS{app}); err != nil {
+		t.Fatalf("tjotest: %v", err)
+	}
+	// The error used to be discarded, and had to be: Shutdown returned "job
+	// manager is not running" for every application that had not served.
+	// Now an error here is the application's own, a module that could not
+	// stop or a connection that would not close, and a test should know.
+	t.Cleanup(func() {
+		if err := app.Shutdown(context.Background()); err != nil {
+			t.Errorf("tjotest: shutting the application down: %v", err)
+		}
+	})
+
+	// A view that fails to render fails the test. The handlers tjo generates
+	// log the error and return, and the response is then a 200 with an empty
+	// body, which a test asserting on the status passes over. A test that
+	// means to exercise a rendering failure sets OnError back to nil.
+	app.HTTP.Render.OnError = func(view string, err error) {
+		t.Errorf("tjotest: rendering the view %q: %v", view, err)
+	}
+
+	// Migrate, not MigrateUp: an application that has no migrations yet has
+	// a directory holding only .gitkeep, which MigrateUp reports as an error.
+	if migrations != nil {
+		if err := app.Migrate(); err != nil {
+			t.Fatalf("tjotest: migrations: %v", err)
+		}
+	}
+
+	return app
+}
+
+// Shutdown stops the application: its job workers, scheduler, modules,
+// session store and database. New arranges for it to run when the test ends.
+// A test may also call it itself; the application is stopped once, and every
+// later call, the cleanup's included, returns what the first one did.
+func (a *App) Shutdown(ctx context.Context) error {
+	a.shutdown.Do(func() { a.shutdownErr = a.Tjo.Shutdown(ctx) })
+	return a.shutdownErr
+}
+
+// moduleViews returns the views directory of the module the test runs in:
+// the one beside the nearest go.mod at or above the working directory, which
+// for `go test` is the directory of the package under test.
+func moduleViews() (fs.FS, bool) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, false
+	}
+
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			views := filepath.Join(dir, "views")
+			if info, err := os.Stat(views); err == nil && info.IsDir() {
+				return os.DirFS(views), true
+			}
+			return nil, false
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil, false
+		}
+		dir = parent
+	}
+}
+
+// Router is the application's router, with every framework middleware on it.
+func (a *App) Router() *chi.Mux { return a.HTTP.Router }
+
+// Get requests path.
+func (a *App) Get(path string) *httptest.ResponseRecorder {
+	return a.Do(httptest.NewRequest(http.MethodGet, path, nil))
+}
+
+// Post submits form to path with the session's CSRF token, the way a form
+// rendered by the application would.
+func (a *App) Post(path string, form url.Values) *httptest.ResponseRecorder {
+	if form == nil {
+		form = url.Values{}
+	}
+	form.Set("csrf_token", a.CSRFToken())
+
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return a.Do(req)
+}
+
+// Do sends req through the router with the cookies earlier responses set.
+func (a *App) Do(req *http.Request) *httptest.ResponseRecorder {
+	for _, c := range a.cookies {
+		req.AddCookie(c)
+	}
+
+	res := httptest.NewRecorder()
+	a.HTTP.Router.ServeHTTP(res, req)
+
+	for _, c := range res.Result().Cookies() {
+		if c.MaxAge < 0 {
+			delete(a.cookies, c.Name)
+		} else {
+			a.cookies[c.Name] = c
+		}
+	}
+	return res
+}
+
+// CSRFToken returns the CSRF token of the session the client holds now,
+// starting a session if it has none yet.
+//
+// It is read from the session every time, the way a rendered form gets it,
+// and never remembered. An application rotates the token when the session's
+// identity changes, and the generated login handler does, so a remembered
+// one is refused from the first POST after a login. The X-CSRF-Token response
+// header is no better a source: the middleware writes it before the handler
+// runs, so the response to the request that rotates carries the old token.
+func (a *App) CSRFToken() string {
+	token := a.sessionToken()
+	if token == "" {
+		// No session yet. Any request through the router starts one, and the
+		// CSRF middleware puts a token in it.
+		a.Get("/")
+		token = a.sessionToken()
+	}
+	if token == "" {
+		a.t.Fatal("tjotest: the session holds no CSRF token after a request through the router")
+	}
+	return token
+}
+
+// sessionToken reads the CSRF token from the session the kept cookie names.
+func (a *App) sessionToken() string {
+	cookie := a.cookies[a.HTTP.Session.Cookie.Name]
+	if cookie == nil {
+		return ""
+	}
+	ctx, err := a.HTTP.Session.Load(context.Background(), cookie.Value)
+	if err != nil {
+		return ""
+	}
+	// The key csrf.go stores it under, which render.go reads the same way.
+	return a.HTTP.Session.GetString(ctx, "_csrf_token")
+}
+
+// Mails returns the mail the application has sent, in order.
+func (a *App) Mails() []email.Message {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]email.Message(nil), a.mails...)
+}
+
+// Texts returns the SMS the application has sent, in order.
+func (a *App) Texts() []Text {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]Text(nil), a.texts...)
+}
+
+// fakeMail takes the place of the mailer. Registering under the name "email"
+// is what tells tjo.New not to build the real one, so the fake is in place
+// before anything can send.
+type fakeMail struct{ app *App }
+
+func (f fakeMail) Name() string                       { return "email" }
+func (f fakeMail) Shutdown(ctx context.Context) error { return nil }
+
+func (f fakeMail) Initialize(any) error {
+	jobs := make(chan email.Message)
+	results := make(chan email.Result, 20) // as buffered as the real mailer's
+	f.app.Background.Mail.Jobs = jobs
+	f.app.Background.Mail.Results = results
+
+	// Answers like the real listener, because the generated handlers wait for
+	// a Result after every send. Shutdown closes jobs, which ends this.
+	go func() {
+		for msg := range jobs {
+			f.app.mu.Lock()
+			f.app.mails = append(f.app.mails, msg)
+			f.app.mu.Unlock()
+			// Not every sender waits for a Result. Dropping one when the
+			// buffer is full keeps this goroutine taking mail rather than
+			// blocking the next sender forever.
+			select {
+			case results <- email.Result{Success: true}:
+			default:
+			}
+		}
+	}()
+	return nil
+}
+
+// fakeSMS takes the place of the SMS provider, by the same mechanism.
+type fakeSMS struct{ app *App }
+
+func (f fakeSMS) Name() string                       { return "sms" }
+func (f fakeSMS) Shutdown(ctx context.Context) error { return nil }
+
+func (f fakeSMS) Initialize(any) error {
+	f.app.Background.SMS = f
+	return nil
+}
+
+func (f fakeSMS) Send(to, message string, unicode bool) error {
+	f.app.mu.Lock()
+	defer f.app.mu.Unlock()
+	f.app.texts = append(f.app.texts, Text{To: to, Message: message, Unicode: unicode})
+	return nil
+}

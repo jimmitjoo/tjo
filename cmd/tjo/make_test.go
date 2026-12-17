@@ -827,7 +827,10 @@ func TestTestFileGeneration(t *testing.T) {
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "func TestMyHandler")
 		assert.Contains(t, contentStr, "testing")
-		assert.Contains(t, contentStr, "httptest")
+		// Through a real application and its router, not a bare handler call
+		// behind a t.Skip (issue #96).
+		assert.Contains(t, contentStr, "tjotest.New")
+		assert.NotContains(t, contentStr, "t.Skip")
 	})
 
 	t.Run("fails with empty name", func(t *testing.T) {

@@ -229,7 +229,7 @@ cat > /etc/systemd/system/%[2]s.socket <<'SOCKET'
 SOCKET
 systemctl daemon-reload
 systemctl enable --now %[2]s.socket
-mkdir -p %[5]s`, base, cfg.AppName, unit, socket, dir)
+%[5]s`, base, cfg.AppName, unit, socket, releaseDirScript(base, dir))
 
 	if err := ssh(cfg.Host, provision); err != nil {
 		fmt.Println("failed")
@@ -243,11 +243,8 @@ mkdir -p %[5]s`, base, cfg.AppName, unit, socket, dir)
 		fmt.Println("failed")
 		return err
 	}
-	for _, extra := range []string{".env", "views", "public", "migrations"} {
+	for _, extra := range deployExtras(root) {
 		src := filepath.Join(root, extra)
-		if _, err := os.Stat(src); err != nil {
-			continue
-		}
 		if err := scpRecursive(src, fmt.Sprintf("%s:%s/", cfg.Host, dir)); err != nil {
 			fmt.Println("failed")
 			return err
@@ -337,6 +334,23 @@ systemctl reload caddy || systemctl restart caddy`, fmt.Sprintf(caddyfile, cfg.D
 	return nil
 }
 
+// releaseDirScript creates the directory a release is copied into, and links
+// the one data directory every release shares into it.
+//
+// A project from `tjo new -d sqlite` keeps its database in RootPath/data, and
+// RootPath on the host is the release. tjo.New used to create that directory
+// on boot, so each deploy quietly started on a new, empty database. New no
+// longer creates anything (issue #95), and creating data/ per release here
+// would only bring the empty database back. The link is made for every
+// project: one that does not use SQLite never looks at it.
+//
+// -n, so that a repeated deploy replaces the link instead of following it and
+// nesting a second one inside the shared directory.
+func releaseDirScript(base, dir string) string {
+	return fmt.Sprintf(`mkdir -p %[1]s/shared/data %[2]s
+ln -sfn %[1]s/shared/data %[2]s/data`, base, dir)
+}
+
 // ssh runs a script on the host.
 //
 // Shelling out to the user's ssh rather than using golang.org/x/crypto/ssh:
@@ -359,4 +373,55 @@ func scpRecursive(src, dst string) error {
 	cmd := exec.Command("scp", "-rq", "-o", "BatchMode=yes", src, dst)
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// deployExtras is what has to be copied beside the binary: the files and
+// directories the application reads from disk at run time.
+//
+// views and migrations are left out when the project compiles them in with a
+// //go:embed directive naming the directory itself (issue #95). Only the whole
+// directory counts: a pattern such as views/*.jet may leave templates out, and
+// shipping a directory the binary does not need costs bytes, while leaving one
+// out that it does need costs the site.
+func deployExtras(root string) []string {
+	var extras []string
+	for _, extra := range []string{".env", "views", "public", "migrations"} {
+		if _, err := os.Stat(filepath.Join(root, extra)); err != nil {
+			continue
+		}
+		if (extra == "views" || extra == "migrations") && embeds(root, extra) {
+			continue
+		}
+		extras = append(extras, extra)
+	}
+	return extras
+}
+
+// embeds reports whether a //go:embed directive in the project's root package
+// names dir.
+func embeds(root, dir string) bool {
+	files, _ := filepath.Glob(filepath.Join(root, "*.go"))
+	for _, file := range files {
+		// A test file's embeds are compiled into the test binary only.
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 || fields[0] != "//go:embed" {
+				continue
+			}
+			for _, pattern := range fields[1:] {
+				pattern = strings.TrimPrefix(strings.Trim(pattern, "\"`"), "all:")
+				if pattern == dir {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

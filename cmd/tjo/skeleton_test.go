@@ -114,3 +114,46 @@ func TestRootGoModHasNoGoGit(t *testing.T) {
 		t.Error("root go.mod still requires go-git after embedding the skeleton")
 	}
 }
+
+// TestSkeletonShipsEverythingInTheBinary covers what a project needs so that
+// its deploy really is the binary (issue #95).
+//
+// Without all: an embed leaves out every file that starts with "_" or ".", so
+// a partial named views/_nav.jet was missing on the server and present on the
+// developer's machine. And nothing ran the embedded migrations there: `tjo
+// migrate` reads the migrations folder from disk, which a server that has only
+// the binary does not have.
+func TestSkeletonShipsEverythingInTheBinary(t *testing.T) {
+	embed, err := skeletonFS.ReadFile("skeleton/embed.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"views", "migrations"} {
+		if !strings.Contains(string(embed), "all:"+dir) {
+			t.Errorf("embed.go embeds %s without all:, so files starting with _ or . are left out", dir)
+		}
+	}
+
+	main, err := skeletonFS.ReadFile("skeleton/main.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(main), `"migrate"`) || !strings.Contains(string(main), "app.App.Migrate()") {
+		t.Error("main.go has no migrate argument, so a deployed binary cannot run its own migrations")
+	}
+}
+
+// TestSkeletonLeavesTheSecurityLayerToTheFramework: since issue #93 tjo.New
+// mounts the security headers and CORS itself. A skeleton that still mounts
+// SecureMiddleware in routes.go runs both on every request, answers CORS
+// preflights with the framework's settings whatever the project's own say, and
+// logs a warning about it at the first request of every new project.
+func TestSkeletonLeavesTheSecurityLayerToTheFramework(t *testing.T) {
+	routes, err := skeletonFS.ReadFile("skeleton/routes.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(routes), "SecureMiddleware") {
+		t.Error("the skeleton's routes.go still mounts security.SecureMiddleware behind the framework's own layer")
+	}
+}

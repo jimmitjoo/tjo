@@ -4,6 +4,7 @@ import (
 	"log"
 	"myapp/handlers"
 	"myapp/middleware"
+	"os"
 
 	"github.com/jimmitjoo/tjo"
 )
@@ -16,6 +17,17 @@ type application struct {
 
 func main() {
 	app := initApplication()
+
+	// ./myapp migrate applies the migrations compiled into this binary and
+	// exits. It is the deploy step on a server that has the binary and no
+	// migrations folder: run it after copying the release, before starting it.
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := app.App.Migrate(); err != nil {
+			log.Fatalf("migrate: %v", err)
+		}
+		return
+	}
+
 	if err := app.App.ListenAndServe(); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
