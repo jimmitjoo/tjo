@@ -110,8 +110,10 @@ func New(t testing.TB, opts ...Option) *App {
 		}
 	})
 
+	// Migrate, not MigrateUp: an application that has no migrations yet has
+	// a directory holding only .gitkeep, which MigrateUp reports as an error.
 	if migrations != nil {
-		if err := app.MigrateUp("sqlite://" + app.Config.Database.DSN(root)); err != nil && !strings.Contains(err.Error(), "no change") {
+		if err := app.Migrate(); err != nil {
 			t.Fatalf("tjotest: migrations: %v", err)
 		}
 	}

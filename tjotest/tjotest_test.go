@@ -1,9 +1,11 @@
 package tjotest_test
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -122,4 +124,52 @@ func TestPostAfterTheApplicationRotatesTheToken(t *testing.T) {
 	if app.CSRFToken() == before {
 		t.Error("the token is the one from before the login, so the handler rotated nothing and this test proves nothing")
 	}
+}
+
+// TestAnApplicationWithNoMigrationsYet: the skeleton embeds migrations/ with
+// all:, and until the first tjo make migration the directory holds .gitkeep
+// and nothing else. New passed that to MigrateUp, which answers "first .:
+// file does not exist", and stopped the test with it: a new project could
+// not be tested with the options its own main uses.
+func TestAnApplicationWithNoMigrationsYet(t *testing.T) {
+	app := tjotest.New(t, func(a *tjo.Tjo) {
+		a.Migrations = fstest.MapFS{".gitkeep": {}}
+	})
+
+	// The application is up: its database answers.
+	if err := app.Data.DB.Pool.Ping(); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestAMigrationThatFailsStopsTheTest: tolerating an empty directory must not
+// turn into tolerating a broken one.
+func TestAMigrationThatFailsStopsTheTest(t *testing.T) {
+	rec := &fatalRecorder{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil && r != rec {
+				panic(r)
+			}
+		}()
+		tjotest.New(rec, func(a *tjo.Tjo) {
+			a.Migrations = fstest.MapFS{"1_broken.up.sql": {Data: []byte(`CREATE TABEL things;`)}}
+		})
+	}()
+
+	if !strings.Contains(rec.fatal, "migrations") {
+		t.Errorf("New with a migration the database refuses reported %q", rec.fatal)
+	}
+}
+
+// fatalRecorder stands in for *testing.T where New is expected to give up.
+// Fatalf has to stop the caller, as the real one does.
+type fatalRecorder struct {
+	testing.TB
+	fatal string
+}
+
+func (r *fatalRecorder) Fatalf(format string, args ...any) {
+	r.fatal = fmt.Sprintf(format, args...)
+	panic(r)
 }
