@@ -106,6 +106,23 @@ func (m *memoryStore) Delete(token string) error {
 	return nil
 }
 
+// All returns every session that has not expired. SessionManager.Iterate
+// needs it, and panics on a store without one; scs's own in-memory store has
+// it, so an application that iterated its sessions has to still be able to.
+func (m *memoryStore) All() (map[string][]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	now := time.Now()
+	all := make(map[string][]byte, len(m.items))
+	for token, item := range m.items {
+		if !now.After(item.expiry) {
+			all[token] = item.data
+		}
+	}
+	return all, nil
+}
+
 // StopCleanup ends the sweep. The store keeps working without it.
 func (m *memoryStore) StopCleanup() {
 	m.stopOnce.Do(func() { close(m.stop) })

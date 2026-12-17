@@ -2,7 +2,9 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"runtime/pprof"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -172,4 +174,47 @@ func (m *memoryStore) len() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.items)
+}
+
+// TestIterateWorksOnTheMemoryStore: scs's own in-memory store can list its
+// sessions, and SessionManager.Iterate panics on a store that cannot ("type
+// ... does not support iteration"). An application on SESSION_TYPE=cookie
+// that walks its sessions, to sign a user out everywhere, must still be able
+// to after the store was replaced.
+func TestIterateWorksOnTheMemoryStore(t *testing.T) {
+	manager, err := (&Session{SessionType: "cookie"}).InitSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Stop(manager)
+
+	// Two live sessions, written the way a request writes them.
+	for _, user := range []string{"ada", "grace"} {
+		ctx, err := manager.Load(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.Put(ctx, "user", user)
+		if _, _, err := manager.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// And one that has expired and not been swept yet.
+	if err := manager.Store.Commit("stale", []byte("x"), time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	var users []string
+	err = manager.Iterate(context.Background(), func(ctx context.Context) error {
+		users = append(users, manager.GetString(ctx, "user"))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sort.Strings(users)
+	if strings.Join(users, ",") != "ada,grace" {
+		t.Errorf("Iterate visited %q, want the two live sessions", users)
+	}
 }
