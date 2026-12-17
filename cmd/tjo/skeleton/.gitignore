@@ -1,0 +1,15 @@
+/vendor
+/node_modules
+/logs
+/tmp
+/db-data
+.idea
+coverage.out
+/myapp
+go.work
+go.work.sum
+
+# Environment files with secrets
+.env
+.env.local
+.env.*.local

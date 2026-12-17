@@ -22,7 +22,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get user's teams
-	teams, err := h.Models.Teams.GetUserTeams(userID)
+	teams, err := h.Models.Teams.GetUserTeams(r.Context(), userID)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 	}
@@ -44,7 +44,7 @@ func (h *Handlers) TeamDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	team, err := h.Models.Teams.GetBySlug(teamSlug)
+	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
@@ -52,10 +52,10 @@ func (h *Handlers) TeamDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get team subscription
-	sub, _ := h.Models.Subscriptions.GetByTeam(team.ID)
+	sub, _ := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 
 	// Get team members
-	members, _ := h.Models.Teams.GetMembers(team.ID)
+	members, _ := h.Models.Teams.GetMembers(r.Context(), team.ID)
 
 	vars := make(map[string]interface{})
 	vars["team"] = team
@@ -76,7 +76,7 @@ func (h *Handlers) Settings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	team, err := h.Models.Teams.GetBySlug(teamSlug)
+	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)

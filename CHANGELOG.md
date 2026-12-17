@@ -95,7 +95,214 @@ the process, and a durable workflow was lost at its first `Sleep`.
   keep whole seconds. It works, with jobs enqueued in the same second claimed
   in no particular order. New tables use `DATETIME(6)`.
 
+### Breaking: one way to query, and it takes a context (#94)
+
+The readme taught the query builder, `tjo make model` generated upper/db, and
+`database.Model` was a third, map-based API. No request deadline or
+cancellation reached any of them. There is now one path: build with
+`QueryBuilder`, read with `database.All` / `database.One`, and pass the
+request's context to every call.
+
+- **Every executing method takes `ctx context.Context` first:** `Get`, `Count`,
+  `Exists`, `Insert`, `Update`, `Delete`, `SoftDelete`, `Restore`,
+  `ForceDelete`, `Raw`, `RawExec`, `Chunk`, `ChunkByID` and `Transaction`
+  (which now uses `BeginTx`). Add `ctx` (`r.Context()` in a handler) at each
+  call; the compiler finds them all.
+- **The `DB` interface** is now `QueryContext`, `QueryRowContext` and
+  `ExecContext`. `Prepare` and the unused `TxBeginner` are gone. `*sql.DB` and
+  `*sql.Tx` satisfy it as before.
+- **`QueryBuilder.First` is removed.** It returned a `*sql.Row` and discarded
+  the builder's validation error, so a rejected identifier ran whatever SQL
+  was left. Use `database.One[T](ctx, qb)`, which returns `sql.ErrNoRows` when
+  there is no row.
+- **`database.Model` is removed** (`NewModel`, `Find`, `All`, `Create`,
+  `Update`, `Delete`, `Query`). It had no callers in the framework. Its
+  automatic `deleted_at IS NULL` filter is now written where you read:
+  `.WhereNull("deleted_at")`, or a scope.
+- **Generated code no longer uses upper/db**, and `go.mod.txt` no longer
+  requires it. Each model is a row struct plus a `<Name>Model` that holds the
+  application's `data.DB`; every method takes `ctx` first (see
+  `docs/query-builder.md#models-in-an-application`). The project skeleton
+  (tjo-bare) replaces its package-global upper/db session with `data.DB`,
+  built by `data.NewDB(pool, databaseType)` and passed to `data.New`, so
+  `bootstrap.go` no longer has a setup step that has to be fatal.
+- **Existing projects:** code already generated keeps working on upper/db;
+  nothing rewrites it. Before running `tjo make model` or `tjo make auth`
+  from this CLI in a project created by v0.14.0 or earlier, copy the new
+  skeleton's `data/db.go` (keep the old session alongside it while old models
+  still use it), change `data.New` to take a `data.DB`, and in
+  `bootstrap.go` call `data.New(data.NewDB(app.Data.DB.Pool,
+  app.Config.Database.Type))`. Otherwise the generated code references a
+  `DB` the project does not have and does not compile.
+
+### Added
+
+- `database.All[T]` and `database.One[T]` scan rows into structs by `db` tag,
+  into pointers to structs, or into single-column values. Unknown columns are
+  ignored, so a migration that adds one does not break the binary deployed
+  before it; NULL becomes the zero value. Standard library reflection, no new
+  dependency.
+- `database.Values(v)` turns a tagged struct into the column map `Insert` and
+  `Update` take, leaving out `omitempty` fields that hold their zero value.
+- `QueryBuilder.InsertGetID(ctx, data)` returns the new row's id, with
+  `RETURNING id` on PostgreSQL, whose drivers do not implement
+  `LastInsertId`.
+- A builder created with a nil `*sql.DB` fails its queries with
+  `database.ErrNoConnection` instead of panicking. It still builds SQL.
+
+### Verification
+
+A test runs every executing method with a cancelled context and requires
+`context.Canceled` with the table untouched, and another cancels a `Count`
+over a view that would run for minutes. Pointing `Count` back at
+`context.Background()` makes the first fail and the second hang. The generated
+user, token and post models were run against PostgreSQL 17 (create, activate,
+lookup with token, TOTP, password hash, update, token insert and validation,
+post CRUD). On SQLite only the user model ran clean: see Known gaps. All four
+starters were scaffolded, extended with `make auth`, `model`, `controller`,
+`handler` and `api-controller`, and built, vetted and tested. MySQL was not
+run.
+
+### Fixed along the way
+
+- **`Table` on a builder that already has a table starts a new statement.** The
+  builder kept its conditions, so the second `tx.Table(...).Where(...)` inside
+  `Transaction` matched nothing and returned no error. The transfer example in
+  the query builder documentation debited one account and credited none.
+- `All` refuses a result where one column name appears twice for the same
+  field (a JOIN without aliases let the last one win), and a struct with no
+  `db` tag at all. A model that embeds `*Base` scans. `Values(nil)` no longer
+  panics, and `Insert` and `Update` refuse a statement with no columns.
+- `tjo make model` and `tjo make migration` work in a project that has not run
+  yet, on SQLite and MariaDB as well: there was no SQLite migration template,
+  the MySQL one held PostgreSQL syntax, and the template was looked up by
+  driver name.
+- The MySQL and SQLite auth migrations call the tokens column `first_name`, as
+  the PostgreSQL one and the `Token` model do. Inserting a token failed on
+  both.
+- A `tjo` that pins a newer framework than the project requires refuses to
+  generate Go code there, and says which of the two to upgrade. It used to
+  write code that did not build and exit 0.
+
+### Known gaps, found while doing this and not fixed here
+
+All predate this change; upper/db hit the same ones.
+
+- The blog starter's generic posts migration uses `id SERIAL PRIMARY KEY`,
+  which on SQLite is not an alias for the rowid: `id` stays NULL.
+- `SoftDelete` binds the string `"NOW()"` as a parameter rather than a
+  timestamp. `Chunk` and `ChunkByID` drop the dialect (and so emit `?` on
+  PostgreSQL), and `ChunkByID` never advances past the first chunk.
+
+### Breaking: `New` creates nothing, and views and migrations can come from the binary
+
+A tjo application could not run from its binary alone (#95). `New` created nine
+folders and an empty `.env` in its root, then required that `.env` even when
+systemd or a container had already set every variable, and read views and
+migrations from disk. `tjo deploy` had to copy them beside the binary, and a
+read-only root filesystem was out of the question.
+
+- `Tjo.Views` and `Tjo.Migrations` are `fs.FS` fields. Set before `New`, Jet,
+  Go templates and `MigrateUp`/`MigrateDownAll`/`Steps`/`MigrateForce` read from
+  them; left nil, they read `RootPath/views` and `RootPath/migrations` as
+  before. Migrations run through golang-migrate's `iofs` source.
+- `New` no longer creates directories or `.env`. A missing `.env` is not an
+  error.
+- `tjo deploy` stops copying `views` or `migrations` when a `//go:embed`
+  directive in the project names the directory.
+- `Tjo.Migrate()` applies the pending migrations from `Tjo.Migrations` to the
+  configured database, so the binary can migrate itself on a server that has
+  no `migrations/` beside it: `./myapp migrate`, once `main` handles the
+  argument. `MigrateUp` could not be that call. It wants a golang-migrate URL
+  the application cannot build, and it returns an error when there is nothing
+  to do and when the directory holds no migration yet. `tjo migrate` still
+  reads from disk and stays the development command. `tjo deploy` does not run
+  the step; see [docs/configuration.md](docs/configuration.md#migrating-on-the-server).
+- The skeleton embeds both.
+
+**Upgrading:** an application that relied on `New` creating `migrations/`,
+`email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
+The `tjo make` commands now create the folders they write into; `tjo make mail`
+did not, and failed in a project that had never booted.
+
+With SQLite and a relative `DATABASE_NAME`, the database lives in
+`RootPath/data`, which `New` used to create. A deploy into a fresh release
+directory therefore started on a new, empty database each time without saying
+so. `New` now stops with an error naming the missing directory, and the two
+deploy paths provide it:
+
+- `tjo deploy` keeps one `shared/data` beside `releases/` and links it into
+  every release as `data`, so the database outlives the release that created
+  it. The first deploy with this version starts from an empty `shared/data`:
+  a database that an earlier release created in its own `data/` is still in
+  that release directory and has to be copied over by hand.
+- The generated `Dockerfile` creates `/root/data`, and `docker-compose.yml`
+  mounts the named volume `app_data` there.
+
+An absolute `DATABASE_NAME` is used as it is and needs neither.
+
+### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
+
+Two controls existed only if the application remembered them (#93).
+
+**Security headers and CORS.** They were one line in the skeleton's
+`routes.go`. An application that did not start from the skeleton, or lost the
+line in a refactor, served without CSP, frame protection or `nosniff`, and
+nothing failed. `tjo.New` now mounts the headers on every router, outside the
+session and CSRF middleware, from `security.ProductionSecurityConfig()` or, with
+`DEBUG=true`, `security.DevelopmentSecurityConfig()`. CORS is added when
+`CORS_ALLOWED_ORIGINS` names an origin; with none, preflights still reach
+`api.CORS` or the application's own CORS middleware. Adjust the policy through
+`app.HTTP.Security` after `New`; turn it off with
+`app.HTTP.DisableSecurityMiddleware()`, never by omission. `PATCH` is now among
+the default CORS methods.
+
+Request bodies are capped at `app.HTTP.Security.MaxRequestBytes`, 32 MiB by
+default (it was 10 MB in `SecureMiddleware`, which at the root refused the admin
+panel's uploads). The default leaves out `SecureMiddleware`'s 30 second handler
+timeout: `http.TimeoutHandler` can neither flush nor hijack, so on the root
+router it breaks every SSE stream and WebSocket upgrade. Applications built from
+the skeleton had both problems. Tighten the cap and add a timeout per route
+where they fit.
+
+The root CORS layer answers only for the origins in
+`app.HTTP.Security.AllowedOrigins` and lets every other request through, so an
+API group can allow more origins than the application as a whole.
+`CrossOriginProtection` trusts that same list. It used to read
+`CORS_ALLOWED_ORIGINS` for itself, and an origin added in code could preflight
+but not send. `tjo make auth` finds the `routes()` method by parsing the file
+and no longer depends on a comment being where the skeleton put it.
+
+**Upgrading:** delete this line from `routes.go`, and the `securityConfig()`
+method with it:
+
+```go
+a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))
+```
+
+Left in place it runs a second time behind the framework's layer and logs a
+warning once. The headers still come out as the application set them, but CORS
+preflights are answered by the outer layer, so customised CORS methods or
+headers belong in `app.HTTP.Security`. `tjo make auth` accepts both layouts.
+
+**An empty `KEY` is an error outside debug mode.** The length check ran only
+when a key was set, and `urlsigner` signed activation and password-reset links
+with an empty secret, so anyone could forge them. An application with an empty
+`KEY` and `DEBUG=false` now stops in `tjo.New` with a message naming the
+variable (`Config.RequireEncryptionKey`). The CLI loads the same configuration
+and does not refuse, so `tjo make key` and `tjo migrate` work in a project that
+has no key yet. `tjo new` has always generated one.
+
 ### Changed
+
+- **The project skeleton is now embedded in the `tjo` CLI.** `tjo new` extracts
+  the skeleton directly from the binary instead of cloning
+  `github.com/jimmitjoo/tjo-bare` over the network, so scaffolding works offline
+  and always matches the CLI's framework version. `github.com/go-git/go-git/v5`
+  and fifteen transitive indirect dependencies have been removed from the root
+  `go.mod`. Generated projects no longer include `tjo-bare`'s internal
+  `.github/workflows/build.yml` drift-check workflow; its smoke test and CSS
+  sync check now run in this repository's `scaffold` CI job.
 
 - **The Go floor is 1.26** (was 1.25), in the framework, the five modules and
   the `go.mod` that `tjo new` writes. Go 1.25 left upstream support when 1.27
@@ -175,6 +382,40 @@ the process, and a durable workflow was lost at its first `Sleep`.
 - MySQL kept job and checkpoint times to the whole second.
 - `Shutdown` wrote `Background.Mail.Jobs` while the mail listener read it, a
   data race.
+
+- **`Shutdown` left six goroutines running in an application that had not
+  served.** The job manager starts its workers when it is built, and `Stop`
+  refused to release them unless `Start` had run, which only `ListenAndServe`
+  does; `Shutdown` returned "job manager is not running" as well. The sixth was
+  the in-memory session store's sweep, which nothing stopped. scs offers a
+  `StopCleanup` for it that the race detector reports on every call, so
+  `SESSION_TYPE=cookie` now uses a store of the framework's own, and
+  `scs.New()` runs once per process and not once per application. Session
+  managers built by `session.InitSession` share a context key as a result: do
+  not pass one request through two of them. The MySQL and PostgreSQL session
+  stores have the same unstoppable sweep and are unchanged.
+
+### Added: `tjotest`, an application inside a test
+
+The framework's rule is to test through the router, and applications had no
+way to (#96). The generated handler test opened with `t.Skip` until someone
+wrote a `setupTestApp`, `tjo make handler` generated no test at all, and the
+tests that did run called handlers directly, with no session or CSRF on the
+path. The root cause was #95: `New` needed a directory and a `.env`.
+
+`tjotest.New(t)` returns a started application on a temporary SQLite file, the
+in-memory session store and capturing mail and SMS fakes, shut down by
+`t.Cleanup`. `Get`, `Post` (with the session's CSRF token) and `Do` go through
+the real router and keep cookies between requests. `tjo make handler` and
+`tjo make controller` generate tests that use it and are not skipped; the API
+controller's drift test still calls handlers directly, which is its purpose.
+
+The framework's middleware is on the request path, and the application's views
+are, read from `views/` beside the module's `go.mod`. The application's own
+`routes.go` is not, from a test in package `handlers`; the readme shows how a
+test in package `main` puts it there. `render.Render.OnError` is new: it is
+told about every view that failed to render, and `tjotest` uses it to fail the
+test where a generated handler would have answered 200 with an empty body.
 
 ## [0.14.0] - 2026-08-14
 

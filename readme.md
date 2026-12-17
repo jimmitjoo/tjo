@@ -3,7 +3,7 @@
 [![CI](https://github.com/jimmitjoo/tjo/actions/workflows/ci.yml/badge.svg)](https://github.com/jimmitjoo/tjo/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/jimmitjoo/tjo/badge)](https://scorecard.dev/viewer/?uri=github.com/jimmitjoo/tjo)
 
-![alt tjo](https://raw.githubusercontent.com/jimmitjoo/tjo-bare/main/public/images/tjo-logo.webp)
+![alt tjo](cmd/tjo/skeleton/public/images/tjo-logo.webp)
 
 Tjo is a modern, full-featured web application framework for Go that provides everything you need to build scalable web applications quickly and securely.
 
@@ -28,6 +28,7 @@ macOS binaries are unsigned, so Gatekeeper will ask before the first run.
 - Chi Router - Fast and lightweight HTTP router
 - HTTPS from the binary - Let's Encrypt with a required host policy, or your own certificate; off unless configured ([docs](docs/tls.md))
 - OpenAPI 3.1 - Described in Go beside the route, no build step, with a test that fails when a handler drifts from its declaration ([docs](docs/openapi.md))
+- Query Builder - One way to read and write rows: a context on every query, scanned into your structs with `database.All` and `database.One`, and generated models built on it ([docs](docs/query-builder.md))
 - Multi-Database Support - PostgreSQL, MySQL, MariaDB, SQLite (PostgreSQL needs `WithDialect`, see [query builder docs](docs/query-builder.md#database-dialects))
 - Internationalisation - CLDR plurals, locale negotiation, right-to-left, and the framework's own strings translatable ([docs](docs/i18n.md))
 - Admin Panel - Model-driven CRUD over your own structs, server-rendered, no build step ([docs](docs/admin.md))
@@ -263,6 +264,7 @@ OTEL_ENDPOINT=localhost:4317
 ## Security
 
 - Cross-origin request protection (`net/http.CrossOriginProtection`) and CSRF tokens
+- Security headers (CSP, HSTS, frame protection) and CORS on every response, mounted by `tjo.New`
 - Rate limiting and throttling, with trusted-proxy-aware client IP resolution
 - Input validation and sanitization
 - SQL injection prevention
@@ -313,6 +315,7 @@ resolution, err := auth.Resolve(ctx, identities, identity, auth.ResolveOptions{
 // Organizations, which is where multi-tenancy lives.
 err = auth.Authorize(ctx, orgs, perms, orgID, accountID, auth.PermManageMembers)
 qb, err := auth.ScopeTo(ctx, database.NewQueryBuilder(db).Table("invoices"), "organization_id")
+invoices, err := database.All[Invoice](ctx, qb.Where("status", "=", "unpaid"))
 ```
 
 `SQLResetStore` ships for PostgreSQL, MySQL and SQLite because token consumption
@@ -335,7 +338,58 @@ The deterministic baseline is 5/5. No generative number has been published yet;
 see [evals/README.md](evals/README.md) for why one without a named model, prompt
 and date is worse than none.
 
-## Testing
+## Testing your application
+
+`tjotest` builds the real application inside a test and sends requests through
+its router, so session, CSRF and every other middleware are on the path:
+
+```go
+func TestThing(t *testing.T) {
+    app := tjotest.New(t)
+    h := &handlers.Handlers{App: app.Tjo}
+    app.Router().Get("/thing", h.Thing)
+
+    res := app.Get("/thing")                          // httptest.ResponseRecorder
+    res = app.Post("/thing", url.Values{"name": {"x"}}) // with the CSRF token
+    _ = app.Mails()                                   // mail sent, captured
+}
+```
+
+Each app gets its own temporary root, an SQLite database there, the in-memory
+session store, and capturing fakes for mail and SMS. Pass the migrations your
+application embeds with `tjotest.New(t, func(a *tjo.Tjo) { a.Migrations = ... })`
+and they run on the fresh database. It configures itself with `t.Setenv`, so not
+from parallel tests. `tjo make handler` and `tjo make controller` generate tests
+that use it.
+
+What a request passes on its way to the handler:
+
+| | On the path |
+|---|---|
+| The framework's middleware: request ID, logging, recovery, session, cross-origin protection, CSRF | Yes, in production order |
+| The application's views | Yes: read from `views/` beside the module's `go.mod`, or from `Views` when an option sets it. A view that fails to render fails the test |
+| The application's `routes.go`: its security headers, CORS, its own middleware, its routes | No, from a test in `handlers`: `routes()` belongs to package `main`. The test mounts the handler itself |
+| The application's migrations | Only when passed through an option. They are not read from disk, because PostgreSQL or MySQL migrations do not run on the test's SQLite |
+| `.env`, the real mailer and SMS provider | No |
+
+To put the application's own middleware and routes on the path, test from
+package `main` and let `routes()` mount them on the test application's router:
+
+```go
+func TestHome(t *testing.T) {
+    app := tjotest.New(t)
+    a := &application{
+        App:        app.Tjo,
+        Handlers:   &handlers.Handlers{App: app.Tjo},
+        Middleware: &middleware.Middleware{App: app.Tjo},
+    }
+    a.routes() // before mounting anything else
+
+    res := app.Get("/")
+}
+```
+
+## Testing the framework
 
 ```bash
 make test              # Run all tests

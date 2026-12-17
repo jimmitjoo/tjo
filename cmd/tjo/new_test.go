@@ -481,36 +481,11 @@ func TestValidateAppName(t *testing.T) {
 	}
 }
 
-// TestSkeletonRef pins which skeleton version a given CLI build clones.
-// tjo new used to clone the default branch unpinned, so a released binary
-// generated projects from whatever had been pushed that day -- and that is how
-// the skeleton and the CLI's own templates drifted apart. See issue #30.
-func TestSkeletonRef(t *testing.T) {
-	tests := []struct {
-		version string
-		want    string
-	}{
-		{"v0.7.0", "v0.7.0"},
-		{"0.7.0", "v0.7.0"}, // tolerate a missing prefix
-		{"v1.0.0", "v1.0.0"},
-		{"dev", ""}, // built from a checkout: follow the default branch
-		{"", ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.version, func(t *testing.T) {
-			if got := skeletonRef(tt.version); got != tt.want {
-				t.Errorf("skeletonRef(%q) = %q, want %q", tt.version, got, tt.want)
-			}
-		})
-	}
-}
-
 // TestCLIVersion pins which version a binary believes it is. Only the release
 // build injects one, and the documented install is `go install ...@latest`, so
-// every binary installed that way called itself "dev" and cloned the skeleton's
-// default branch: `go install ...cmd/tjo@v0.14.0 && tjo version` printed "dev"
-// while `go version -m` on the same file showed v0.14.0.
+// every binary installed that way called itself "dev":
+// `go install ...cmd/tjo@v0.14.0 && tjo version` printed "dev" while
+// `go version -m` on the same file showed v0.14.0.
 func TestCLIVersion(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"strings"
 	"time"
@@ -251,42 +254,16 @@ func doAuth() error {
 	//
 	// Failing loudly now, because "generated an auth system you cannot log in
 	// to" is not an outcome worth reporting as done.
-	const (
-		returnMarker     = "return a.App.HTTP.Router"
-		middlewareMarker = "a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))"
-	)
+	const returnMarker = "return a.App.HTTP.Router"
 
 	if !bytes.Contains(routesContent, []byte(returnMarker)) {
 		return fmt.Errorf("could not find %q in routes.go, so the authentication routes were not added -- add them by hand or restore the generated routes() function", returnMarker)
 	}
-	// chi panics if a middleware is registered after a route, so CheckRemember
-	// goes next to the security middleware rather than beside the routes it
-	// belongs to.
-	if !bytes.Contains(routesContent, []byte(middlewareMarker)) {
-		return fmt.Errorf("could not find %q in routes.go, so the remember-me middleware was not added -- add a.App.HTTP.Router.Use(a.Middleware.CheckRemember) above your first route", middlewareMarker)
+
+	routesOutput, err := insertAuthMiddleware(routesContent)
+	if err != nil {
+		return err
 	}
-
-	rememberMiddleware := middlewareMarker + `
-
-	// Negotiates the reader's language from Accept-Language, a ?lang= parameter
-	// or a cookie, and puts it in the request context. Without it every
-	// framework-produced string -- validation, flash messages, the admin panel
-	// -- comes out in the fallback language.
-	a.App.HTTP.Router.Use(i18n.Default().Middleware)
-
-	// Logs a returning visitor back in from their remember cookie, renewing the
-	// session as it does. Registered here because chi requires every middleware
-	// to be declared before the first route.
-	a.App.HTTP.Router.Use(a.Middleware.CheckRemember)`
-
-	// The import, without which the middleware line does not compile. Added
-	// next to the security import the marker sits in, so the block stays
-	// gofmt-clean.
-	routesOutput := bytes.Replace(routesContent,
-		[]byte(`"github.com/jimmitjoo/tjo/security"`),
-		[]byte("\"github.com/jimmitjoo/tjo/i18n\"\n\t\"github.com/jimmitjoo/tjo/security\""), 1)
-
-	routesOutput = bytes.Replace(routesOutput, []byte(middlewareMarker), []byte(rememberMiddleware), 1)
 	routesOutput = bytes.Replace(routesOutput, []byte(returnMarker),
 		[]byte(string(authRoutes)+"\n"+string(tfaRoutes)+"\n"+string(socialRoutes)+"\n\t"+returnMarker), 1)
 
@@ -318,4 +295,76 @@ func migrationDialect(dbType string) string {
 	default:
 		return strings.ToLower(dbType)
 	}
+}
+
+// Where make auth puts its middleware in routes.go. chi panics if a middleware
+// is registered after a route, so it has to land above the first one.
+//
+// Skeletons up to v0.14.0 mounted security.SecureMiddleware at the top of
+// routes() and the middleware goes after that line, so the security layer
+// stays outermost. From issue #93 the framework mounts the security layer
+// itself and the skeleton no longer has the line. There the middleware becomes
+// the first thing in routes(), found by parsing the file. Both are accepted,
+// because a new CLI meets old projects.
+const (
+	legacyMiddlewareMarker = "a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))"
+	chiImport              = `"github.com/go-chi/chi/v5"`
+)
+
+const authMiddleware = `// Negotiates the reader's language from Accept-Language, a ?lang= parameter
+	// or a cookie, and puts it in the request context. Without it every
+	// framework-produced string -- validation, flash messages, the admin panel
+	// -- comes out in the fallback language.
+	a.App.HTTP.Router.Use(i18n.Default().Middleware)
+
+	// Logs a returning visitor back in from their remember cookie, renewing the
+	// session as it does. Registered here because chi requires every middleware
+	// to be declared before the first route.
+	a.App.HTTP.Router.Use(a.Middleware.CheckRemember)`
+
+// insertAuthMiddleware adds the i18n and remember-me middleware, and the i18n
+// import they need, to a routes.go.
+func insertAuthMiddleware(routes []byte) ([]byte, error) {
+	// Next to the chi import, which every skeleton has, so the block stays
+	// gofmt-clean: chi, i18n, then security where an old skeleton has it.
+	if !bytes.Contains(routes, []byte(chiImport)) {
+		return nil, fmt.Errorf("could not find the %s import in routes.go, so the remember-me middleware was not added", chiImport)
+	}
+	routes = bytes.Replace(routes, []byte(chiImport),
+		[]byte(chiImport+"\n\t\"github.com/jimmitjoo/tjo/i18n\""), 1)
+
+	// Behind a line that is itself a middleware, nothing above can be a route:
+	// the application would not have started.
+	if bytes.Contains(routes, []byte(legacyMiddlewareMarker)) {
+		return bytes.Replace(routes, []byte(legacyMiddlewareMarker),
+			[]byte(legacyMiddlewareMarker+"\n\n\t"+authMiddleware), 1), nil
+	}
+
+	// Otherwise first in the function. This used to go above the skeleton's
+	// "// Public routes" comment, which held only until somebody added a route
+	// above that comment: make auth succeeded, the project built, and the
+	// application panicked at start.
+	body, err := routesBodyStart(routes)
+	if err != nil {
+		return nil, fmt.Errorf("%w, so the remember-me middleware was not added -- add a.App.HTTP.Router.Use(a.Middleware.CheckRemember) above your first route", err)
+	}
+	out := append([]byte{}, routes[:body]...)
+	out = append(out, "\n\t"+authMiddleware+"\n"...)
+	return append(out, routes[body:]...), nil
+}
+
+// routesBodyStart returns the offset just past the opening brace of the routes
+// method.
+func routesBodyStart(src []byte) (int, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "routes.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		return 0, fmt.Errorf("could not parse routes.go: %w", err)
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && fn.Name.Name == "routes" && fn.Body != nil {
+			return fset.Position(fn.Body.Lbrace).Offset + 1, nil
+		}
+	}
+	return 0, errors.New("could not find the routes method in routes.go")
 }

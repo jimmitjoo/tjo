@@ -262,9 +262,25 @@ func TestJobManagerStartStop(t *testing.T) {
 	stats = manager.GetManagerStats()
 	assert.False(t, stats.IsRunning)
 
-	err = manager.Stop()
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "not running")
+	// Stopping a stopped manager is not an error: there is nothing to do.
+	assert.NoError(t, manager.Stop())
+}
+
+// TestStopReleasesAManagerThatWasNeverStarted: tjo.New builds a manager and
+// only ListenAndServe starts it, so every application that was built and shut
+// down without serving (a test, a migrate-and-exit command) stopped a manager
+// that was never started. That used to leave the default workers running, and
+// Shutdown reported "job manager is not running" for its trouble.
+//
+// Workers now start in Start, so there is nothing left behind, and stopping
+// nothing is not an error, the first time or the second.
+func TestStopReleasesAManagerThatWasNeverStarted(t *testing.T) {
+	manager := NewJobManager(nil)
+	require.Equal(t, 0, manager.workerPool.GetActiveWorkers(), "NewJobManager starts no workers; Start does")
+
+	require.NoError(t, manager.Stop())
+	require.NoError(t, manager.Stop())
+	assert.Equal(t, 0, manager.workerPool.GetActiveWorkers())
 }
 
 func TestJobManagerRetryLogic(t *testing.T) {

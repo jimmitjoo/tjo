@@ -2,10 +2,15 @@ package tjo
 
 import (
 	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jimmitjoo/tjo/logging"
+	"github.com/jimmitjoo/tjo/security"
 )
 
 // routes builds the application router.
@@ -68,6 +73,10 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 
 	mux.Use(middleware.Recoverer)
 
+	// Outside session and CSRF, so a rejected request carries the headers
+	// too.
+	mux.Use(g.securityMiddleware)
+
 	mux.Use(g.SessionLoad)
 	mux.Use(g.CrossOriginProtection)
 	mux.Use(g.CSRF)
@@ -89,4 +98,43 @@ func (g *Tjo) AddMonitoringRoutes(mux *chi.Mux) {
 
 	// Metrics endpoint
 	mux.Get("/metrics", logging.MetricsHandler(g.Logging.Metrics))
+}
+
+// securityMiddleware applies g.HTTP.Security, as it stands at the first
+// request. Resolving it then rather than when routes() runs lets an
+// application adjust the policy after New, where it has its configuration,
+// without a second mechanism for passing it in.
+func (g *Tjo) securityMiddleware(next http.Handler) http.Handler {
+	var (
+		once    sync.Once
+		handler http.Handler
+	)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() {
+			handler = next
+			if !g.HTTP.securityDisabled {
+				handler = security.HeadersAndCORS(g.HTTP.Security)(next)
+			}
+		})
+		handler.ServeHTTP(w, r)
+	})
+}
+
+// defaultSecurityConfig is the policy New starts from: strict in production,
+// relaxed CSP and no HSTS in debug, and the trusted origins from
+// CORS_ALLOWED_ORIGINS. CrossOriginProtection trusts the same list. An empty
+// list blocks every cross-origin request, which is the intended default.
+func defaultSecurityConfig(debug bool) security.SecurityConfig {
+	config := security.ProductionSecurityConfig()
+	if debug {
+		config = security.DevelopmentSecurityConfig()
+	}
+
+	for _, origin := range strings.Split(os.Getenv("CORS_ALLOWED_ORIGINS"), ",") {
+		if origin = strings.TrimSpace(origin); origin != "" {
+			config.AllowedOrigins = append(config.AllowedOrigins, origin)
+		}
+	}
+
+	return config
 }

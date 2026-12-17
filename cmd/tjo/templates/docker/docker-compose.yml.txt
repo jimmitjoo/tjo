@@ -32,6 +32,9 @@ services:
     volumes:
       - ./logs:/root/logs
       - ./tmp:/root/tmp
+      # A named volume, not ./data: that folder holds the Go models, and a
+      # volume takes its ownership from the image, so the app user can write.
+      - app_data:/root/data
     networks:
       - app-network
     restart: unless-stopped
@@ -97,6 +100,8 @@ networks:
     driver: bridge
 
 volumes:
+  app_data:
+    driver: local
   postgres_data:
     driver: local
   redis_data:

@@ -2,6 +2,12 @@
 
 Tjo includes a fluent, SQL-injection-safe query builder for building database queries without writing raw SQL.
 
+There is one way to read and write rows: build the query with `QueryBuilder`,
+then run it with `database.All` or `database.One` (reads) or `Insert`,
+`Update` and `Delete` (writes). Every method that reaches the database takes a
+`context.Context` first, so a request that is cancelled or times out stops its
+query too. The models `tjo make model` generates are written the same way.
+
 
 ## Database dialects
 
@@ -18,15 +24,12 @@ qb := database.NewQueryBuilder(db).WithDialect(database.DialectDollar)
 qb := database.NewQueryBuilder(db).WithDialect(database.DialectFor(cfg.Database.Type))
 ```
 
-Models take the same option, and pass it to every query they build:
-
-```go
-var UserModel = database.NewModel("users").WithDialect(database.DialectDollar)
-```
+Generated applications do this once, in `data.NewDB`, from the framework's
+resolved `DATABASE_TYPE`; every model queries through that.
 
 The default is `DialectQuestion`, so MySQL and SQLite users need no change.
 
-`Raw` and `RawExec` are passed through untouched — write those in your own
+`Raw` and `RawExec` are passed through untouched: write those in your own
 database's placeholder syntax.
 
 ## Quick Start
@@ -34,41 +37,75 @@ database's placeholder syntax.
 ```go
 import "github.com/jimmitjoo/tjo/database"
 
-// Create a query builder
-qb := database.NewQueryBuilder(db)
+type User struct {
+    ID    int    `db:"id,omitempty"`
+    Name  string `db:"name"`
+    Email string `db:"email"`
+}
 
-// Basic query
-rows, err := qb.Table("users").
+// ctx is the request's context: r.Context() in a handler.
+users, err := database.All[User](ctx, database.NewQueryBuilder(db).
+    Table("users").
     Where("active", "=", true).
-    OrderBy("created_at", "DESC").
-    Get()
+    OrderBy("created_at", "DESC"))
 ```
+
+A builder collects one query and is then spent: start a new one with
+`NewQueryBuilder` (or your application's `data.DB.Table`) for each query.
 
 ---
 
-## Basic Queries
+## Reading Rows
 
-### Select All Columns
+### All rows
 
 ```go
-rows, err := qb.Table("users").Get()
+users, err := database.All[User](ctx, qb.Table("users"))
 // SELECT * FROM users
 ```
 
-### Select Specific Columns
+`All` returns an empty slice, not nil, when nothing matches.
+
+### One row
 
 ```go
-rows, err := qb.Table("users").
-    Select("id", "name", "email").
-    Get()
+user, err := database.One[User](ctx, qb.Table("users").Where("id", "=", 1))
+// SELECT * FROM users WHERE id = ? LIMIT 1
+if errors.Is(err, sql.ErrNoRows) {
+    // not found
+}
+```
+
+### How rows map to structs
+
+- A column goes into the field whose `db` tag names it. Options after a comma
+  (`db:"id,omitempty"`) are allowed, `db:"-"` and untagged fields are skipped,
+  and fields promoted from embedded structs count.
+- A column with no field is ignored, so `SELECT *` keeps working after a
+  migration adds a column.
+- `NULL` becomes the field's zero value. Use a pointer or a `sql.Null*` field
+  where `NULL` and zero must differ.
+- `T` may be a struct or a pointer to one (`All[*User]`), or a single-column
+  value such as `string` or `int64` when you `Select` one column:
+
+```go
+emails, err := database.All[string](ctx, qb.Table("users").Select("email"))
+```
+
+### Select specific columns
+
+```go
+users, err := database.All[User](ctx, qb.Table("users").Select("id", "name", "email"))
 // SELECT id, name, email FROM users
 ```
 
-### Get First Row
+### Unscanned rows
+
+`Get` returns the `*sql.Rows` for the cases where the columns are not known
+ahead of time (the admin panel is one). Close them.
 
 ```go
-row := qb.Table("users").Where("id", "=", 1).First()
-// SELECT * FROM users WHERE id = ? LIMIT 1
+rows, err := qb.Table("users").Get(ctx)
 ```
 
 ---
@@ -258,14 +295,14 @@ qb.Table("users").Paginate(3, 15)
 ### Count
 
 ```go
-count, err := qb.Table("users").Where("active", "=", true).Count()
+count, err := qb.Table("users").Where("active", "=", true).Count(ctx)
 // SELECT COUNT(*) FROM users WHERE active = ?
 ```
 
 ### Exists
 
 ```go
-exists, err := qb.Table("users").Where("email", "=", email).Exists()
+exists, err := qb.Table("users").Where("email", "=", email).Exists(ctx)
 if exists {
     // User with this email already exists
 }
@@ -278,22 +315,34 @@ if exists {
 ### Insert
 
 ```go
-result, err := qb.Table("users").Insert(map[string]interface{}{
+result, err := qb.Table("users").Insert(ctx, map[string]interface{}{
     "name":  "John Doe",
     "email": "john@example.com",
     "age":   30,
 })
 // INSERT INTO users (name, email, age) VALUES (?, ?, ?)
-
-id, _ := result.LastInsertId()
 ```
+
+### Insert and get the id
+
+```go
+id, err := qb.Table("users").InsertGetID(ctx, database.Values(user))
+```
+
+PostgreSQL drivers do not implement `LastInsertId`, so on `DialectDollar` this
+appends `RETURNING id`; elsewhere it uses `LastInsertId`. The column is always
+`id`; a table keyed on anything else uses `Insert`.
+
+`database.Values` turns a struct into the column map `Insert` and `Update`
+take, by the same `db` tags `All` reads. A field tagged `omitempty` is left out
+while it holds its zero value, which is how the id is left to the database.
 
 ### Update
 
 ```go
 result, err := qb.Table("users").
     Where("id", "=", 1).
-    Update(map[string]interface{}{
+    Update(ctx, map[string]interface{}{
         "name": "Jane Doe",
         "age":  31,
     })
@@ -305,7 +354,7 @@ rowsAffected, _ := result.RowsAffected()
 ### Delete
 
 ```go
-result, err := qb.Table("users").Where("id", "=", 1).Delete()
+result, err := qb.Table("users").Where("id", "=", 1).Delete(ctx)
 // DELETE FROM users WHERE id = ?
 ```
 
@@ -313,12 +362,18 @@ result, err := qb.Table("users").Where("id", "=", 1).Delete()
 
 ## Transactions
 
+The transaction is bound to `ctx`: if it is cancelled before the function
+returns, the transaction is rolled back.
+
+`tx` is one builder for the whole function. Each `tx.Table(...)` starts a new
+statement, so the conditions of one do not carry into the next.
+
 ```go
-err := qb.Transaction(func(tx *database.QueryBuilder) error {
+err := qb.Transaction(ctx, func(tx *database.QueryBuilder) error {
     // All operations use the same transaction
     _, err := tx.Table("accounts").
         Where("id", "=", fromAccountID).
-        Update(map[string]interface{}{
+        Update(ctx, map[string]interface{}{
             "balance": fromBalance - amount,
         })
     if err != nil {
@@ -327,7 +382,7 @@ err := qb.Transaction(func(tx *database.QueryBuilder) error {
 
     _, err = tx.Table("accounts").
         Where("id", "=", toAccountID).
-        Update(map[string]interface{}{
+        Update(ctx, map[string]interface{}{
             "balance": toBalance + amount,
         })
     if err != nil {
@@ -335,7 +390,7 @@ err := qb.Transaction(func(tx *database.QueryBuilder) error {
     }
 
     // Record transfer
-    _, err = tx.Table("transfers").Insert(map[string]interface{}{
+    _, err = tx.Table("transfers").Insert(ctx, map[string]interface{}{
         "from_account": fromAccountID,
         "to_account":   toAccountID,
         "amount":       amount,
@@ -354,58 +409,48 @@ admins := qb.Table("users").Where("role", "=", "admin")
 mods := database.NewQueryBuilder(db).Table("users").Where("role", "=", "moderator")
 
 // UNION (removes duplicates)
-rows, err := admins.Union(mods).Get()
+users, err := database.All[User](ctx, admins.Union(mods))
 
 // UNION ALL (keeps duplicates)
-rows, err := admins.UnionAll(mods).Get()
+users, err := database.All[User](ctx, admins.UnionAll(mods))
 ```
 
 ---
 
 ## Soft Deletes
 
-### Enable Soft Delete on Model
+Nothing is filtered for you: exclude soft-deleted rows where you read them,
+or put it in a scope.
 
 ```go
-userModel := database.NewModel("users").WithSoftDelete()
-
-// Queries automatically exclude deleted records
-rows, err := userModel.Query(db).Get()
+users, err := database.All[User](ctx, qb.Table("users").WhereNull("deleted_at"))
 // SELECT * FROM users WHERE deleted_at IS NULL
 ```
 
 ### Soft Delete a Record
 
 ```go
-qb.Table("users").Where("id", "=", 1).SoftDelete()
-// UPDATE users SET deleted_at = NOW() WHERE id = ?
+qb.Table("users").Where("id", "=", 1).SoftDelete(ctx)
 ```
 
 ### Restore a Soft-Deleted Record
 
 ```go
-qb.Table("users").Where("id", "=", 1).Restore()
+qb.Table("users").Where("id", "=", 1).Restore(ctx)
 // UPDATE users SET deleted_at = NULL WHERE id = ?
-```
-
-### Include Soft-Deleted Records
-
-```go
-qb.Table("users").WithTrashed().Get()
-// SELECT * FROM users (includes deleted records)
 ```
 
 ### Only Soft-Deleted Records
 
 ```go
-qb.Table("users").OnlyTrashed().Get()
+trashed, err := database.All[User](ctx, qb.Table("users").OnlyTrashed())
 // SELECT * FROM users WHERE deleted_at IS NOT NULL
 ```
 
 ### Force Delete (Permanent)
 
 ```go
-qb.Table("users").Where("id", "=", 1).ForceDelete()
+qb.Table("users").Where("id", "=", 1).ForceDelete(ctx)
 // DELETE FROM users WHERE id = ?
 ```
 
@@ -431,9 +476,8 @@ func RecentlyCreated(qb *database.QueryBuilder) *database.QueryBuilder {
 ### Use Scopes
 
 ```go
-rows, err := qb.Table("users").
-    Scope(ActiveUsers, RecentlyCreated).
-    Get()
+users, err := database.All[User](ctx, qb.Table("users").
+    Scope(ActiveUsers, RecentlyCreated))
 // SELECT * FROM users WHERE active = ? AND created_at > ?
 ```
 
@@ -470,7 +514,7 @@ Process large result sets in memory-efficient chunks.
 ### Chunk by Offset
 
 ```go
-err := qb.Table("users").Chunk(100, func(rows *sql.Rows) bool {
+err := qb.Table("users").Chunk(ctx, 100, func(rows *sql.Rows) bool {
     for rows.Next() {
         var user User
         rows.Scan(&user.ID, &user.Name, &user.Email)
@@ -485,7 +529,7 @@ err := qb.Table("users").Chunk(100, func(rows *sql.Rows) bool {
 More efficient for large tables with indexed IDs:
 
 ```go
-err := qb.Table("users").ChunkByID(100, "id", func(rows *sql.Rows) bool {
+err := qb.Table("users").ChunkByID(ctx, 100, "id", func(rows *sql.Rows) bool {
     // Process chunk
     return true
 })
@@ -499,57 +543,45 @@ err := qb.Table("users").ChunkByID(100, "id", func(rows *sql.Rows) bool {
 
 ```go
 // Get all posts for a user
-posts := qb.HasMany("posts", "user_id", userID)
-rows, err := posts.Get()
+posts, err := database.All[Post](ctx, qb.HasMany("posts", "user_id", userID))
 ```
 
 ### Belongs To
 
 ```go
 // Get the user for a post
-user := qb.BelongsTo("users", "id", post.UserID)
-row := user.First()
+user, err := database.One[User](ctx, qb.BelongsTo("users", "id", post.UserID))
 ```
 
 ---
 
-## Model Pattern
+## Models in an Application
 
-Use the Model pattern for cleaner code:
+`tjo make model Post` writes a row struct and a `PostModel` that queries
+through the builder:
 
 ```go
-// Define model
-var UserModel = database.NewModel("users").
-    WithPrimaryKey("id").
-    WithSoftDelete()
+type Post struct {
+    ID        int       `db:"id,omitempty"`
+    Title     string    `db:"title"`
+    CreatedAt time.Time `db:"created_at"`
+    UpdatedAt time.Time `db:"updated_at"`
+}
 
-// Find by ID
-row := UserModel.Find(db, 1)
+type PostModel struct {
+    db DB
+}
 
-// Get all
-rows, err := UserModel.All(db)
-
-// Create
-result, err := UserModel.Create(db, map[string]interface{}{
-    "name":  "John",
-    "email": "john@example.com",
-})
-
-// Update
-result, err := UserModel.Update(db, 1, map[string]interface{}{
-    "name": "Jane",
-})
-
-// Delete
-result, err := UserModel.Delete(db, 1)
-
-// Custom query with soft delete
-rows, err := UserModel.Query(db).
-    Where("role", "=", "admin").
-    OrderBy("name", "ASC").
-    Get()
-// Automatically adds WHERE deleted_at IS NULL
+func (m PostModel) Find(ctx context.Context, id int) (*Post, error) {
+    return database.One[*Post](ctx, m.db.Table("posts").Where("id", "=", id))
+}
 ```
+
+`DB` is the application's handle (`data/db.go`): the connection pool and the
+dialect, built once at startup by `data.NewDB` and handed to every model by
+`data.New`. A handler calls `h.Models.Posts.Find(r.Context(), id)`. There is no
+package-level session, and a builder created without a connection returns
+`database.ErrNoConnection` rather than panicking.
 
 ---
 
@@ -559,13 +591,13 @@ When you need full SQL control:
 
 ```go
 // Raw select
-rows, err := qb.Raw(
+rows, err := qb.Raw(ctx,
     "SELECT * FROM users WHERE created_at > ? AND role IN (?, ?)",
     startDate, "admin", "moderator",
 )
 
 // Raw execute
-result, err := qb.RawExec(
+result, err := qb.RawExec(ctx,
     "UPDATE users SET login_count = login_count + 1 WHERE id = ?",
     userID,
 )
@@ -617,68 +649,69 @@ qb.Where("name", "EVIL", "test")        // Error: invalid operator
 package main
 
 import (
+    "context"
     "database/sql"
     "log"
+    "time"
 
     "github.com/jimmitjoo/tjo/database"
-    _ "github.com/lib/pq"
+    _ "github.com/jackc/pgx/v5/stdlib"
 )
 
-// WithDialect is required for PostgreSQL: its wire protocol accepts only
-// $1, $2, ... and rejects the ? placeholders the builder emits by default.
-var UserModel = database.NewModel("users").
-    WithSoftDelete().
-    WithDialect(database.DialectDollar)
+type User struct {
+    ID     int64  `db:"id,omitempty"`
+    Name   string `db:"name"`
+    Email  string `db:"email"`
+    Role   string `db:"role"`
+    Active bool   `db:"active"`
+}
 
 func main() {
-    db, _ := sql.Open("postgres", "...")
+    db, _ := sql.Open("pgx", "...")
+
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+
+    // WithDialect is required for PostgreSQL: its wire protocol accepts only
+    // $1, $2, ... and rejects the ? placeholders the builder emits by default.
+    users := func() *database.QueryBuilder {
+        return database.NewQueryBuilder(db).WithDialect(database.DialectDollar).Table("users")
+    }
 
     // Create user
-    result, err := UserModel.Create(db, map[string]interface{}{
-        "name":  "Alice",
-        "email": "alice@example.com",
-        "role":  "user",
-    })
+    userID, err := users().InsertGetID(ctx, database.Values(User{
+        Name: "Alice", Email: "alice@example.com", Role: "user", Active: true,
+    }))
     if err != nil {
         log.Fatal(err)
     }
-
-    userID, _ := result.LastInsertId()
     log.Printf("Created user %d", userID)
 
     // Query with conditions
-    qb := database.NewQueryBuilder(db)
-    rows, err := qb.Table("users").
-        Select("id", "name", "email").
+    active, err := database.All[User](ctx, users().
         Where("role", "=", "user").
         Where("active", "=", true).
         OrderBy("created_at", "DESC").
-        Limit(10).
-        Get()
+        Limit(10))
     if err != nil {
         log.Fatal(err)
     }
-    defer rows.Close()
-
-    for rows.Next() {
-        var id int
-        var name, email string
-        rows.Scan(&id, &name, &email)
-        log.Printf("User: %d - %s (%s)", id, name, email)
+    for _, u := range active {
+        log.Printf("User: %d - %s (%s)", u.ID, u.Name, u.Email)
     }
 
     // Transaction
-    err = qb.Transaction(func(tx *database.QueryBuilder) error {
+    err = users().Transaction(ctx, func(tx *database.QueryBuilder) error {
         // Deactivate user
         _, err := tx.Table("users").
             Where("id", "=", userID).
-            Update(map[string]interface{}{"active": false})
+            Update(ctx, map[string]interface{}{"active": false})
         if err != nil {
             return err
         }
 
         // Log the action
-        _, err = tx.Table("audit_log").Insert(map[string]interface{}{
+        _, err = tx.Table("audit_log").Insert(ctx, map[string]interface{}{
             "user_id": userID,
             "action":  "deactivated",
         })
@@ -694,10 +727,10 @@ func main() {
 
 ## Best Practices
 
-1. **Use Models for Table Definitions**: Define models for your tables to get soft delete and custom primary key support
+1. **Pass the Request's Context**: `r.Context()` in a handler, so a client that goes away stops its query
 2. **Use Scopes for Reusability**: Create scopes for common query patterns
 3. **Use Transactions for Multi-Step Operations**: Wrap related operations in transactions
 4. **Use Chunking for Large Data Sets**: Process large result sets in chunks to avoid memory issues
-5. **Check Errors**: Always check for errors from ToSQL(), Get(), and other methods
+5. **Check Errors**: Always check for errors from All, One, ToSQL and the write methods
 6. **Use Parameterized Queries**: Never concatenate user input into SQL strings
 

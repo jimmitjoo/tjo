@@ -548,12 +548,11 @@ err := res.Into(&out)
 ```go
 vectors, _ := llm.OpenAIEmbedder(key).Embed(ctx, "text-embedding-3-small", []string{doc})
 
-rows, _ := database.NewQueryBuilder(db).WithDialect(database.DialectDollar).
+docs, _ := database.All[Document](ctx, database.NewQueryBuilder(db).WithDialect(database.DialectDollar).
     Table("documents").
     Where("organization_id", "=", orgID).
     Nearest("embedding", vectors[0], database.Cosine).
-    Limit(10).
-    Get()
+    Limit(10))
 ```
 
 Vector search is in the root module's query builder, not here: it needs no SDK,

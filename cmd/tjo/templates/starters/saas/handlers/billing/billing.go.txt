@@ -21,7 +21,7 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	team, err := h.Models.Teams.GetBySlug(teamSlug)
+	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
@@ -29,7 +29,7 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get current subscription
-	currentSub, _ := h.Models.Subscriptions.GetByTeam(team.ID)
+	currentSub, _ := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 
 	vars := make(map[string]interface{})
 	vars["team"] = team
@@ -47,7 +47,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 	teamSlug := r.PathValue("team")
 	planID := r.PathValue("plan")
 
-	team, err := h.Models.Teams.GetBySlug(teamSlug)
+	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
@@ -56,10 +56,10 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 
 	// TODO: Integrate with Stripe
 	// For now, just update the subscription in the database
-	currentSub, err := h.Models.Subscriptions.GetByTeam(team.ID)
+	currentSub, err := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 	if err != nil {
 		// Create new subscription
-		_, err = h.Models.Subscriptions.Insert(data.Subscription{
+		_, err = h.Models.Subscriptions.Insert(r.Context(), data.Subscription{
 			TeamID: team.ID,
 			PlanID: planID,
 			Status: "active",
@@ -67,7 +67,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Update existing subscription
 		currentSub.PlanID = planID
-		err = h.Models.Subscriptions.Update(*currentSub)
+		err = h.Models.Subscriptions.Update(r.Context(), *currentSub)
 	}
 
 	if err != nil {
@@ -84,14 +84,14 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 	teamSlug := r.PathValue("team")
 
-	team, err := h.Models.Teams.GetBySlug(teamSlug)
+	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
 
-	currentSub, err := h.Models.Subscriptions.GetByTeam(team.ID)
+	currentSub, err := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 	if err != nil {
 		h.App.HTTP.Session.Put(r.Context(), "error", "No subscription found")
 		http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
@@ -99,7 +99,7 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TODO: Cancel with Stripe
-	err = h.Models.Subscriptions.Cancel(currentSub.ID)
+	err = h.Models.Subscriptions.Cancel(r.Context(), currentSub.ID)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		h.App.HTTP.Session.Put(r.Context(), "error", "Failed to cancel subscription")
@@ -114,7 +114,7 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 	teamSlug := r.PathValue("team")
 
-	team, err := h.Models.Teams.GetBySlug(teamSlug)
+	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
 		h.App.Logging.Error.Println(err)
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)

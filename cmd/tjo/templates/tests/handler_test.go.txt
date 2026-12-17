@@ -1,140 +1,24 @@
 package handlers
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
-	"github.com/jimmitjoo/tjo"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/jimmitjoo/tjo/tjotest"
 )
 
+// Test$HANDLERNAME$ sends a request through the application's router, so the
+// session, CSRF and every other middleware are on the path, as they are in
+// production. Mount the handler where routes.go does, then assert on what it
+// should answer.
 func Test$HANDLERNAME$(t *testing.T) {
-	// Generated scaffolding: setupTestApp returns nil until you fill it in,
-	// and the handlers below would dereference it. Delete this line once it
-	// builds a real application.
-	t.Skip("TODO: implement setupTestApp before enabling this test")
+	app := tjotest.New(t)
+	h := &Handlers{App: app.Tjo}
+	app.Router().Get("/$HANDLERPATH$", h.$HANDLERNAME$)
 
-	// Setup test server
-	app := setupTestApp()
-	defer teardownTestApp(app)
-	
-	handlers := &Handlers{
-		App: app,
+	res := app.Get("/$HANDLERPATH$")
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("answered %d, want 200\n\n%s", res.Code, res.Body)
 	}
-
-	t.Run("successful request", func(t *testing.T) {
-		req, err := http.NewRequest("GET", "/test", nil)
-		require.NoError(t, err)
-
-		rr := httptest.NewRecorder()
-		handler := http.HandlerFunc(handlers.$HANDLERNAME$)
-		handler.ServeHTTP(rr, req)
-
-		assert.Equal(t, http.StatusOK, rr.Code)
-		// Add more assertions based on your handler logic
-	})
-
-	t.Run("invalid request", func(t *testing.T) {
-		// Test invalid input scenarios
-		req, err := http.NewRequest("GET", "/test?invalid=param", nil)
-		require.NoError(t, err)
-
-		rr := httptest.NewRecorder()
-		handler := http.HandlerFunc(handlers.$HANDLERNAME$)
-		handler.ServeHTTP(rr, req)
-
-		// Assert expected error response
-		assert.Equal(t, http.StatusBadRequest, rr.Code)
-	})
-
-	// Add more test cases as needed
-}
-
-func Test$HANDLERNAME$WithJSON(t *testing.T) {
-	// Generated scaffolding: setupTestApp returns nil until you fill it in,
-	// and the handlers below would dereference it. Delete this line once it
-	// builds a real application.
-	t.Skip("TODO: implement setupTestApp before enabling this test")
-
-	// Setup test server
-	app := setupTestApp()
-	defer teardownTestApp(app)
-	
-	handlers := &Handlers{
-		App: app,
-	}
-
-	testCases := []struct {
-		name           string
-		payload        map[string]interface{}
-		expectedStatus int
-		expectedBody   string
-	}{
-		{
-			name: "valid payload",
-			payload: map[string]interface{}{
-				"name": "Test Item",
-				"description": "Test Description",
-			},
-			expectedStatus: http.StatusOK,
-		},
-		{
-			name: "invalid payload",
-			payload: map[string]interface{}{
-				"invalid": "field",
-			},
-			expectedStatus: http.StatusBadRequest,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			jsonBody, err := json.Marshal(tc.payload)
-			require.NoError(t, err)
-
-			req, err := http.NewRequest("POST", "/test", bytes.NewBuffer(jsonBody))
-			require.NoError(t, err)
-			req.Header.Set("Content-Type", "application/json")
-
-			rr := httptest.NewRecorder()
-			handler := http.HandlerFunc(handlers.$HANDLERNAME$)
-			handler.ServeHTTP(rr, req)
-
-			assert.Equal(t, tc.expectedStatus, rr.Code)
-			
-			if tc.expectedBody != "" {
-				assert.Contains(t, rr.Body.String(), tc.expectedBody)
-			}
-		})
-	}
-}
-
-// Helper functions for test setup
-func setupTestApp() *tjo.Tjo {
-	// TODO: Setup your test application
-	// This might include:
-	// - Creating a test database
-	// - Setting up test configuration
-	// - Initializing test dependencies
-	
-	// Example:
-	// app := &tjo.Tjo{}
-	// if err := app.New(rootPath); err != nil {
-	//     t.Fatal(err)
-	// }
-	// return app
-	
-	return nil
-}
-
-func teardownTestApp(app *tjo.Tjo) {
-	// TODO: Cleanup test resources
-	// This might include:
-	// - Closing database connections
-	// - Cleaning up test files
-	// - Resetting test state
 }

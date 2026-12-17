@@ -23,7 +23,7 @@ var version = cliVersion(core.Version, mainModuleVersion())
 
 // releaseTag matches the tags this repository releases under. A build from an
 // untagged commit carries a pseudo-version and a build with local changes ends
-// in "+dirty"; neither is a release, and neither has a skeleton tag to clone.
+// in "+dirty"; neither is a release.
 var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 
 // cliVersion picks the version to report: the one the release build injected,
@@ -31,7 +31,7 @@ var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 //
 // The second half is what `go install ...cmd/tjo@v0.14.0` relies on. That is the
 // documented way to install, it passes no -ldflags, and it used to leave every
-// such binary calling itself "dev" and cloning the skeleton's default branch.
+// such binary calling itself "dev".
 func cliVersion(injected, module string) string {
 	if injected != "" && injected != "dev" {
 		return injected

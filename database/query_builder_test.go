@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -284,7 +285,7 @@ func TestQueryBuilder_InsertUpdateDelete(t *testing.T) {
 			"age":   30,
 		}
 
-		result, err := qb.Table("test_operations").Insert(data)
+		result, err := qb.Table("test_operations").Insert(context.Background(), data)
 		require.NoError(t, err)
 		assert.NotNil(t, result)
 
@@ -301,7 +302,7 @@ func TestQueryBuilder_InsertUpdateDelete(t *testing.T) {
 
 		result, err := qb.Table("test_operations").
 			Where("id", "=", 1).
-			Update(data)
+			Update(context.Background(), data)
 		require.NoError(t, err)
 		assert.NotNil(t, result)
 
@@ -313,52 +314,13 @@ func TestQueryBuilder_InsertUpdateDelete(t *testing.T) {
 	t.Run("delete structure", func(t *testing.T) {
 		result, err := qb.Table("test_operations").
 			Where("id", "=", 1).
-			Delete()
+			Delete(context.Background())
 		require.NoError(t, err)
 		assert.NotNil(t, result)
 
 		rowsAffected, err := result.RowsAffected()
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), rowsAffected)
-	})
-}
-
-// ============================================================================
-// MODEL TESTS
-// ============================================================================
-
-func TestModel(t *testing.T) {
-	t.Run("create model with defaults", func(t *testing.T) {
-		model := NewModel("users")
-		assert.Equal(t, "users", model.Table())
-		assert.Equal(t, "id", model.PrimaryKey())
-		assert.False(t, model.HasSoftDelete())
-	})
-
-	t.Run("model with custom primary key", func(t *testing.T) {
-		model := NewModel("users").WithPrimaryKey("user_id")
-		assert.Equal(t, "user_id", model.PrimaryKey())
-	})
-
-	t.Run("model with soft delete", func(t *testing.T) {
-		model := NewModel("posts").WithSoftDelete()
-		assert.True(t, model.HasSoftDelete())
-	})
-
-	t.Run("model query adds soft delete filter", func(t *testing.T) {
-		model := NewModel("posts").WithSoftDelete()
-		qb := model.Query(nil)
-		sql, _, err := qb.ToSQL()
-		require.NoError(t, err)
-		assert.Contains(t, sql, "WHERE deleted_at IS NULL")
-	})
-
-	t.Run("model query without soft delete", func(t *testing.T) {
-		model := NewModel("users")
-		qb := model.Query(nil)
-		sql, _, err := qb.ToSQL()
-		require.NoError(t, err)
-		assert.NotContains(t, sql, "deleted_at")
 	})
 }
 
@@ -518,14 +480,14 @@ func TestSecurityValidation(t *testing.T) {
 func TestChunk(t *testing.T) {
 	t.Run("chunk size must be positive", func(t *testing.T) {
 		qb := NewQueryBuilder(nil).Table("users")
-		err := qb.Chunk(0, func(rows *sql.Rows) bool { return true })
+		err := qb.Chunk(context.Background(), 0, func(rows *sql.Rows) bool { return true })
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "chunk size must be positive")
 	})
 
 	t.Run("chunk size negative", func(t *testing.T) {
 		qb := NewQueryBuilder(nil).Table("users")
-		err := qb.Chunk(-1, func(rows *sql.Rows) bool { return true })
+		err := qb.Chunk(context.Background(), -1, func(rows *sql.Rows) bool { return true })
 		assert.Error(t, err)
 	})
 }

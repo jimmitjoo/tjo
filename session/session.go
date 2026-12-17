@@ -99,7 +99,7 @@ func (g *Session) InitSecureSession(config SecureSessionConfig) (*scs.SessionMan
 	}
 
 	// create session with secure defaults
-	session := scs.New()
+	session := newManager()
 	session.Lifetime = time.Duration(minutes) * time.Minute
 
 	// Apply secure configuration
@@ -149,8 +149,10 @@ func (g *Session) InitSecureSession(config SecureSessionConfig) (*scs.SessionMan
 		session.Store = postgresstore.New(g.DBPool)
 
 	case "cookie", "":
-		// scs's default in-memory store. Fine for a single process; session
-		// data does not survive a restart and is not shared between replicas.
+		// In memory. Fine for a single process; session data does not survive
+		// a restart and is not shared between replicas. Swept every minute,
+		// as scs's own store is. See memory.go for why it is not that one.
+		session.Store = newMemoryStore(time.Minute)
 
 	default:
 		return nil, fmt.Errorf("unsupported SESSION_TYPE %q (supported: cookie, redis, database with DATABASE_TYPE mysql/mariadb/postgres)", g.SessionType)

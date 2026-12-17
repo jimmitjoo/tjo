@@ -33,6 +33,14 @@ appear in generated code because the training data predates them.
 - **`jobs.SQLQueue` needs a worker that settles.** The framework's `Worker`
   does this; a hand-rolled loop that pops and runs will re-run every job
   forever, because claiming a row is not completing it.
+- **There is one way to query, and it takes a context.** Build with
+  `database.NewQueryBuilder`, read with `database.All[T](ctx, qb)` or
+  `database.One[T](ctx, qb)` (structs mapped by `db` tags), write with
+  `Insert(ctx, ...)`, `InsertGetID`, `Update(ctx, ...)`, `Delete(ctx)`. Pass
+  `r.Context()` from a handler. Generated models do the same through the
+  application's `data.DB`; they do not use upper/db, and there is no
+  package-global session. `database.Model` and `QueryBuilder.First` no longer
+  exist.
 - **The admin panel refuses to serve without an authorizer.** That is not a
   bug to work around; `admin.AllowAll` exists for development and says so.
 
@@ -41,7 +49,7 @@ appear in generated code because the training data predates them.
 - [README](https://github.com/jimmitjoo/tjo/blob/main/readme.md): install, quick start, the whole feature list
 - [AGENTS.md](https://github.com/jimmitjoo/tjo/blob/main/AGENTS.md): how to work in this repository, and the traps that have shipped defects
 - [Configuration](https://github.com/jimmitjoo/tjo/blob/main/docs/configuration.md): environment variables and the config struct
-- [Query builder](https://github.com/jimmitjoo/tjo/blob/main/docs/query-builder.md): the fluent API over database/sql
+- [Query builder](https://github.com/jimmitjoo/tjo/blob/main/docs/query-builder.md): the fluent API over database/sql, and the only way generated code queries
 - [Modules](https://github.com/jimmitjoo/tjo/blob/main/docs/modules.md): the separate email, otel, sms and websocket modules
 - [Extending](https://github.com/jimmitjoo/tjo/blob/main/docs/extending.md): writing your own modules
 - [OpenTelemetry](https://github.com/jimmitjoo/tjo/blob/main/docs/opentelemetry.md): tracing, metrics and the ops dashboard

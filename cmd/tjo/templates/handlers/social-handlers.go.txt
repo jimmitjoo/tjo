@@ -207,7 +207,7 @@ func (h *Handlers) SocialCallback(w http.ResponseWriter, r *http.Request) {
 
 	resolution, err := auth.Resolve(ctx, h.Identities(), identity, auth.ResolveOptions{
 		CurrentAccountID: current,
-		Accounts:         data.Accounts{},
+		Accounts:         data.Accounts{Users: h.Models.Users},
 	})
 	if errors.Is(err, auth.ErrLinkedElsewhere) {
 		h.socialFailure(w, r, "auth.social.linked_elsewhere", nil)
@@ -239,7 +239,7 @@ func (h *Handlers) SocialCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		user, err := h.createUserFromIdentity(identity)
+		user, err := h.createUserFromIdentity(ctx, identity)
 		if err != nil {
 			h.socialFailure(w, r, "auth.social.failed", err)
 			return
@@ -258,7 +258,7 @@ func (h *Handlers) SocialCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Models.Users.Find(id)
+	user, err := h.Models.Users.Find(ctx, id)
 	if err != nil {
 		h.socialFailure(w, r, "auth.social.failed", err)
 		return
@@ -280,7 +280,7 @@ func (h *Handlers) SocialCallback(w http.ResponseWriter, r *http.Request) {
 //
 // Active is 1 because the provider has already established that somebody is
 // there, which is all the activation mail was ever checking.
-func (h *Handlers) createUserFromIdentity(identity *auth.Identity) (*data.User, error) {
+func (h *Handlers) createUserFromIdentity(ctx context.Context, identity *auth.Identity) (*data.User, error) {
 	password := make([]byte, 32)
 	if _, err := rand.Read(password); err != nil {
 		return nil, err
@@ -296,7 +296,7 @@ func (h *Handlers) createUserFromIdentity(identity *auth.Identity) (*data.User, 
 		Active:    1,
 	}
 
-	return h.Models.Users.Create(user)
+	return h.Models.Users.Create(ctx, user)
 }
 
 // SocialUnlink detaches a provider from the signed-in account.
@@ -309,7 +309,7 @@ func (h *Handlers) SocialUnlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Models.Users.Find(id)
+	user, err := h.Models.Users.Find(ctx, id)
 	if err != nil {
 		h.App.ErrorStatus(w, http.StatusInternalServerError)
 		return

@@ -94,12 +94,11 @@ func Vector(embedding []float32) string {
 //
 // It is the whole of vector search in a query builder:
 //
-//	rows, err := database.NewQueryBuilder(db).WithDialect(database.DialectDollar).
+//	docs, err := database.All[Document](ctx, database.NewQueryBuilder(db).WithDialect(database.DialectDollar).
 //	    Table("documents").
 //	    Where("organization_id", "=", orgID).
 //	    Nearest("embedding", queryVector, database.Cosine).
-//	    Limit(10).
-//	    Get()
+//	    Limit(10))
 //
 // The filter and the ordering compose, which is the reason to keep the vector
 // in the primary database at all: a separate vector store cannot answer "the

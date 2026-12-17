@@ -158,9 +158,14 @@ func (jm *JobManager) Stop() error {
 // stuck handler cannot hold a shutdown up for ever.
 func (jm *JobManager) Shutdown(ctx context.Context) error {
 	jm.mutex.Lock()
-	if !jm.running {
+	// Nothing to stop is not an error. Every application that is built and
+	// shut down without serving (a test, a migrate-and-exit command) has a
+	// manager that was never started, and Tjo.Shutdown used to report "job
+	// manager is not running" for each of them. A second Shutdown is the same
+	// case. Workers that are somehow running without Start are still stopped.
+	if !jm.running && jm.workerPool.GetActiveWorkers() == 0 {
 		jm.mutex.Unlock()
-		return fmt.Errorf("job manager is not running")
+		return nil
 	}
 	jm.running = false
 	jm.cancel()

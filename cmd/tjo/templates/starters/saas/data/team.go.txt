@@ -1,9 +1,10 @@
 package data
 
 import (
+	"context"
 	"time"
 
-	up "github.com/upper/db/v4"
+	"github.com/jimmitjoo/tjo/database"
 )
 
 // Team represents an organization/team
@@ -25,61 +26,37 @@ type TeamMember struct {
 	CreatedAt time.Time `db:"created_at"`
 }
 
-// Table returns the table name
-func (t *Team) Table() string {
-	return "teams"
+// TeamModel reads and writes the teams and team_members tables.
+type TeamModel struct {
+	db DB
+}
+
+func (m TeamModel) table() *database.QueryBuilder {
+	return m.db.Table("teams")
+}
+
+func (m TeamModel) members() *database.QueryBuilder {
+	return m.db.Table("team_members")
 }
 
 // GetAll returns all teams
-func (t *Team) GetAll() ([]*Team, error) {
-	collection := upper.Collection(t.Table())
-
-	var teams []*Team
-	res := collection.Find().OrderBy("name")
-	err := res.All(&teams)
-	if err != nil {
-		return nil, err
-	}
-
-	return teams, nil
+func (m TeamModel) GetAll(ctx context.Context) ([]*Team, error) {
+	return database.All[*Team](ctx, m.table().OrderBy("name", "ASC"))
 }
 
 // Get returns a team by ID
-func (t *Team) Get(id int) (*Team, error) {
-	collection := upper.Collection(t.Table())
-
-	var team Team
-	res := collection.Find(up.Cond{"id": id})
-	err := res.One(&team)
-	if err != nil {
-		return nil, err
-	}
-
-	return &team, nil
+func (m TeamModel) Get(ctx context.Context, id int) (*Team, error) {
+	return database.One[*Team](ctx, m.table().Where("id", "=", id))
 }
 
 // GetBySlug returns a team by slug
-func (t *Team) GetBySlug(slug string) (*Team, error) {
-	collection := upper.Collection(t.Table())
-
-	var team Team
-	res := collection.Find(up.Cond{"slug": slug})
-	err := res.One(&team)
-	if err != nil {
-		return nil, err
-	}
-
-	return &team, nil
+func (m TeamModel) GetBySlug(ctx context.Context, slug string) (*Team, error) {
+	return database.One[*Team](ctx, m.table().Where("slug", "=", slug))
 }
 
 // GetUserTeams returns all teams for a user
-func (t *Team) GetUserTeams(userID int) ([]*Team, error) {
-	// Query team_members to get team IDs, then fetch teams
-	memberCollection := upper.Collection("team_members")
-
-	var members []TeamMember
-	res := memberCollection.Find(up.Cond{"user_id": userID})
-	err := res.All(&members)
+func (m TeamModel) GetUserTeams(ctx context.Context, userID int) ([]*Team, error) {
+	members, err := database.All[TeamMember](ctx, m.members().Where("user_id", "=", userID))
 	if err != nil {
 		return nil, err
 	}
@@ -88,116 +65,71 @@ func (t *Team) GetUserTeams(userID int) ([]*Team, error) {
 		return []*Team{}, nil
 	}
 
-	// up.In takes ...interface{}, so the ids cannot be collected as []int and
-	// spread -- Go will not convert the slice element type for you.
+	// WhereIn takes []interface{}, so the ids cannot be collected as []int:
+	// Go will not convert the slice element type for you.
 	teamIDs := make([]interface{}, len(members))
-	for i, m := range members {
-		teamIDs[i] = m.TeamID
+	for i, member := range members {
+		teamIDs[i] = member.TeamID
 	}
 
-	collection := upper.Collection(t.Table())
-	var teams []*Team
-	res = collection.Find(up.Cond{"id": up.In(teamIDs...)})
-	err = res.All(&teams)
-	if err != nil {
-		return nil, err
-	}
-
-	return teams, nil
+	return database.All[*Team](ctx, m.table().WhereIn("id", teamIDs))
 }
 
 // Insert creates a new team
-func (t *Team) Insert(team Team) (int, error) {
+func (m TeamModel) Insert(ctx context.Context, team Team) (int, error) {
 	team.CreatedAt = time.Now()
-	team.UpdatedAt = time.Now()
+	team.UpdatedAt = team.CreatedAt
 
-	collection := upper.Collection(t.Table())
-	res, err := collection.Insert(&team)
-	if err != nil {
-		return 0, err
-	}
-
-	id, err := getInsertID(res.ID())
+	id, err := m.table().InsertGetID(ctx, database.Values(team))
 	if err != nil {
 		return 0, err
 	}
 
 	// Add owner as team member
-	memberCollection := upper.Collection("team_members")
-	_, err = memberCollection.Insert(&TeamMember{
-		TeamID:    id,
-		UserID:    team.OwnerID,
-		Role:      "owner",
-		CreatedAt: time.Now(),
-	})
-	if err != nil {
+	if err := m.AddMember(ctx, int(id), team.OwnerID, "owner"); err != nil {
 		return 0, err
 	}
 
-	return id, nil
+	return int(id), nil
 }
 
-// Update updates an existing team
-func (t *Team) Update(team Team) error {
+// Update updates an existing team, leaving created_at alone
+func (m TeamModel) Update(ctx context.Context, team Team) error {
 	team.UpdatedAt = time.Now()
 
-	collection := upper.Collection(t.Table())
-	res := collection.Find(up.Cond{"id": team.ID})
-	err := res.Update(&team)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	values := database.Values(team)
+	delete(values, "created_at")
+	_, err := m.table().Where("id", "=", team.ID).Update(ctx, values)
+	return err
 }
 
 // Delete removes a team
-func (t *Team) Delete(id int) error {
+func (m TeamModel) Delete(ctx context.Context, id int) error {
 	// Delete team members first
-	memberCollection := upper.Collection("team_members")
-	res := memberCollection.Find(up.Cond{"team_id": id})
-	_ = res.Delete()
+	_, _ = m.members().Where("team_id", "=", id).Delete(ctx)
 
-	// Delete team
-	collection := upper.Collection(t.Table())
-	res = collection.Find(up.Cond{"id": id})
-	err := res.Delete()
-	if err != nil {
-		return err
-	}
-
-	return nil
+	_, err := m.table().Where("id", "=", id).Delete(ctx)
+	return err
 }
 
 // AddMember adds a user to a team
-func (t *Team) AddMember(teamID, userID int, role string) error {
-	collection := upper.Collection("team_members")
-	_, err := collection.Insert(&TeamMember{
+func (m TeamModel) AddMember(ctx context.Context, teamID, userID int, role string) error {
+	_, err := m.members().Insert(ctx, database.Values(TeamMember{
 		TeamID:    teamID,
 		UserID:    userID,
 		Role:      role,
 		CreatedAt: time.Now(),
-	})
+	}))
 	return err
 }
 
 // RemoveMember removes a user from a team
-func (t *Team) RemoveMember(teamID, userID int) error {
-	collection := upper.Collection("team_members")
-	res := collection.Find(up.Cond{"team_id": teamID, "user_id": userID})
-	return res.Delete()
+func (m TeamModel) RemoveMember(ctx context.Context, teamID, userID int) error {
+	_, err := m.members().Where("team_id", "=", teamID).Where("user_id", "=", userID).Delete(ctx)
+	return err
 }
 
 // GetMembers returns all members of a team
-func (t *Team) GetMembers(teamID int) ([]TeamMember, error) {
-	collection := upper.Collection("team_members")
-
-	var members []TeamMember
-	res := collection.Find(up.Cond{"team_id": teamID})
-	err := res.All(&members)
-	if err != nil {
-		return nil, err
-	}
-
-	return members, nil
+func (m TeamModel) GetMembers(ctx context.Context, teamID int) ([]TeamMember, error) {
+	return database.All[TeamMember](ctx, m.members().Where("team_id", "=", teamID))
 }

@@ -1,12 +1,13 @@
 package data
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
 
 	"github.com/jimmitjoo/tjo/auth"
-	up "github.com/upper/db/v4"
+	"github.com/jimmitjoo/tjo/database"
 )
 
 type Token struct {
@@ -27,65 +28,39 @@ type Token struct {
 	ExpiresAt time.Time `db:"expiry" json:"expires_at"`
 }
 
-func (t *Token) Table() string {
-	return "tokens"
+// TokenModel reads and writes the tokens table.
+type TokenModel struct {
+	db DB
 }
 
-func (t *Token) GetUserForToken(token string) (*User, error) {
-	var user User
-	var theToken Token
+func (m TokenModel) table() *database.QueryBuilder {
+	return m.db.Table("tokens")
+}
 
-	collection := upper.Collection(t.Table())
-	res := collection.Find(up.Cond{"token_hash =": hashToken(token)})
-	err := res.One(&theToken)
-
+func (m TokenModel) GetUserForToken(ctx context.Context, token string) (*User, error) {
+	theToken, err := m.GetByToken(ctx, token)
 	if err != nil {
 		return nil, err
 	}
 
-	collection = upper.Collection(user.Table())
-	res = collection.Find(up.Cond{"id =": theToken.UserID})
-	err = res.One(&user)
-
+	user, err := database.One[*User](ctx, m.db.Table("users").Where("id", "=", theToken.UserID))
 	if err != nil {
 		return nil, err
 	}
 
-	user.Token = theToken
+	user.Token = *theToken
 
-	return &user, nil
+	return user, nil
 }
 
 // get tokens for a user
-func (t *Token) GetTokensForUser(id int) ([]*Token, error) {
-	collection := upper.Collection(t.Table())
-
-	var tokens []*Token
-
-	res := collection.Find(up.Cond{"user_id =": id}).OrderBy("created_at desc")
-	err := res.All(&tokens)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return tokens, nil
+func (m TokenModel) GetTokensForUser(ctx context.Context, id int) ([]*Token, error) {
+	return database.All[*Token](ctx, m.table().Where("user_id", "=", id).OrderBy("created_at", "DESC"))
 }
 
 // get a token by id
-func (t *Token) Find(id int) (*Token, error) {
-	collection := upper.Collection(t.Table())
-
-	var token Token
-
-	res := collection.Find(up.Cond{"id =": id})
-	err := res.One(&token)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &token, nil
+func (m TokenModel) Find(ctx context.Context, id int) (*Token, error) {
+	return database.One[*Token](ctx, m.table().Where("id", "=", id))
 }
 
 // hashToken returns the value stored for a bearer token. Tokens are looked up
@@ -99,57 +74,35 @@ func hashToken(token string) []byte {
 }
 
 // get token by token
-func (t *Token) GetByToken(token string) (*Token, error) {
-	collection := upper.Collection(t.Table())
-
-	var theToken Token
-
-	res := collection.Find(up.Cond{"token_hash =": hashToken(token)})
-	err := res.One(&theToken)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &theToken, nil
+func (m TokenModel) GetByToken(ctx context.Context, token string) (*Token, error) {
+	return database.One[*Token](ctx, m.table().Where("token_hash", "=", hashToken(token)))
 }
 
 // delete token by id
-func (t *Token) Delete(id int) error {
-	collection := upper.Collection(t.Table())
-
-	err := collection.Find(id).Delete()
-
+func (m TokenModel) Delete(ctx context.Context, id int) error {
+	_, err := m.table().Where("id", "=", id).Delete(ctx)
 	return err
 }
 
 // delete token by token
-func (t *Token) DeleteByToken(token string) error {
-	collection := upper.Collection(t.Table())
-
-	err := collection.Find(up.Cond{"token_hash =": hashToken(token)}).Delete()
-
+func (m TokenModel) DeleteByToken(ctx context.Context, token string) error {
+	_, err := m.table().Where("token_hash", "=", hashToken(token)).Delete(ctx)
 	return err
 }
 
 // insert token by token and user
-func (t *Token) Insert(token Token, user User) error {
-	collection := upper.Collection(t.Table())
-
+func (m TokenModel) Insert(ctx context.Context, token Token, user User) error {
 	// delete user's existing tokens
-	err := collection.Find(up.Cond{"user_id =": user.ID}).Delete()
-
-	if err != nil {
+	if _, err := m.table().Where("user_id", "=", user.ID).Delete(ctx); err != nil {
 		return err
 	}
 
 	token.CreatedAt = time.Now()
-	token.UpdatedAt = time.Now()
+	token.UpdatedAt = token.CreatedAt
 	token.FirstName = user.FirstName
 	token.Email = user.Email
 
-	_, err = collection.Insert(token)
-
+	_, err := m.table().Insert(ctx, database.Values(token))
 	return err
 }
 
@@ -160,7 +113,7 @@ func (t *Token) Insert(token Token, user User) error {
 // correction v0.7.0 made after tokens were persisted in plaintext and
 // serialised into JSON responses -- a logged response body was a working
 // credential.
-func (t *Token) GenerateToken(userId int, ttl time.Duration) (*Token, error) {
+func (m TokenModel) GenerateToken(userId int, ttl time.Duration) (*Token, error) {
 	minted, err := auth.NewToken(ttl)
 	if err != nil {
 		return nil, err
@@ -177,7 +130,7 @@ func (t *Token) GenerateToken(userId int, ttl time.Duration) (*Token, error) {
 }
 
 // Authenticate a token
-func (t *Token) AuthenticateToken(r *http.Request) (*User, error) {
+func (m TokenModel) AuthenticateToken(r *http.Request) (*User, error) {
 	authirazationHeader := r.Header.Get("Authorization")
 	if authirazationHeader == "" {
 		return nil, errors.New("no authorization header received")
@@ -191,7 +144,7 @@ func (t *Token) AuthenticateToken(r *http.Request) (*User, error) {
 		return nil, err
 	}
 
-	tkn, err := t.GetByToken(token)
+	tkn, err := m.GetByToken(r.Context(), token)
 
 	if err != nil {
 		return nil, errors.New("no matching token found")
@@ -201,7 +154,7 @@ func (t *Token) AuthenticateToken(r *http.Request) (*User, error) {
 		return nil, errors.New("token has expired")
 	}
 
-	user, err := t.GetUserForToken(token)
+	user, err := m.GetUserForToken(r.Context(), token)
 
 	if err != nil {
 		return nil, errors.New("no matching user found")
@@ -214,12 +167,12 @@ func (t *Token) AuthenticateToken(r *http.Request) (*User, error) {
 //
 // One error for unknown and expired, because distinguishing them tells an
 // attacker which of their guesses existed.
-func (t *Token) ValidateToken(token string) (bool, error) {
-	if _, err := t.GetUserForToken(token); err != nil {
+func (m TokenModel) ValidateToken(ctx context.Context, token string) (bool, error) {
+	if _, err := m.GetUserForToken(ctx, token); err != nil {
 		return false, auth.ErrInvalidToken
 	}
 
-	tkn, err := t.GetByToken(token)
+	tkn, err := m.GetByToken(ctx, token)
 	if err != nil || tkn.ExpiresAt.Before(time.Now()) {
 		return false, auth.ErrInvalidToken
 	}

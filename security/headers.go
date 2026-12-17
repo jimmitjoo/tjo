@@ -1,9 +1,12 @@
 package security
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,6 +43,13 @@ type SecurityConfig struct {
 	AllowedCredentials bool
 	MaxAge             int
 
+	// MaxRequestBytes caps a request body in the layer tjo.New mounts; zero
+	// means no cap. The default is 32 MiB, the largest body the framework
+	// itself accepts (an admin panel upload). Mount RequestSizeMiddleware on
+	// the routes that should take less. SecureMiddleware does not read this:
+	// it has always capped at 10 MB.
+	MaxRequestBytes int64
+
 	// Custom headers
 	CustomHeaders map[string]string
 }
@@ -58,10 +68,11 @@ func DefaultSecurityConfig() SecurityConfig {
 		ReferrerPolicy:        "strict-origin-when-cross-origin",
 		PermissionsPolicy:     "camera=(), microphone=(), geolocation=()",
 		AllowedOrigins:        []string{}, // Empty by default - must be explicitly configured
-		AllowedMethods:        []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedMethods:        []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:        []string{"Accept", "Content-Type", "Content-Length", "Accept-Encoding", "X-CSRF-Token", "Authorization"},
 		AllowedCredentials:    false, // Safer default
 		MaxAge:                86400, // 24 hours
+		MaxRequestBytes:       32 << 20,
 		CustomHeaders:         make(map[string]string),
 	}
 }
@@ -357,7 +368,69 @@ func ContentTypeMiddleware(allowedTypes map[string][]string) func(next http.Hand
 	}
 }
 
+// HeadersAndCORS is the security layer tjo.New mounts on every application:
+// the response headers and CORS, in the same order SecureMiddleware applies
+// them.
+//
+// It leaves out SecureMiddleware's handler timeout, on purpose.
+// http.TimeoutHandler buffers the response and its writer implements neither
+// http.Flusher nor http.Hijacker, so on the root router it breaks every
+// Server-Sent Events stream and every WebSocket upgrade, and a framework
+// default cannot be taken off a single route. The server's ReadTimeout already
+// bounds how long a client may take to send a request; mount
+// TimeoutMiddleware on the routes that should also be bounded in how long they
+// take to answer.
+//
+// The request body is capped at config.MaxRequestBytes, not at
+// SecureMiddleware's fixed 10 MB, which at the root would refuse the admin
+// panel's uploads. A cap can be tightened further in but not widened, so the
+// default is the largest body the framework accepts.
+//
+// CORS is applied only to requests from an origin in AllowedOrigins.
+// CORSMiddleware answers every OPTIONS request itself, so at the root it would
+// also take the preflights meant for api.CORS or an application's own CORS
+// handler further in, for origins those allow and this list does not, and
+// answer them without their headers. For any other origin this layer stands
+// aside: whatever is mounted further in decides, and if nothing is, the
+// request gets no CORS headers, which is the refusal it would have got here.
+func HeadersAndCORS(config SecurityConfig) func(next http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if config.MaxRequestBytes > 0 {
+			next = RequestSizeMiddleware(config.MaxRequestBytes)(next)
+		}
+		handler := SecurityHeadersMiddleware(config)(next)
+		if len(config.AllowedOrigins) > 0 {
+			headers, cors := handler, CORSMiddleware(config)(handler)
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if isOriginAllowed(r.Header.Get("Origin"), config.AllowedOrigins) {
+					cors.ServeHTTP(w, r)
+					return
+				}
+				// Still varies by Origin: a cache must not hand this answer,
+				// which has no Access-Control-Allow-Origin, to a listed origin.
+				w.Header().Add("Vary", "Origin")
+				headers.ServeHTTP(w, r)
+			})
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), securedKey{}, true)))
+		})
+	}
+}
+
+// securedKey marks a request that has passed HeadersAndCORS.
+type securedKey struct{}
+
+var warnMountedTwice sync.Once
+
 // SecureMiddleware combines multiple security middlewares
+//
+// Since issue #93 the framework mounts the headers and CORS itself (see
+// HeadersAndCORS), so an application that still mounts this behind it runs
+// those twice. The headers come out right, the inner Set wins, but CORS
+// preflights are answered by the outer layer with the framework's settings. It
+// says so once rather than leaving an application's CORS changes to fail
+// silently.
 func SecureMiddleware(config SecurityConfig) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		// Chain multiple security middlewares
@@ -369,7 +442,15 @@ func SecureMiddleware(config SecurityConfig) func(next http.Handler) http.Handle
 		handler = RequestSizeMiddleware(10 * 1024 * 1024)(handler) // 10MB default
 		handler = TimeoutMiddleware(30 * time.Second)(handler)     // 30s default
 
-		return handler
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Context().Value(securedKey{}) != nil {
+				warnMountedTwice.Do(func() {
+					log.Printf("security: SecureMiddleware is mounted behind the framework's own security layer; " +
+						"remove it from routes.go and configure app.HTTP.Security instead (tjo issue #93)")
+				})
+			}
+			handler.ServeHTTP(w, r)
+		})
 	}
 }
 

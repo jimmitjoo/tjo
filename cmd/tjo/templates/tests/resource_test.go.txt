@@ -1,0 +1,40 @@
+package handlers
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"github.com/jimmitjoo/tjo/tjotest"
+)
+
+// Through the application's router, with the session, CSRF and every other
+// middleware on the path. Mount the routes the way routes.go does.
+func Test$CONTROLLERNAME$Handlers(t *testing.T) {
+	app := tjotest.New(t)
+	h := &Handlers{App: app.Tjo}
+	app.Router().Post("/$CONTROLLERNAME_LOWER$s", h.$CONTROLLERNAME$Store)
+	app.Router().Get("/$CONTROLLERNAME_LOWER$s/{id}", h.$CONTROLLERNAME$Show)
+
+	t.Run("store redirects to the listing", func(t *testing.T) {
+		res := app.Post("/$CONTROLLERNAME_LOWER$s", url.Values{})
+		if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/$CONTROLLERNAME_LOWER$s" {
+			t.Fatalf("answered %d to %q, want 303 to /$CONTROLLERNAME_LOWER$s", res.Code, res.Header().Get("Location"))
+		}
+	})
+
+	t.Run("store without a CSRF token is refused", func(t *testing.T) {
+		res := app.Do(httptest.NewRequest(http.MethodPost, "/$CONTROLLERNAME_LOWER$s", nil))
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("answered %d, want 403", res.Code)
+		}
+	})
+
+	t.Run("show refuses an id that is not a number", func(t *testing.T) {
+		res := app.Get("/$CONTROLLERNAME_LOWER$s/not-a-number")
+		if res.Code != http.StatusBadRequest {
+			t.Fatalf("answered %d, want 400", res.Code)
+		}
+	})
+}

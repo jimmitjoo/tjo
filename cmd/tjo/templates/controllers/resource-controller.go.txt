@@ -13,7 +13,7 @@ import (
 func (h *Handlers) $CONTROLLERNAME$Index(w http.ResponseWriter, r *http.Request) {
 	// TODO: Fetch $CONTROLLERNAME_LOWER$s from database
 	// Example:
-	// $CONTROLLERNAME_LOWER$s, err := h.Models.$CONTROLLERNAME$s.GetAll()
+	// $CONTROLLERNAME_LOWER$s, err := h.Models.$CONTROLLERNAME$s.All(r.Context())
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -42,7 +42,7 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 
 	// TODO: Fetch $CONTROLLERNAME_LOWER$ from database
 	// Example:
-	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Get(id)
+	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Find(r.Context(), id)
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     http.Error(w, "Not Found", http.StatusNotFound)
@@ -82,12 +82,12 @@ func (h *Handlers) $CONTROLLERNAME$Store(w http.ResponseWriter, r *http.Request)
 
 	// TODO: Validate and create $CONTROLLERNAME_LOWER$
 	// Example:
-	// $CONTROLLERNAME_LOWER$ := models.$CONTROLLERNAME${
+	// $CONTROLLERNAME_LOWER$ := data.$CONTROLLERNAME${
 	//     Name:        r.Form.Get("name"),
 	//     Description: r.Form.Get("description"),
 	// }
 	//
-	// err = h.Models.$CONTROLLERNAME$s.Insert(&$CONTROLLERNAME_LOWER$)
+	// _, err = h.Models.$CONTROLLERNAME$s.Create(r.Context(), $CONTROLLERNAME_LOWER$)
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "Failed to create $CONTROLLERNAME_LOWER$")
@@ -111,7 +111,7 @@ func (h *Handlers) $CONTROLLERNAME$Edit(w http.ResponseWriter, r *http.Request) 
 
 	// TODO: Fetch $CONTROLLERNAME_LOWER$ from database
 	// Example:
-	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Get(id)
+	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Find(r.Context(), id)
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     http.Error(w, "Not Found", http.StatusNotFound)
@@ -148,7 +148,7 @@ func (h *Handlers) $CONTROLLERNAME$Update(w http.ResponseWriter, r *http.Request
 
 	// TODO: Validate and update $CONTROLLERNAME_LOWER$
 	// Example:
-	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Get(id)
+	// $CONTROLLERNAME_LOWER$, err := h.Models.$CONTROLLERNAME$s.Find(r.Context(), id)
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "$CONTROLLERNAME$ not found")
@@ -160,7 +160,7 @@ func (h *Handlers) $CONTROLLERNAME$Update(w http.ResponseWriter, r *http.Request
 	// $CONTROLLERNAME_LOWER$.Description = r.Form.Get("description")
 	// $CONTROLLERNAME_LOWER$.UpdatedAt = time.Now()
 	//
-	// err = h.Models.$CONTROLLERNAME$s.Update(&$CONTROLLERNAME_LOWER$)
+	// err = h.Models.$CONTROLLERNAME$s.Update(r.Context(), *$CONTROLLERNAME_LOWER$)
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "Failed to update $CONTROLLERNAME_LOWER$")
@@ -188,7 +188,7 @@ func (h *Handlers) $CONTROLLERNAME$Destroy(w http.ResponseWriter, r *http.Reques
 	// TODO: Delete $CONTROLLERNAME_LOWER$ from database
 	// Example:
 	// id, _ := strconv.Atoi(idParam)
-	// err = h.Models.$CONTROLLERNAME$s.Delete(id)
+	// err = h.Models.$CONTROLLERNAME$s.Delete(r.Context(), id)
 	// if err != nil {
 	//     h.App.Logging.Error.Println(err)
 	//     h.App.HTTP.Session.Put(r.Context(), "error", "Failed to delete $CONTROLLERNAME_LOWER$")

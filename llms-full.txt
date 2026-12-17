@@ -147,14 +147,35 @@ and an SSE response never completes.
 
 ## database
 
+One way to query. Every method that reaches the database takes a context
+first; reads scan into structs by `db` tag.
+
 ```go
-rows, err := database.NewQueryBuilder(db).WithDialect(database.DialectDollar).
-    Table("invoices").
+type Invoice struct {
+    ID     int64  `db:"id,omitempty"`
+    Status string `db:"status"`
+    Amount int64  `db:"amount"`
+}
+
+qb := func() *database.QueryBuilder {
+    return database.NewQueryBuilder(db).WithDialect(database.DialectDollar).Table("invoices")
+}
+
+unpaid, err := database.All[Invoice](ctx, qb().
     Where("status", "=", "unpaid").
     OrderBy("created_at", "DESC").
-    Paginate(1, 25).
-    Get()
+    Paginate(1, 25))
+
+invoice, err := database.One[Invoice](ctx, qb().Where("id", "=", id)) // sql.ErrNoRows when none
+id, err := qb().InsertGetID(ctx, database.Values(invoice))           // RETURNING id on PostgreSQL
+_, err = qb().Where("id", "=", id).Update(ctx, map[string]any{"status": "paid"})
+n, err := qb().Where("status", "=", "unpaid").Count(ctx)
 ```
+
+Unknown columns are ignored and NULL becomes the zero value. A builder is
+single-use. Generated models (`tjo make model`) wrap this: a row struct plus a
+`<Name>Model` holding the application's `data.DB`, called as
+`h.Models.Posts.Find(r.Context(), id)`.
 
 ## Conventions in this codebase
 

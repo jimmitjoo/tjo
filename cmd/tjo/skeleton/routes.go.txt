@@ -1,0 +1,26 @@
+package main
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+func (a *application) routes() *chi.Mux {
+	// Security headers, CORS and a request body cap are applied by the
+	// framework: a strict policy in production, a relaxed CSP and no HSTS when
+	// DEBUG=true, and the origins in CORS_ALLOWED_ORIGINS. Change
+	// a.App.HTTP.Security to adjust them.
+	//
+	// Middleware goes here, above the first route: chi panics on a Use after
+	// one.
+
+	// Public routes
+	a.App.HTTP.Router.Get("/", a.Handlers.Home)
+
+	// Static files
+	fileServer := http.FileServer(http.Dir("./public"))
+	a.App.HTTP.Router.Handle("/public/*", http.StripPrefix("/public", fileServer))
+
+	return a.App.HTTP.Router
+}
