@@ -265,6 +265,29 @@ func TestJobManagerStartStop(t *testing.T) {
 	assert.Contains(t, err.Error(), "not running")
 }
 
+// TestStopReleasesAManagerThatWasNeverStarted: NewJobManager starts the
+// default queue's workers, and Stop refused to do anything unless Start had
+// run. tjo.New builds a manager and only ListenAndServe starts it, so every
+// application that was built and shut down without serving (a test, a
+// migrate-and-exit command) left five goroutines behind and got "job manager
+// is not running" from Shutdown for its trouble.
+func TestStopReleasesAManagerThatWasNeverStarted(t *testing.T) {
+	manager := NewJobManager(nil)
+	require.Equal(t, 5, manager.workerPool.GetActiveWorkers(), "NewJobManager is expected to start the default workers")
+
+	// StopAll waits for each worker's goroutine to return, so no workers
+	// left in the pool means no goroutines left behind. Counting goroutines
+	// here would count the other tests' as well; tjotest does that, in a
+	// process of its own.
+	require.NoError(t, manager.Stop())
+	assert.Equal(t, 0, manager.workerPool.GetActiveWorkers())
+
+	// With nothing left to release, it says so, as it does after Start/Stop.
+	err := manager.Stop()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not running")
+}
+
 func TestJobManagerRetryLogic(t *testing.T) {
 	config := DefaultManagerConfig()
 	config.RetryConfig.MaxAttempts = 3                   // Allow 3 attempts total

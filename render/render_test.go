@@ -189,3 +189,65 @@ func TestRender_GoPageAcceptsARootedViewName(t *testing.T) {
 		}
 	}
 }
+
+// TestRender_OnErrorHearsEveryFailure: the generated handlers log a rendering
+// error and return, so the response is a 200 with nothing in it. OnError is
+// how a test, or an application, hears about it anyway. It must be told once
+// per failure whichever of the three entry points the handler used, and not
+// at all when the view rendered.
+func TestRender_OnErrorHearsEveryFailure(t *testing.T) {
+	var heard []string
+	renderer := Render{
+		RootPath: "./testdata",
+		JetViews: views,
+		OnError:  func(view string, err error) { heard = append(heard, view+": "+err.Error()) },
+	}
+	request := func() (*httptest.ResponseRecorder, *http.Request) {
+		return httptest.NewRecorder(), httptest.NewRequest("GET", "/url", nil)
+	}
+
+	calls := map[string]func(view string) error{
+		"Page, jet": func(view string) error {
+			renderer.Renderer = "jet"
+			w, r := request()
+			return renderer.Page(w, r, view, nil, nil)
+		},
+		"Page, go": func(view string) error {
+			renderer.Renderer = "go"
+			w, r := request()
+			return renderer.Page(w, r, view, nil, nil)
+		},
+		"Page, no engine": func(view string) error {
+			renderer.Renderer = ""
+			w, r := request()
+			return renderer.Page(w, r, view, nil, nil)
+		},
+		"JetPage": func(view string) error {
+			w, r := request()
+			return renderer.JetPage(w, r, view, nil, nil)
+		},
+		"GoPage": func(view string) error {
+			w, r := request()
+			return renderer.GoPage(w, r, view, nil)
+		},
+	}
+
+	for name, call := range calls {
+		heard = nil
+		err := call("no-such-view")
+		if err == nil {
+			t.Errorf("%s: a view that does not exist rendered", name)
+		}
+		if len(heard) != 1 || !strings.HasPrefix(heard[0], "no-such-view: ") {
+			t.Errorf("%s: OnError heard %q, want the one failure, naming the view", name, heard)
+		}
+
+		if name == "Page, no engine" {
+			continue
+		}
+		heard = nil
+		if err := call("home"); err != nil || len(heard) != 0 {
+			t.Errorf("%s: a view that rendered: err=%v, OnError heard %q", name, err, heard)
+		}
+	}
+}

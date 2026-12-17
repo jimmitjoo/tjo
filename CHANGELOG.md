@@ -144,6 +144,40 @@ has no key yet. `tjo new` has always generated one.
   a checkout that is not exactly on a release tag is still `dev`. Binaries
   already installed are unchanged: reinstall to get the fix.
 
+- **`Shutdown` left six goroutines running in an application that had not
+  served.** The job manager starts its workers when it is built, and `Stop`
+  refused to release them unless `Start` had run, which only `ListenAndServe`
+  does; `Shutdown` returned "job manager is not running" as well. The sixth was
+  the in-memory session store's sweep, which nothing stopped. scs offers a
+  `StopCleanup` for it that the race detector reports on every call, so
+  `SESSION_TYPE=cookie` now uses a store of the framework's own, and
+  `scs.New()` runs once per process and not once per application. Session
+  managers built by `session.InitSession` share a context key as a result: do
+  not pass one request through two of them. The MySQL and PostgreSQL session
+  stores have the same unstoppable sweep and are unchanged.
+
+### Added: `tjotest`, an application inside a test
+
+The framework's rule is to test through the router, and applications had no
+way to (#96). The generated handler test opened with `t.Skip` until someone
+wrote a `setupTestApp`, `tjo make handler` generated no test at all, and the
+tests that did run called handlers directly, with no session or CSRF on the
+path. The root cause was #95: `New` needed a directory and a `.env`.
+
+`tjotest.New(t)` returns a started application on a temporary SQLite file, the
+in-memory session store and capturing mail and SMS fakes, shut down by
+`t.Cleanup`. `Get`, `Post` (with the session's CSRF token) and `Do` go through
+the real router and keep cookies between requests. `tjo make handler` and
+`tjo make controller` generate tests that use it and are not skipped; the API
+controller's drift test still calls handlers directly, which is its purpose.
+
+The framework's middleware is on the request path, and the application's views
+are, read from `views/` beside the module's `go.mod`. The application's own
+`routes.go` is not, from a test in package `handlers`; the readme shows how a
+test in package `main` puts it there. `render.Render.OnError` is new: it is
+told about every view that failed to render, and `tjotest` uses it to fail the
+test where a generated handler would have answered 200 with an empty body.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login
