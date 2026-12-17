@@ -100,6 +100,13 @@ panel.AddPage(ops.Page(ops.Config{
 With a database configured, `tjo.New` wires an `SQLQueue` and `Workflows`
 and creates their tables. Without one the queue is in memory.
 
+Workers start with `ListenAndServe` (or `app.Background.Jobs.Start()`).
+Delivery is at least once: a handler may run again after a crash, so make it
+idempotent and return when `ctx` is done. Payload numbers come back as
+`float64` (stored as JSON): use `job.GetPayloadInt`, and pass integers above
+2^53 as strings. A job whose worker dies on its last attempt becomes `failed`.
+Completed rows are not pruned.
+
 ```go
 app.Background.Jobs.Enqueue(job)                   // a row in tjo_jobs
 app.Background.Queue.PushTx(ctx, tx, job)          // inside the transaction that motivated it

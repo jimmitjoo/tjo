@@ -179,6 +179,29 @@ err := app.Background.Jobs.Enqueue(job)
 
 With a database configured the job is a row in it and survives a restart.
 Workers start with the server, so register handlers before `ListenAndServe`.
+A program that does not call `ListenAndServe` starts them itself, with
+`app.Background.Jobs.Start()`.
+
+What a handler can and cannot rely on, with a database:
+
+- **It may run more than once.** A job is delivered at least once. The worker
+  holds a claim on the job and extends it while the handler runs; if the
+  worker dies, the job is claimed again after five minutes
+  (`SQLQueue.LockTimeout`). Do the irreversible part so that doing it twice is
+  harmless: key it on `job.ID`, or use a workflow step.
+- **Stop when `ctx` is done.** That is how a handler is told its claim is gone
+  (`context.Cause(ctx)` is `jobs.ErrLeaseLost`) or that a shutdown has run out
+  of time. In both cases another worker runs the job from the start, and
+  nothing this handler returns is recorded.
+- **A panic is a failed attempt**, recorded with the panic text.
+- **The last attempt is final.** A job whose worker dies during its last
+  attempt is marked `failed` and is not run again until someone retries it
+  from the ops dashboard. With `MaxAttempts = 1` that is every crash.
+- **Numbers in the payload are `float64`**, because the payload is stored as
+  JSON. Use `job.GetPayloadInt("n")`, not `job.Payload["n"].(int)`, and put
+  integers above 2^53 in as strings: they are rounded otherwise.
+- **Finished jobs stay in `tjo_jobs`.** Nothing deletes them; do it on your
+  own schedule if the table's size matters to you.
 
 **Workflows** need that database, and are registered as workflows so a queue
 that cannot park them refuses them at enqueue rather than losing them at the
