@@ -173,3 +173,30 @@ func (r *fatalRecorder) Fatalf(format string, args ...any) {
 	r.fatal = fmt.Sprintf(format, args...)
 	panic(r)
 }
+
+// TestAViewThatCannotBeRenderedFailsTheTest: the handlers tjo make controller
+// and tjo make auth generate log a rendering error and return. The response
+// is then 200 with an empty body, and a test asserting on the status passed
+// over a page that showed nothing. In a test the usual cause is the views
+// not being where the application looks, which is the test's mistake to hear
+// about, not the handler's to hide.
+func TestAViewThatCannotBeRenderedFailsTheTest(t *testing.T) {
+	rec := &recorder{TB: t}
+	app := tjotest.New(rec)
+	defer rec.runCleanups()
+
+	app.Router().Get("/widgets", func(w http.ResponseWriter, r *http.Request) {
+		// As generated.
+		err := app.HTTP.Render.Page(w, r, "widgets/index", nil, nil)
+		if err != nil {
+			app.Logging.Error.Println(err)
+		}
+	})
+
+	res := app.Get("/widgets")
+
+	if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "widgets/index") {
+		t.Errorf("the handler answered %d with %d bytes, and the test was told %q, want an error naming the view",
+			res.Code, res.Body.Len(), rec.errors)
+	}
+}

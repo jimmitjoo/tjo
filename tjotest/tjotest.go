@@ -110,6 +110,14 @@ func New(t testing.TB, opts ...Option) *App {
 		}
 	})
 
+	// A view that fails to render fails the test. The handlers tjo generates
+	// log the error and return, and the response is then a 200 with an empty
+	// body, which a test asserting on the status passes over. A test that
+	// means to exercise a rendering failure sets OnError back to nil.
+	app.HTTP.Render.OnError = func(view string, err error) {
+		t.Errorf("tjotest: rendering the view %q: %v", view, err)
+	}
+
 	// Migrate, not MigrateUp: an application that has no migrations yet has
 	// a directory holding only .gitkeep, which MigrateUp reports as an error.
 	if migrations != nil {
