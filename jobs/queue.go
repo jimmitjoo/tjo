@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -33,10 +34,37 @@ type Queue interface {
 // tell a finished job from an abandoned one.
 type Settler interface {
 	// Complete records that the job finished successfully.
-	Complete(ctx context.Context, jobID string) error
+	Complete(ctx context.Context, job *Job) error
 
 	// Fail records a failure, scheduling a retry while attempts remain.
 	Fail(ctx context.Context, job *Job, cause error) error
+}
+
+// ErrLeaseLost is returned when a job is settled, parked, extended or released
+// by a worker that no longer holds it: its claim expired and the job was taken
+// by another worker, or was settled already. Nothing was written. The job is
+// somebody else's now, and what this worker made of it is not the outcome.
+var ErrLeaseLost = errors.New("jobs: the claim on this job is no longer held")
+
+// Leaser is a Queue whose claims are leases: a claimed job goes back to the
+// queue unless the worker holding it keeps saying that it still is.
+//
+// A lease that cannot be extended has to be longer than the longest job, and
+// then a crash stalls its job for that long. Worse, a job longer than the
+// lease is handed to a second worker while the first is still running it. The
+// lock was five minutes and a handler may run for thirty.
+type Leaser interface {
+	// Lease is how long a claim lasts when it is not extended.
+	Lease() time.Duration
+
+	// Extend renews the claim on a job. ErrLeaseLost if it is no longer held.
+	Extend(ctx context.Context, job *Job) error
+
+	// Release gives a claimed job back as if it had not been claimed: waiting,
+	// and without the attempt the claim counted. ErrLeaseLost if it is no
+	// longer held. For a worker that is shutting down, which has not failed
+	// the job and has not finished it.
+	Release(ctx context.Context, job *Job) error
 }
 
 // Parker is a Queue that can suspend a job until a later time.
@@ -46,7 +74,7 @@ type Settler interface {
 // four sleeps and three retries would die of waiting.
 type Parker interface {
 	// Park reschedules a claimed job for later without counting an attempt.
-	Park(ctx context.Context, jobID string, until time.Time) error
+	Park(ctx context.Context, job *Job, until time.Time) error
 }
 
 type MemoryQueue struct {
@@ -261,13 +289,15 @@ func (dq *DelayedQueue) Push(job *Job) error {
 }
 
 type QueueManager struct {
-	queues map[string]Queue
-	mutex  sync.RWMutex
+	queues   map[string]Queue
+	newQueue func(name string) Queue
+	mutex    sync.RWMutex
 }
 
 func NewQueueManager() *QueueManager {
 	return &QueueManager{
-		queues: make(map[string]Queue),
+		queues:   make(map[string]Queue),
+		newQueue: func(name string) Queue { return NewMemoryQueue(name) },
 	}
 }
 
@@ -297,7 +327,7 @@ func (qm *QueueManager) GetOrCreateQueue(name string) Queue {
 		return queue
 	}
 
-	queue := NewMemoryQueue(name)
+	queue := qm.newQueue(name)
 	qm.queues[name] = queue
 	return queue
 }

@@ -201,3 +201,19 @@ func containsSubstring(s, substr string) bool {
 	}
 	return false
 }
+
+// TestNewModuleReadsBothMetricsSpellings: NewModule read only
+// OTEL_METRICS_ENABLED, while the framework's configuration and docs use
+// OTEL_ENABLE_METRICS.
+func TestNewModuleReadsBothMetricsSpellings(t *testing.T) {
+	for _, key := range []string{"OTEL_ENABLE_METRICS", "OTEL_METRICS_ENABLED"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv("OTEL_ENABLE_METRICS", "")
+			t.Setenv("OTEL_METRICS_ENABLED", "")
+			t.Setenv(key, "true")
+			if !NewModule().config.EnableMetrics {
+				t.Errorf("%s=true did not enable metrics", key)
+			}
+		})
+	}
+}

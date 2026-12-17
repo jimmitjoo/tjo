@@ -4,6 +4,9 @@ import (
 	"context"
 	"os"
 	"strconv"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/config"
 )
 
 // Module implements the tjo.Module interface for OpenTelemetry functionality.
@@ -50,8 +53,10 @@ func NewModule(opts ...ModuleOption) *Module {
 			Exporter:       ExporterType(os.Getenv("OTEL_EXPORTER")),
 			Insecure:       os.Getenv("OTEL_INSECURE") == "true",
 			EnableTracing:  os.Getenv("OTEL_ENABLED") == "true",
-			EnableMetrics:  os.Getenv("OTEL_METRICS_ENABLED") == "true",
-			SampleRatio:    sampleRatio,
+			// OTEL_ENABLE_METRICS is the framework's spelling; the module used
+			// to read only its own, OTEL_METRICS_ENABLED.
+			EnableMetrics: os.Getenv("OTEL_ENABLE_METRICS") == "true" || os.Getenv("OTEL_METRICS_ENABLED") == "true",
+			SampleRatio:   sampleRatio,
 		},
 	}
 
@@ -65,8 +70,6 @@ func NewModule(opts ...ModuleOption) *Module {
 		m.config.Sampler = SamplerRatio
 	case "parent":
 		m.config.Sampler = SamplerParentBased
-	default:
-		m.config.Sampler = SamplerAlways
 	}
 
 	for _, opt := range opts {
@@ -143,11 +146,21 @@ func (m *Module) Name() string {
 	return "otel"
 }
 
-// Initialize creates the OpenTelemetry provider.
-// This is called automatically during app.New().
-func (m *Module) Initialize(g interface{}) error {
-	// Only initialize if service name is configured
-	if m.config.ServiceName == "" {
+// Initialize creates the OpenTelemetry provider when tracing is enabled and
+// makes it app.Logging.Tracer, which the router wraps every request in.
+//
+// NewModule reads OTEL_* when it is called, which is as an argument to app.New,
+// before New has loaded .env. Settings it did not find come from the
+// application's configuration, loaded after .env.
+func (m *Module) Initialize(app *tjo.Tjo) error {
+	if app != nil && app.Config != nil {
+		m.fillFrom(app.Config.OTel)
+	}
+
+	// A service name alone is not consent to trace. Building the provider
+	// for it built an exporter too, so an application with tracing off and
+	// no collector failed New over an endpoint it never meant to use.
+	if !m.config.EnableTracing || m.config.ServiceName == "" {
 		return nil
 	}
 
@@ -157,8 +170,16 @@ func (m *Module) Initialize(g interface{}) error {
 	}
 
 	m.Provider = provider
+	if provider.IsEnabled() && app != nil {
+		app.Logging.Tracer = provider
+	}
 	return nil
 }
+
+var (
+	_ tjo.Module = (*Module)(nil)
+	_ tjo.Tracer = (*Provider)(nil)
+)
 
 // Shutdown gracefully stops the OpenTelemetry provider, flushing pending spans.
 func (m *Module) Shutdown(ctx context.Context) error {
@@ -171,4 +192,46 @@ func (m *Module) Shutdown(ctx context.Context) error {
 // IsEnabled returns true if tracing is enabled and configured
 func (m *Module) IsEnabled() bool {
 	return m.Provider != nil && m.Provider.IsEnabled()
+}
+
+// fillFrom completes the module's settings from the framework's OTEL_*
+// configuration. What NewModule or an option set wins; what it left blank,
+// because the value was only in .env, is taken from c.
+func (m *Module) fillFrom(c config.OTelConfig) {
+	cfg := &m.config
+	cfg.ServiceName = or(cfg.ServiceName, c.ServiceName)
+	cfg.ServiceVersion = or(cfg.ServiceVersion, c.ServiceVersion)
+	cfg.Environment = or(cfg.Environment, c.Environment)
+	// Insecure belongs to the endpoint: taken from c only with the endpoint,
+	// so WithOTLPExporter(endpoint, false) keeps TLS whatever OTEL_INSECURE
+	// says.
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = c.Endpoint
+		cfg.Insecure = c.Insecure
+	}
+	if cfg.Exporter == "" {
+		cfg.Exporter = ExporterType(c.Exporter)
+	}
+	cfg.EnableTracing = cfg.EnableTracing || c.Enabled
+	cfg.EnableMetrics = cfg.EnableMetrics || c.EnableMetrics
+	if cfg.Sampler == "" {
+		switch c.Sampler {
+		case "never":
+			cfg.Sampler = SamplerNever
+		case "ratio":
+			cfg.Sampler = SamplerRatio
+			cfg.SampleRatio = c.SampleRatio
+		case "parent":
+			cfg.Sampler = SamplerParentBased
+		default:
+			cfg.Sampler = SamplerAlways
+		}
+	}
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

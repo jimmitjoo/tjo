@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
 
 	"github.com/alexedwards/scs/v2"
 )
@@ -88,7 +88,7 @@ func TestSessionTypeVocabularyMatchesConfig(t *testing.T) {
 				DBType:         tt.dbType,
 			}
 			if tt.hasPool {
-				db, err := sql.Open("sqlite3", ":memory:")
+				db, err := sql.Open("sqlite", ":memory:")
 				if err != nil {
 					t.Fatal(err)
 				}

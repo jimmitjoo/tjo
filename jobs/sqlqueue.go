@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -50,12 +52,33 @@ type SQLQueue struct {
 	name    string
 	dialect Dialect
 
-	// LockTimeout is how long a claimed job may stay claimed before another
-	// worker may take it. It bounds recovery after a worker dies mid-job: too
-	// short and a slow job runs twice, too long and a crash stalls the queue.
-	// Jobs must therefore be idempotent, which is true of any at-least-once
-	// queue and is worth saying out loud.
+	// LockTimeout is how long a claim lasts without being extended, after
+	// which another worker may take the job. It bounds recovery after a worker
+	// dies mid-job. It does not bound the job: Worker extends the claim every
+	// third of this while the handler runs, so a handler may run for longer
+	// than LockTimeout and still be the only one running.
+	//
+	// What it cannot do is stop a handler that has lost its claim, because the
+	// database was unreachable for most of a LockTimeout or the process was
+	// frozen for all of it. The handler's context is cancelled and nothing it
+	// writes to the queue afterwards is applied, but whatever it did elsewhere
+	// before it noticed is done. Jobs must therefore be idempotent, which is
+	// true of any at-least-once queue and is worth saying out loud.
+	//
+	// Claims are timed by the clock of the instance that writes them, so the
+	// instances sharing a queue need clocks that agree to well within this.
 	LockTimeout time.Duration
+
+	// now replaces the clock in tests, which is the only way to walk a
+	// timeline of claims, crashes and restarts without sleeping through it.
+	now func() time.Time
+
+	// swept is when this process last returned expired claims to the queue.
+	// It starts at zero and lives in memory only, so the first claim a
+	// process makes sweeps, however recently some other process, or this one
+	// before a restart, did.
+	sweepMu sync.Mutex
+	swept   time.Time
 }
 
 // NewSQLQueue returns a queue backed by db. Call Migrate once before use.
@@ -64,6 +87,14 @@ func NewSQLQueue(db *sql.DB, name string, dialect Dialect) *SQLQueue {
 }
 
 func (q *SQLQueue) Name() string { return q.name }
+
+// clock is the time every statement is stamped with and compared against.
+func (q *SQLQueue) clock() time.Time {
+	if q.now != nil {
+		return q.now().UTC()
+	}
+	return time.Now().UTC()
+}
 
 // ph renders placeholder n, one-based.
 func (q *SQLQueue) ph(n int) string {
@@ -94,13 +125,14 @@ func rebind(dialect Dialect, query string) string {
 	return b.String()
 }
 
-// Migrate creates the jobs table if it does not exist.
+// Migrate creates the jobs table and its index, whichever of them is missing.
+// See ensureSchema for what it does not do when they are there.
 func (q *SQLQueue) Migrate(ctx context.Context) error {
-	var stmts []string
+	var table string
 
 	switch q.dialect {
 	case DialectPostgres:
-		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
+		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           TEXT PRIMARY KEY,
 			queue        TEXT NOT NULL,
 			type         TEXT NOT NULL,
@@ -115,9 +147,13 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			last_error   TEXT,
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
-		)`}
+		)`
 	case DialectMySQL:
-		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
+		// DATETIME(6), not DATETIME. Without a precision MySQL rounds to the
+		// whole second, so every job enqueued in the same second had the same
+		// created_at and came out in no particular order, and a delay or a
+		// backoff could fire up to half a second early.
+		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           VARCHAR(191) PRIMARY KEY,
 			queue        VARCHAR(191) NOT NULL,
 			type         VARCHAR(191) NOT NULL,
@@ -126,15 +162,15 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			status       VARCHAR(32) NOT NULL,
 			attempts     INT NOT NULL DEFAULT 0,
 			max_attempts INT NOT NULL DEFAULT 3,
-			scheduled_at DATETIME NULL,
-			locked_at    DATETIME NULL,
+			scheduled_at DATETIME(6) NULL,
+			locked_at    DATETIME(6) NULL,
 			locked_by    VARCHAR(191) NULL,
 			last_error   TEXT NULL,
-			created_at   DATETIME NOT NULL,
-			updated_at   DATETIME NOT NULL
-		)`}
+			created_at   DATETIME(6) NOT NULL,
+			updated_at   DATETIME(6) NOT NULL
+		)`
 	default:
-		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
+		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           TEXT PRIMARY KEY,
 			queue        TEXT NOT NULL,
 			type         TEXT NOT NULL,
@@ -149,20 +185,114 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			last_error   TEXT,
 			created_at   DATETIME NOT NULL,
 			updated_at   DATETIME NOT NULL
-		)`}
+		)`
 	}
 
-	// Claiming orders by priority then age within a queue, so the index has to
-	// match or every Pop is a table scan once the table is large.
-	stmts = append(stmts,
-		`CREATE INDEX IF NOT EXISTS tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`)
+	// The claim reads the waiting rows of one queue and the sweep its running
+	// ones, so the index leads with queue and status, or every poll is a scan
+	// once the table is large.
+	//
+	// A statement of its own on every database, MySQL included. MySQL has no
+	// CREATE INDEX IF NOT EXISTS, so for a while its index was part of CREATE
+	// TABLE instead, and a table that already existed never got one: before
+	// that, Migrate on MySQL created the table and then failed on the index,
+	// every time, so every MySQL table made by it is such a table.
+	index := `CREATE INDEX tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`
 
-	for _, s := range stmts {
-		if _, err := q.db.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("jobs: migrate: %w", err)
+	return ensureSchema(ctx, q.db, q.dialect,
+		schemaObject{name: "tjo_jobs", ddl: table},
+		schemaObject{name: "tjo_jobs_claim", indexOn: "tjo_jobs", ddl: index},
+	)
+}
+
+// schemaObject is a table or an index the queue needs, and how to make it.
+type schemaObject struct {
+	name    string
+	indexOn string // the table, when this is an index
+	ddl     string
+}
+
+// ensureSchema creates the objects that do not exist, and runs no DDL at all
+// for those that do.
+//
+// It looks first. Migrate used to send CREATE TABLE IF NOT EXISTS on every
+// start and let the database decide, which has three ways of failing an
+// application that has done nothing wrong:
+//
+//   - A role with rights to the rows and none to the schema, which is how a
+//     production database should be set up, is refused the statement before
+//     the database gets as far as noticing the table is there. Postgres:
+//     "permission denied for schema public", on every boot.
+//   - IF NOT EXISTS is not atomic on Postgres. Several instances starting
+//     together on a new database all find no table and all create it, and all
+//     but one fail ("relation already exists", or a duplicate key in pg_type).
+//     Four instances, thirty tries, thirty failures.
+//   - It says nothing about what is in a table that does exist, such as
+//     whether it has the index.
+//
+// So: look, create only what is missing, and when creating fails look again,
+// because the usual reason is that another instance has just done it.
+func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...schemaObject) error {
+	for _, o := range objects {
+		exists, err := schemaHas(ctx, db, dialect, o)
+		if err != nil {
+			return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, err)
 		}
+		if exists {
+			continue
+		}
+
+		_, failed := db.ExecContext(ctx, o.ddl)
+		if failed == nil {
+			continue
+		}
+		if exists, err := schemaHas(ctx, db, dialect, o); err == nil && exists {
+			continue
+		}
+
+		if o.indexOn != "" {
+			// The queue is correct without its index and slow without it, and
+			// an application that cannot start is worse than a slow one. So
+			// this is said loudly, on every start, and is not an error.
+			log.Printf("jobs: could not create index %s, so every poll of %s reads the whole table: %v\nRun this as a role that may:\n%s",
+				o.name, o.indexOn, failed, o.ddl)
+			continue
+		}
+		return fmt.Errorf("jobs: migrate: %w\nIf this role may not create tables, run this once as one that may:\n%s", failed, o.ddl)
 	}
 	return nil
+}
+
+// schemaHas reports whether a table or an index exists, by reading the
+// catalogue, which any role that can use the table may do.
+func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject) (bool, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case dialect == DialectPostgres:
+		// Resolved along the search path, as the unqualified name in the DDL
+		// and in every query is.
+		query, args = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, []any{o.name}
+	case dialect == DialectMySQL && o.indexOn != "":
+		query = `SELECT COUNT(*) FROM information_schema.statistics
+		         WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`
+		args = []any{o.indexOn, o.name}
+	case dialect == DialectMySQL:
+		query = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
+		args = []any{o.name}
+	case o.indexOn != "":
+		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, []any{o.name}
+	default:
+		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, []any{o.name}
+	}
+
+	var n int
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 const insertJob = `INSERT INTO tjo_jobs
@@ -175,15 +305,29 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 		return nil, err
 	}
 
+	// A delayed job is pending with a scheduled_at, which is also how Park
+	// leaves one. WithScheduledAt marks the job 'scheduled', the in-memory
+	// queue's word for it, and stored as that the row matched no claim: with a
+	// database, EnqueueIn and EnqueueAt enqueued jobs that never ran.
 	status := job.Status
-	if status == "" {
+	if status == "" || status == JobStatusScheduled {
 		status = JobStatusPending
+	}
+
+	// UTC, every time that is bound. SQLite has no time type: the driver
+	// stores the text of the value it is given, zone and all, and compares
+	// text. NewJob and EnqueueIn use local time and the claim compares against
+	// UTC, so east of Greenwich a job waited out its UTC offset before it ran,
+	// and west of it a delayed job ran that much early.
+	var scheduledAt any
+	if job.ScheduledAt != nil {
+		scheduledAt = job.ScheduledAt.UTC()
 	}
 
 	return []any{
 		job.ID, q.name, job.Type, int(job.Priority), string(payload),
 		string(status), job.Attempts, job.MaxAttempts,
-		job.ScheduledAt, job.CreatedAt, job.UpdatedAt,
+		scheduledAt, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
 	}, nil
 }
 
@@ -217,44 +361,186 @@ func (q *SQLQueue) PushTx(ctx context.Context, tx *sql.Tx, job *Job) error {
 // LOCKED. SQLite has no SKIP LOCKED, so the claim is an UPDATE that names the
 // row it is taking and checks it actually took it -- serialised by SQLite's
 // single writer, which is the same guarantee arrived at differently.
+//
+// workerID says who is asking and is for whoever reads the table. The claim
+// itself is recorded under a token made here, new for every claim, and the job
+// carries it: Complete, Fail and Park apply only while the row still holds
+// that token. A worker's name cannot do that job. Names repeat, across
+// processes ("default-worker-1" exists in every instance) and across claims by
+// one worker, and a write fenced on a name that repeats is not fenced.
+//
+// A claim is not interrupted halfway. ctx is honoured before it starts; once
+// it has started it runs to its end under a deadline of its own. The claim
+// used to run under ctx, and a deadline or a cancellation landing while the
+// statement was in flight left the row claimed in the database and an error in
+// the caller's hands: claimed by nobody, an attempt spent, and out of the
+// queue until LockTimeout. Every worker being stopped is a Pop being cancelled,
+// so every shutdown could strand a job per worker.
 func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
-	now := time.Now().UTC()
-	stale := now.Add(-q.LockTimeout)
-
-	if q.dialect == DialectSQLite {
-		return q.claimSQLite(ctx, workerID, now, stale)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return q.claimSkipLocked(ctx, workerID, now, stale)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
+	defer cancel()
+
+	now := q.clock()
+	if err := q.sweepIfDue(ctx, now); err != nil {
+		return nil, err
+	}
+
+	token := workerID + "/" + generateJobID()
+
+	var (
+		job *Job
+		err error
+	)
+	if q.dialect == DialectSQLite {
+		job, err = q.claimSQLite(ctx, token, now)
+	} else {
+		job, err = q.claimSkipLocked(ctx, token, now)
+	}
+
+	switch {
+	case err == nil:
+		job.lease = token
+		return job, nil
+	case errors.Is(err, ErrNoJob):
+		return nil, err
+	}
+
+	// An error does not say the claim was not made: a commit can be applied
+	// and its answer lost. Nobody will ever hold this token, so whatever it
+	// claimed goes back.
+	q.unclaim(token)
+	return nil, err
 }
 
-// claimable is the WHERE clause shared by both strategies: this queue, due to
-// run, and either waiting or abandoned.
-//
-// The second half of that disjunction is the recovery path and it is easy to
-// leave out. A claimed job has status 'running', so a clause that only accepted
-// 'pending' and 'retrying' would never see a job whose worker died -- it would
-// sit at 'running' with a stale lock forever, and the queue would quietly lose
-// one slot per crash.
-const claimable = `queue = ?
-	AND (scheduled_at IS NULL OR scheduled_at <= ?)
-	AND (
-		status IN ('pending', 'retrying')
-		OR (status = 'running' AND locked_at IS NOT NULL AND locked_at < ?)
-	)`
+// claimTimeout bounds a claim that no longer answers to its caller's context.
+const claimTimeout = 10 * time.Second
 
-func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, stale time.Time) (*Job, error) {
-	tx, err := q.db.BeginTx(ctx, nil)
+// giveBack is the SET clause that returns a claimed job to the queue as if it
+// had not been claimed: waiting, unlocked, and with the attempt the claim
+// counted given back. scheduled_at is left alone, since the job was due when
+// it was claimed.
+const giveBack = `status = 'pending', locked_at = NULL, locked_by = NULL,
+	attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?`
+
+// unclaim undoes a claim whose job never reached a caller. Best effort: if the
+// database cannot be reached now either, the row waits out LockTimeout, which
+// is what it would have done anyway.
+func (q *SQLQueue) unclaim(token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), claimTimeout)
+	defer cancel()
+
+	_, _ = q.db.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs SET `+giveBack+` WHERE queue = ? AND status = 'running' AND locked_by = ?`),
+		q.clock(), q.name, token)
+}
+
+// sweepIfDue returns expired claims to the queue, at most once per sweepEvery
+// in this process.
+func (q *SQLQueue) sweepIfDue(ctx context.Context, now time.Time) error {
+	every := min(q.LockTimeout/3, maxSweepEvery)
+
+	q.sweepMu.Lock()
+	due := q.swept.IsZero() || now.Sub(q.swept) >= every
+	if due {
+		q.swept = now
+	}
+	q.sweepMu.Unlock()
+
+	if !due {
+		return nil
+	}
+	if err := q.sweep(ctx, now); err != nil {
+		// Not swept after all, so the next claim tries again.
+		q.sweepMu.Lock()
+		q.swept = time.Time{}
+		q.sweepMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// maxSweepEvery caps the interval between sweeps, so that a long LockTimeout
+// does not also mean a long wait between a claim expiring and its job being
+// back in the queue.
+const maxSweepEvery = 15 * time.Second
+
+// sweep puts every job on this queue whose claim has expired back in the
+// queue: a worker took it and has not been heard from for LockTimeout.
+//
+// This is the recovery path, and it used to be half of the claim's WHERE
+// clause: waiting, OR running with a stale lock. That OR is what made SQLite,
+// which has no statistics until someone runs ANALYZE, give up on the status
+// column of the index and walk every row of the queue, settled ones included:
+// 57 ms a poll at 200,000 completed rows, from every idle worker, every
+// second. On its own the recovery is one indexed UPDATE over the handful of
+// rows that are running, and the claim is left with a plain IN.
+//
+// Which rows are expired is decided row by row, by the age of the claim at the
+// moment of the sweep. It is not decided by when a sweep last ran, and not by
+// when this process started: a claim made before either may be held by a
+// worker in another instance that is extending it right now.
+//
+// The attempt the lost worker spent stays spent, and a job with none left
+// fails here instead of going back. Recovery used to hand an expired claim to
+// the next worker whatever its count said, so a job enqueued with one attempt
+// ran a second time after a crash, a third after the next, and a job that
+// killed its worker (out of memory, say) did so on every instance in turn, for
+// good. An abandoned run may have done its work before it died. Whoever wrote
+// max_attempts = 1 said not to try that twice unasked, so the row is left at
+// 'failed' with the reason, where an operator can see it and retry it.
+func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
+	_, err := q.db.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs SET
+			status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+			last_error = CASE WHEN attempts >= max_attempts THEN ? ELSE last_error END,
+			locked_at = NULL, locked_by = NULL, updated_at = ?
+		 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
+		abandoned, now, q.name, now.Add(-q.LockTimeout))
+	return err
+}
+
+// abandoned is the last_error of a job that failed because its worker
+// disappeared on its last attempt.
+const abandoned = "abandoned: the worker running this job stopped extending its claim, and the job has no attempts left"
+
+// nextJob is the FROM, WHERE, ORDER BY and LIMIT shared by both claim
+// strategies: this queue, waiting, due to run, best first.
+//
+// ponytail: the ORDER BY sorts every waiting row of the queue, because three
+// statuses cannot be read from the index in priority order. That is nothing at
+// a backlog of hundreds and a real cost at tens of thousands, and on MySQL the
+// locking read holds every row it sorted, so claims there queue up behind each
+// other while a backlog lasts. The fix is one claimable status and a
+// (queue, status, priority DESC, created_at) index, which is a schema change.
+const nextJob = `FROM tjo_jobs
+	WHERE queue = ? AND status IN ` + waiting + `
+	  AND (scheduled_at IS NULL OR scheduled_at <= ?)
+	ORDER BY priority DESC, created_at ASC
+	LIMIT 1`
+
+// waiting is every status a job has while it is in the queue and not claimed.
+//
+// 'scheduled' is no longer written, but rows written before that was fixed are
+// still in tables, and during a rolling deploy an older binary still writes
+// them. Leaving it out would strand those jobs for good.
+const waiting = `('pending', 'retrying', 'scheduled')`
+
+func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.Time) (*Job, error) {
+	// READ COMMITTED, which is Postgres's default and not MySQL's. Under
+	// REPEATABLE READ InnoDB locks the gaps of the index range the SELECT
+	// scans as well as the row it takes, and concurrent claims and settles
+	// deadlock on those.
+	tx, err := q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx, q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE `+claimable+`
-		 ORDER BY priority DESC, created_at ASC
-		 LIMIT 1
-		 FOR UPDATE SKIP LOCKED`), q.name, now, stale)
+		`SELECT id, type, payload, attempts, max_attempts `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -263,7 +549,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, st
 
 	if _, err := tx.ExecContext(ctx, q.rebind(
 		`UPDATE tjo_jobs SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
-		 WHERE id = ?`), now, workerID, now, job.ID); err != nil {
+		 WHERE id = ?`), now, token, now, job.ID); err != nil {
 		return nil, err
 	}
 
@@ -276,32 +562,19 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, st
 	return job, nil
 }
 
-func (q *SQLQueue) claimSQLite(ctx context.Context, workerID string, now, stale time.Time) (*Job, error) {
-	// One statement: pick the row and take it at the same time, so two callers
-	// cannot both see it as claimable. SQLite serialises writers, so whichever
-	// UPDATE runs second matches nothing.
-	res, err := q.db.ExecContext(ctx,
+func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time) (*Job, error) {
+	// One statement: pick the row, take it and read it, so two callers cannot
+	// both see it as claimable. SQLite serialises writers, so whichever UPDATE
+	// runs second matches nothing.
+	//
+	// RETURNING, where this used to be an UPDATE and then a SELECT of the row
+	// just claimed. Between the two the claim was made and not yet in anyone's
+	// hands, and an error there left it that way.
+	row := q.db.QueryRowContext(ctx,
 		`UPDATE tjo_jobs
 		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
-		 WHERE id = (
-			SELECT id FROM tjo_jobs
-			WHERE `+claimable+`
-			ORDER BY priority DESC, created_at ASC
-			LIMIT 1
-		 )`, now, workerID, now, q.name, now, stale)
-	if err != nil {
-		return nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		if err != nil {
-			return nil, err
-		}
-		return nil, ErrNoJob
-	}
-
-	row := q.db.QueryRowContext(ctx,
-		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE locked_by = ? AND status = 'running' ORDER BY locked_at DESC LIMIT 1`, workerID)
+		 WHERE id = (SELECT id `+nextJob+`)
+		 RETURNING id, type, payload, attempts, max_attempts`, now, token, now, q.name, now)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -330,61 +603,160 @@ func (q *SQLQueue) scanClaim(row *sql.Row) (*Job, error) {
 	return job, nil
 }
 
-// Complete marks a claimed job done.
-func (q *SQLQueue) Complete(ctx context.Context, jobID string) error {
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'completed', locked_at = NULL, locked_by = NULL, updated_at = ? WHERE id = ?`),
-		time.Now().UTC(), jobID)
-	return err
+// fenced runs an UPDATE that applies only while job's row is still claimed
+// under the token job was handed out with, and reports ErrLeaseLost when it is
+// not.
+//
+// Every write a worker makes to a job it holds goes through here. They used to
+// name the row by id alone, so a worker whose claim had expired mid-job, and
+// whose job another worker had since taken and finished, could still write its
+// own verdict over the result: a late Fail turned a completed row back into
+// 'retrying', and the job ran again.
+//
+// The fence is also what makes a retried write safe. If the first try was
+// applied and its answer lost, the second finds the token gone and changes
+// nothing, so Park's and Release's attempts - 1 cannot be applied twice.
+func (q *SQLQueue) fenced(ctx context.Context, job *Job, set string, args ...any) error {
+	if job.lease == "" {
+		// Not a job this queue handed out, so there is no claim to hold.
+		return ErrLeaseLost
+	}
+
+	query := q.rebind(`UPDATE tjo_jobs SET ` + set + ` WHERE id = ? AND status = 'running' AND locked_by = ?`)
+	args = append(args, job.ID, job.lease)
+
+	// Tried again when it fails, whatever the failure. The databases refuse a
+	// write for reasons that have nothing to do with it: MySQL picks a
+	// deadlock victim (error 1213) among workers settling and claiming at the
+	// same moment, SQLite gives up waiting for its one writer. A settle that
+	// stopped there left the row claimed, and a job that had finished ran
+	// again once its lock went stale. Trying again is safe for the reason
+	// above, so there is no list of error codes to keep per driver.
+	var failed error
+	for try := 0; ; try++ {
+		res, err := q.db.ExecContext(ctx, query, args...)
+		if err == nil {
+			n, err := res.RowsAffected()
+			switch {
+			case err != nil:
+				return err
+			case n > 0:
+				return nil
+			case failed != nil:
+				// Either the claim is gone, or the try that failed had been
+				// applied after all. The row is right in both cases; which
+				// one it was cannot be told from here.
+				return fmt.Errorf("%w (an earlier try failed: %v)", ErrLeaseLost, failed)
+			default:
+				return ErrLeaseLost
+			}
+		}
+
+		failed = err
+		if try == settleRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(10<<try) * time.Millisecond):
+		}
+	}
+}
+
+// settleRetries is how many more times a refused write is tried: after 10, 20,
+// 40, 80 and 160 ms, a third of a second in all.
+const settleRetries = 5
+
+// Lease is how long a claim lasts when it is not extended: LockTimeout.
+func (q *SQLQueue) Lease() time.Duration { return q.LockTimeout }
+
+// Extend renews the claim on a job for another LockTimeout from now.
+// ErrLeaseLost if the claim is gone.
+//
+// Worker calls this while a handler runs, which is what lets LockTimeout be
+// short enough to recover from a crash promptly without being shorter than
+// the job.
+func (q *SQLQueue) Extend(ctx context.Context, job *Job) error {
+	err := q.fenced(ctx, job, `locked_at = ?`, q.clock())
+	if !errors.Is(err, ErrLeaseLost) || job.lease == "" {
+		return err
+	}
+
+	// No row changed, which is not yet no row held. MySQL reports rows
+	// changed rather than rows matched, and a table from before DATETIME(6)
+	// keeps whole seconds, so two extensions in one second change nothing.
+	// Calling that a lost claim would cancel a handler that still holds its
+	// job, so ask.
+	var held int
+	switch err := q.db.QueryRowContext(ctx, q.rebind(
+		`SELECT 1 FROM tjo_jobs WHERE id = ? AND status = 'running' AND locked_by = ?`),
+		job.ID, job.lease).Scan(&held); {
+	case err == nil:
+		return nil
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrLeaseLost
+	default:
+		return err
+	}
+}
+
+// Release gives a claimed job back to the queue, due now and with the attempt
+// the claim counted given back. ErrLeaseLost if the claim is gone.
+func (q *SQLQueue) Release(ctx context.Context, job *Job) error {
+	return q.fenced(ctx, job, giveBack, q.clock())
+}
+
+// Complete marks a claimed job done. ErrLeaseLost if the claim is gone.
+func (q *SQLQueue) Complete(ctx context.Context, job *Job) error {
+	return q.fenced(ctx, job,
+		`status = 'completed', locked_at = NULL, locked_by = NULL, updated_at = ?`, q.clock())
 }
 
 // Fail records a failure, scheduling a retry while attempts remain and moving
-// the job to failed once they do not.
+// the job to failed once they do not. ErrLeaseLost if the claim is gone.
 //
 // Backoff is exponential from one second, capped at an hour. Retrying
 // immediately is how a queue turns one broken downstream into a denial of
 // service against it.
 func (q *SQLQueue) Fail(ctx context.Context, job *Job, cause error) error {
-	now := time.Now().UTC()
+	now := q.clock()
 
 	if job.Attempts >= job.MaxAttempts {
-		_, err := q.db.ExecContext(ctx, q.rebind(
-			`UPDATE tjo_jobs SET status = 'failed', locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ? WHERE id = ?`),
-			cause.Error(), now, job.ID)
-		return err
+		return q.fenced(ctx, job,
+			`status = 'failed', locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ?`,
+			cause.Error(), now)
 	}
 
 	backoff := time.Duration(1<<uint(min(job.Attempts, 12))) * time.Second
 	if backoff > time.Hour {
 		backoff = time.Hour
 	}
-	next := now.Add(backoff)
 
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'retrying', locked_at = NULL, locked_by = NULL,
-		 scheduled_at = ?, last_error = ?, updated_at = ? WHERE id = ?`),
-		next, cause.Error(), now, job.ID)
-	return err
+	return q.fenced(ctx, job,
+		`status = 'retrying', locked_at = NULL, locked_by = NULL,
+		 scheduled_at = ?, last_error = ?, updated_at = ?`,
+		now.Add(backoff), cause.Error(), now)
 }
 
 // Park suspends a claimed job until a later time, releasing the lock.
+// ErrLeaseLost if the claim is gone.
 //
 // The attempt the claim counted is given back. Parking is waiting, not
 // failing, and a workflow that sleeps between steps would otherwise exhaust
 // max_attempts by doing exactly what it was written to do.
-func (q *SQLQueue) Park(ctx context.Context, jobID string, until time.Time) error {
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'pending', scheduled_at = ?, locked_at = NULL, locked_by = NULL,
-		 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?
-		 WHERE id = ?`), until, time.Now().UTC(), jobID)
-	return err
+func (q *SQLQueue) Park(ctx context.Context, job *Job, until time.Time) error {
+	return q.fenced(ctx, job,
+		`status = 'pending', scheduled_at = ?, locked_at = NULL, locked_by = NULL,
+		 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?`,
+		until.UTC(), q.clock())
 }
 
 // Size reports how many jobs are waiting to run.
 func (q *SQLQueue) Size() int {
 	var n int
 	_ = q.db.QueryRow(q.rebind(
-		`SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status IN ('pending', 'retrying')`), q.name).Scan(&n)
+		`SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status IN `+waiting), q.name).Scan(&n)
 	return n
 }
 
@@ -459,7 +831,7 @@ func (q *SQLQueue) Retry(ctx context.Context, jobID string) error {
 	res, err := q.db.ExecContext(ctx, q.rebind(
 		`UPDATE tjo_jobs SET status = 'pending', attempts = 0, scheduled_at = ?, locked_at = NULL,
 		 locked_by = NULL, updated_at = ? WHERE id = ? AND status = 'failed'`),
-		time.Now().UTC(), time.Now().UTC(), jobID)
+		q.clock(), q.clock(), jobID)
 	if err != nil {
 		return err
 	}
@@ -489,7 +861,7 @@ func (q *SQLQueue) Oldest(ctx context.Context) (time.Duration, error) {
 	// while three jobs sat in the queue.
 	var created sql.NullTime
 	err := q.db.QueryRowContext(ctx, q.rebind(
-		`SELECT created_at FROM tjo_jobs WHERE queue = ? AND status IN ('pending', 'retrying')
+		`SELECT created_at FROM tjo_jobs WHERE queue = ? AND status IN `+waiting+`
 		 ORDER BY created_at ASC LIMIT 1`),
 		q.name).Scan(&created)
 	switch {
@@ -519,6 +891,9 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 	defer t.Stop()
 
 	for {
+		// A job, when there is one, even if ctx ended while it was being
+		// claimed. The caller holds it now and has to settle or release it;
+		// returning ctx's error instead would drop a claimed job on the floor.
 		job, err := q.TryPop(ctx, "pop")
 		if err == nil {
 			return job, nil
@@ -537,11 +912,8 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 
 // Peek returns the next job without claiming it.
 func (q *SQLQueue) Peek() (*Job, error) {
-	now := time.Now().UTC()
+	now := q.clock()
 	row := q.db.QueryRow(q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE queue = ? AND status IN ('pending', 'retrying')
-		   AND (scheduled_at IS NULL OR scheduled_at <= ?)
-		 ORDER BY priority DESC, created_at ASC LIMIT 1`), q.name, now)
+		`SELECT id, type, payload, attempts, max_attempts `+nextJob), q.name, now)
 	return q.scanClaim(row)
 }

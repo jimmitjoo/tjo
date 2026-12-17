@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -10,13 +11,29 @@ import (
 )
 
 type Worker struct {
-	id            string
-	queue         Queue
-	processor     *JobProcessor
-	ctx           context.Context
-	cancel        context.CancelFunc
-	status        WorkerStatus
-	currentJob    *Job
+	id        string
+	queue     Queue
+	processor *JobProcessor
+
+	// Two contexts, because stopping is two things. ctx ends when the worker
+	// is told to stop: it takes no more jobs. runCtx is the one handlers run
+	// under, and it ends only when their time is up. They used to be one
+	// context, so telling a worker to stop cancelled the handler it was in the
+	// middle of, the handler returned the cancellation as its error, and the
+	// job was settled as a failure: every job in flight at every deploy lost
+	// an attempt, and one enqueued with a single attempt was failed for good.
+	ctx    context.Context
+	cancel context.CancelFunc
+	runCtx context.Context
+	kill   context.CancelFunc
+
+	status     WorkerStatus
+	currentJob *Job
+
+	// held identifies the claim being worked, for abandon, which runs on
+	// another goroutine. A copy, never the job itself: the handler owns that.
+	held *Job
+
 	startedAt     time.Time
 	completedJobs int
 	failedJobs    int
@@ -37,12 +54,15 @@ const (
 
 func NewWorker(id string, queue Queue, processor *JobProcessor) *Worker {
 	ctx, cancel := context.WithCancel(context.Background())
+	runCtx, kill := context.WithCancel(context.Background())
 	return &Worker{
 		id:        id,
 		queue:     queue,
 		processor: processor,
 		ctx:       ctx,
 		cancel:    cancel,
+		runCtx:    runCtx,
+		kill:      kill,
 		status:    WorkerStatusIdle,
 		startedAt: time.Now(),
 		done:      make(chan struct{}),
@@ -66,9 +86,30 @@ func (w *Worker) Wait(ctx context.Context) error {
 	}
 }
 
+// Stop tells the worker to take no more jobs. The job it is running, if any,
+// runs on; Wait returns when it has finished.
 func (w *Worker) Stop() {
 	w.cancel()
 	w.setStatus(WorkerStatusStopped)
+}
+
+// abandon gives up waiting for the job the worker is running: the job goes
+// back to the queue and the handler's context is cancelled.
+//
+// In that order. Once the job is released the handler no longer holds it, so
+// whatever it returns when it notices the cancellation, or long after if it
+// does not look, is not written. The other way round, a prompt handler's
+// "context canceled" could be recorded as a failed attempt before the release
+// got there.
+func (w *Worker) abandon() {
+	w.mutex.RLock()
+	held := w.held
+	w.mutex.RUnlock()
+
+	if held != nil {
+		w.giveBack(held)
+	}
+	w.kill()
 }
 
 func (w *Worker) run() {
@@ -93,6 +134,19 @@ func (w *Worker) processNextJob() {
 		return
 	}
 
+	// Claimed while the worker was being stopped: Pop hands over a job it had
+	// already claimed when its context ended. This worker is not going to run
+	// it, so it goes straight back.
+	if w.ctx.Err() != nil {
+		w.giveBack(job)
+		return
+	}
+
+	held := &Job{ID: job.ID, lease: job.lease}
+	w.mutex.Lock()
+	w.held = held
+	w.mutex.Unlock()
+
 	w.setCurrentJob(job)
 	w.setStatus(WorkerStatusBusy)
 
@@ -101,8 +155,24 @@ func (w *Worker) processNextJob() {
 	// settling with the post-processing value would burn two attempts per run.
 	claimedAttempts := job.Attempts
 
-	err = w.processor.ProcessJob(w.ctx, job)
-	w.settle(job, claimedAttempts, err)
+	// The handler's context is the worker's until the claim is lost, and then
+	// it is cancelled with ErrLeaseLost as its cause.
+	jobCtx, cancelJob := context.WithCancelCause(w.runCtx)
+	stopLease := w.keepLease(cancelJob, held)
+
+	err = w.processor.ProcessJob(jobCtx, job)
+
+	stopLease()
+	cancelJob(nil)
+
+	if _, parked := IsParked(err); w.runCtx.Err() != nil && job.Status != JobStatusCompleted && !parked {
+		// Cut off by the end of a shutdown, not failed. Whatever the handler
+		// returned on its way out, the job goes back with its attempt, which
+		// abandon has usually done already.
+		w.giveBack(held)
+	} else {
+		w.settle(job, claimedAttempts, err)
+	}
 
 	w.mutex.Lock()
 	if err != nil {
@@ -110,10 +180,114 @@ func (w *Worker) processNextJob() {
 	} else {
 		w.completedJobs++
 	}
+	w.held = nil
 	w.mutex.Unlock()
 
 	w.setCurrentJob(nil)
-	w.setStatus(WorkerStatusIdle)
+	if w.ctx.Err() == nil {
+		w.setStatus(WorkerStatusIdle)
+	}
+}
+
+// giveBack returns a job this worker holds and is not going to finish.
+func (w *Worker) giveBack(job *Job) {
+	leaser, ok := w.queue.(Leaser)
+	if !ok {
+		// A queue without claims forgot the job when it popped it, so giving
+		// it back is pushing it again. Only a job that was never started gets
+		// here with more than an ID.
+		if job.Type != "" {
+			if err := w.queue.Push(job); err != nil {
+				log.Printf("Worker %s: could not return job %s to queue %q: %v", w.id, job.ID, w.queue.Name(), err)
+			}
+		}
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
+	defer cancel()
+
+	// Already released by abandon is the usual case here, and not news.
+	if err := leaser.Release(ctx, job); err != nil && !errors.Is(err, ErrLeaseLost) {
+		log.Printf("Worker %s: could not release job %s: %v", w.id, job.ID, err)
+	}
+}
+
+// keepLease extends the claim on a job for as long as its handler runs, and
+// cancels the handler when the claim cannot be kept. The returned function
+// stops it and waits for it to have stopped.
+//
+// held is a copy made for this goroutine: the handler owns the job and writes
+// to it.
+//
+// Without this the claim was good for LockTimeout from the moment it was made
+// and no longer. With the timeout at one second, four workers and a 3.5 s
+// handler, the same job was running three times at once.
+func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func()) {
+	leaser, ok := w.queue.(Leaser)
+	if !ok {
+		return func() {}
+	}
+	lease := leaser.Lease()
+	every := lease / 3
+	if every <= 0 {
+		return func() {}
+	}
+
+	quit := make(chan struct{})
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+
+		t := time.NewTicker(every)
+		defer t.Stop()
+
+		// When the claim was last known to be ours.
+		confirmed := time.Now()
+
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+			}
+
+			// Not w.ctx: a worker that has been told to stop still holds the
+			// job it is finishing.
+			ctx, done := context.WithTimeout(context.Background(), every)
+			err := leaser.Extend(ctx, held)
+			done()
+
+			switch {
+			case err == nil:
+				confirmed = time.Now()
+
+			case errors.Is(err, ErrLeaseLost):
+				log.Printf("Worker %s: lost its claim on job %s while running it; cancelling the handler", w.id, held.ID)
+				cancel(ErrLeaseLost)
+				return
+
+			case time.Since(confirmed) >= lease-every:
+				// Not known to be lost, but not known to be held either, and
+				// by the next try it may have expired. A handler that cannot
+				// show it holds its job has to stop: carrying on is how the
+				// job comes to be running twice.
+				log.Printf("Worker %s: could not extend its claim on job %s for %s (%v); cancelling the handler",
+					w.id, held.ID, time.Since(confirmed).Round(time.Millisecond), err)
+				cancel(fmt.Errorf("%w: it could not be extended: %v", ErrLeaseLost, err))
+				return
+
+			default:
+				log.Printf("Worker %s: could not extend its claim on job %s, will try again: %v", w.id, held.ID, err)
+			}
+		}
+	}()
+
+	return func() {
+		close(quit)
+		<-stopped
+	}
 }
 
 // settleTimeout bounds how long recording an outcome may take.
@@ -134,16 +308,14 @@ func (w *Worker) settle(job *Job, claimedAttempts int, err error) {
 		return
 	}
 
-	// Not w.ctx. Stop() cancels it, and shutdown is exactly the moment the
+	// Neither of the worker's contexts. Shutdown is exactly the moment the
 	// outcome must still be written -- otherwise every job in flight when the
 	// process stopped looks abandoned and runs a second time on the next boot.
 	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
 	defer cancel()
 
 	if job.Status == JobStatusCompleted {
-		if err := settler.Complete(ctx, job.ID); err != nil {
-			log.Printf("Worker %s: could not mark job %s completed: %v", w.id, job.ID, err)
-		}
+		w.logSettle(job, "mark completed", settler.Complete(ctx, job))
 		return
 	}
 
@@ -157,8 +329,20 @@ func (w *Worker) settle(job *Job, claimedAttempts int, err error) {
 	claimed := *job
 	claimed.Attempts = claimedAttempts
 
-	if err := settler.Fail(ctx, &claimed, cause); err != nil {
-		log.Printf("Worker %s: could not record failure of job %s: %v", w.id, job.ID, err)
+	w.logSettle(job, "record the failure of", settler.Fail(ctx, &claimed, cause))
+}
+
+// logSettle reports a write that did not happen. Losing the claim is its own
+// line, because it is not a database error: the handler ran past its lease,
+// another worker has the job, and this worker's result was thrown away.
+func (w *Worker) logSettle(job *Job, what string, err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrLeaseLost):
+		log.Printf("Worker %s: no longer holds job %s, so did not %s it; another worker has it or has finished it",
+			w.id, job.ID, what)
+	default:
+		log.Printf("Worker %s: could not %s job %s: %v", w.id, what, job.ID, err)
 	}
 }
 
@@ -177,9 +361,7 @@ func (w *Worker) park(job *Job, parked *Parked) {
 	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
 	defer cancel()
 
-	if err := parker.Park(ctx, job.ID, parked.Until); err != nil {
-		log.Printf("Worker %s: could not park job %s: %v", w.id, job.ID, err)
-	}
+	w.logSettle(job, "park", parker.Park(ctx, job, parked.Until))
 }
 
 func (w *Worker) setStatus(status WorkerStatus) {
@@ -244,8 +426,8 @@ type WorkerPool struct {
 	nextID int
 }
 
-// workerStopTimeout bounds how long StopAll waits for a worker that is inside
-// a user handler. The handler's context is already cancelled by then.
+// workerStopTimeout is how long jobs in flight are given to finish when the
+// caller of a stop did not say.
 const workerStopTimeout = 10 * time.Second
 
 // nextWorkerID returns an unused worker ID. The caller must hold wp.mutex.
@@ -323,12 +505,24 @@ func (wp *WorkerPool) GetAllWorkerStats() []WorkerStats {
 	return stats
 }
 
-// StopAll cancels every worker and waits for them to return.
+// StopAll is Shutdown with workerStopTimeout for the jobs in flight.
+func (wp *WorkerPool) StopAll() {
+	ctx, cancel := context.WithTimeout(context.Background(), workerStopTimeout)
+	defer cancel()
+	wp.Shutdown(ctx)
+}
+
+// Shutdown stops every worker taking jobs, waits until ctx is done for the
+// jobs in flight to finish, and returns what is still running then to its
+// queue.
 //
 // It used to cancel and return immediately, so a worker mid-handler kept
 // running after "Job manager stopped" was logged -- and Tjo.Shutdown then
-// closed the database pool underneath it.
-func (wp *WorkerPool) StopAll() {
+// closed the database pool underneath it. Then it cancelled and waited, which
+// settled every job in flight as a failure. A job still running at the
+// deadline has not failed: it is released, with the attempt it was using, and
+// runs from the start on whichever instance claims it next.
+func (wp *WorkerPool) Shutdown(ctx context.Context) {
 	wp.mutex.Lock()
 	stopping := make([]*Worker, 0, len(wp.workers))
 	for _, worker := range wp.workers {
@@ -340,12 +534,16 @@ func (wp *WorkerPool) StopAll() {
 
 	// Wait outside the lock: a worker finishing a job must not have to
 	// contend for wp.mutex in order to exit.
-	ctx, cancel := context.WithTimeout(context.Background(), workerStopTimeout)
-	defer cancel()
-
 	for _, worker := range stopping {
-		if err := worker.Wait(ctx); err != nil {
-			log.Printf("Worker %s did not stop within %s", worker.id, workerStopTimeout)
+		if worker.Wait(ctx) == nil {
+			continue
+		}
+		select {
+		case <-worker.done:
+			// Finished as the deadline passed.
+		default:
+			log.Printf("Worker %s was still running a job when the time to stop ran out; the job goes back to the queue", worker.id)
+			worker.abandon()
 		}
 	}
 }

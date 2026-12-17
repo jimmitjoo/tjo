@@ -1,9 +1,11 @@
 package tjo
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"net"
 	"net/http"
 	"strings"
 
@@ -82,23 +84,86 @@ func RotateCSRFToken(session *scs.SessionManager, r *http.Request) {
 	CSRFToken(session, r)
 }
 
+// csrfHeaderWriter defers setting X-CSRF-Token until the response headers are
+// about to be written, so a handler that calls RotateCSRFToken (such as login
+// or 2FA verification) publishes the new token rather than the pre-rotation
+// value. Unwrap preserves http.ResponseController access to Flusher, Hijacker
+// and write deadlines (used by sse and websocket).
+type csrfHeaderWriter struct {
+	http.ResponseWriter
+	session     *scs.SessionManager
+	req         *http.Request
+	wroteHeader bool
+}
+
+func (w *csrfHeaderWriter) writeCSRFHeader() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if w.session == nil {
+		return
+	}
+	// Read with GetString rather than CSRFToken: if the handler called
+	// session.Destroy (e.g. logout), calling CSRFToken would call session.Put
+	// and resurrect the destroyed session.
+	if tok := w.session.GetString(w.req.Context(), csrfSessionKey); tok != "" {
+		w.Header().Set(csrfHeader, tok)
+	}
+}
+
+func (w *csrfHeaderWriter) WriteHeader(code int) {
+	w.writeCSRFHeader()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *csrfHeaderWriter) Write(p []byte) (int, error) {
+	w.writeCSRFHeader()
+	return w.ResponseWriter.Write(p)
+}
+
+// Flush forwards direct w.(http.Flusher) assertions (not just
+// http.ResponseController callers), ensuring X-CSRF-Token is set before the
+// response flushes.
+func (w *csrfHeaderWriter) Flush() {
+	w.writeCSRFHeader()
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Hijack forwards direct w.(http.Hijacker) assertions such as
+// gorilla/websocket's Upgrader.Upgrade, which does not unwrap through
+// http.ResponseController.
+func (w *csrfHeaderWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.wroteHeader = true
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *csrfHeaderWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // CSRF verifies the submitted token against the session's.
 //
 // It publishes the token as a response header from inside the handler chain
 // rather than around it. That distinction was a real bug: reading the token
 // from a wrapper outside the CSRF middleware always yielded "", which left AJAX
-// and SPA clients with no way to obtain one.
+// and SPA clients with no way to obtain one. Deferring the header write via
+// csrfHeaderWriter ensures a handler that rotates the token publishes the new
+// value on its own response.
 func (g *Tjo) CSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		session := g.HTTP.Session
 
 		token := CSRFToken(session, r)
-		if token != "" {
-			w.Header().Set(csrfHeader, token)
+		cw := &csrfHeaderWriter{
+			ResponseWriter: w,
+			session:        session,
+			req:            r,
 		}
 
 		if csrfSafeMethods[r.Method] || g.csrfExempt(r.URL.Path) {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(cw, r)
+			cw.writeCSRFHeader()
 			return
 		}
 
@@ -113,11 +178,12 @@ func (g *Tjo) CSRF(next http.Handler) http.Handler {
 
 		if token == "" || submitted == "" ||
 			subtle.ConstantTimeCompare([]byte(token), []byte(submitted)) != 1 {
-			g.csrfFailed(w, r)
+			g.csrfFailed(cw, r)
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(cw, r)
+		cw.writeCSRFHeader()
 	})
 }
 
