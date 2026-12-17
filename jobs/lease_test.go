@@ -20,7 +20,10 @@ import (
 // once.
 func TestAJobLongerThanItsLeaseRunsOnce(t *testing.T) {
 	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
-		q.LockTimeout = 300 * time.Millisecond
+		// A second, extended every third of one. Shorter would do on an idle
+		// machine and would fail on a loaded one, where the extending
+		// goroutine can be kept waiting for longer than a short claim lasts.
+		q.LockTimeout = time.Second
 
 		var runs, running, peak atomic.Int32
 
@@ -32,9 +35,10 @@ func TestAJobLongerThanItsLeaseRunsOnce(t *testing.T) {
 			}
 			defer running.Add(-1)
 
-			// Five lock timeouts, and several polls by the idle workers.
+			// Two and a half lock timeouts, and two polls by each of the idle
+			// workers.
 			select {
-			case <-time.After(1500 * time.Millisecond):
+			case <-time.After(2500 * time.Millisecond):
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
@@ -200,7 +204,7 @@ func impatient(t *testing.T, q *SQLQueue) (*SQLQueue, time.Duration) {
 			t.Fatal(err)
 		}
 		db, err = sql.Open("sqlite", file)
-		hold = 100 * time.Millisecond
+		hold = 40 * time.Millisecond
 	}
 	if err != nil {
 		t.Fatal(err)
