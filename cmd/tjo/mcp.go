@@ -150,7 +150,7 @@ Local dev with Jaeger:
 func doMCP() error {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "tjo",
-		Version: core.Version,
+		Version: version,
 	}, nil)
 
 	registerTools(server)
@@ -438,7 +438,7 @@ func registerTools(server *mcp.Server) {
 	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "tjo_docs",
-		Description: "Read this framework's documentation for the installed version (" + core.Version + "). " +
+		Description: "Read this framework's documentation for the installed version (" + version + "). " +
 			"Compiled into the binary, so it describes the CLI in use rather than the default branch. " +
 			"Call with no arguments to list the topics.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args DocsArgs) (*mcp.CallToolResult, any, error) {
@@ -474,7 +474,7 @@ func registerTools(server *mcp.Server) {
 			return textResult(content), nil, nil
 
 		default:
-			return textResult("Documentation for tjo " + core.Version + ". Topics: " +
+			return textResult("Documentation for tjo " + version + ". Topics: " +
 				strings.Join(docs.Topics(), ", ") +
 				"\n\nAlso in the repository: AGENTS.md (how to work in it), llms.txt (what models get wrong about it)."), nil, nil
 		}
