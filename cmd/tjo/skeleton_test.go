@@ -114,3 +114,18 @@ func TestRootGoModHasNoGoGit(t *testing.T) {
 		t.Error("root go.mod still requires go-git after embedding the skeleton")
 	}
 }
+
+// TestSkeletonLeavesTheSecurityLayerToTheFramework: since issue #93 tjo.New
+// mounts the security headers and CORS itself. A skeleton that still mounts
+// SecureMiddleware in routes.go runs both on every request, answers CORS
+// preflights with the framework's settings whatever the project's own say, and
+// logs a warning about it at the first request of every new project.
+func TestSkeletonLeavesTheSecurityLayerToTheFramework(t *testing.T) {
+	routes, err := skeletonFS.ReadFile("skeleton/routes.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(routes), "SecureMiddleware") {
+		t.Error("the skeleton's routes.go still mounts security.SecureMiddleware behind the framework's own layer")
+	}
+}
