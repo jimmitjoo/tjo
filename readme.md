@@ -359,6 +359,33 @@ and they run on the fresh database. It configures itself with `t.Setenv`, so not
 from parallel tests. `tjo make handler` and `tjo make controller` generate tests
 that use it.
 
+What a request passes on its way to the handler:
+
+| | On the path |
+|---|---|
+| The framework's middleware: request ID, logging, recovery, session, cross-origin protection, CSRF | Yes, in production order |
+| The application's views | Yes: read from `views/` beside the module's `go.mod`, or from `Views` when an option sets it. A view that fails to render fails the test |
+| The application's `routes.go`: its security headers, CORS, its own middleware, its routes | No, from a test in `handlers`: `routes()` belongs to package `main`. The test mounts the handler itself |
+| The application's migrations | Only when passed through an option. They are not read from disk, because PostgreSQL or MySQL migrations do not run on the test's SQLite |
+| `.env`, the real mailer and SMS provider | No |
+
+To put the application's own middleware and routes on the path, test from
+package `main` and let `routes()` mount them on the test application's router:
+
+```go
+func TestHome(t *testing.T) {
+    app := tjotest.New(t)
+    a := &application{
+        App:        app.Tjo,
+        Handlers:   &handlers.Handlers{App: app.Tjo},
+        Middleware: &middleware.Middleware{App: app.Tjo},
+    }
+    a.routes() // before mounting anything else
+
+    res := app.Get("/")
+}
+```
+
 ## Testing the framework
 
 ```bash

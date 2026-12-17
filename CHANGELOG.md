@@ -110,6 +110,13 @@ the real router and keep cookies between requests. `tjo make handler` and
 `tjo make controller` generate tests that use it and are not skipped; the API
 controller's drift test still calls handlers directly, which is its purpose.
 
+The framework's middleware is on the request path, and the application's views
+are, read from `views/` beside the module's `go.mod`. The application's own
+`routes.go` is not, from a test in package `handlers`; the readme shows how a
+test in package `main` puts it there. `render.Render.OnError` is new: it is
+told about every view that failed to render, and `tjotest` uses it to fail the
+test where a generated handler would have answered 200 with an empty body.
+
 ## [0.14.0] - 2026-08-14
 
 ### Added — social login

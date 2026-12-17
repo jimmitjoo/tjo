@@ -14,15 +14,64 @@
 // Each App has its own temporary root, an SQLite database in it, the in-memory
 // session store, and fakes for mail and SMS. It is configured through the
 // process environment with t.Setenv, so it cannot be used from parallel tests.
+//
+// # What is on the request path
+//
+// The router is the one tjo.New builds, so a request passes everything the
+// framework mounts on it, in the order production has them: request ID,
+// logging, panic recovery, the session, cross-origin protection and CSRF.
+// After those come the routes the test mounts.
+//
+// Views are the application's own. A test runs in its package's directory, so
+// New looks upward from there for go.mod and reads the views directory beside
+// it. Views set through an Option, such as the file system the application
+// embeds, take precedence. A view that fails to render fails the test.
+//
+// # What is not
+//
+// The application's routes file. In the skeleton, routes() is a method of the
+// application type in package main: it mounts the security headers and CORS
+// middleware, the application's own middleware and every route, and a test in
+// package handlers cannot call it. Such a test mounts the handler itself, and
+// what it proves is the handler behind the framework's middleware, not behind
+// the application's. To have those on the path too, test from package main
+// and let routes() mount everything on the test application's router:
+//
+//	func TestHome(t *testing.T) {
+//		app := tjotest.New(t)
+//		a := &application{
+//			App:        app.Tjo,
+//			Handlers:   &handlers.Handlers{App: app.Tjo},
+//			Middleware: &middleware.Middleware{App: app.Tjo},
+//		}
+//		a.routes()
+//
+//		res := app.Get("/")
+//	}
+//
+// Call routes() before mounting anything else: chi refuses middleware once a
+// router has a route.
+//
+// The application's migrations. They are run when given through an Option,
+// and not looked for on disk: migrations written for PostgreSQL or MySQL do
+// not run on the SQLite database a test application uses.
+//
+// The application's .env. Configuration comes from the environment of the
+// test process and from what New sets.
+//
+// Mail and SMS providers. Both are replaced by fakes that record what was
+// sent; see Mails and Texts.
 package tjotest
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -97,6 +146,14 @@ func New(t testing.TB, opts ...Option) *App {
 	}
 	migrations := app.Migrations
 
+	// The root is an empty temporary directory, so left alone New would look
+	// for views in it and find none.
+	if app.Views == nil {
+		if views, ok := moduleViews(); ok {
+			app.Views = views
+		}
+	}
+
 	if err := app.Tjo.New(root, fakeMail{app}, fakeSMS{app}); err != nil {
 		t.Fatalf("tjotest: %v", err)
 	}
@@ -136,6 +193,32 @@ func New(t testing.TB, opts ...Option) *App {
 func (a *App) Shutdown(ctx context.Context) error {
 	a.shutdown.Do(func() { a.shutdownErr = a.Tjo.Shutdown(ctx) })
 	return a.shutdownErr
+}
+
+// moduleViews returns the views directory of the module the test runs in:
+// the one beside the nearest go.mod at or above the working directory, which
+// for `go test` is the directory of the package under test.
+func moduleViews() (fs.FS, bool) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, false
+	}
+
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			views := filepath.Join(dir, "views")
+			if info, err := os.Stat(views); err == nil && info.IsDir() {
+				return os.DirFS(views), true
+			}
+			return nil, false
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil, false
+		}
+		dir = parent
+	}
 }
 
 // Router is the application's router, with every framework middleware on it.

@@ -5,12 +5,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/email"
+	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
 
@@ -198,5 +201,55 @@ func TestAViewThatCannotBeRenderedFailsTheTest(t *testing.T) {
 	if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "widgets/index") {
 		t.Errorf("the handler answered %d with %d bytes, and the test was told %q, want an error naming the view",
 			res.Code, res.Body.Len(), rec.errors)
+	}
+}
+
+// TestViewsComeFromTheModuleUnderTest: the application's root is an empty
+// temporary directory, so there were no views in it, and a handler that
+// rendered one answered with an empty page. A handler test runs in the
+// package's directory, inside the application's module, and that is where
+// the views are.
+func TestViewsComeFromTheModuleUnderTest(t *testing.T) {
+	module := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":                 "module myapp\n",
+		"views/home.jet":         `<h1>{{ .Data["title"] }}</h1>`,
+		"handlers/handlers.go":   "package handlers\n",
+		"handlers/deep/.gitkeep": "",
+	} {
+		path := filepath.Join(module, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Where `go test ./handlers/...` runs a test.
+	t.Chdir(filepath.Join(module, "handlers", "deep"))
+
+	app := tjotest.New(t)
+	app.Router().Get("/", func(w http.ResponseWriter, r *http.Request) {
+		data := &render.TemplateData{Data: map[string]interface{}{"title": "Home"}}
+		if err := app.HTTP.Render.Page(w, r, "home", nil, data); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
+
+	if res := app.Get("/"); res.Code != http.StatusOK || res.Body.String() != "<h1>Home</h1>" {
+		t.Errorf("answered %d with %q, want the module's home view", res.Code, res.Body)
+	}
+
+	// Views given through an Option are the application's choice, and win.
+	embedded := tjotest.New(t, func(a *tjo.Tjo) {
+		a.Views = fstest.MapFS{"home.jet": {Data: []byte(`from the binary`)}}
+	})
+	embedded.Router().Get("/", func(w http.ResponseWriter, r *http.Request) {
+		if err := embedded.HTTP.Render.Page(w, r, "home", nil, nil); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
+	if got := embedded.Get("/").Body.String(); got != "from the binary" {
+		t.Errorf("with Views set by an Option, rendered %q", got)
 	}
 }
