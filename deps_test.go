@@ -25,20 +25,24 @@ func TestCoreLinksNoOptInModule(t *testing.T) {
 		t.Fatalf("go list -deps: %v", err)
 	}
 
+	// Prefixes, so a new package under one of them is caught too: the
+	// opt-in modules (each its own Go module), the object-storage SDKs, Badger,
+	// every OpenTelemetry package, and the mail vendors.
 	forbidden := []string{
-		"github.com/aws/aws-sdk-go-v2",
-		"github.com/minio/minio-go",
-		"github.com/sendgrid/",
-		"github.com/mailgun/",
-		"github.com/SparkPost/",
-		"github.com/dgraph-io/badger",
-		"go.opentelemetry.io/otel/sdk",
-		"go.opentelemetry.io/otel/exporters",
 		"github.com/jimmitjoo/tjo/email",
 		"github.com/jimmitjoo/tjo/sms",
 		"github.com/jimmitjoo/tjo/otel",
+		"github.com/jimmitjoo/tjo/websocket",
 		"github.com/jimmitjoo/tjo/filesystems/s3filesystem",
 		"github.com/jimmitjoo/tjo/filesystems/miniofilesystem",
+		"github.com/jimmitjoo/tjo/cache/badgercache",
+		"github.com/aws/",
+		"github.com/minio/",
+		"github.com/dgraph-io/",
+		"go.opentelemetry.io/",
+		"github.com/sendgrid/",
+		"github.com/mailgun/",
+		"github.com/SparkPost/",
 	}
 
 	deps := strings.Fields(string(out))
