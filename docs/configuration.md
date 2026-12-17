@@ -483,6 +483,49 @@ The skeleton embeds both, so a deploy is the binary, its environment and
 in the project names it. `all:` keeps a `.gitkeep`, without which an empty
 `migrations/` cannot be embedded.
 
+### Migrating on the server
+
+`tjo migrate` is the development command: it reads `RootPath/migrations` from
+disk, and a deploy of an application that embeds its migrations does not ship
+that directory. On the server the binary migrates itself, through
+`(*tjo.Tjo).Migrate`:
+
+```go
+func main() {
+	app := initApplication() // calls app.App.New
+
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := app.App.Migrate(); err != nil {
+			log.Fatalf("migrate: %v", err)
+		}
+		return
+	}
+
+	if err := app.App.ListenAndServe(); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}
+```
+
+`Migrate` applies what the configured database has not run yet, from
+`Tjo.Migrations`. Nothing pending is not an error, and neither is a
+`migrations/` that holds no migration yet, so the step can run on every deploy.
+With no database configured it returns an error.
+
+`tjo deploy` does not run this step, because it cannot tell a binary that
+understands `migrate` from one that ignores its arguments and starts serving.
+Run it from the new release directory, where `.env` and the `data` link are,
+after the copy and before the release is activated:
+
+```bash
+cd /opt/myapp/releases/<release> && ./myapp migrate
+```
+
+A failed health check rolls the binary back and leaves the schema where the new
+release put it. Write each migration so that the previous release still runs
+against it: add a column in one release, and drop the one it replaces in the
+next.
+
 ---
 
 ## Validation

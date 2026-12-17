@@ -23,6 +23,14 @@ read-only root filesystem was out of the question.
   error.
 - `tjo deploy` stops copying `views` or `migrations` when a `//go:embed`
   directive in the project names the directory.
+- `Tjo.Migrate()` applies the pending migrations from `Tjo.Migrations` to the
+  configured database, so the binary can migrate itself on a server that has
+  no `migrations/` beside it: `./myapp migrate`, once `main` handles the
+  argument. `MigrateUp` could not be that call. It wants a golang-migrate URL
+  the application cannot build, and it returns an error when there is nothing
+  to do and when the directory holds no migration yet. `tjo migrate` still
+  reads from disk and stays the development command. `tjo deploy` does not run
+  the step; see [docs/configuration.md](docs/configuration.md#migrating-on-the-server).
 - The skeleton embeds both.
 
 **Upgrading:** an application that relied on `New` creating `migrations/`,
