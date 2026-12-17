@@ -50,11 +50,21 @@ type SQLQueue struct {
 	name    string
 	dialect Dialect
 
-	// LockTimeout is how long a claimed job may stay claimed before another
-	// worker may take it. It bounds recovery after a worker dies mid-job: too
-	// short and a slow job runs twice, too long and a crash stalls the queue.
-	// Jobs must therefore be idempotent, which is true of any at-least-once
-	// queue and is worth saying out loud.
+	// LockTimeout is how long a claim lasts without being extended, after
+	// which another worker may take the job. It bounds recovery after a worker
+	// dies mid-job. It does not bound the job: Worker extends the claim every
+	// third of this while the handler runs, so a handler may run for longer
+	// than LockTimeout and still be the only one running.
+	//
+	// What it cannot do is stop a handler that has lost its claim, because the
+	// database was unreachable for most of a LockTimeout or the process was
+	// frozen for all of it. The handler's context is cancelled and nothing it
+	// writes to the queue afterwards is applied, but whatever it did elsewhere
+	// before it noticed is done. Jobs must therefore be idempotent, which is
+	// true of any at-least-once queue and is worth saying out loud.
+	//
+	// Claims are timed by the clock of the instance that writes them, so the
+	// instances sharing a queue need clocks that agree to well within this.
 	LockTimeout time.Duration
 
 	// now replaces the clock in tests, which is the only way to walk a
@@ -428,6 +438,39 @@ func (q *SQLQueue) fenced(ctx context.Context, job *Job, set string, args ...any
 		return ErrLeaseLost
 	}
 	return nil
+}
+
+// Lease is how long a claim lasts when it is not extended: LockTimeout.
+func (q *SQLQueue) Lease() time.Duration { return q.LockTimeout }
+
+// Extend renews the claim on a job for another LockTimeout from now.
+// ErrLeaseLost if the claim is gone.
+//
+// Worker calls this while a handler runs, which is what lets LockTimeout be
+// short enough to recover from a crash promptly without being shorter than
+// the job.
+func (q *SQLQueue) Extend(ctx context.Context, job *Job) error {
+	err := q.fenced(ctx, job, `locked_at = ?`, q.clock())
+	if !errors.Is(err, ErrLeaseLost) || job.lease == "" {
+		return err
+	}
+
+	// No row changed, which is not yet no row held. MySQL reports rows
+	// changed rather than rows matched, and a table from before DATETIME(6)
+	// keeps whole seconds, so two extensions in one second change nothing.
+	// Calling that a lost claim would cancel a handler that still holds its
+	// job, so ask.
+	var held int
+	switch err := q.db.QueryRowContext(ctx, q.rebind(
+		`SELECT 1 FROM tjo_jobs WHERE id = ? AND status = 'running' AND locked_by = ?`),
+		job.ID, job.lease).Scan(&held); {
+	case err == nil:
+		return nil
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrLeaseLost
+	default:
+		return err
+	}
 }
 
 // Complete marks a claimed job done. ErrLeaseLost if the claim is gone.

@@ -46,6 +46,21 @@ type Settler interface {
 // somebody else's now, and what this worker made of it is not the outcome.
 var ErrLeaseLost = errors.New("jobs: the claim on this job is no longer held")
 
+// Leaser is a Queue whose claims are leases: a claimed job goes back to the
+// queue unless the worker holding it keeps saying that it still is.
+//
+// A lease that cannot be extended has to be longer than the longest job, and
+// then a crash stalls its job for that long. Worse, a job longer than the
+// lease is handed to a second worker while the first is still running it. The
+// lock was five minutes and a handler may run for thirty.
+type Leaser interface {
+	// Lease is how long a claim lasts when it is not extended.
+	Lease() time.Duration
+
+	// Extend renews the claim on a job. ErrLeaseLost if it is no longer held.
+	Extend(ctx context.Context, job *Job) error
+}
+
 // Parker is a Queue that can suspend a job until a later time.
 //
 // This is what durable workflows need beyond retries: Sleep and WaitForEvent

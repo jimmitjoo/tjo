@@ -102,7 +102,15 @@ func (w *Worker) processNextJob() {
 	// settling with the post-processing value would burn two attempts per run.
 	claimedAttempts := job.Attempts
 
-	err = w.processor.ProcessJob(w.ctx, job)
+	// The handler's context is the worker's until the claim is lost, and then
+	// it is cancelled with ErrLeaseLost as its cause.
+	jobCtx, cancelJob := context.WithCancelCause(w.ctx)
+	stopLease := w.keepLease(cancelJob, &Job{ID: job.ID, lease: job.lease})
+
+	err = w.processor.ProcessJob(jobCtx, job)
+
+	stopLease()
+	cancelJob(nil)
 	w.settle(job, claimedAttempts, err)
 
 	w.mutex.Lock()
@@ -115,6 +123,83 @@ func (w *Worker) processNextJob() {
 
 	w.setCurrentJob(nil)
 	w.setStatus(WorkerStatusIdle)
+}
+
+// keepLease extends the claim on a job for as long as its handler runs, and
+// cancels the handler when the claim cannot be kept. The returned function
+// stops it and waits for it to have stopped.
+//
+// held is a copy made for this goroutine: the handler owns the job and writes
+// to it.
+//
+// Without this the claim was good for LockTimeout from the moment it was made
+// and no longer. With the timeout at one second, four workers and a 3.5 s
+// handler, the same job was running three times at once.
+func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func()) {
+	leaser, ok := w.queue.(Leaser)
+	if !ok {
+		return func() {}
+	}
+	lease := leaser.Lease()
+	every := lease / 3
+	if every <= 0 {
+		return func() {}
+	}
+
+	quit := make(chan struct{})
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+
+		t := time.NewTicker(every)
+		defer t.Stop()
+
+		// When the claim was last known to be ours.
+		confirmed := time.Now()
+
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+			}
+
+			// Not w.ctx: a worker that has been told to stop still holds the
+			// job it is finishing.
+			ctx, done := context.WithTimeout(context.Background(), every)
+			err := leaser.Extend(ctx, held)
+			done()
+
+			switch {
+			case err == nil:
+				confirmed = time.Now()
+
+			case errors.Is(err, ErrLeaseLost):
+				log.Printf("Worker %s: lost its claim on job %s while running it; cancelling the handler", w.id, held.ID)
+				cancel(ErrLeaseLost)
+				return
+
+			case time.Since(confirmed) >= lease-every:
+				// Not known to be lost, but not known to be held either, and
+				// by the next try it may have expired. A handler that cannot
+				// show it holds its job has to stop: carrying on is how the
+				// job comes to be running twice.
+				log.Printf("Worker %s: could not extend its claim on job %s for %s (%v); cancelling the handler",
+					w.id, held.ID, time.Since(confirmed).Round(time.Millisecond), err)
+				cancel(fmt.Errorf("%w: it could not be extended: %v", ErrLeaseLost, err))
+				return
+
+			default:
+				log.Printf("Worker %s: could not extend its claim on job %s, will try again: %v", w.id, held.ID, err)
+			}
+		}
+	}()
+
+	return func() {
+		close(quit)
+		<-stopped
+	}
 }
 
 // settleTimeout bounds how long recording an outcome may take.
