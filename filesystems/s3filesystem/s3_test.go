@@ -2,10 +2,15 @@ package s3filesystem
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,21 +85,6 @@ func TestS3_List_MockResponse(t *testing.T) {
 	// This will fail without valid AWS credentials
 	assert.Error(t, err)
 	assert.Nil(t, listing)
-}
-
-func TestS3_Delete_EmptyItems(t *testing.T) {
-	s3fs := &S3{
-		Key:      "test-key",
-		Secret:   "test-secret",
-		Region:   "us-east-1",
-		Endpoint: "https://s3.amazonaws.com",
-		Bucket:   "test-bucket",
-	}
-
-	// Test with empty items array
-	result := s3fs.Delete([]string{})
-	// This will attempt to delete but with invalid credentials will fail
-	assert.False(t, result)
 }
 
 func TestS3_Get_EmptyItems(t *testing.T) {
@@ -320,12 +310,9 @@ func TestDestinationPath(t *testing.T) {
 // time assertion rather than a test body because that is the whole claim.
 var _ filesystems.ContextFS = (*S3)(nil)
 
-// TestDeleteContextHonoursItems pins the correction ContextFS exists to make.
-//
-// FS.Delete ignores its items argument and empties the entire bucket. That is
-// inherited from the v1 SDK implementation and was preserved deliberately, so
-// the aws-sdk-go-v2 migration would not silently change what Delete deletes.
-// DeleteContext is the new API and does not carry it forward.
+// TestDeleteContextHonoursItems: a delete removes the named objects and leaves
+// the rest. TestDeleteRemovesOnlyWhatItIsGiven checks the requests against a
+// fake; this one checks the objects against a real server.
 //
 // Verified against MinIO rather than a mock: the failure mode is "deletes more
 // than it was asked to", and a mock that records calls proves nothing about
@@ -356,7 +343,7 @@ func TestDeleteContextHonoursItems(t *testing.T) {
 		}
 		keys = append(keys, strings.TrimPrefix(p, "/"))
 	}
-	t.Cleanup(func() { s.DeleteContext(context.Background(), nil) })
+	t.Cleanup(func() { s.DeleteContext(context.Background(), keys) })
 
 	if err := s.DeleteContext(context.Background(), keys[:2]); err != nil {
 		t.Fatalf("DeleteContext: %v", err)
@@ -393,5 +380,81 @@ func TestContextCancellationIsHonoured(t *testing.T) {
 
 	if _, err := s.ListContext(ctx, ""); !errors.Is(err, context.Canceled) {
 		t.Errorf("ListContext with a cancelled context returned %v, want context.Canceled", err)
+	}
+}
+
+// fakeS3 answers the two calls a delete can make, ListObjectsV2 for a bucket
+// and DeleteObjects, and records which it was asked for.
+type fakeS3 struct {
+	mu      sync.Mutex
+	lists   int
+	deleted []string
+}
+
+func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if _, ok := r.URL.Query()["delete"]; ok && r.Method == http.MethodPost {
+		var req struct {
+			Objects []struct{ Key string } `xml:"Object"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = xml.Unmarshal(body, &req)
+		for _, o := range req.Objects {
+			f.deleted = append(f.deleted, o.Key)
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult></DeleteResult>`)
+		return
+	}
+
+	// Anything else is a listing of the bucket, which holds two objects.
+	f.lists++
+	w.Header().Set("Content-Type", "application/xml")
+	_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>test-bucket</Name><IsTruncated>false</IsTruncated><KeyCount>2</KeyCount>`+
+		`<Contents><Key>keep-me</Key><Size>1</Size></Contents><Contents><Key>and-me</Key><Size>1</Size></Contents></ListBucketResult>`)
+}
+
+// TestDeleteRemovesOnlyWhatItIsGiven: S3.Delete ignored its argument and
+// emptied the bucket, and DeleteContext emptied it when given no items. The
+// MinIO implementation of the same interface has always removed only the
+// named keys, so code written and tested against MinIO, or against S3 through
+// DeleteContext, lost every object in the bucket the first time it ran
+// Delete([]string{"avatar.png"}) on S3, or passed a list that happened to be
+// empty.
+func TestDeleteRemovesOnlyWhatItIsGiven(t *testing.T) {
+	newS3 := func(t *testing.T) (*S3, *fakeS3) {
+		fake := &fakeS3{}
+		server := httptest.NewServer(fake)
+		t.Cleanup(server.Close)
+		return &S3{Key: "k", Secret: "s", Region: "us-east-1", Endpoint: server.URL, Bucket: "test-bucket"}, fake
+	}
+
+	t.Run("Delete with a key", func(t *testing.T) {
+		s, fake := newS3(t)
+		if !s.Delete([]string{"avatar.png"}) {
+			t.Fatal("Delete reported failure")
+		}
+		if fake.lists != 0 || len(fake.deleted) != 1 || fake.deleted[0] != "avatar.png" {
+			t.Errorf("listed the bucket %d times and deleted %q, want only avatar.png", fake.lists, fake.deleted)
+		}
+	})
+
+	for name, del := range map[string]func(*S3) error{
+		"Delete with no keys":        func(s *S3) error { s.Delete([]string{}); return nil },
+		"Delete with nil":            func(s *S3) error { s.Delete(nil); return nil },
+		"DeleteContext with no keys": func(s *S3) error { return s.DeleteContext(context.Background(), []string{}) },
+		"DeleteContext with nil":     func(s *S3) error { return s.DeleteContext(context.Background(), nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, fake := newS3(t)
+			if err := del(s); err != nil {
+				t.Fatal(err)
+			}
+			if fake.lists != 0 || len(fake.deleted) != 0 {
+				t.Errorf("listed the bucket %d times and deleted %q; an empty list must delete nothing", fake.lists, fake.deleted)
+			}
+		})
 	}
 }

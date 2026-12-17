@@ -27,17 +27,9 @@ type FS interface {
 // callers can opt into instead. Implementations satisfy both; FS's methods are
 // thin wrappers passing context.Background().
 //
-// DeleteContext also corrects two things FS.Delete gets wrong and cannot fix
-// without breaking callers:
-//
-//   - It returns an error rather than a bool. After the aws-sdk-go-v2 migration
-//     there are three distinct failure modes -- the list failed, the batch call
-//     failed, or the response reported per-key errors -- and false discards
-//     which one happened.
-//   - It honours its items argument. FS.Delete ignores it and empties the whole
-//     bucket, inherited from the v1 implementation and preserved deliberately so
-//     an SDK migration would not quietly change semantics. A new method is the
-//     right place to stop carrying that forward.
+// DeleteContext also returns an error rather than a bool: a delete can fail on
+// the batch call or on individual keys in the response, and false discards
+// which one happened.
 type ContextFS interface {
 	FS
 
@@ -45,8 +37,8 @@ type ContextFS interface {
 	GetContext(ctx context.Context, destination string, items ...string) error
 	ListContext(ctx context.Context, prefix string) ([]Listing, error)
 
-	// DeleteContext removes the named items. Passing none deletes everything,
-	// which is what FS.Delete does for callers that relied on it.
+	// DeleteContext removes the named items and nothing else. Passing none
+	// deletes nothing.
 	DeleteContext(ctx context.Context, items []string) error
 }
 

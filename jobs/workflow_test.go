@@ -9,34 +9,21 @@ import (
 	"time"
 )
 
-// eachQueue runs fn against SQLite and PostgreSQL. The PostgreSQL half skips
-// unless TJO_TEST_POSTGRES_DSN is set; CI sets it.
+// eachQueue runs fn against SQLite, PostgreSQL and MySQL, each with its
+// workflow tables. The two servers skip unless their DSN is set; CI sets
+// TJO_TEST_POSTGRES_DSN only.
 func eachQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue, ws *Workflows)) {
 	t.Helper()
 
-	t.Run("sqlite", func(t *testing.T) {
-		q := sqliteQueue(t)
-		ws := NewWorkflows(q.db, DialectSQLite)
-		if err := ws.Migrate(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		fn(t, q, ws)
-	})
-
-	t.Run("postgres", func(t *testing.T) {
-		q := postgresQueue(t)
-
-		for _, table := range []string{"tjo_workflow_steps", "tjo_workflow_events"} {
-			if _, err := q.db.Exec("DROP TABLE IF EXISTS " + table); err != nil {
-				t.Fatal(err)
-			}
-		}
-		t.Cleanup(func() {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		drop := func() {
 			q.db.Exec("DROP TABLE IF EXISTS tjo_workflow_steps")
 			q.db.Exec("DROP TABLE IF EXISTS tjo_workflow_events")
-		})
+		}
+		drop()
+		t.Cleanup(drop)
 
-		ws := NewWorkflows(q.db, DialectPostgres)
+		ws := NewWorkflows(q.db, q.dialect)
 		if err := ws.Migrate(context.Background()); err != nil {
 			t.Fatal(err)
 		}
