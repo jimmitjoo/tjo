@@ -140,6 +140,8 @@ func TestSkeletonShipsEverythingInTheBinary(t *testing.T) {
 	}
 	if !strings.Contains(string(main), `"migrate"`) || !strings.Contains(string(main), "app.App.Migrate()") {
 		t.Error("main.go has no migrate argument, so a deployed binary cannot run its own migrations")
+	}
+}
 
 // TestSkeletonLeavesTheSecurityLayerToTheFramework: since issue #93 tjo.New
 // mounts the security headers and CORS itself. A skeleton that still mounts
