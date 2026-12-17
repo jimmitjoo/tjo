@@ -125,3 +125,22 @@ func TestEmptyKeyIsRefusedOutsideDebug(t *testing.T) {
 		}
 	})
 }
+
+// TestBothOTelMetricsSpellingsEnableMetrics: the framework read
+// OTEL_ENABLE_METRICS and the otel module OTEL_METRICS_ENABLED, which the
+// module's documentation taught. Now that the module takes what .env holds from
+// this configuration, the module's spelling in .env was read by nobody.
+func TestBothOTelMetricsSpellingsEnableMetrics(t *testing.T) {
+	for _, key := range []string{"OTEL_ENABLE_METRICS", "OTEL_METRICS_ENABLED"} {
+		t.Run(key, func(t *testing.T) {
+			setEnv(t, map[string]string{"OTEL_ENABLE_METRICS": "", "OTEL_METRICS_ENABLED": "", key: "true"})
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.OTel.EnableMetrics {
+				t.Errorf("%s=true did not enable metrics", key)
+			}
+		})
+	}
+}

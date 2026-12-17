@@ -53,8 +53,10 @@ func NewModule(opts ...ModuleOption) *Module {
 			Exporter:       ExporterType(os.Getenv("OTEL_EXPORTER")),
 			Insecure:       os.Getenv("OTEL_INSECURE") == "true",
 			EnableTracing:  os.Getenv("OTEL_ENABLED") == "true",
-			EnableMetrics:  os.Getenv("OTEL_METRICS_ENABLED") == "true",
-			SampleRatio:    sampleRatio,
+			// OTEL_ENABLE_METRICS is the framework's spelling; the module used
+			// to read only its own, OTEL_METRICS_ENABLED.
+			EnableMetrics: os.Getenv("OTEL_ENABLE_METRICS") == "true" || os.Getenv("OTEL_METRICS_ENABLED") == "true",
+			SampleRatio:   sampleRatio,
 		},
 	}
 
