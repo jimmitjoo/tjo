@@ -327,11 +327,21 @@ Turning it off is a call, so it cannot happen by leaving a line out:
 app.HTTP.DisableSecurityMiddleware()
 ```
 
-The request size cap and timeout in `security.SecureMiddleware` are not part of
-the default. `http.TimeoutHandler` cannot flush or hijack, so on the root router
-it would break Server-Sent Events and WebSockets. Mount
-`security.RequestSizeMiddleware` and `security.TimeoutMiddleware` on the routes
-that want them.
+Request bodies are capped at `app.HTTP.Security.MaxRequestBytes`, 32 MiB by
+default, which is the largest body the framework itself accepts (an admin panel
+upload). Zero turns the cap off. A cap can be tightened further in but not
+widened, so lower it for the routes that should take less:
+
+```go
+r.With(security.RequestSizeMiddleware(1 << 20)).Post("/webhook", h.Webhook)
+```
+
+The 30 second handler timeout in `security.SecureMiddleware` is not part of the
+default. `http.TimeoutHandler` cannot flush or hijack, so on the root router it
+would break Server-Sent Events and WebSockets. The server's `ReadTimeout`
+already bounds how long a client may take to send a request. Mount
+`security.TimeoutMiddleware` on the routes that should also be bounded in how
+long they take to answer.
 
 ---
 

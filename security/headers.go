@@ -43,6 +43,13 @@ type SecurityConfig struct {
 	AllowedCredentials bool
 	MaxAge             int
 
+	// MaxRequestBytes caps a request body in the layer tjo.New mounts; zero
+	// means no cap. The default is 32 MiB, the largest body the framework
+	// itself accepts (an admin panel upload). Mount RequestSizeMiddleware on
+	// the routes that should take less. SecureMiddleware does not read this:
+	// it has always capped at 10 MB.
+	MaxRequestBytes int64
+
 	// Custom headers
 	CustomHeaders map[string]string
 }
@@ -65,6 +72,7 @@ func DefaultSecurityConfig() SecurityConfig {
 		AllowedHeaders:        []string{"Accept", "Content-Type", "Content-Length", "Accept-Encoding", "X-CSRF-Token", "Authorization"},
 		AllowedCredentials:    false, // Safer default
 		MaxAge:                86400, // 24 hours
+		MaxRequestBytes:       32 << 20,
 		CustomHeaders:         make(map[string]string),
 	}
 }
@@ -364,13 +372,19 @@ func ContentTypeMiddleware(allowedTypes map[string][]string) func(next http.Hand
 // the response headers and CORS, in the same order SecureMiddleware applies
 // them.
 //
-// It leaves out SecureMiddleware's request size cap and timeout, on purpose.
+// It leaves out SecureMiddleware's handler timeout, on purpose.
 // http.TimeoutHandler buffers the response and its writer implements neither
 // http.Flusher nor http.Hijacker, so on the root router it breaks every
 // Server-Sent Events stream and every WebSocket upgrade, and a framework
-// default cannot be taken off a single route. A global 10 MB cap would
-// likewise refuse the admin panel's 32 MiB uploads. Both are per-route
-// decisions; mount RequestSizeMiddleware and TimeoutMiddleware where they fit.
+// default cannot be taken off a single route. The server's ReadTimeout already
+// bounds how long a client may take to send a request; mount
+// TimeoutMiddleware on the routes that should also be bounded in how long they
+// take to answer.
+//
+// The request body is capped at config.MaxRequestBytes, not at
+// SecureMiddleware's fixed 10 MB, which at the root would refuse the admin
+// panel's uploads. A cap can be tightened further in but not widened, so the
+// default is the largest body the framework accepts.
 //
 // CORS is applied only to requests from an origin in AllowedOrigins.
 // CORSMiddleware answers every OPTIONS request itself, so at the root it would
@@ -381,6 +395,9 @@ func ContentTypeMiddleware(allowedTypes map[string][]string) func(next http.Hand
 // request gets no CORS headers, which is the refusal it would have got here.
 func HeadersAndCORS(config SecurityConfig) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
+		if config.MaxRequestBytes > 0 {
+			next = RequestSizeMiddleware(config.MaxRequestBytes)(next)
+		}
 		handler := SecurityHeadersMiddleware(config)(next)
 		if len(config.AllowedOrigins) > 0 {
 			headers, cors := handler, CORSMiddleware(config)(handler)

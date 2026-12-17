@@ -23,11 +23,21 @@ session and CSRF middleware, from `security.ProductionSecurityConfig()` or, with
 `app.HTTP.DisableSecurityMiddleware()`, never by omission. `PATCH` is now among
 the default CORS methods.
 
-The default leaves out `SecureMiddleware`'s 10 MB request cap and 30 second
-timeout. `http.TimeoutHandler` can neither flush nor hijack, so on the root
-router it breaks every SSE stream and WebSocket upgrade, and the cap refuses the
-admin panel's 32 MiB uploads. Applications built from the skeleton had both
-problems; mount those two per route where they fit.
+Request bodies are capped at `app.HTTP.Security.MaxRequestBytes`, 32 MiB by
+default (it was 10 MB in `SecureMiddleware`, which at the root refused the admin
+panel's uploads). The default leaves out `SecureMiddleware`'s 30 second handler
+timeout: `http.TimeoutHandler` can neither flush nor hijack, so on the root
+router it breaks every SSE stream and WebSocket upgrade. Applications built from
+the skeleton had both problems. Tighten the cap and add a timeout per route
+where they fit.
+
+The root CORS layer answers only for the origins in
+`app.HTTP.Security.AllowedOrigins` and lets every other request through, so an
+API group can allow more origins than the application as a whole.
+`CrossOriginProtection` trusts that same list. It used to read
+`CORS_ALLOWED_ORIGINS` for itself, and an origin added in code could preflight
+but not send. `tjo make auth` finds the `routes()` method by parsing the file
+and no longer depends on a comment being where the skeleton put it.
 
 **Upgrading:** delete this line from `routes.go`, and the `securityConfig()`
 method with it:

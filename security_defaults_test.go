@@ -1,6 +1,8 @@
 package tjo
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -243,6 +245,70 @@ func TestCrossOriginProtectionTrustsTheConfiguredOrigins(t *testing.T) {
 	if body := patch("https://attacker.example"); !strings.Contains(body, rejected) {
 		t.Errorf("an unknown origin got past CrossOriginProtection: %q", body)
 	}
+}
+
+// TestRequestBodiesAreCappedByDefault: the skeleton's SecureMiddleware capped
+// every request body at 10 MB. The layer the framework mounts left the cap
+// out, because 10 MB at the root refuses the admin panel's uploads, and that
+// left a new application reading whatever a client sends for as long as
+// ReadTimeout allows. The cap is back, at the size of the largest body the
+// framework itself accepts, and it is a field an application can change.
+func TestRequestBodiesAreCappedByDefault(t *testing.T) {
+	read := func(g *Tjo) {
+		g.HTTP.Router.Get("/read", func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.ReadAll(r.Body); err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		})
+	}
+	send := func(g *Tjo, size int, declared bool) int {
+		req := httptest.NewRequest(http.MethodGet, "/read", strings.NewReader(strings.Repeat("x", size)))
+		if !declared {
+			// A chunked body announces no length, so only reading it finds out.
+			req.ContentLength = -1
+		}
+		w := httptest.NewRecorder()
+		g.HTTP.Router.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	t.Run("default", func(t *testing.T) {
+		g := newBareApp(t)
+		if g.HTTP.Security.MaxRequestBytes != 32<<20 {
+			t.Fatalf("MaxRequestBytes = %d, want 32 MiB", g.HTTP.Security.MaxRequestBytes)
+		}
+	})
+
+	t.Run("a body over the cap is refused", func(t *testing.T) {
+		g := newBareApp(t)
+		g.HTTP.Security.MaxRequestBytes = 16
+		read(g)
+
+		if got := send(g, 16, true); got != http.StatusOK {
+			t.Errorf("a body at the cap: status %d", got)
+		}
+		if got := send(g, 17, true); got != http.StatusRequestEntityTooLarge {
+			t.Errorf("a declared body over the cap: status %d, want 413", got)
+		}
+		if got := send(g, 17, false); got != http.StatusRequestEntityTooLarge {
+			t.Errorf("a chunked body over the cap: status %d, want the read to fail", got)
+		}
+	})
+
+	t.Run("zero turns it off", func(t *testing.T) {
+		g := newBareApp(t)
+		g.HTTP.Security.MaxRequestBytes = 0
+		read(g)
+
+		if got := send(g, 4096, false); got != http.StatusOK {
+			t.Errorf("status %d with the cap off", got)
+		}
+	})
 }
 
 // TestNewRefusesAnEmptyKeyOutsideDebug: the start-up half of issue #93.
