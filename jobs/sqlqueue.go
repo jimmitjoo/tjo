@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -124,13 +125,14 @@ func rebind(dialect Dialect, query string) string {
 	return b.String()
 }
 
-// Migrate creates the jobs table if it does not exist.
+// Migrate creates the jobs table and its index, whichever of them is missing.
+// See ensureSchema for what it does not do when they are there.
 func (q *SQLQueue) Migrate(ctx context.Context) error {
-	var stmts []string
+	var table string
 
 	switch q.dialect {
 	case DialectPostgres:
-		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
+		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           TEXT PRIMARY KEY,
 			queue        TEXT NOT NULL,
 			type         TEXT NOT NULL,
@@ -145,13 +147,13 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			last_error   TEXT,
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
-		)`}
+		)`
 	case DialectMySQL:
 		// DATETIME(6), not DATETIME. Without a precision MySQL rounds to the
 		// whole second, so every job enqueued in the same second had the same
 		// created_at and came out in no particular order, and a delay or a
 		// backoff could fire up to half a second early.
-		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
+		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           VARCHAR(191) PRIMARY KEY,
 			queue        VARCHAR(191) NOT NULL,
 			type         VARCHAR(191) NOT NULL,
@@ -165,11 +167,10 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			locked_by    VARCHAR(191) NULL,
 			last_error   TEXT NULL,
 			created_at   DATETIME(6) NOT NULL,
-			updated_at   DATETIME(6) NOT NULL,
-			INDEX tjo_jobs_claim (queue, status, priority, created_at)
-		)`}
+			updated_at   DATETIME(6) NOT NULL
+		)`
 	default:
-		stmts = []string{`CREATE TABLE IF NOT EXISTS tjo_jobs (
+		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
 			id           TEXT PRIMARY KEY,
 			queue        TEXT NOT NULL,
 			type         TEXT NOT NULL,
@@ -184,27 +185,114 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			last_error   TEXT,
 			created_at   DATETIME NOT NULL,
 			updated_at   DATETIME NOT NULL
-		)`}
+		)`
 	}
 
-	// Claiming orders by priority then age within a queue, so the index has to
-	// match or every Pop is a table scan once the table is large.
+	// The claim reads the waiting rows of one queue and the sweep its running
+	// ones, so the index leads with queue and status, or every poll is a scan
+	// once the table is large.
 	//
-	// MySQL has no CREATE INDEX IF NOT EXISTS, so there the index is part of
-	// the table above. The statement used to run on MySQL too and failed every
-	// time, which went unnoticed while nothing called Migrate; tjo.New calls it
-	// on every start.
-	if q.dialect != DialectMySQL {
-		stmts = append(stmts,
-			`CREATE INDEX IF NOT EXISTS tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`)
-	}
+	// A statement of its own on every database, MySQL included. MySQL has no
+	// CREATE INDEX IF NOT EXISTS, so for a while its index was part of CREATE
+	// TABLE instead, and a table that already existed never got one: before
+	// that, Migrate on MySQL created the table and then failed on the index,
+	// every time, so every MySQL table made by it is such a table.
+	index := `CREATE INDEX tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`
 
-	for _, s := range stmts {
-		if _, err := q.db.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("jobs: migrate: %w", err)
+	return ensureSchema(ctx, q.db, q.dialect,
+		schemaObject{name: "tjo_jobs", ddl: table},
+		schemaObject{name: "tjo_jobs_claim", indexOn: "tjo_jobs", ddl: index},
+	)
+}
+
+// schemaObject is a table or an index the queue needs, and how to make it.
+type schemaObject struct {
+	name    string
+	indexOn string // the table, when this is an index
+	ddl     string
+}
+
+// ensureSchema creates the objects that do not exist, and runs no DDL at all
+// for those that do.
+//
+// It looks first. Migrate used to send CREATE TABLE IF NOT EXISTS on every
+// start and let the database decide, which has three ways of failing an
+// application that has done nothing wrong:
+//
+//   - A role with rights to the rows and none to the schema, which is how a
+//     production database should be set up, is refused the statement before
+//     the database gets as far as noticing the table is there. Postgres:
+//     "permission denied for schema public", on every boot.
+//   - IF NOT EXISTS is not atomic on Postgres. Several instances starting
+//     together on a new database all find no table and all create it, and all
+//     but one fail ("relation already exists", or a duplicate key in pg_type).
+//     Four instances, thirty tries, thirty failures.
+//   - It says nothing about what is in a table that does exist, such as
+//     whether it has the index.
+//
+// So: look, create only what is missing, and when creating fails look again,
+// because the usual reason is that another instance has just done it.
+func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...schemaObject) error {
+	for _, o := range objects {
+		exists, err := schemaHas(ctx, db, dialect, o)
+		if err != nil {
+			return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, err)
 		}
+		if exists {
+			continue
+		}
+
+		_, failed := db.ExecContext(ctx, o.ddl)
+		if failed == nil {
+			continue
+		}
+		if exists, err := schemaHas(ctx, db, dialect, o); err == nil && exists {
+			continue
+		}
+
+		if o.indexOn != "" {
+			// The queue is correct without its index and slow without it, and
+			// an application that cannot start is worse than a slow one. So
+			// this is said loudly, on every start, and is not an error.
+			log.Printf("jobs: could not create index %s, so every poll of %s reads the whole table: %v\nRun this as a role that may:\n%s",
+				o.name, o.indexOn, failed, o.ddl)
+			continue
+		}
+		return fmt.Errorf("jobs: migrate: %w\nIf this role may not create tables, run this once as one that may:\n%s", failed, o.ddl)
 	}
 	return nil
+}
+
+// schemaHas reports whether a table or an index exists, by reading the
+// catalogue, which any role that can use the table may do.
+func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject) (bool, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case dialect == DialectPostgres:
+		// Resolved along the search path, as the unqualified name in the DDL
+		// and in every query is.
+		query, args = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, []any{o.name}
+	case dialect == DialectMySQL && o.indexOn != "":
+		query = `SELECT COUNT(*) FROM information_schema.statistics
+		         WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`
+		args = []any{o.indexOn, o.name}
+	case dialect == DialectMySQL:
+		query = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
+		args = []any{o.name}
+	case o.indexOn != "":
+		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, []any{o.name}
+	default:
+		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, []any{o.name}
+	}
+
+	var n int
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 const insertJob = `INSERT INTO tjo_jobs

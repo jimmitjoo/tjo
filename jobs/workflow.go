@@ -205,12 +205,12 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 		}
 	}
 
-	for _, s := range stmts {
-		if _, err := ws.db.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("jobs: migrate workflows: %w", err)
-		}
-	}
-	return nil
+	// Looked for before they are created, for the reasons on ensureSchema: a
+	// role without DDL rights, and several instances starting at once.
+	return ensureSchema(ctx, ws.db, ws.dialect,
+		schemaObject{name: "tjo_workflow_steps", ddl: stmts[0]},
+		schemaObject{name: "tjo_workflow_events", ddl: stmts[1]},
+	)
 }
 
 // StepRecord is one checkpoint, for inspection.
