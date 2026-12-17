@@ -16,6 +16,15 @@ OTEL_ENDPOINT=localhost:4317
 OTEL_INSECURE=true
 ```
 
+Register the module in `bootstrap.go`. Without it, `OTEL_ENABLED=true` stops
+`New` with an error, because nothing would be traced:
+
+```go
+import "github.com/jimmitjoo/tjo/otel"
+
+err = app.New(path, otel.NewModule())
+```
+
 ### 2. Start a Collector (Jaeger)
 
 ```bash
@@ -44,7 +53,7 @@ Open http://localhost:16686 to see your traces in Jaeger UI.
 | `OTEL_INSECURE` | Disable TLS | `false` |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` |
 | `OTEL_SAMPLE_RATIO` | Sample ratio (0.0-1.0) when using `ratio` | `1.0` |
-| `OTEL_ENABLE_METRICS` | Enable OTel metrics | `false` |
+| `OTEL_ENABLE_METRICS` | Enable OTel metrics (`OTEL_METRICS_ENABLED` is accepted too) | `false` |
 
 ---
 
