@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -141,9 +142,7 @@ func (w *Worker) settle(job *Job, claimedAttempts int, err error) {
 	defer cancel()
 
 	if job.Status == JobStatusCompleted {
-		if err := settler.Complete(ctx, job.ID); err != nil {
-			log.Printf("Worker %s: could not mark job %s completed: %v", w.id, job.ID, err)
-		}
+		w.logSettle(job, "mark completed", settler.Complete(ctx, job))
 		return
 	}
 
@@ -157,8 +156,20 @@ func (w *Worker) settle(job *Job, claimedAttempts int, err error) {
 	claimed := *job
 	claimed.Attempts = claimedAttempts
 
-	if err := settler.Fail(ctx, &claimed, cause); err != nil {
-		log.Printf("Worker %s: could not record failure of job %s: %v", w.id, job.ID, err)
+	w.logSettle(job, "record the failure of", settler.Fail(ctx, &claimed, cause))
+}
+
+// logSettle reports a write that did not happen. Losing the claim is its own
+// line, because it is not a database error: the handler ran past its lease,
+// another worker has the job, and this worker's result was thrown away.
+func (w *Worker) logSettle(job *Job, what string, err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrLeaseLost):
+		log.Printf("Worker %s: no longer holds job %s, so did not %s it; another worker has it or has finished it",
+			w.id, job.ID, what)
+	default:
+		log.Printf("Worker %s: could not %s job %s: %v", w.id, what, job.ID, err)
 	}
 }
 
@@ -177,9 +188,7 @@ func (w *Worker) park(job *Job, parked *Parked) {
 	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
 	defer cancel()
 
-	if err := parker.Park(ctx, job.ID, parked.Until); err != nil {
-		log.Printf("Worker %s: could not park job %s: %v", w.id, job.ID, err)
-	}
+	w.logSettle(job, "park", parker.Park(ctx, job, parked.Until))
 }
 
 func (w *Worker) setStatus(status WorkerStatus) {

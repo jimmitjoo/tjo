@@ -286,7 +286,14 @@ func TestFailRetriesThenGivesUp(t *testing.T) {
 		t.Error("a job scheduled for retry was claimable immediately")
 	}
 
-	claimed.Attempts = claimed.MaxAttempts
+	// The second and last attempt, once the backoff has passed.
+	if _, err := q.db.Exec(`UPDATE tjo_jobs SET scheduled_at = ?`, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err = q.TryPop(ctx, "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := q.Fail(ctx, claimed, errors.New("still down")); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +313,7 @@ func TestCompleteRemovesTheJobFromTheQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Complete(ctx, job.ID); err != nil {
+	if err := q.Complete(ctx, job); err != nil {
 		t.Fatal(err)
 	}
 
@@ -623,6 +630,145 @@ func TestWhenAJobIsDueDoesNotDependOnItsTimeZone(t *testing.T) {
 		}
 		if got.ID != due.ID {
 			t.Errorf("claimed %s, want %s", got.ID, due.ID)
+		}
+	})
+}
+
+// lockOf reads who holds a row and how it stands.
+func lockOf(t *testing.T, q *SQLQueue, id string) (status string, attempts int, lockedBy sql.NullString) {
+	t.Helper()
+	if err := q.db.QueryRow(q.rebind(`SELECT status, attempts, locked_by FROM tjo_jobs WHERE id = ?`), id).
+		Scan(&status, &attempts, &lockedBy); err != nil {
+		t.Fatal(err)
+	}
+	return status, attempts, lockedBy
+}
+
+// claimPast claims the one job in q as a worker whose claim then expires and
+// is taken over by another, and returns both claims: the stale and the live.
+func claimPast(t *testing.T, q *SQLQueue) (stale, live *Job) {
+	t.Helper()
+	ctx := context.Background()
+	q.LockTimeout = 50 * time.Millisecond
+
+	stale, err := q.TryPop(ctx, "worker-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+
+	// The same name on purpose. Every instance has a "default-worker-1", so a
+	// write fenced on the worker's name would not tell these two apart.
+	live, err = q.TryPop(ctx, "worker-1")
+	if err != nil {
+		t.Fatalf("the expired claim was not taken over: %v", err)
+	}
+	if live.ID != stale.ID {
+		t.Fatalf("claimed %s, want %s", live.ID, stale.ID)
+	}
+	return stale, live
+}
+
+// A worker that lost its claim must not be able to write the job's outcome.
+//
+// Complete, Fail and Park named the row by id and nothing else. A handler that
+// outlived its lock had its job taken and finished by another worker, and then
+// wrote over the result: a late Fail turned a completed row into 'retrying',
+// and a job that had succeeded ran again.
+func TestAWorkerThatLostItsClaimCannotSettleTheJob(t *testing.T) {
+	late := map[string]func(q *SQLQueue, stale *Job) error{
+		"Fail": func(q *SQLQueue, stale *Job) error {
+			return q.Fail(context.Background(), stale, errors.New("late"))
+		},
+		"Complete": func(q *SQLQueue, stale *Job) error {
+			return q.Complete(context.Background(), stale)
+		},
+		"Park": func(q *SQLQueue, stale *Job) error {
+			return q.Park(context.Background(), stale, time.Now().Add(time.Hour))
+		},
+	}
+
+	for name, write := range late {
+		t.Run(name+" after the job was completed", func(t *testing.T) {
+			eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+				if err := q.Push(NewJob("work", "default", nil)); err != nil {
+					t.Fatal(err)
+				}
+				stale, live := claimPast(t, q)
+				if err := q.Complete(context.Background(), live); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := write(q, stale); !errors.Is(err, ErrLeaseLost) {
+					t.Errorf("the late write returned %v, want ErrLeaseLost", err)
+				}
+				if status, attempts, _ := lockOf(t, q, stale.ID); status != "completed" || attempts != 2 {
+					t.Errorf("row is %s with %d attempts, want completed with 2: the late write changed it", status, attempts)
+				}
+			})
+		})
+
+		t.Run(name+" while another worker holds the job", func(t *testing.T) {
+			eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+				if err := q.Push(NewJob("work", "default", nil)); err != nil {
+					t.Fatal(err)
+				}
+				stale, live := claimPast(t, q)
+
+				if err := write(q, stale); !errors.Is(err, ErrLeaseLost) {
+					t.Errorf("the late write returned %v, want ErrLeaseLost", err)
+				}
+				status, attempts, lockedBy := lockOf(t, q, stale.ID)
+				if status != "running" || attempts != 2 || lockedBy.String != live.lease {
+					t.Errorf("row is %s, %d attempts, held by %q; want running, 2, %q: the late write overwrote an active claim",
+						status, attempts, lockedBy.String, live.lease)
+				}
+
+				// And the worker that does hold it still can.
+				if err := q.Complete(context.Background(), live); err != nil {
+					t.Errorf("the holder could not complete its job: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// Writing an outcome twice is writing it once. A worker retries a settle that
+// failed, and if the first try was applied and only its answer was lost, the
+// second must not apply it again: Park gives an attempt back, and giving it
+// back twice would let a job outlive max_attempts.
+func TestSettlingTwiceIsSettlingOnce(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+		if err := q.Push(NewJob("work", "default", nil)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Two claims, so that there is more than one attempt to give back.
+		first, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Fail(ctx, first, errors.New("once")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.db.Exec(q.rebind(`UPDATE tjo_jobs SET scheduled_at = ?`), time.Now().UTC().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		second, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		until := time.Now().Add(time.Hour)
+		if err := q.Park(ctx, second, until); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Park(ctx, second, until); !errors.Is(err, ErrLeaseLost) {
+			t.Errorf("the repeated Park returned %v, want ErrLeaseLost", err)
+		}
+		if status, attempts, _ := lockOf(t, q, second.ID); status != "pending" || attempts != 1 {
+			t.Errorf("row is %s with %d attempts, want pending with 1", status, attempts)
 		}
 	})
 }

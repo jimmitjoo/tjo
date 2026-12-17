@@ -56,6 +56,10 @@ type SQLQueue struct {
 	// Jobs must therefore be idempotent, which is true of any at-least-once
 	// queue and is worth saying out loud.
 	LockTimeout time.Duration
+
+	// now replaces the clock in tests, which is the only way to walk a
+	// timeline of claims, crashes and restarts without sleeping through it.
+	now func() time.Time
 }
 
 // NewSQLQueue returns a queue backed by db. Call Migrate once before use.
@@ -64,6 +68,14 @@ func NewSQLQueue(db *sql.DB, name string, dialect Dialect) *SQLQueue {
 }
 
 func (q *SQLQueue) Name() string { return q.name }
+
+// clock is the time every statement is stamped with and compared against.
+func (q *SQLQueue) clock() time.Time {
+	if q.now != nil {
+		return q.now().UTC()
+	}
+	return time.Now().UTC()
+}
 
 // ph renders placeholder n, one-based.
 func (q *SQLQueue) ph(n int) string {
@@ -243,14 +255,32 @@ func (q *SQLQueue) PushTx(ctx context.Context, tx *sql.Tx, job *Job) error {
 // LOCKED. SQLite has no SKIP LOCKED, so the claim is an UPDATE that names the
 // row it is taking and checks it actually took it -- serialised by SQLite's
 // single writer, which is the same guarantee arrived at differently.
+//
+// workerID says who is asking and is for whoever reads the table. The claim
+// itself is recorded under a token made here, new for every claim, and the job
+// carries it: Complete, Fail and Park apply only while the row still holds
+// that token. A worker's name cannot do that job. Names repeat, across
+// processes ("default-worker-1" exists in every instance) and across claims by
+// one worker, and a write fenced on a name that repeats is not fenced.
 func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
-	now := time.Now().UTC()
+	now := q.clock()
 	stale := now.Add(-q.LockTimeout)
+	token := workerID + "/" + generateJobID()
 
+	var (
+		job *Job
+		err error
+	)
 	if q.dialect == DialectSQLite {
-		return q.claimSQLite(ctx, workerID, now, stale)
+		job, err = q.claimSQLite(ctx, token, now, stale)
+	} else {
+		job, err = q.claimSkipLocked(ctx, token, now, stale)
 	}
-	return q.claimSkipLocked(ctx, workerID, now, stale)
+	if err != nil {
+		return nil, err
+	}
+	job.lease = token
+	return job, nil
 }
 
 // claimable is the WHERE clause shared by both strategies: this queue, due to
@@ -275,7 +305,7 @@ const claimable = `queue = ?
 // them. Leaving it out would strand those jobs for good.
 const waiting = `('pending', 'retrying', 'scheduled')`
 
-func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, stale time.Time) (*Job, error) {
+func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now, stale time.Time) (*Job, error) {
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -296,7 +326,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, st
 
 	if _, err := tx.ExecContext(ctx, q.rebind(
 		`UPDATE tjo_jobs SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
-		 WHERE id = ?`), now, workerID, now, job.ID); err != nil {
+		 WHERE id = ?`), now, token, now, job.ID); err != nil {
 		return nil, err
 	}
 
@@ -309,7 +339,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, workerID string, now, st
 	return job, nil
 }
 
-func (q *SQLQueue) claimSQLite(ctx context.Context, workerID string, now, stale time.Time) (*Job, error) {
+func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now, stale time.Time) (*Job, error) {
 	// One statement: pick the row and take it at the same time, so two callers
 	// cannot both see it as claimable. SQLite serialises writers, so whichever
 	// UPDATE runs second matches nothing.
@@ -321,7 +351,7 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, workerID string, now, stale 
 			WHERE `+claimable+`
 			ORDER BY priority DESC, created_at ASC
 			LIMIT 1
-		 )`, now, workerID, now, q.name, now, stale)
+		 )`, now, token, now, q.name, now, stale)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +366,7 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, workerID string, now, stale 
 	// attempt spent until LockTimeout, so the read-back ignores cancellation.
 	row := q.db.QueryRowContext(context.WithoutCancel(ctx),
 		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE locked_by = ? AND status = 'running' ORDER BY locked_at DESC LIMIT 1`, workerID)
+		 WHERE locked_by = ? AND status = 'running'`, token)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -365,54 +395,84 @@ func (q *SQLQueue) scanClaim(row *sql.Row) (*Job, error) {
 	return job, nil
 }
 
-// Complete marks a claimed job done.
-func (q *SQLQueue) Complete(ctx context.Context, jobID string) error {
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'completed', locked_at = NULL, locked_by = NULL, updated_at = ? WHERE id = ?`),
-		time.Now().UTC(), jobID)
-	return err
+// fenced runs an UPDATE that applies only while job's row is still claimed
+// under the token job was handed out with, and reports ErrLeaseLost when it is
+// not.
+//
+// Every write a worker makes to a job it holds goes through here. They used to
+// name the row by id alone, so a worker whose claim had expired mid-job, and
+// whose job another worker had since taken and finished, could still write its
+// own verdict over the result: a late Fail turned a completed row back into
+// 'retrying', and the job ran again.
+//
+// The fence is also what makes a retried write safe. If the first try was
+// applied and its answer lost, the second finds the token gone and changes
+// nothing, so Park's and Release's attempts - 1 cannot be applied twice.
+func (q *SQLQueue) fenced(ctx context.Context, job *Job, set string, args ...any) error {
+	if job.lease == "" {
+		// Not a job this queue handed out, so there is no claim to hold.
+		return ErrLeaseLost
+	}
+
+	res, err := q.db.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs SET `+set+` WHERE id = ? AND status = 'running' AND locked_by = ?`),
+		append(args, job.ID, job.lease)...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+// Complete marks a claimed job done. ErrLeaseLost if the claim is gone.
+func (q *SQLQueue) Complete(ctx context.Context, job *Job) error {
+	return q.fenced(ctx, job,
+		`status = 'completed', locked_at = NULL, locked_by = NULL, updated_at = ?`, q.clock())
 }
 
 // Fail records a failure, scheduling a retry while attempts remain and moving
-// the job to failed once they do not.
+// the job to failed once they do not. ErrLeaseLost if the claim is gone.
 //
 // Backoff is exponential from one second, capped at an hour. Retrying
 // immediately is how a queue turns one broken downstream into a denial of
 // service against it.
 func (q *SQLQueue) Fail(ctx context.Context, job *Job, cause error) error {
-	now := time.Now().UTC()
+	now := q.clock()
 
 	if job.Attempts >= job.MaxAttempts {
-		_, err := q.db.ExecContext(ctx, q.rebind(
-			`UPDATE tjo_jobs SET status = 'failed', locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ? WHERE id = ?`),
-			cause.Error(), now, job.ID)
-		return err
+		return q.fenced(ctx, job,
+			`status = 'failed', locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ?`,
+			cause.Error(), now)
 	}
 
 	backoff := time.Duration(1<<uint(min(job.Attempts, 12))) * time.Second
 	if backoff > time.Hour {
 		backoff = time.Hour
 	}
-	next := now.Add(backoff)
 
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'retrying', locked_at = NULL, locked_by = NULL,
-		 scheduled_at = ?, last_error = ?, updated_at = ? WHERE id = ?`),
-		next, cause.Error(), now, job.ID)
-	return err
+	return q.fenced(ctx, job,
+		`status = 'retrying', locked_at = NULL, locked_by = NULL,
+		 scheduled_at = ?, last_error = ?, updated_at = ?`,
+		now.Add(backoff), cause.Error(), now)
 }
 
 // Park suspends a claimed job until a later time, releasing the lock.
+// ErrLeaseLost if the claim is gone.
 //
 // The attempt the claim counted is given back. Parking is waiting, not
 // failing, and a workflow that sleeps between steps would otherwise exhaust
 // max_attempts by doing exactly what it was written to do.
-func (q *SQLQueue) Park(ctx context.Context, jobID string, until time.Time) error {
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'pending', scheduled_at = ?, locked_at = NULL, locked_by = NULL,
-		 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?
-		 WHERE id = ?`), until.UTC(), time.Now().UTC(), jobID)
-	return err
+func (q *SQLQueue) Park(ctx context.Context, job *Job, until time.Time) error {
+	return q.fenced(ctx, job,
+		`status = 'pending', scheduled_at = ?, locked_at = NULL, locked_by = NULL,
+		 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?`,
+		until.UTC(), q.clock())
 }
 
 // Size reports how many jobs are waiting to run.
@@ -494,7 +554,7 @@ func (q *SQLQueue) Retry(ctx context.Context, jobID string) error {
 	res, err := q.db.ExecContext(ctx, q.rebind(
 		`UPDATE tjo_jobs SET status = 'pending', attempts = 0, scheduled_at = ?, locked_at = NULL,
 		 locked_by = NULL, updated_at = ? WHERE id = ? AND status = 'failed'`),
-		time.Now().UTC(), time.Now().UTC(), jobID)
+		q.clock(), q.clock(), jobID)
 	if err != nil {
 		return err
 	}
@@ -524,7 +584,7 @@ func (q *SQLQueue) Oldest(ctx context.Context) (time.Duration, error) {
 	// while three jobs sat in the queue.
 	var created sql.NullTime
 	err := q.db.QueryRowContext(ctx, q.rebind(
-		`SELECT created_at FROM tjo_jobs WHERE queue = ? AND status IN ` + waiting + `
+		`SELECT created_at FROM tjo_jobs WHERE queue = ? AND status IN `+waiting+`
 		 ORDER BY created_at ASC LIMIT 1`),
 		q.name).Scan(&created)
 	switch {
@@ -578,10 +638,10 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 
 // Peek returns the next job without claiming it.
 func (q *SQLQueue) Peek() (*Job, error) {
-	now := time.Now().UTC()
+	now := q.clock()
 	row := q.db.QueryRow(q.rebind(
 		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE queue = ? AND status IN ` + waiting + `
+		 WHERE queue = ? AND status IN `+waiting+`
 		   AND (scheduled_at IS NULL OR scheduled_at <= ?)
 		 ORDER BY priority DESC, created_at ASC LIMIT 1`), q.name, now)
 	return q.scanClaim(row)

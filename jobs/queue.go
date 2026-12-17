@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -33,11 +34,17 @@ type Queue interface {
 // tell a finished job from an abandoned one.
 type Settler interface {
 	// Complete records that the job finished successfully.
-	Complete(ctx context.Context, jobID string) error
+	Complete(ctx context.Context, job *Job) error
 
 	// Fail records a failure, scheduling a retry while attempts remain.
 	Fail(ctx context.Context, job *Job, cause error) error
 }
+
+// ErrLeaseLost is returned when a job is settled, parked, extended or released
+// by a worker that no longer holds it: its claim expired and the job was taken
+// by another worker, or was settled already. Nothing was written. The job is
+// somebody else's now, and what this worker made of it is not the outcome.
+var ErrLeaseLost = errors.New("jobs: the claim on this job is no longer held")
 
 // Parker is a Queue that can suspend a job until a later time.
 //
@@ -46,7 +53,7 @@ type Settler interface {
 // four sleeps and three retries would die of waiting.
 type Parker interface {
 	// Park reschedules a claimed job for later without counting an attempt.
-	Park(ctx context.Context, jobID string, until time.Time) error
+	Park(ctx context.Context, job *Job, until time.Time) error
 }
 
 type MemoryQueue struct {

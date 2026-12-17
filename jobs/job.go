@@ -46,6 +46,11 @@ type Job struct {
 	Error       string                 `json:"error,omitempty"`
 	Result      interface{}            `json:"result,omitempty"`
 	Metadata    map[string]interface{} `json:"metadata,omitempty"`
+
+	// lease names the claim this job was handed out under, on a queue whose
+	// claims expire. It is what lets the queue tell the worker that holds a
+	// job from one that used to. Unexported: a handler has no business with it.
+	lease string
 }
 
 type JobHandler interface {
