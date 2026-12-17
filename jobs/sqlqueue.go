@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -70,6 +71,13 @@ type SQLQueue struct {
 	// now replaces the clock in tests, which is the only way to walk a
 	// timeline of claims, crashes and restarts without sleeping through it.
 	now func() time.Time
+
+	// swept is when this process last returned expired claims to the queue.
+	// It starts at zero and lives in memory only, so the first claim a
+	// process makes sweeps, however recently some other process, or this one
+	// before a restart, did.
+	sweepMu sync.Mutex
+	swept   time.Time
 }
 
 // NewSQLQueue returns a queue backed by db. Call Migrate once before use.
@@ -288,7 +296,10 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 	defer cancel()
 
 	now := q.clock()
-	stale := now.Add(-q.LockTimeout)
+	if err := q.sweepIfDue(ctx, now); err != nil {
+		return nil, err
+	}
+
 	token := workerID + "/" + generateJobID()
 
 	var (
@@ -296,9 +307,9 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 		err error
 	)
 	if q.dialect == DialectSQLite {
-		job, err = q.claimSQLite(ctx, token, now, stale)
+		job, err = q.claimSQLite(ctx, token, now)
 	} else {
-		job, err = q.claimSkipLocked(ctx, token, now, stale)
+		job, err = q.claimSkipLocked(ctx, token, now)
 	}
 
 	switch {
@@ -338,20 +349,75 @@ func (q *SQLQueue) unclaim(token string) {
 		q.clock(), q.name, token)
 }
 
-// claimable is the WHERE clause shared by both strategies: this queue, due to
-// run, and either waiting or abandoned.
+// sweepIfDue returns expired claims to the queue, at most once per sweepEvery
+// in this process.
+func (q *SQLQueue) sweepIfDue(ctx context.Context, now time.Time) error {
+	every := min(q.LockTimeout/3, maxSweepEvery)
+
+	q.sweepMu.Lock()
+	due := q.swept.IsZero() || now.Sub(q.swept) >= every
+	if due {
+		q.swept = now
+	}
+	q.sweepMu.Unlock()
+
+	if !due {
+		return nil
+	}
+	if err := q.sweep(ctx, now); err != nil {
+		// Not swept after all, so the next claim tries again.
+		q.sweepMu.Lock()
+		q.swept = time.Time{}
+		q.sweepMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// maxSweepEvery caps the interval between sweeps, so that a long LockTimeout
+// does not also mean a long wait between a claim expiring and its job being
+// back in the queue.
+const maxSweepEvery = 15 * time.Second
+
+// sweep puts every job on this queue whose claim has expired back in the
+// queue: a worker took it and has not been heard from for LockTimeout.
 //
-// The second half of that disjunction is the recovery path and it is easy to
-// leave out. A claimed job has status 'running', so a clause that only accepted
-// 'pending' and 'retrying' would never see a job whose worker died -- it would
-// sit at 'running' with a stale lock forever, and the queue would quietly lose
-// one slot per crash.
-const claimable = `queue = ?
-	AND (scheduled_at IS NULL OR scheduled_at <= ?)
-	AND (
-		status IN ` + waiting + `
-		OR (status = 'running' AND locked_at IS NOT NULL AND locked_at < ?)
-	)`
+// This is the recovery path, and it used to be half of the claim's WHERE
+// clause: waiting, OR running with a stale lock. That OR is what made SQLite,
+// which has no statistics until someone runs ANALYZE, give up on the status
+// column of the index and walk every row of the queue, settled ones included:
+// 57 ms a poll at 200,000 completed rows, from every idle worker, every
+// second. On its own the recovery is one indexed UPDATE over the handful of
+// rows that are running, and the claim is left with a plain IN.
+//
+// Which rows are expired is decided row by row, by the age of the claim at the
+// moment of the sweep. It is not decided by when a sweep last ran, and not by
+// when this process started: a claim made before either may be held by a
+// worker in another instance that is extending it right now.
+//
+// The attempt the lost worker spent stays spent.
+func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
+	_, err := q.db.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs SET status = 'pending', locked_at = NULL, locked_by = NULL, updated_at = ?
+		 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
+		now, q.name, now.Add(-q.LockTimeout))
+	return err
+}
+
+// nextJob is the FROM, WHERE, ORDER BY and LIMIT shared by both claim
+// strategies: this queue, waiting, due to run, best first.
+//
+// ponytail: the ORDER BY sorts every waiting row of the queue, because three
+// statuses cannot be read from the index in priority order. That is nothing at
+// a backlog of hundreds and a real cost at tens of thousands, and on MySQL the
+// locking read holds every row it sorted, so claims there queue up behind each
+// other while a backlog lasts. The fix is one claimable status and a
+// (queue, status, priority DESC, created_at) index, which is a schema change.
+const nextJob = `FROM tjo_jobs
+	WHERE queue = ? AND status IN ` + waiting + `
+	  AND (scheduled_at IS NULL OR scheduled_at <= ?)
+	ORDER BY priority DESC, created_at ASC
+	LIMIT 1`
 
 // waiting is every status a job has while it is in the queue and not claimed.
 //
@@ -360,7 +426,7 @@ const claimable = `queue = ?
 // them. Leaving it out would strand those jobs for good.
 const waiting = `('pending', 'retrying', 'scheduled')`
 
-func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now, stale time.Time) (*Job, error) {
+func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.Time) (*Job, error) {
 	// READ COMMITTED, which is Postgres's default and not MySQL's. Under
 	// REPEATABLE READ InnoDB locks the gaps of the index range the SELECT
 	// scans as well as the row it takes, and concurrent claims and settles
@@ -372,11 +438,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now, stale
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx, q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE `+claimable+`
-		 ORDER BY priority DESC, created_at ASC
-		 LIMIT 1
-		 FOR UPDATE SKIP LOCKED`), q.name, now, stale)
+		`SELECT id, type, payload, attempts, max_attempts `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -398,7 +460,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now, stale
 	return job, nil
 }
 
-func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now, stale time.Time) (*Job, error) {
+func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time) (*Job, error) {
 	// One statement: pick the row, take it and read it, so two callers cannot
 	// both see it as claimable. SQLite serialises writers, so whichever UPDATE
 	// runs second matches nothing.
@@ -409,13 +471,8 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now, stale tim
 	row := q.db.QueryRowContext(ctx,
 		`UPDATE tjo_jobs
 		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
-		 WHERE id = (
-			SELECT id FROM tjo_jobs
-			WHERE `+claimable+`
-			ORDER BY priority DESC, created_at ASC
-			LIMIT 1
-		 )
-		 RETURNING id, type, payload, attempts, max_attempts`, now, token, now, q.name, now, stale)
+		 WHERE id = (SELECT id `+nextJob+`)
+		 RETURNING id, type, payload, attempts, max_attempts`, now, token, now, q.name, now)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -749,9 +806,6 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 func (q *SQLQueue) Peek() (*Job, error) {
 	now := q.clock()
 	row := q.db.QueryRow(q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE queue = ? AND status IN `+waiting+`
-		   AND (scheduled_at IS NULL OR scheduled_at <= ?)
-		 ORDER BY priority DESC, created_at ASC LIMIT 1`), q.name, now)
+		`SELECT id, type, payload, attempts, max_attempts `+nextJob), q.name, now)
 	return q.scanClaim(row)
 }
