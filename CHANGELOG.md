@@ -37,8 +37,34 @@ the process, and a durable workflow was lost at its first `Sleep`.
   ignored by `New`. They copied in-memory jobs to a table and never read them
   back; with a database the table is now the queue.
 
+### Changed
+
+- **The Go floor is 1.26** (was 1.25), in the framework, the five modules and
+  the `go.mod` that `tjo new` writes. Go 1.25 left upstream support when 1.27
+  was released, and `golang.org/x/net`, `golang.org/x/crypto` and OpenTelemetry
+  now declare `go 1.26.0` in every release that carries their security fixes.
+  Twelve advisories with a call path from the root module could not be fixed
+  under the old floor. Upgrading the framework raises the `go` line of the
+  application's own `go.mod` to 1.26, and the go command fetches that toolchain
+  when the installed one is older. With `GOTOOLCHAIN=local` it stops instead
+  and says which version it needs.
+
+### Security
+
+- The pinned toolchain is go1.26.12, and `golang.org/x/net`, `x/crypto`,
+  `x/text`, OpenTelemetry, gRPC, `klauspost/compress`, `go-jose` and `go-git`
+  are at versions with no advisory that govulncheck can reach from the
+  framework. Before this, a scan found 34 in the root module.
+
 ### Fixed
 
+- **A `tjo` installed with `go install` did not know its own version.** Only the
+  release build injected one, so `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.14.0`
+  produced a binary that printed `dev` for `tjo version` and had `tjo new` clone
+  the skeleton's default branch instead of the matching tag. The CLI now falls
+  back to the module version the go command records in the binary. A build from
+  a checkout that is not exactly on a release tag is still `dev`. Binaries
+  already installed are unchanged: reinstall to get the fix.
 - `SQLQueue.Pop` claimed under one fixed name, and the SQLite claim reads its
   row back by that name. With several workers one job ran twice and another
   stayed claimed until its lock went stale: 17 distinct jobs out of 40 in the

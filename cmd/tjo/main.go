@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"os"
+	"regexp"
+	"runtime/debug"
 	"strings"
 
 	"github.com/fatih/color"
@@ -11,6 +13,42 @@ import (
 
 // cfg holds the CLI configuration (minimal subset of framework)
 var cfg *core.CLIConfig
+
+// version is the release this binary was built from, or "dev".
+//
+// It is resolved here and not in core: in a generated application the main
+// module is the application, so the same lookup there would report the
+// application's version as the framework's.
+var version = cliVersion(core.Version, mainModuleVersion())
+
+// releaseTag matches the tags this repository releases under. A build from an
+// untagged commit carries a pseudo-version and a build with local changes ends
+// in "+dirty"; neither is a release, and neither has a skeleton tag to clone.
+var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+
+// cliVersion picks the version to report: the one the release build injected,
+// else the module version the go command recorded in the binary.
+//
+// The second half is what `go install ...cmd/tjo@v0.14.0` relies on. That is the
+// documented way to install, it passes no -ldflags, and it used to leave every
+// such binary calling itself "dev" and cloning the skeleton's default branch.
+func cliVersion(injected, module string) string {
+	if injected != "" && injected != "dev" {
+		return injected
+	}
+	if releaseTag.MatchString(module) {
+		return module
+	}
+	return "dev"
+}
+
+func mainModuleVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	return info.Main.Version
+}
 
 func main() {
 	var message string
@@ -42,7 +80,7 @@ func main() {
 			exitGracefully(err)
 		}
 	case "version":
-		color.Green("Tjo version: %s", core.Version)
+		color.Green("Tjo version: %s", version)
 	case "help":
 		showHelp()
 	case "make":
