@@ -2,9 +2,6 @@ package tjo
 
 import (
 	"context"
-	"github.com/jimmitjoo/tjo/i18n"
-	"golang.org/x/text/language"
-
 	"html"
 	"net/http"
 	"net/mail"
@@ -13,9 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/microcosm-cc/bluemonday"
+	"github.com/jimmitjoo/tjo/i18n"
+	"golang.org/x/text/language"
 )
 
+// Validation checks application-level form and struct fields and records
+// localized field errors. For secondary request-level probe filtering (SQLi,
+// XSS, path traversal), see security.InputValidator; for rich HTML
+// sanitization, see the opt-in sanitize package.
 type Validation struct {
 	Data   url.Values
 	Errors map[string]string
@@ -23,6 +25,15 @@ type Validation struct {
 	// Printer renders the framework's own messages in the request's language.
 	// Nil means the fallback language, which is what a background job gets.
 	Printer *i18n.Printer
+}
+
+// NewValidation creates a Validation using the locale negotiated on ctx.
+// Use it for JSON structs or anywhere no *Tjo receiver or url.Values is needed.
+func NewValidation(ctx context.Context) *Validation {
+	return &Validation{
+		Errors:  make(map[string]string),
+		Printer: i18n.From(ctx),
+	}
 }
 
 func (g *Tjo) Validator(data url.Values) *Validation {
@@ -82,6 +93,14 @@ func (v *Validation) Required(r *http.Request, fields ...string) {
 		if !v.Has(field, r) {
 			v.addKey(field, "validation.blank")
 		}
+	}
+}
+
+// RequiredValue records a blank-field error when value is empty or whitespace.
+// Use it when validating fields decoded from JSON structs rather than r.Form.
+func (v *Validation) RequiredValue(field, value string) {
+	if strings.TrimSpace(value) == "" {
+		v.addKey(field, "validation.blank")
 	}
 }
 
@@ -169,24 +188,10 @@ func (v *Validation) IsURL(field, value string) {
 	}
 }
 
-// SanitizeHTML removes ALL HTML tags from input using bluemonday's strict policy.
-// Use this for input that should be displayed as plain text.
-func (v *Validation) SanitizeHTML(value string) string {
-	p := bluemonday.StrictPolicy()
-	return p.Sanitize(value)
-}
-
-// SanitizeRichText allows safe HTML formatting (bold, italic, links, etc.) while
-// removing dangerous elements like scripts, iframes, and event handlers.
-// Use this for user-generated content like blog posts, comments, or rich text editors.
-func (v *Validation) SanitizeRichText(value string) string {
-	p := bluemonday.UGCPolicy()
-	return p.Sanitize(value)
-}
-
 // EscapeHTML completely escapes all HTML special characters.
 // Use this when you want to display user input as literal text, preserving
 // characters like < > & as visible text rather than HTML entities.
+// For stripping or filtering HTML markup, use the opt-in sanitize package.
 func (v *Validation) EscapeHTML(value string) string {
 	return html.EscapeString(value)
 }

@@ -26,6 +26,7 @@ func (h *Handlers) UserRegister(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		h.App.Logging.Error.Println("error rendering register:", err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -122,6 +123,7 @@ func (h *Handlers) UserLogin(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		h.App.Logging.Error.Println("error rendering login:", err)
+		h.App.Error500(w, r)
 	}
 }
 
@@ -461,6 +463,7 @@ func (h *Handlers) ResetPasswordForm(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.App.HTTP.Render.Page(w, r, "reset-password", vars, nil); err != nil {
 		h.App.Logging.Error.Println("error rendering:", err)
+		h.App.Error500(w, r)
 	}
 }
 

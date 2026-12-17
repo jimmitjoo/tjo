@@ -1,8 +1,7 @@
 package render
 
 import (
-	"github.com/jimmitjoo/tjo/i18n"
-
+	"bytes"
 	"errors"
 	"fmt"
 	"html/template"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/CloudyKit/jet/v6"
 	"github.com/alexedwards/scs/v2"
+	"github.com/jimmitjoo/tjo/i18n"
 )
 
 type Render struct {
@@ -181,13 +181,16 @@ func (g *Render) goPage(w http.ResponseWriter, r *http.Request, view string, dat
 	// package's own doc comment tells users to put in their forms.
 	td = g.defaultData(td, r)
 
-	err = tmpl.Execute(w, td)
-
-	if err != nil {
+	// Execute into a buffer rather than directly to w: a template that fails
+	// halfway would otherwise have already committed HTTP 200 and partial HTML
+	// before the handler can respond with Error500.
+	var buf bytes.Buffer
+	if err = tmpl.Execute(&buf, td); err != nil {
 		return err
 	}
 
-	return nil
+	_, err = buf.WriteTo(w)
+	return err
 }
 
 // JetPage renders a template using the jet templating language
@@ -233,10 +236,14 @@ func (g *Render) jetPage(w http.ResponseWriter, r *http.Request, templateName st
 		return err
 	}
 
-	if err = t.Execute(w, vars, td); err != nil {
+	// Buffer execution before writing to w so a mid-template error does not
+	// commit HTTP 200 with partial HTML before the handler calls Error500.
+	var buf bytes.Buffer
+	if err = t.Execute(&buf, vars, td); err != nil {
 		log.Println(err)
 		return err
 	}
 
-	return nil
+	_, err = buf.WriteTo(w)
+	return err
 }
