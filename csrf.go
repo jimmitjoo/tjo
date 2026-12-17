@@ -1,9 +1,11 @@
 package tjo
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"net"
 	"net/http"
 	"strings"
 
@@ -118,6 +120,22 @@ func (w *csrfHeaderWriter) WriteHeader(code int) {
 func (w *csrfHeaderWriter) Write(p []byte) (int, error) {
 	w.writeCSRFHeader()
 	return w.ResponseWriter.Write(p)
+}
+
+// Flush forwards direct w.(http.Flusher) assertions (not just
+// http.ResponseController callers), ensuring X-CSRF-Token is set before the
+// response flushes.
+func (w *csrfHeaderWriter) Flush() {
+	w.writeCSRFHeader()
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Hijack forwards direct w.(http.Hijacker) assertions such as
+// gorilla/websocket's Upgrader.Upgrade, which does not unwrap through
+// http.ResponseController.
+func (w *csrfHeaderWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.wroteHeader = true
+	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
 func (w *csrfHeaderWriter) Unwrap() http.ResponseWriter {

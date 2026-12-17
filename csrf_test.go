@@ -1,6 +1,9 @@
 package tjo
 
 import (
+	"bufio"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -372,4 +375,99 @@ func TestCSRFDoesNotResurrectDestroyedSession(t *testing.T) {
 	if !cleared {
 		t.Errorf("session cookie was not cleared on logout; cookies = %+v", rec.Result().Cookies())
 	}
+}
+
+// TestCSRFPreservesHijackerAndFlusherThroughRouter guards WebSocket upgrades
+// and direct Flusher assertions through the full router middleware chain.
+// gorilla/websocket asserts w.(http.Hijacker) directly rather than going
+// through http.ResponseController, so any ResponseWriter wrapper in routes()
+// that does not implement Hijack breaks every WebSocket handshake with 500.
+func TestCSRFPreservesHijackerAndFlusherThroughRouter(t *testing.T) {
+	t.Run("direct http.Hijacker upgrade over real HTTP server", func(t *testing.T) {
+		mux, _ := csrfApp(t)
+		mux.Get("/ws", func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "response does not implement http.Hijacker", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			defer conn.Close()
+
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nhello-hijacked\n")
+			_ = rw.Flush()
+		})
+
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial test server: %v", err)
+		}
+		defer conn.Close()
+
+		if _, err := io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read status line: %v", err)
+		}
+		if !strings.Contains(statusLine, "101 Switching Protocols") {
+			t.Fatalf("status line = %q, want 101 Switching Protocols", statusLine)
+		}
+		// Drain headers until blank line.
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read header: %v", err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		msg, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read hijacked message: %v", err)
+		}
+		if msg != "hello-hijacked\n" {
+			t.Fatalf("hijacked payload = %q, want %q", msg, "hello-hijacked\n")
+		}
+	})
+
+	t.Run("direct http.Flusher assertion", func(t *testing.T) {
+		mux, _ := csrfApp(t)
+		var flusherOK bool
+		mux.Get("/stream", func(w http.ResponseWriter, r *http.Request) {
+			f, ok := w.(http.Flusher)
+			flusherOK = ok
+			if !ok {
+				http.Error(w, "response does not implement http.Flusher", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("chunk"))
+			f.Flush()
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if !flusherOK {
+			t.Fatal("handler could not assert w.(http.Flusher) through router")
+		}
+		if rec.Code != http.StatusOK || !rec.Flushed {
+			t.Fatalf("status=%d flushed=%v, want 200 and flushed=true", rec.Code, rec.Flushed)
+		}
+		if rec.Header().Get("X-CSRF-Token") == "" {
+			t.Error("expected X-CSRF-Token header on flushed response")
+		}
+	})
 }
