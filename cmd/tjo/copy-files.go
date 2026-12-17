@@ -27,29 +27,29 @@ func copyFileFromTemplate(templatePath, targetPath string) error {
 	content := string(data)
 	content = strings.ReplaceAll(content, "$APPURL$", appUrl)
 
-	// write to targetPath
-	err = os.WriteFile(targetPath, []byte(content), 0644)
-	if err != nil {
-		return err
+	return writeFile(targetPath, []byte(content))
+}
+
+func copyDataToFile(data []byte, targetPath string) error {
+	if err := writeFile(targetPath, data); err != nil {
+		exitGracefully(err)
 	}
 
 	return nil
 }
 
-func copyDataToFile(data []byte, targetPath string) error {
-	// Every generator writes through here. They relied on folders tjo.New
-	// created on boot, so `tjo make mail` in a project that had never run
-	// failed on a missing email/. New no longer creates them (issue #95).
+// writeFile is what both copy helpers write through, so it is the one place
+// that creates the folder. email/ and migrations/ are not in the skeleton:
+// the generators relied on tjo.New creating them on boot, which it no longer
+// does (issue #95). Creating the folder in copyDataToFile alone left
+// copyFileFromTemplate, and with it `tjo make mail`, failing on a missing
+// email/ in a project that had never run.
+func writeFile(targetPath string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-		exitGracefully(err)
+		return err
 	}
 
-	err := os.WriteFile(targetPath, data, 0644)
-	if err != nil {
-		exitGracefully(err)
-	}
-
-	return nil
+	return os.WriteFile(targetPath, data, 0644)
 }
 
 func fileExists(fileToCheck string) bool {

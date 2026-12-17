@@ -23,6 +23,14 @@ read-only root filesystem was out of the question.
   error.
 - `tjo deploy` stops copying `views` or `migrations` when a `//go:embed`
   directive in the project names the directory.
+- `Tjo.Migrate()` applies the pending migrations from `Tjo.Migrations` to the
+  configured database, so the binary can migrate itself on a server that has
+  no `migrations/` beside it: `./myapp migrate`, once `main` handles the
+  argument. `MigrateUp` could not be that call. It wants a golang-migrate URL
+  the application cannot build, and it returns an error when there is nothing
+  to do and when the directory holds no migration yet. `tjo migrate` still
+  reads from disk and stays the development command. `tjo deploy` does not run
+  the step; see [docs/configuration.md](docs/configuration.md#migrating-on-the-server).
 - The skeleton embeds both.
 
 **Upgrading:** an application that relied on `New` creating `migrations/`,
@@ -33,8 +41,47 @@ did not, and failed in a project that had never booted.
 With SQLite and a relative `DATABASE_NAME`, the database lives in
 `RootPath/data`, which `New` used to create. A deploy into a fresh release
 directory therefore started on a new, empty database each time without saying
-so. `New` now stops with an error naming the missing directory; point
-`DATABASE_NAME` at an absolute path outside the release.
+so. `New` now stops with an error naming the missing directory, and the two
+deploy paths provide it:
+
+- `tjo deploy` keeps one `shared/data` beside `releases/` and links it into
+  every release as `data`, so the database outlives the release that created
+  it. The first deploy with this version starts from an empty `shared/data`:
+  a database that an earlier release created in its own `data/` is still in
+  that release directory and has to be copied over by hand.
+- The generated `Dockerfile` creates `/root/data`, and `docker-compose.yml`
+  mounts the named volume `app_data` there.
+
+An absolute `DATABASE_NAME` is used as it is and needs neither.
+
+### Changed
+
+- **The Go floor is 1.26** (was 1.25), in the framework, the five modules and
+  the `go.mod` that `tjo new` writes. Go 1.25 left upstream support when 1.27
+  was released, and `golang.org/x/net`, `golang.org/x/crypto` and OpenTelemetry
+  now declare `go 1.26.0` in every release that carries their security fixes.
+  Twelve advisories with a call path from the root module could not be fixed
+  under the old floor. Upgrading the framework raises the `go` line of the
+  application's own `go.mod` to 1.26, and the go command fetches that toolchain
+  when the installed one is older. With `GOTOOLCHAIN=local` it stops instead
+  and says which version it needs.
+
+### Security
+
+- The pinned toolchain is go1.26.12, and `golang.org/x/net`, `x/crypto`,
+  `x/text`, OpenTelemetry, gRPC, `klauspost/compress`, `go-jose` and `go-git`
+  are at versions with no advisory that govulncheck can reach from the
+  framework. Before this, a scan found 34 in the root module.
+
+### Fixed
+
+- **A `tjo` installed with `go install` did not know its own version.** Only the
+  release build injected one, so `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.14.0`
+  produced a binary that printed `dev` for `tjo version` and had `tjo new` clone
+  the skeleton's default branch instead of the matching tag. The CLI now falls
+  back to the module version the go command records in the binary. A build from
+  a checkout that is not exactly on a release tag is still `dev`. Binaries
+  already installed are unchanged: reinstall to get the fix.
 
 ### Added: `tjotest`, an application inside a test
 
