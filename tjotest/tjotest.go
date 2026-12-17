@@ -40,7 +40,6 @@ type App struct {
 
 	t       testing.TB
 	cookies map[string]*http.Cookie
-	csrf    string
 
 	shutdown    sync.Once
 	shutdownErr error
@@ -166,22 +165,44 @@ func (a *App) Do(req *http.Request) *httptest.ResponseRecorder {
 			a.cookies[c.Name] = c
 		}
 	}
-	if token := res.Header().Get("X-CSRF-Token"); token != "" {
-		a.csrf = token
-	}
 	return res
 }
 
-// CSRFToken returns the session's CSRF token, starting a session for it if
-// there is none yet.
+// CSRFToken returns the CSRF token of the session the client holds now,
+// starting a session if it has none yet.
+//
+// It is read from the session every time, the way a rendered form gets it,
+// and never remembered. An application rotates the token when the session's
+// identity changes, and the generated login handler does, so a remembered
+// one is refused from the first POST after a login. The X-CSRF-Token response
+// header is no better a source: the middleware writes it before the handler
+// runs, so the response to the request that rotates carries the old token.
 func (a *App) CSRFToken() string {
-	if a.csrf == "" {
+	token := a.sessionToken()
+	if token == "" {
+		// No session yet. Any request through the router starts one, and the
+		// CSRF middleware puts a token in it.
 		a.Get("/")
+		token = a.sessionToken()
 	}
-	if a.csrf == "" {
-		a.t.Fatal("tjotest: the router returned no CSRF token")
+	if token == "" {
+		a.t.Fatal("tjotest: the session holds no CSRF token after a request through the router")
 	}
-	return a.csrf
+	return token
+}
+
+// sessionToken reads the CSRF token from the session the kept cookie names.
+func (a *App) sessionToken() string {
+	cookie := a.cookies[a.HTTP.Session.Cookie.Name]
+	if cookie == nil {
+		return ""
+	}
+	ctx, err := a.HTTP.Session.Load(context.Background(), cookie.Value)
+	if err != nil {
+		return ""
+	}
+	// The key csrf.go stores it under, which render.go reads the same way.
+	return a.HTTP.Session.GetString(ctx, "_csrf_token")
 }
 
 // Mails returns the mail the application has sent, in order.

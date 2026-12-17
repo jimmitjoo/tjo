@@ -80,3 +80,46 @@ func TestMigrationsRunOnTheFreshDatabase(t *testing.T) {
 		t.Errorf("the migration did not run: %v", err)
 	}
 }
+
+// TestPostAfterTheApplicationRotatesTheToken: the generated login handler
+// renews the session and calls tjo.RotateCSRFToken, as it must, or the token
+// minted for the anonymous session outlives it. The client kept the first
+// token it ever saw, so the POST after a login was refused with 403, and so
+// was every POST after that.
+//
+// The response header cannot be the source either. The CSRF middleware writes
+// it before the handler runs, so the response to the request that rotates
+// still carries the old token.
+func TestPostAfterTheApplicationRotatesTheToken(t *testing.T) {
+	app := tjotest.New(t)
+	app.Router().Post("/login", func(w http.ResponseWriter, r *http.Request) {
+		// What tjo make auth generates for a successful login.
+		if err := app.HTTP.Session.RenewToken(r.Context()); err != nil {
+			t.Error(err)
+		}
+		tjo.RotateCSRFToken(app.HTTP.Session, r)
+		app.HTTP.Session.Put(r.Context(), "userID", 1)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	app.Router().Post("/profile", func(w http.ResponseWriter, r *http.Request) {
+		if app.HTTP.Session.GetInt(r.Context(), "userID") != 1 {
+			t.Error("the session did not survive the rotation")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	before := app.CSRFToken()
+	if res := app.Post("/login", nil); res.Code != http.StatusSeeOther {
+		t.Fatalf("login answered %d: %s", res.Code, res.Body)
+	}
+
+	for i := 1; i <= 2; i++ {
+		if res := app.Post("/profile", nil); res.Code != http.StatusNoContent {
+			t.Fatalf("POST %d after the rotation answered %d: %s", i, res.Code, res.Body)
+		}
+	}
+
+	if app.CSRFToken() == before {
+		t.Error("the token is the one from before the login, so the handler rotated nothing and this test proves nothing")
+	}
+}
