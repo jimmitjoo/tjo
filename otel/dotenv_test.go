@@ -60,3 +60,44 @@ func TestModuleUsesSettingsFromDotEnv(t *testing.T) {
 		t.Error("no tracer, although OTEL_ENABLED=true in .env and the module is registered")
 	}
 }
+
+// TestModuleWithTracingOffNeedsNoCollector: Initialize built a provider, and
+// with it an exporter, whenever it had a service name, whether or not tracing
+// was enabled. A service name with OTEL_ENABLED=false and no collector
+// endpoint stopped New with "Endpoint is required when exporter is enabled".
+func TestModuleWithTracingOffNeedsNoCollector(t *testing.T) {
+	for name, module := range map[string]func() *otel.Module{
+		"OTEL_SERVICE_NAME": func() *otel.Module { return otel.NewModule() },
+		"WithServiceName":   func() *otel.Module { return otel.NewModule(otel.WithServiceName("svc")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("OTEL_SERVICE_NAME", "svc")
+			t.Setenv("OTEL_ENABLED", "false")
+			t.Setenv("OTEL_EXPORTER", "")
+			t.Setenv("OTEL_ENDPOINT", "")
+
+			m := module()
+			app := newFromDotEnv(t, m, nil)
+			if app.Logging.Tracer != nil || m.Provider != nil {
+				t.Error("tracing is off, but the module built a tracer")
+			}
+		})
+	}
+}
+
+// TestModuleEnabledOnlyInDotEnv: the module fell back to the application's
+// configuration only when it had no service name of its own. With
+// OTEL_SERVICE_NAME in the process environment and OTEL_ENABLED=true only in
+// .env, it kept its own settings, which had tracing off and no exporter, and
+// New failed on the missing collector endpoint.
+func TestModuleEnabledOnlyInDotEnv(t *testing.T) {
+	t.Setenv("OTEL_SERVICE_NAME", "svc")
+	t.Setenv("OTEL_EXPORTER", "")
+	t.Setenv("OTEL_ENDPOINT", "")
+
+	m := otel.NewModule()
+	app := newFromDotEnv(t, m, map[string]string{"OTEL_ENABLED": "true", "OTEL_EXPORTER": "none"})
+	if app.Logging.Tracer == nil {
+		t.Error("no tracer, although OTEL_ENABLED=true in .env and the module is registered")
+	}
+}

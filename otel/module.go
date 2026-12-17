@@ -68,8 +68,6 @@ func NewModule(opts ...ModuleOption) *Module {
 		m.config.Sampler = SamplerRatio
 	case "parent":
 		m.config.Sampler = SamplerParentBased
-	default:
-		m.config.Sampler = SamplerAlways
 	}
 
 	for _, opt := range opts {
@@ -146,19 +144,21 @@ func (m *Module) Name() string {
 	return "otel"
 }
 
-// Initialize creates the OpenTelemetry provider and, when tracing is on,
+// Initialize creates the OpenTelemetry provider when tracing is enabled and
 // makes it app.Logging.Tracer, which the router wraps every request in.
 //
 // NewModule reads OTEL_* when it is called, which is as an argument to app.New,
-// before New has loaded .env. When it found no service name, the application's
-// configuration, loaded after .env, supplies the settings.
+// before New has loaded .env. Settings it did not find come from the
+// application's configuration, loaded after .env.
 func (m *Module) Initialize(app *tjo.Tjo) error {
-	if m.config.ServiceName == "" && app != nil && app.Config != nil && app.Config.OTel.IsEnabled() {
-		m.config = configFrom(app.Config.OTel)
+	if app != nil && app.Config != nil {
+		m.fillFrom(app.Config.OTel)
 	}
 
-	// Only initialize if service name is configured
-	if m.config.ServiceName == "" {
+	// A service name alone is not consent to trace. Building the provider
+	// for it built an exporter too, so an application with tracing off and
+	// no collector failed New over an endpoint it never meant to use.
+	if !m.config.EnableTracing || m.config.ServiceName == "" {
 		return nil
 	}
 
@@ -168,10 +168,8 @@ func (m *Module) Initialize(app *tjo.Tjo) error {
 	}
 
 	m.Provider = provider
-	if provider.IsEnabled() {
-		if app != nil {
-			app.Logging.Tracer = provider
-		}
+	if provider.IsEnabled() && app != nil {
+		app.Logging.Tracer = provider
 	}
 	return nil
 }
@@ -194,28 +192,39 @@ func (m *Module) IsEnabled() bool {
 	return m.Provider != nil && m.Provider.IsEnabled()
 }
 
-// configFrom maps the framework's OTEL_* configuration onto the provider's.
-func configFrom(c config.OTelConfig) Config {
-	cfg := Config{
-		ServiceName:    c.ServiceName,
-		ServiceVersion: c.ServiceVersion,
-		Environment:    c.Environment,
-		Endpoint:       c.Endpoint,
-		Insecure:       c.Insecure,
-		EnableTracing:  true,
-		EnableMetrics:  c.EnableMetrics,
-		Exporter:       ExporterType(c.Exporter),
-		SampleRatio:    c.SampleRatio,
+// fillFrom completes the module's settings from the framework's OTEL_*
+// configuration. What NewModule or an option set wins; what it left blank,
+// because the value was only in .env, is taken from c.
+func (m *Module) fillFrom(c config.OTelConfig) {
+	cfg := &m.config
+	cfg.ServiceName = or(cfg.ServiceName, c.ServiceName)
+	cfg.ServiceVersion = or(cfg.ServiceVersion, c.ServiceVersion)
+	cfg.Environment = or(cfg.Environment, c.Environment)
+	cfg.Endpoint = or(cfg.Endpoint, c.Endpoint)
+	if cfg.Exporter == "" {
+		cfg.Exporter = ExporterType(c.Exporter)
 	}
-	switch c.Sampler {
-	case "never":
-		cfg.Sampler = SamplerNever
-	case "ratio":
-		cfg.Sampler = SamplerRatio
-	case "parent":
-		cfg.Sampler = SamplerParentBased
-	default:
-		cfg.Sampler = SamplerAlways
+	cfg.Insecure = cfg.Insecure || c.Insecure
+	cfg.EnableTracing = cfg.EnableTracing || c.Enabled
+	cfg.EnableMetrics = cfg.EnableMetrics || c.EnableMetrics
+	if cfg.Sampler == "" {
+		switch c.Sampler {
+		case "never":
+			cfg.Sampler = SamplerNever
+		case "ratio":
+			cfg.Sampler = SamplerRatio
+			cfg.SampleRatio = c.SampleRatio
+		case "parent":
+			cfg.Sampler = SamplerParentBased
+		default:
+			cfg.Sampler = SamplerAlways
+		}
 	}
-	return cfg
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
