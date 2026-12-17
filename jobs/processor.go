@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -142,7 +143,18 @@ func (jp *JobProcessor) ProcessJob(ctx context.Context, job *Job) error {
 	return nil
 }
 
-func (jp *JobProcessor) executeJob(ctx context.Context, job *Job) error {
+func (jp *JobProcessor) executeJob(ctx context.Context, job *Job) (err error) {
+	// A panic in a handler is a failed attempt, not the end of the process.
+	// Nothing recovered here, so one job that panicked took down the web
+	// server with it; its row was left claimed, was claimed again when the
+	// lock went stale, and the process restarted into the same panic.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Job %s (%s) panicked: %v\n%s", job.ID, job.Type, r, debug.Stack())
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+
 	jp.mutex.RLock()
 	handler, exists := jp.handlers[job.Type]
 	jp.mutex.RUnlock()
