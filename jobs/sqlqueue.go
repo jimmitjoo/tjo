@@ -613,6 +613,12 @@ func (q *SQLQueue) Extend(ctx context.Context, job *Job) error {
 	}
 }
 
+// Release gives a claimed job back to the queue, due now and with the attempt
+// the claim counted given back. ErrLeaseLost if the claim is gone.
+func (q *SQLQueue) Release(ctx context.Context, job *Job) error {
+	return q.fenced(ctx, job, giveBack, q.clock())
+}
+
 // Complete marks a claimed job done. ErrLeaseLost if the claim is gone.
 func (q *SQLQueue) Complete(ctx context.Context, job *Job) error {
 	return q.fenced(ctx, job,

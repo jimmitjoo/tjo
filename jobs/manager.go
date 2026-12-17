@@ -146,7 +146,17 @@ func (jm *JobManager) Start() error {
 	return nil
 }
 
+// Stop is Shutdown with ten seconds for the jobs in flight.
 func (jm *JobManager) Stop() error {
+	return jm.Shutdown(context.Background())
+}
+
+// Shutdown stops the manager. Workers take no more jobs; the jobs they are
+// running get until ctx is done to finish, and what is still running then goes
+// back to its queue without the attempt being counted, where the queue can do
+// that (SQLQueue can). A ctx with no deadline gets ten seconds, so that one
+// stuck handler cannot hold a shutdown up for ever.
+func (jm *JobManager) Shutdown(ctx context.Context) error {
 	jm.mutex.Lock()
 	defer jm.mutex.Unlock()
 
@@ -154,9 +164,15 @@ func (jm *JobManager) Stop() error {
 		return fmt.Errorf("job manager is not running")
 	}
 
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, workerStopTimeout)
+		defer cancel()
+	}
+
 	jm.cancel()
 	jm.scheduler.Stop()
-	jm.workerPool.StopAll()
+	jm.workerPool.Shutdown(ctx)
 
 	if jm.persistence != nil {
 		jm.savePersistentJobs()

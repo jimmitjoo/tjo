@@ -115,3 +115,57 @@ func TestWorkflowSurvivesSleepThroughBackground(t *testing.T) {
 
 	waitFor(t, "the step after Sleep", second.Load)
 }
+
+// TestShutdownDoesNotFailAJobInFlight is the deploy that happens every day: the
+// process is told to stop while a job is running. Shutdown stopped the job
+// manager by cancelling the handler's context, the handler returned "context
+// canceled", and that was recorded as a failed attempt. A job enqueued with
+// one attempt was 'failed' for good, having done nothing wrong.
+func TestShutdownDoesNotFailAJobInFlight(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+
+	before := newDBApp(t, dbPath)
+	started := make(chan struct{})
+	before.Background.Jobs.RegisterHandlerFunc("payout", func(ctx context.Context, job *jobs.Job) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	job := jobs.NewJob("payout", "", nil)
+	job.MaxAttempts = 1
+	if err := before.Background.Jobs.Enqueue(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.Background.Jobs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_ = before.Shutdown(ctx)
+
+	after := newDBApp(t, dbPath)
+	defer after.Shutdown(context.Background())
+
+	var status string
+	var attempts int
+	if err := after.Data.DB.Pool.QueryRow(`SELECT status, attempts FROM tjo_jobs WHERE id = ?`, job.ID).
+		Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" || attempts != 0 {
+		t.Fatalf("after the shutdown the job is %s with %d attempts, want pending with 0", status, attempts)
+	}
+
+	var ran atomic.Int32
+	after.Background.Jobs.RegisterHandlerFunc("payout", func(ctx context.Context, job *jobs.Job) error {
+		ran.Add(1)
+		return nil
+	})
+	if err := after.Background.Jobs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the job to run after the restart", func() bool { return ran.Load() == 1 })
+}

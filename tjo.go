@@ -781,9 +781,10 @@ func (g *Tjo) createFileSystems() {
 func (g *Tjo) Shutdown(ctx context.Context) error {
 	var errs []error
 
-	// Stop job manager first (allows pending jobs to complete)
+	// Stop the job manager first. Jobs in flight get until ctx is done to
+	// finish, and what is still running then goes back to the queue.
 	if g.Background.Jobs != nil {
-		if err := g.Background.Jobs.Stop(); err != nil {
+		if err := g.Background.Jobs.Shutdown(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("job manager stop: %w", err))
 		}
 	}

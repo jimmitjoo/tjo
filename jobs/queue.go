@@ -59,6 +59,12 @@ type Leaser interface {
 
 	// Extend renews the claim on a job. ErrLeaseLost if it is no longer held.
 	Extend(ctx context.Context, job *Job) error
+
+	// Release gives a claimed job back as if it had not been claimed: waiting,
+	// and without the attempt the claim counted. ErrLeaseLost if it is no
+	// longer held. For a worker that is shutting down, which has not failed
+	// the job and has not finished it.
+	Release(ctx context.Context, job *Job) error
 }
 
 // Parker is a Queue that can suspend a job until a later time.
