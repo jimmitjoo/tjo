@@ -3,6 +3,7 @@ package render
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -160,4 +161,31 @@ func TestRender_GoPagePopulatesDefaultData(t *testing.T) {
 
 	assert.Equal(t, "probe-server", td.ServerName,
 		"GoPage did not run defaultData over the template data")
+}
+
+// TestRender_GoPageAcceptsARootedViewName: GoPage used to build the path with
+// Sprintf("%s/views/%s.page.tmpl"), so "/home" and "./home" named the same
+// file as "home". Reading through fs.FS (issue #95) made both an invalid
+// path, and a handler written against the old behaviour answered "pattern
+// matches no files" after an upgrade.
+func TestRender_GoPageAcceptsARootedViewName(t *testing.T) {
+	sources := map[string]Render{
+		"disk":  {Renderer: "go", RootPath: "./testdata"},
+		"fs.FS": {Renderer: "go", Views: os.DirFS("./testdata/views")},
+	}
+
+	for source, renderer := range sources {
+		for _, view := range []string{"home", "/home", "./home"} {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("GET", "/url", nil)
+
+			if err := renderer.GoPage(w, r, view, nil); err != nil {
+				t.Errorf("%s: GoPage(%q): %v", source, view, err)
+				continue
+			}
+			if w.Body.Len() == 0 {
+				t.Errorf("%s: GoPage(%q) rendered nothing", source, view)
+			}
+		}
+	}
 }

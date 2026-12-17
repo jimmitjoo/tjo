@@ -7,6 +7,53 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking: `New` creates nothing, and views and migrations can come from the binary
+
+A tjo application could not run from its binary alone (#95). `New` created nine
+folders and an empty `.env` in its root, then required that `.env` even when
+systemd or a container had already set every variable, and read views and
+migrations from disk. `tjo deploy` had to copy them beside the binary, and a
+read-only root filesystem was out of the question.
+
+- `Tjo.Views` and `Tjo.Migrations` are `fs.FS` fields. Set before `New`, Jet,
+  Go templates and `MigrateUp`/`MigrateDownAll`/`Steps`/`MigrateForce` read from
+  them; left nil, they read `RootPath/views` and `RootPath/migrations` as
+  before. Migrations run through golang-migrate's `iofs` source.
+- `New` no longer creates directories or `.env`. A missing `.env` is not an
+  error.
+- `tjo deploy` stops copying `views` or `migrations` when a `//go:embed`
+  directive in the project names the directory.
+- `Tjo.Migrate()` applies the pending migrations from `Tjo.Migrations` to the
+  configured database, so the binary can migrate itself on a server that has
+  no `migrations/` beside it: `./myapp migrate`, once `main` handles the
+  argument. `MigrateUp` could not be that call. It wants a golang-migrate URL
+  the application cannot build, and it returns an error when there is nothing
+  to do and when the directory holds no migration yet. `tjo migrate` still
+  reads from disk and stays the development command. `tjo deploy` does not run
+  the step; see [docs/configuration.md](docs/configuration.md#migrating-on-the-server).
+- The skeleton embeds both.
+
+**Upgrading:** an application that relied on `New` creating `migrations/`,
+`email/`, `tmp/` or `logs/` has to create them, or keep them in the repository.
+The `tjo make` commands now create the folders they write into; `tjo make mail`
+did not, and failed in a project that had never booted.
+
+With SQLite and a relative `DATABASE_NAME`, the database lives in
+`RootPath/data`, which `New` used to create. A deploy into a fresh release
+directory therefore started on a new, empty database each time without saying
+so. `New` now stops with an error naming the missing directory, and the two
+deploy paths provide it:
+
+- `tjo deploy` keeps one `shared/data` beside `releases/` and links it into
+  every release as `data`, so the database outlives the release that created
+  it. The first deploy with this version starts from an empty `shared/data`:
+  a database that an earlier release created in its own `data/` is still in
+  that release directory and has to be copied over by hand.
+- The generated `Dockerfile` creates `/root/data`, and `docker-compose.yml`
+  mounts the named volume `app_data` there.
+
+An absolute `DATABASE_NAME` is used as it is and needs neither.
+
 ### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
 
 Two controls existed only if the application remembered them (#93).

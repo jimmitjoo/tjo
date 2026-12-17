@@ -246,6 +246,12 @@ jobs:
         working-directory: ${{ runner.temp }}/demo
         run: |
           go build -o "$RUNNER_TEMP/demo-app" .
+
+          # The deploy step for a server that has only the binary. Twice,
+          # because the second run has nothing to apply and must still succeed.
+          "$RUNNER_TEMP/demo-app" migrate
+          "$RUNNER_TEMP/demo-app" migrate
+
           PORT=4111 "$RUNNER_TEMP/demo-app" &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT

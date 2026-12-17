@@ -16,8 +16,9 @@ func initApplication() *application {
 		log.Fatal(err)
 	}
 
-	// Initialize Tjo framework
-	app := &tjo.Tjo{}
+	// Initialize Tjo framework, with views and migrations from the binary
+	// (see embed.go). Editing a template needs a rebuild; tjo run does that.
+	app := &tjo.Tjo{Views: sub("views"), Migrations: sub("migrations")}
 	err = app.New(path)
 	if err != nil {
 		log.Fatal(err)
