@@ -38,8 +38,10 @@ COPY --from=builder /app/main .
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/views ./views
 
-# Create necessary directories
-RUN mkdir -p /root/logs /root/tmp
+# Create necessary directories. data/ is where a SQLite database with a
+# relative DATABASE_NAME lives; the application does not create it on boot.
+# Mount a volume there, or the database is lost with the container.
+RUN mkdir -p /root/logs /root/tmp /root/data
 
 # Change ownership to app user
 RUN chown -R appuser:appgroup /root/

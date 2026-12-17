@@ -33,8 +33,18 @@ did not, and failed in a project that had never booted.
 With SQLite and a relative `DATABASE_NAME`, the database lives in
 `RootPath/data`, which `New` used to create. A deploy into a fresh release
 directory therefore started on a new, empty database each time without saying
-so. `New` now stops with an error naming the missing directory; point
-`DATABASE_NAME` at an absolute path outside the release.
+so. `New` now stops with an error naming the missing directory, and the two
+deploy paths provide it:
+
+- `tjo deploy` keeps one `shared/data` beside `releases/` and links it into
+  every release as `data`, so the database outlives the release that created
+  it. The first deploy with this version starts from an empty `shared/data`:
+  a database that an earlier release created in its own `data/` is still in
+  that release directory and has to be copied over by hand.
+- The generated `Dockerfile` creates `/root/data`, and `docker-compose.yml`
+  mounts the named volume `app_data` there.
+
+An absolute `DATABASE_NAME` is used as it is and needs neither.
 
 ### Changed
 

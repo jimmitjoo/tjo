@@ -229,7 +229,7 @@ cat > /etc/systemd/system/%[2]s.socket <<'SOCKET'
 SOCKET
 systemctl daemon-reload
 systemctl enable --now %[2]s.socket
-mkdir -p %[5]s`, base, cfg.AppName, unit, socket, dir)
+%[5]s`, base, cfg.AppName, unit, socket, releaseDirScript(base, dir))
 
 	if err := ssh(cfg.Host, provision); err != nil {
 		fmt.Println("failed")
@@ -332,6 +332,23 @@ systemctl reload caddy || systemctl restart caddy`, fmt.Sprintf(caddyfile, cfg.D
 		fmt.Printf("https://%s\n", cfg.Domain)
 	}
 	return nil
+}
+
+// releaseDirScript creates the directory a release is copied into, and links
+// the one data directory every release shares into it.
+//
+// A project from `tjo new -d sqlite` keeps its database in RootPath/data, and
+// RootPath on the host is the release. tjo.New used to create that directory
+// on boot, so each deploy quietly started on a new, empty database. New no
+// longer creates anything (issue #95), and creating data/ per release here
+// would only bring the empty database back. The link is made for every
+// project: one that does not use SQLite never looks at it.
+//
+// -n, so that a repeated deploy replaces the link instead of following it and
+// nesting a second one inside the shared directory.
+func releaseDirScript(base, dir string) string {
+	return fmt.Sprintf(`mkdir -p %[1]s/shared/data %[2]s
+ln -sfn %[1]s/shared/data %[2]s/data`, base, dir)
 }
 
 // ssh runs a script on the host.

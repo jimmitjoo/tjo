@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -210,5 +211,80 @@ func TestCopyDataToFileCreatesItsFolder(t *testing.T) {
 	}
 	if _, err := os.Stat(target); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestReleasesShareOneDataDirectory covers the SQLite half of issue #95. A
+// project from `tjo new -d sqlite` keeps its database in RootPath/data, and
+// the unit's working directory is the release. tjo.New used to create data/
+// there, so every deploy started on a new, empty database; now that New
+// creates nothing, the application refused to start at all, because no step
+// of the deploy made the directory either.
+//
+// The script runs here as it does on the host, for two releases.
+func TestReleasesShareOneDataDirectory(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash")
+	}
+
+	base := t.TempDir()
+	release := func(name string) string {
+		dir := filepath.Join(base, "releases", name)
+		script := "set -e\n" + releaseDirScript(base, dir)
+		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return dir
+	}
+
+	first := release("1")
+	// What tjo.New checks before it opens the database.
+	if info, err := os.Stat(filepath.Join(first, "data")); err != nil || !info.IsDir() {
+		t.Fatalf("the release has no data directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(first, "data", "app.db"), []byte("rows"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	second := release("2")
+	got, err := os.ReadFile(filepath.Join(second, "data", "app.db"))
+	if err != nil || string(got) != "rows" {
+		t.Fatalf("the second release does not see the first one's database: %q, %v", got, err)
+	}
+
+	// Deploying over an existing release directory must not nest a link
+	// inside the shared directory.
+	release("2")
+	if _, err := os.Lstat(filepath.Join(base, "shared", "data", "data")); err == nil {
+		t.Error("a repeated deploy linked shared/data into itself")
+	}
+}
+
+// TestDockerImageHasTheSQLiteDirectory: the image runs the binary in /root,
+// so a project from `tjo new -d sqlite` looks for its database in /root/data.
+// tjo.New used to create that directory on boot and no longer does (issue
+// #95); the Dockerfile created logs/ and tmp/ only, so the container stopped
+// on "SQLite database directory /root/data does not exist".
+//
+// It has to be made before the chown, or the application's user cannot write
+// to it, and it needs a volume, or the database goes with the container.
+func TestDockerImageHasTheSQLiteDirectory(t *testing.T) {
+	read := func(name string) string {
+		data, err := templateFS.ReadFile("templates/docker/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	dockerfile := read("Dockerfile.txt")
+	mkdir := strings.Index(dockerfile, "/root/data")
+	chown := strings.Index(dockerfile, "chown -R appuser")
+	if mkdir < 0 || chown < 0 || mkdir > chown {
+		t.Errorf("the Dockerfile does not create /root/data before handing /root to the application's user")
+	}
+
+	if !strings.Contains(read("docker-compose.yml.txt"), "app_data:/root/data") {
+		t.Errorf("docker-compose.yml mounts no volume at /root/data")
 	}
 }
