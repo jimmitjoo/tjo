@@ -340,7 +340,6 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// Encryption key validation (if set)
 	if c.App.EncryptionKey != "" {
 		keyLen := len(c.App.EncryptionKey)
 		if keyLen != 16 && keyLen != 24 && keyLen != 32 {
@@ -354,6 +353,22 @@ func (c *Config) Validate() error {
 		return errors.New("configuration errors: " + strings.Join(errs, "; "))
 	}
 
+	return nil
+}
+
+// RequireEncryptionKey refuses an empty KEY unless DEBUG=true.
+//
+// Validate used to check the key's length only when one was set, so an empty
+// key passed, and urlsigner signed activation and password-reset links with an
+// empty secret: anyone could forge them (issue #93). This is separate from
+// Validate because the tjo CLI loads the same configuration, and `tjo make key`
+// has to work in exactly the project that has no key yet. tjo.New calls it
+// before serving anything.
+func (c *Config) RequireEncryptionKey() error {
+	if c.App.EncryptionKey == "" && !c.App.Debug {
+		return errors.New("KEY is required unless DEBUG=true: without it signed links " +
+			"(account activation, password reset) are forgeable. Use 'tjo make key' to generate one")
+	}
 	return nil
 }
 

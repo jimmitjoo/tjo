@@ -31,6 +31,7 @@ func TestTjo_New(t *testing.T) {
 	// Create a test .env file
 	envContent := `
 APP_NAME=TestApp
+KEY=12345678901234567890123456789012
 DEBUG=false
 PORT=4000
 SESSION_TYPE=cookie
@@ -237,6 +238,7 @@ func TestBuildDSN(t *testing.T) {
 				os.Setenv(k, v)
 				defer os.Unsetenv(k)
 			}
+			t.Setenv("KEY", "12345678901234567890123456789012")
 
 			// Load config after setting environment variables
 			cfg, err := config.Load()
@@ -330,6 +332,7 @@ func TestNewRegistersHealthChecks(t *testing.T) {
 
 	envContent := `
 APP_NAME=HealthApp
+KEY=12345678901234567890123456789012
 DEBUG=false
 PORT=4000
 SESSION_TYPE=cookie
@@ -382,6 +385,7 @@ func TestNewAcceptsModules(t *testing.T) {
 
 	envContent := `
 APP_NAME=ModuleApp
+KEY=12345678901234567890123456789012
 DEBUG=false
 PORT=4000
 SESSION_TYPE=cookie
@@ -428,7 +432,7 @@ func TestSchedulerActuallyRuns(t *testing.T) {
 		}
 	}
 
-	envContent := "\nAPP_NAME=CronApp\nDEBUG=false\nPORT=4000\nSESSION_TYPE=cookie\nCOOKIE_NAME=tjo\nCOOKIE_LIFETIME=1440\nDATABASE_TYPE=\nCACHE=\n"
+	envContent := "\nAPP_NAME=CronApp\nKEY=12345678901234567890123456789012\nDEBUG=false\nPORT=4000\nSESSION_TYPE=cookie\nCOOKIE_NAME=tjo\nCOOKIE_LIFETIME=1440\nDATABASE_TYPE=\nCACHE=\n"
 	if err := os.WriteFile(filepath.Join(tempDir, ".env"), []byte(envContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +477,7 @@ func TestEmailModuleReplacesBuiltInMailer(t *testing.T) {
 		}
 	}
 
-	envContent := "\nAPP_NAME=ModMail\nDEBUG=false\nPORT=4000\nSESSION_TYPE=cookie\nCOOKIE_NAME=tjo\nCOOKIE_LIFETIME=1440\nDATABASE_TYPE=\nCACHE=\n"
+	envContent := "\nAPP_NAME=ModMail\nKEY=12345678901234567890123456789012\nDEBUG=false\nPORT=4000\nSESSION_TYPE=cookie\nCOOKIE_NAME=tjo\nCOOKIE_LIFETIME=1440\nDATABASE_TYPE=\nCACHE=\n"
 	if err := os.WriteFile(filepath.Join(tempDir, ".env"), []byte(envContent), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +528,7 @@ func TestRouterHasSessionAndCSRFMiddleware(t *testing.T) {
 		}
 	}
 
-	envContent := "\nAPP_NAME=MiddlewareApp\nDEBUG=false\nPORT=4000\nSESSION_TYPE=cookie\nCOOKIE_NAME=tjo\nCOOKIE_LIFETIME=1440\nDATABASE_TYPE=\nCACHE=\n"
+	envContent := "\nAPP_NAME=MiddlewareApp\nKEY=12345678901234567890123456789012\nDEBUG=false\nPORT=4000\nSESSION_TYPE=cookie\nCOOKIE_NAME=tjo\nCOOKIE_LIFETIME=1440\nDATABASE_TYPE=\nCACHE=\n"
 	if err := os.WriteFile(filepath.Join(tempDir, ".env"), []byte(envContent), 0644); err != nil {
 		t.Fatal(err)
 	}
