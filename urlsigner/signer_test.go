@@ -192,14 +192,25 @@ func TestSigner_ExpiredWithOldToken(t *testing.T) {
 }
 
 func TestSigner_EmptySecret(t *testing.T) {
-	signer := &Signer{
-		Secret: []byte{}, // Empty secret
-	}
+	for _, secret := range [][]byte{nil, {}} {
+		signer := &Signer{Secret: secret}
 
-	// Should still generate a token (though not secure)
-	token := signer.GenerateTokenFromString("http://example.com/test")
-	if token == "" {
-		t.Error("Expected non-empty token even with empty secret")
+		// GenerateTokenFromString cannot return an error without changing its
+		// signature, so it still produces a string, but verification must
+		// refuse to accept tokens signed with an empty key.
+		token := signer.GenerateTokenFromString("http://example.com/test")
+		if token == "" {
+			t.Error("Expected non-empty token even with empty secret")
+		}
+		if err := signer.Verify(token, time.Hour); !errors.Is(err, ErrInvalidToken) {
+			t.Errorf("Verify with empty secret: got %v, want ErrInvalidToken", err)
+		}
+		if signer.VerifyToken(token) {
+			t.Error("VerifyToken must reject tokens when Secret is empty")
+		}
+		if !signer.Expired(token, 60) {
+			t.Error("Expired must fail closed (return true) when Secret is empty")
+		}
 	}
 }
 

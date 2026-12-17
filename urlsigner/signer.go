@@ -74,6 +74,14 @@ func (s *Signer) Expired(token string, minutesUntilExpire int) bool {
 }
 
 func (s *Signer) verifyAndTimestamp(token string) (time.Time, error) {
+	// Refuse an empty secret: HMAC-SHA256 with a zero-length key is well-defined
+	// and lets anyone mint a valid link. GenerateTokenFromString cannot return
+	// an error without breaking its signature, so failing verification is where
+	// this control lives.
+	if len(s.Secret) == 0 {
+		return time.Time{}, ErrInvalidToken
+	}
+
 	dot := strings.LastIndexByte(token, '.')
 	if dot <= 0 || dot == len(token)-1 {
 		return time.Time{}, ErrInvalidToken
