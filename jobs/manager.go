@@ -158,11 +158,19 @@ func (jm *JobManager) Stop() error {
 // stuck handler cannot hold a shutdown up for ever.
 func (jm *JobManager) Shutdown(ctx context.Context) error {
 	jm.mutex.Lock()
-	defer jm.mutex.Unlock()
-
 	if !jm.running {
+		jm.mutex.Unlock()
 		return fmt.Errorf("job manager is not running")
 	}
+	jm.running = false
+	jm.cancel()
+
+	// Unlocked before the wait, not after it. The jobs being waited for are
+	// still running, and a handler that enqueues its follow-up job takes this
+	// lock in Enqueue: held across the wait, it stopped every such handler
+	// until the deadline, which then gave up on a job that had only been
+	// waiting for the shutdown to let go.
+	jm.mutex.Unlock()
 
 	if _, bounded := ctx.Deadline(); !bounded {
 		var cancel context.CancelFunc
@@ -170,7 +178,6 @@ func (jm *JobManager) Shutdown(ctx context.Context) error {
 		defer cancel()
 	}
 
-	jm.cancel()
 	jm.scheduler.Stop()
 	jm.workerPool.Shutdown(ctx)
 
@@ -178,7 +185,6 @@ func (jm *JobManager) Shutdown(ctx context.Context) error {
 		jm.savePersistentJobs()
 	}
 
-	jm.running = false
 	log.Println("Job manager stopped")
 	return nil
 }

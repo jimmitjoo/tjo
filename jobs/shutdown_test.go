@@ -179,3 +179,58 @@ func (s stopsOnPop) Pop(ctx context.Context) (*Job, error) {
 	s.w.Stop()
 	return job, err
 }
+
+// A job that is finishing during a shutdown can still enqueue the job that
+// follows it.
+//
+// Shutdown held the manager's lock while it waited for jobs in flight, and
+// Enqueue takes that lock. A handler that ended by enqueueing its follow-up
+// (pay out, then reconcile) stood still until the deadline, and was then
+// given up on: the shutdown had been waiting for a job that was waiting for
+// the shutdown.
+func TestAJobFinishingDuringShutdownCanEnqueueItsFollowUp(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		jm := sqlManager(q)
+
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+		jm.RegisterHandlerFunc("payout", func(ctx context.Context, job *Job) error {
+			close(started)
+			<-proceed
+			return jm.Enqueue(NewJob("reconcile", "", nil))
+		})
+
+		job := NewJob("payout", "", nil)
+		job.MaxAttempts = 1
+		if err := jm.Enqueue(job); err != nil {
+			t.Fatal(err)
+		}
+		if err := jm.Start(); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		stopped := make(chan time.Duration, 1)
+		go func() {
+			begun := time.Now()
+			jm.Shutdown(ctx)
+			stopped <- time.Since(begun)
+		}()
+
+		// The shutdown is waiting for the job by now.
+		time.Sleep(200 * time.Millisecond)
+		close(proceed)
+
+		if took := <-stopped; took > 2*time.Second {
+			t.Errorf("Shutdown took %s: the job could not finish until the deadline let go of it", took)
+		}
+		if status, attempts, _ := lockOf(t, q, job.ID); status != "completed" || attempts != 1 {
+			t.Errorf("the job is %s with %d attempts, want completed with 1", status, attempts)
+		}
+		if n := q.Size(); n != 1 {
+			t.Errorf("%d jobs waiting, want the follow-up", n)
+		}
+	})
+}
