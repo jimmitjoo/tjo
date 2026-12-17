@@ -42,6 +42,9 @@ type App struct {
 	cookies map[string]*http.Cookie
 	csrf    string
 
+	shutdown    sync.Once
+	shutdownErr error
+
 	mu    sync.Mutex
 	mails []email.Message
 	texts []Text
@@ -98,7 +101,15 @@ func New(t testing.TB, opts ...Option) *App {
 	if err := app.Tjo.New(root, fakeMail{app}, fakeSMS{app}); err != nil {
 		t.Fatalf("tjotest: %v", err)
 	}
-	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+	// The error used to be discarded, and had to be: Shutdown returned "job
+	// manager is not running" for every application that had not served.
+	// Now an error here is the application's own, a module that could not
+	// stop or a connection that would not close, and a test should know.
+	t.Cleanup(func() {
+		if err := app.Shutdown(context.Background()); err != nil {
+			t.Errorf("tjotest: shutting the application down: %v", err)
+		}
+	})
 
 	if migrations != nil {
 		if err := app.MigrateUp("sqlite://" + app.Config.Database.DSN(root)); err != nil && !strings.Contains(err.Error(), "no change") {
@@ -107,6 +118,15 @@ func New(t testing.TB, opts ...Option) *App {
 	}
 
 	return app
+}
+
+// Shutdown stops the application: its job workers, scheduler, modules,
+// session store and database. New arranges for it to run when the test ends.
+// A test may also call it itself; the application is stopped once, and every
+// later call, the cleanup's included, returns what the first one did.
+func (a *App) Shutdown(ctx context.Context) error {
+	a.shutdown.Do(func() { a.shutdownErr = a.Tjo.Shutdown(ctx) })
+	return a.shutdownErr
 }
 
 // Router is the application's router, with every framework middleware on it.
