@@ -1,6 +1,8 @@
 package urlsigner
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +43,7 @@ func TestSigner_GenerateTokenFromString(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			token := signer.GenerateTokenFromString(tt.data)
-			
+
 			if token == "" {
 				t.Error("Expected non-empty token")
 			}
@@ -211,7 +213,7 @@ func TestSigner_LongURL(t *testing.T) {
 	longURL := "http://example.com" + longPath
 
 	token := signer.GenerateTokenFromString(longURL)
-	
+
 	if token == "" {
 		t.Error("Expected non-empty token for long URL")
 	}
@@ -237,7 +239,7 @@ func TestSigner_SpecialCharacters(t *testing.T) {
 	for _, url := range tests {
 		t.Run(url, func(t *testing.T) {
 			token := signer.GenerateTokenFromString(url)
-			
+
 			if token == "" {
 				t.Error("Expected non-empty token")
 			}
@@ -246,5 +248,82 @@ func TestSigner_SpecialCharacters(t *testing.T) {
 				t.Error("Expected token to be verifiable")
 			}
 		})
+	}
+}
+
+func TestSigner_Verify(t *testing.T) {
+	signer := &Signer{
+		Secret: []byte("test-secret-key-32-bytes-long!!!"),
+	}
+	other := &Signer{
+		Secret: []byte("different-secret-key-32-bytes!!!"),
+	}
+
+	token := signer.GenerateTokenFromString("http://example.com/activate?email=a@b.com")
+
+	if err := signer.Verify(token, time.Hour); err != nil {
+		t.Fatalf("Verify valid token returned unexpected error: %v", err)
+	}
+
+	if err := signer.Verify(token, 0); !errors.Is(err, ErrExpiredToken) {
+		t.Errorf("Verify with 0 maxAge: got %v, want ErrExpiredToken", err)
+	}
+
+	if err := other.Verify(token, time.Hour); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify with wrong secret: got %v, want ErrInvalidToken", err)
+	}
+
+	tamperedURL := strings.Replace(token, "a@b.com", "evil@b.com", 1)
+	if err := signer.Verify(tamperedURL, time.Hour); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify tampered URL: got %v, want ErrInvalidToken", err)
+	}
+
+	// Flip the last character of the token to corrupt the MAC.
+	last := token[len(token)-1]
+	flipped := byte('A')
+	if last == 'A' {
+		flipped = 'B'
+	}
+	tamperedMAC := token[:len(token)-1] + string(flipped)
+	if err := signer.Verify(tamperedMAC, time.Hour); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify tampered MAC: got %v, want ErrInvalidToken", err)
+	}
+
+	if err := signer.Verify("not-a-signed-url", time.Hour); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify malformed token: got %v, want ErrInvalidToken", err)
+	}
+}
+
+// TestSigner_ExpiredRejectsTamperedToken verifies that Expired checks the MAC
+// before trusting the embedded timestamp. With go-alone, Expired parsed the
+// unauthenticated timestamp, so a tampered token with a fresh timestamp
+// reported expired=false.
+func TestSigner_ExpiredRejectsTamperedToken(t *testing.T) {
+	signer := &Signer{
+		Secret: []byte("test-secret-key-32-bytes-long!!!"),
+	}
+	other := &Signer{
+		Secret: []byte("different-secret-key-32-bytes!!!"),
+	}
+
+	token := signer.GenerateTokenFromString("http://example.com/activate?email=a@b.com")
+
+	if !other.Expired(token, 60) {
+		t.Error("Expired should fail closed (return true) when signature does not verify")
+	}
+
+	tamperedURL := strings.Replace(token, "a@b.com", "evil@b.com", 1)
+	if !signer.Expired(tamperedURL, 60) {
+		t.Error("Expired should fail closed (return true) for a tampered URL")
+	}
+}
+
+func TestNoGoAloneDependency(t *testing.T) {
+	data, err := os.ReadFile("../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "github.com/bwmarrin/go-alone") {
+		t.Error("go.mod still requires github.com/bwmarrin/go-alone")
 	}
 }
