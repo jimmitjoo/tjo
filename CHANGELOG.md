@@ -7,6 +7,12 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking: consolidate JSON helpers into `api` and move HTML sanitization to `sanitize` (#112)
+
+- **`Tjo.ReadJson`, `Tjo.WriteJson`, `Tjo.WriteXML` and `tjo.ErrDuplicateJSONKey` are removed** from the root package. Use `api.ReadJSON` (same 1 MiB cap, duplicate-key check and single-object enforcement, returning `api.ErrDuplicateJSONKey`) and `api.JSON`, `api.RawJSON`, `api.XML` or `api.Unauthorized` instead. Generated `auth-token` middleware now calls `api.Unauthorized`.
+- **`Validation.SanitizeHTML` and `Validation.SanitizeRichText` move to the opt-in `sanitize` package** (`sanitize.HTML` and `sanitize.RichText`). The root package no longer imports `github.com/microcosm-cc/bluemonday` or its HTML/CSS parser dependencies.
+- **`tjo.NewValidation(ctx)` and `Validation.RequiredValue(field, value)`** allow validating fields decoded from JSON structs without `*Tjo` or `url.Values`.
+
 ### Breaking: the core imports no opt-in module (#97)
 
 The readme said "import only what you need", and the core imported every
