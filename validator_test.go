@@ -1,6 +1,14 @@
 package tjo
 
-import "testing"
+import (
+	"context"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // TestValidatorPrimitivesReplaceGovalidator covers the four checks that used to
 // come from github.com/asaskevich/govalidator, whose unversioned module path is
@@ -18,9 +26,9 @@ func TestValidatorPrimitivesReplaceGovalidator(t *testing.T) {
 		}
 		for _, bad := range []string{
 			"", "plain", "no@tld", "@example.com", "a@@b.com",
-			"Bob <bob@example.com>",     // display name is not a bare address
-			"a@b.com, c@d.com",          // list, not a single address
-			"a@b.com\nBcc: e@f.com",     // header injection attempt
+			"Bob <bob@example.com>", // display name is not a bare address
+			"a@b.com, c@d.com",      // list, not a single address
+			"a@b.com\nBcc: e@f.com", // header injection attempt
 		} {
 			if isEmail(bad) {
 				t.Errorf("isEmail(%q) = true, want false", bad)
@@ -68,4 +76,43 @@ func TestValidatorPrimitivesReplaceGovalidator(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRootDoesNotImportBluemonday(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(".", name), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range f.Imports {
+			if strings.Contains(imp.Path.Value, "microcosm-cc/bluemonday") {
+				t.Errorf("%s imports bluemonday; HTML sanitization belongs in the opt-in sanitize package", name)
+			}
+		}
+	}
+}
+
+func TestNewValidationAndRequiredValue(t *testing.T) {
+	v := NewValidation(context.Background())
+	v.RequiredValue("name", "   ")
+	v.RequiredValue("email", "alice@example.com")
+
+	if v.Valid() {
+		t.Fatal("expected validation to fail on blank name")
+	}
+	if _, ok := v.Errors["name"]; !ok {
+		t.Error("expected error on field 'name'")
+	}
+	if _, ok := v.Errors["email"]; ok {
+		t.Errorf("unexpected error on field 'email': %q", v.Errors["email"])
+	}
 }
