@@ -27,10 +27,10 @@ var mailer = Mail{
 }
 
 func TestMain(m *testing.M) {
-	// Honour -short like the rest of the repo does. This module is not covered
-	// by `go test ./...` from the root (it is a separate module in go.work), so
-	// nobody noticed it started a container regardless. It also binds host port
-	// 1026 unconditionally and log.Fatals if anything else already has it.
+	// Honour -short like the rest of the repo does. While this was a separate
+	// module, `go test ./...` from the root did not reach it, so nobody noticed
+	// it started a container regardless. It also binds host port 1026
+	// unconditionally and log.Fatals if anything else already has it.
 	//
 	// Skip only the container, not the whole package: the tests that do not
 	// need an SMTP server still run, and call requiresMailServer if they do.

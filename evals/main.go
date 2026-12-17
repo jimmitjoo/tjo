@@ -269,8 +269,8 @@ func (e *env) installSkills() error {
 	return os.CopyFS(target, os.DirFS(source))
 }
 
-// repoRoot walks up from the working directory looking for go.work, so the
-// suite finds the bundle whichever directory it was started from.
+// repoRoot walks up from the working directory to the framework's go.mod, so
+// the suite finds the bundle whichever directory it was started from.
 func repoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -278,12 +278,13 @@ func repoRoot() (string, error) {
 	}
 
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.work")); err == nil {
+		if mod, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil &&
+			strings.HasPrefix(string(mod), "module github.com/jimmitjoo/tjo\n") {
 			return dir, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("no go.work above %s", dir)
+			return "", fmt.Errorf("no framework go.mod above %s", dir)
 		}
 		dir = parent
 	}

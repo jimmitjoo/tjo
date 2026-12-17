@@ -18,16 +18,15 @@ concurrency:
 
 jobs:
   test:
-    # One job per Go module. This repo is a workspace (see go.work): `go test
-    # ./...` from the root covers the root module ONLY and silently skips
-    # email, otel, sms and websocket entirely. Running them separately is the
-    # whole point of this matrix.
+    # One module since v0.15.0. This was a matrix over six while email, llm,
+    # otel, sms and websocket were separate modules that a root-level ./...
+    # silently skipped. It stays a one-entry matrix so the job keeps its name.
     name: ${{ matrix.module }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        module: ['.', 'email', 'llm', 'otel', 'sms', 'websocket']
+        module: ['.']
 
     # Cheap enough to run for every module in the matrix rather than splitting
     # the job in two; only the root module reads the DSN.
@@ -191,7 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: ['.', 'email', 'llm', 'otel', 'sms', 'websocket']
+        module: ['.']
 
     steps:
       - uses: actions/checkout@v7
@@ -239,9 +238,6 @@ jobs:
           {
             echo ""
             echo "replace github.com/jimmitjoo/tjo => $GITHUB_WORKSPACE"
-            for m in email llm otel sms websocket; do
-              echo "replace github.com/jimmitjoo/tjo/$m => $GITHUB_WORKSPACE/$m"
-            done
           } >> cmd/tjo/templates/go.mod.txt
 
       - name: Build the CLI

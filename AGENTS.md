@@ -1,29 +1,21 @@
 # AGENTS.md
 
-## Read this first: `go test ./...` does not test this repository
+## One module
 
-This is a Go **workspace** (`go.work`). `email`, `llm`, `otel`, `sms` and
-`websocket` are separate modules. From the repository root, `go build ./...`,
-`go vet ./...`, `go test ./...` and `govulncheck ./...` all cover the root
-module **only** and silently skip the other five.
-
-That blind spot shipped six defects (#25–#28) and 71 reachable vulnerabilities
-behind a green build. Run everything per module, or use the make targets, which
-already do:
+`email`, `llm`, `otel`, `sms` and `websocket` are packages of the root module.
+They used to be separate modules in a Go workspace, and a root-level
+`go test ./...` silently skipped all five: six defects (#25 to #28) and 71
+reachable vulnerabilities shipped behind a green build that way. Since v0.15.0
+there is one `go.mod`, so the plain commands cover everything:
 
 ```bash
-make test        # all six modules
-make vuln        # govulncheck, all six modules
+go build ./... && go vet ./... && go test -short -race ./...
+make vuln
 ```
 
-Per module, by hand:
-
-```bash
-for m in . email llm otel sms websocket; do (cd $m && go build ./... && go vet ./... && go test -short -race ./...); done
-```
-
-`go mod tidy` has the same trap. Run it in each module directory; a tidy from
-the root does not reach the submodules.
+A package that only an application opts into stays out of applications that do
+not import it: the go command links packages, not modules. `deps_test.go`
+holds the core's own closure to that.
 
 ## Generate code, do not write it
 
@@ -91,7 +83,7 @@ Two recurring failure modes in this codebase, both of which have shipped:
 | `security/` | throttling, headers, validation |
 | `admin/` | model-driven CRUD panel |
 | `ops/` | self-hosted operations dashboard |
-| `email/`, `llm/`, `otel/`, `sms/`, `websocket/` | **separate modules** |
+| `email/`, `llm/`, `otel/`, `sms/`, `websocket/` | opt-in packages, linked only when imported |
 
 ## Conventions
 

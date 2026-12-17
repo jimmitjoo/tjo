@@ -3,11 +3,13 @@
 Tjo uses opt-in modules for SMS, Email, WebSocket, OpenTelemetry and LLMs.
 Import only what you need.
 
-Each is a **separate Go module** with its own `go.mod`, tagged in lockstep with
-the framework. Each requires the framework, and the framework requires none of
-them, so the framework is tagged first and the modules after it. The rule for what becomes a module is dependency weight: a module
-exists when it would otherwise put a vendor SDK in the graph of every
-application that does not use it.
+Each is a package of the framework's one Go module, so there is nothing extra to
+`go get`. What keeps them out of an application is that the go command links
+packages, not modules: an application that does not import `email` does not
+carry its mail vendors. The rule for what becomes an opt-in package is
+dependency weight: it exists when it would otherwise put a vendor SDK in every
+application that does not use it. Until v0.15.0 they were separate Go modules;
+see the changelog for the one-line upgrade.
 
 The core imports none of them. It declares what it needs (`tjo.Mailer`,
 `tjo.SMSSender`, `tjo.Tracer`, `cache.Cache`, `filesystems.FS`), and a module

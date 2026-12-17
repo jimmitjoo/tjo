@@ -165,15 +165,9 @@ To run tests without Docker:
 
 ### Modules
 
-This repository is a Go workspace (see `go.work`). `go test ./...` from the root
-covers the **root module only** — it does not reach `email`, `otel`, `sms` or
-`websocket`, which are separate modules. To run everything:
-
-```bash
-for m in . email otel sms websocket; do (cd $m && go test -short -race ./...); done
-```
-
-CI does exactly this, one job per module.
+This repository is one Go module, so `go test ./...` from the root covers
+everything, `email`, `llm`, `otel`, `sms` and `websocket` included. Until
+v0.15.0 those were separate modules that a root-level `./...` skipped.
 
 For CI/CD pipelines, use the standard test command without colors:
 
