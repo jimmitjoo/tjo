@@ -107,6 +107,9 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	if err != nil {
 		return fmt.Errorf("configuration error: %w", err)
 	}
+	if err := g.Config.RequireEncryptionKey(); err != nil {
+		return fmt.Errorf("configuration error: %w", err)
+	}
 
 	// Identity has to be set before anything reads it. setupStructuredLogging
 	// stamps AppName and Version onto every log line and every health check,
@@ -227,6 +230,8 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		return fmt.Errorf("session setup: %w", err)
 	}
 	g.EncryptionKey = g.Config.App.EncryptionKey
+
+	g.HTTP.Security = defaultSecurityConfig(g.Debug)
 
 	// Setup HTTP router. Must come after InitSession: routes() gates
 	// SessionLoad and NoSurf behind a non-nil g.HTTP.Session, so building the

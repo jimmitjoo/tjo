@@ -1,0 +1,23 @@
+{{extends "./layouts/base.jet"}}
+
+{{block browserTitle()}}Tjo{{end}}
+
+{{block css()}}
+
+{{end}}
+
+{{block pageContent()}}
+    <div class="py-24 sm:py-32">
+        <div class="mx-auto max-w-7xl px-6 lg:px-8">
+            <div class="mx-auto max-w-2xl text-center">
+                <img src="/public/images/tjo-logo.webp" alt="Tjo" class="mb-5 mx-auto w-96"/>
+                <h1 class="mx-auto max-w-2xl text-3xl font-bold tracking-tight text-gray-900 sm:text-4xl">Tjo</h1>
+                <p class="text-gray-500 mt-5">Go build something awesome</p>
+            </div>
+        </div>
+    </div>
+{{end}}
+
+{{block js()}}
+
+{{end}}

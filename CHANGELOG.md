@@ -106,7 +106,68 @@ All predate this change; upper/db hit the same ones.
   timestamp. `Chunk` and `ChunkByID` drop the dialect (and so emit `?` on
   PostgreSQL), and `ChunkByID` never advances past the first chunk.
 
+### Breaking: the framework mounts the security headers, and refuses an empty `KEY`
+
+Two controls existed only if the application remembered them (#93).
+
+**Security headers and CORS.** They were one line in the skeleton's
+`routes.go`. An application that did not start from the skeleton, or lost the
+line in a refactor, served without CSP, frame protection or `nosniff`, and
+nothing failed. `tjo.New` now mounts the headers on every router, outside the
+session and CSRF middleware, from `security.ProductionSecurityConfig()` or, with
+`DEBUG=true`, `security.DevelopmentSecurityConfig()`. CORS is added when
+`CORS_ALLOWED_ORIGINS` names an origin; with none, preflights still reach
+`api.CORS` or the application's own CORS middleware. Adjust the policy through
+`app.HTTP.Security` after `New`; turn it off with
+`app.HTTP.DisableSecurityMiddleware()`, never by omission. `PATCH` is now among
+the default CORS methods.
+
+Request bodies are capped at `app.HTTP.Security.MaxRequestBytes`, 32 MiB by
+default (it was 10 MB in `SecureMiddleware`, which at the root refused the admin
+panel's uploads). The default leaves out `SecureMiddleware`'s 30 second handler
+timeout: `http.TimeoutHandler` can neither flush nor hijack, so on the root
+router it breaks every SSE stream and WebSocket upgrade. Applications built from
+the skeleton had both problems. Tighten the cap and add a timeout per route
+where they fit.
+
+The root CORS layer answers only for the origins in
+`app.HTTP.Security.AllowedOrigins` and lets every other request through, so an
+API group can allow more origins than the application as a whole.
+`CrossOriginProtection` trusts that same list. It used to read
+`CORS_ALLOWED_ORIGINS` for itself, and an origin added in code could preflight
+but not send. `tjo make auth` finds the `routes()` method by parsing the file
+and no longer depends on a comment being where the skeleton put it.
+
+**Upgrading:** delete this line from `routes.go`, and the `securityConfig()`
+method with it:
+
+```go
+a.App.HTTP.Router.Use(security.SecureMiddleware(a.securityConfig()))
+```
+
+Left in place it runs a second time behind the framework's layer and logs a
+warning once. The headers still come out as the application set them, but CORS
+preflights are answered by the outer layer, so customised CORS methods or
+headers belong in `app.HTTP.Security`. `tjo make auth` accepts both layouts.
+
+**An empty `KEY` is an error outside debug mode.** The length check ran only
+when a key was set, and `urlsigner` signed activation and password-reset links
+with an empty secret, so anyone could forge them. An application with an empty
+`KEY` and `DEBUG=false` now stops in `tjo.New` with a message naming the
+variable (`Config.RequireEncryptionKey`). The CLI loads the same configuration
+and does not refuse, so `tjo make key` and `tjo migrate` work in a project that
+has no key yet. `tjo new` has always generated one.
+
 ### Changed
+
+- **The project skeleton is now embedded in the `tjo` CLI.** `tjo new` extracts
+  the skeleton directly from the binary instead of cloning
+  `github.com/jimmitjoo/tjo-bare` over the network, so scaffolding works offline
+  and always matches the CLI's framework version. `github.com/go-git/go-git/v5`
+  and fifteen transitive indirect dependencies have been removed from the root
+  `go.mod`. Generated projects no longer include `tjo-bare`'s internal
+  `.github/workflows/build.yml` drift-check workflow; its smoke test and CSS
+  sync check now run in this repository's `scaffold` CI job.
 
 - **The Go floor is 1.26** (was 1.25), in the framework, the five modules and
   the `go.mod` that `tjo new` writes. Go 1.25 left upstream support when 1.27

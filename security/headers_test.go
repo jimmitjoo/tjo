@@ -1,10 +1,14 @@
 package security
 
 import (
+	"bytes"
 	"crypto/tls"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -513,5 +517,44 @@ func TestHSTSIsNotSentOverPlainHTTP(t *testing.T) {
 				t.Errorf("Strict-Transport-Security is %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestSecureMiddlewareBehindTheFrameworkLayerSaysSo: a project from a skeleton
+// up to v0.14.0 mounts SecureMiddleware in its own routes.go, behind the layer
+// the framework now mounts itself. Each header must still come out once, and
+// the application must be told, once, that its own CORS settings are no longer
+// the ones answering preflights.
+func TestSecureMiddlewareBehindTheFrameworkLayerSaysSo(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	warnMountedTwice = sync.Once{}
+
+	config := DefaultSecurityConfig()
+	handler := HeadersAndCORS(config)(SecureMiddleware(config)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+
+	for range 2 {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+
+		for _, h := range []string{"Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options"} {
+			if got := w.Header().Values(h); len(got) != 1 {
+				t.Errorf("%s was sent %d times: %q", h, len(got), got)
+			}
+		}
+	}
+
+	if got := strings.Count(logged.String(), "SecureMiddleware is mounted behind"); got != 1 {
+		t.Errorf("the double mount was reported %d times over two requests, want once:\n%s", got, logged.String())
+	}
+
+	// Mounted on its own, as every application did before, it has nothing to say.
+	logged.Reset()
+	warnMountedTwice = sync.Once{}
+	alone := SecureMiddleware(config)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	alone.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if logged.Len() != 0 {
+		t.Errorf("SecureMiddleware on its own logged: %s", logged.String())
 	}
 }

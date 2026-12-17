@@ -3,7 +3,7 @@
 [![CI](https://github.com/jimmitjoo/tjo/actions/workflows/ci.yml/badge.svg)](https://github.com/jimmitjoo/tjo/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/jimmitjoo/tjo/badge)](https://scorecard.dev/viewer/?uri=github.com/jimmitjoo/tjo)
 
-![alt tjo](https://raw.githubusercontent.com/jimmitjoo/tjo-bare/main/public/images/tjo-logo.webp)
+![alt tjo](cmd/tjo/skeleton/public/images/tjo-logo.webp)
 
 Tjo is a modern, full-featured web application framework for Go that provides everything you need to build scalable web applications quickly and securely.
 
@@ -264,6 +264,7 @@ OTEL_ENDPOINT=localhost:4317
 ## Security
 
 - Cross-origin request protection (`net/http.CrossOriginProtection`) and CSRF tokens
+- Security headers (CSP, HSTS, frame protection) and CORS on every response, mounted by `tjo.New`
 - Rate limiting and throttling, with trusted-proxy-aware client IP resolution
 - Input validation and sanitization
 - SQL injection prevention
