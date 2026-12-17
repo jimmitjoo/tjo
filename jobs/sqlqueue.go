@@ -272,7 +272,21 @@ func (q *SQLQueue) PushTx(ctx context.Context, tx *sql.Tx, job *Job) error {
 // that token. A worker's name cannot do that job. Names repeat, across
 // processes ("default-worker-1" exists in every instance) and across claims by
 // one worker, and a write fenced on a name that repeats is not fenced.
+//
+// A claim is not interrupted halfway. ctx is honoured before it starts; once
+// it has started it runs to its end under a deadline of its own. The claim
+// used to run under ctx, and a deadline or a cancellation landing while the
+// statement was in flight left the row claimed in the database and an error in
+// the caller's hands: claimed by nobody, an attempt spent, and out of the
+// queue until LockTimeout. Every worker being stopped is a Pop being cancelled,
+// so every shutdown could strand a job per worker.
 func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
+	defer cancel()
+
 	now := q.clock()
 	stale := now.Add(-q.LockTimeout)
 	token := workerID + "/" + generateJobID()
@@ -286,11 +300,42 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 	} else {
 		job, err = q.claimSkipLocked(ctx, token, now, stale)
 	}
-	if err != nil {
+
+	switch {
+	case err == nil:
+		job.lease = token
+		return job, nil
+	case errors.Is(err, ErrNoJob):
 		return nil, err
 	}
-	job.lease = token
-	return job, nil
+
+	// An error does not say the claim was not made: a commit can be applied
+	// and its answer lost. Nobody will ever hold this token, so whatever it
+	// claimed goes back.
+	q.unclaim(token)
+	return nil, err
+}
+
+// claimTimeout bounds a claim that no longer answers to its caller's context.
+const claimTimeout = 10 * time.Second
+
+// giveBack is the SET clause that returns a claimed job to the queue as if it
+// had not been claimed: waiting, unlocked, and with the attempt the claim
+// counted given back. scheduled_at is left alone, since the job was due when
+// it was claimed.
+const giveBack = `status = 'pending', locked_at = NULL, locked_by = NULL,
+	attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?`
+
+// unclaim undoes a claim whose job never reached a caller. Best effort: if the
+// database cannot be reached now either, the row waits out LockTimeout, which
+// is what it would have done anyway.
+func (q *SQLQueue) unclaim(token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), claimTimeout)
+	defer cancel()
+
+	_, _ = q.db.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs SET `+giveBack+` WHERE queue = ? AND status = 'running' AND locked_by = ?`),
+		q.clock(), q.name, token)
 }
 
 // claimable is the WHERE clause shared by both strategies: this queue, due to
@@ -354,10 +399,14 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now, stale
 }
 
 func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now, stale time.Time) (*Job, error) {
-	// One statement: pick the row and take it at the same time, so two callers
-	// cannot both see it as claimable. SQLite serialises writers, so whichever
-	// UPDATE runs second matches nothing.
-	res, err := q.db.ExecContext(ctx,
+	// One statement: pick the row, take it and read it, so two callers cannot
+	// both see it as claimable. SQLite serialises writers, so whichever UPDATE
+	// runs second matches nothing.
+	//
+	// RETURNING, where this used to be an UPDATE and then a SELECT of the row
+	// just claimed. Between the two the claim was made and not yet in anyone's
+	// hands, and an error there left it that way.
+	row := q.db.QueryRowContext(ctx,
 		`UPDATE tjo_jobs
 		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
 		 WHERE id = (
@@ -365,22 +414,8 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now, stale tim
 			WHERE `+claimable+`
 			ORDER BY priority DESC, created_at ASC
 			LIMIT 1
-		 )`, now, token, now, q.name, now, stale)
-	if err != nil {
-		return nil, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		if err != nil {
-			return nil, err
-		}
-		return nil, ErrNoJob
-	}
-
-	// The claim is committed. Cancelling now would leave the row locked and an
-	// attempt spent until LockTimeout, so the read-back ignores cancellation.
-	row := q.db.QueryRowContext(context.WithoutCancel(ctx),
-		`SELECT id, type, payload, attempts, max_attempts FROM tjo_jobs
-		 WHERE locked_by = ? AND status = 'running'`, token)
+		 )
+		 RETURNING id, type, payload, attempts, max_attempts`, now, token, now, q.name, now, stale)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -690,14 +725,11 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 
-	// A claimant name of its own, per call. The SQLite claim reads its row
-	// back by this name, and with one shared name two workers could each read
-	// back the row the other had claimed: one job ran twice and the other sat
-	// locked until LockTimeout.
-	claimant := "pop-" + generateJobID()
-
 	for {
-		job, err := q.TryPop(ctx, claimant)
+		// A job, when there is one, even if ctx ended while it was being
+		// claimed. The caller holds it now and has to settle or release it;
+		// returning ctx's error instead would drop a claimed job on the floor.
+		job, err := q.TryPop(ctx, "pop")
 		if err == nil {
 			return job, nil
 		}

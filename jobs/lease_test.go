@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -254,6 +255,66 @@ func TestASettleRefusedOverALockIsTriedAgain(t *testing.T) {
 		}
 		if status, _, _ := lockOf(t, q, job.ID); status != "completed" {
 			t.Errorf("row is %s, want completed", status)
+		}
+	})
+}
+
+// A claim that is cut short by its caller's deadline must not leave the row
+// claimed by nobody.
+//
+// The claim ran under the caller's context, and only the read-back on SQLite
+// was shielded from it. A deadline landing while the claiming statement was in
+// flight returned an error for a claim the database had made: of 3000 jobs
+// popped under deadlines of a few milliseconds, several were left 'running'
+// under a token no caller ever received, an attempt spent, until LockTimeout.
+// A worker being stopped is a Pop being cancelled, so this is what a shutdown
+// did.
+func TestAClaimCutShortByItsDeadlineIsNotLeftClaimed(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+
+		const jobs = 3000
+		tx, err := q.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < jobs; i++ {
+			if err := q.PushTx(ctx, tx, NewJob("work", "default", nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Workers that pop under deadlines about as long as a claim takes, and
+		// complete whatever they are given.
+		var wg sync.WaitGroup
+		stop := time.Now().Add(3 * time.Second)
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; time.Now().Before(stop); i++ {
+					deadline := time.Duration(500+(i*37+w*101)%6000) * time.Microsecond
+					short, cancel := context.WithTimeout(ctx, deadline)
+					job, err := q.TryPop(short, "w")
+					cancel()
+					if err != nil {
+						continue
+					}
+					if err := q.Complete(ctx, job); err != nil {
+						t.Errorf("Complete: %v", err)
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		// Everything handed out was completed, so a row still running is one
+		// that was claimed and handed to nobody.
+		if n := q.CountByStatus(JobStatusRunning); n != 0 {
+			t.Errorf("%d of %d rows are claimed and nobody holds them", n, jobs)
 		}
 	})
 }
