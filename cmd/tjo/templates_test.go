@@ -255,6 +255,69 @@ func TestTheLoginViewIsTranslatable(t *testing.T) {
 	}
 }
 
+// TestBuildTemplatesTargetExistingMainPackage guards Dockerfile, air.toml and
+// the deploy Makefile against pointing `go build` at a directory (such as
+// ./cmd/web) that the project skeleton does not have. See issue #120.
+func TestBuildTemplatesTargetExistingMainPackage(t *testing.T) {
+	skeletonDir := filepath.Join(t.TempDir(), "demo")
+	if err := extractSkeleton(skeletonDir); err != nil {
+		t.Fatalf("extractSkeleton: %v", err)
+	}
+
+	extractGoBuildTarget := func(t *testing.T, tmplPath string) string {
+		t.Helper()
+		raw, err := templateFS.ReadFile(tmplPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", tmplPath, err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "BINARY_PATH :=") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "BINARY_PATH :="))
+			}
+			if idx := strings.Index(line, "go build "); idx >= 0 {
+				cmd := strings.TrimRight(line[idx:], `"`)
+				fields := strings.Fields(cmd)
+				return fields[len(fields)-1]
+			}
+		}
+		t.Fatalf("no go build target found in %s", tmplPath)
+		return ""
+	}
+
+	assertMainPackage := func(t *testing.T, tmplPath, relTarget string) {
+		t.Helper()
+		targetDir := filepath.Join(skeletonDir, filepath.FromSlash(relTarget))
+		entries, err := os.ReadDir(targetDir)
+		if err != nil {
+			t.Errorf("%s builds %q, which does not exist in a generated project: %v", tmplPath, relTarget, err)
+			return
+		}
+		fset := token.NewFileSet()
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, filepath.Join(targetDir, e.Name()), nil, parser.PackageClauseOnly)
+			if err == nil && f.Name.Name == "main" {
+				return
+			}
+		}
+		t.Errorf("%s builds %q, which contains no package main in a generated project", tmplPath, relTarget)
+	}
+
+	for _, tmplPath := range []string{
+		"templates/docker/Dockerfile.txt",
+		"templates/docker/air.toml.txt",
+		"templates/deploy/Makefile.txt",
+	} {
+		t.Run(tmplPath, func(t *testing.T) {
+			target := extractGoBuildTarget(t, tmplPath)
+			assertMainPackage(t, tmplPath, target)
+		})
+	}
+}
+
 // Generated code queries through the framework's query builder, and nothing
 // else (#94). Models used to be generated against upper/db while the docs
 // taught the query builder, so a reader of either learned a different
