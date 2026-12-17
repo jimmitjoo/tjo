@@ -80,7 +80,17 @@ func NewDataService() *DataService {
 
 // BackgroundService handles background jobs, scheduling, mail, and SMS
 type BackgroundService struct {
-	Jobs        *jobs.JobManager
+	Jobs *jobs.JobManager
+
+	// Queue is the default job queue when a database is configured, and nil
+	// otherwise. Enqueue through Jobs; use Queue for PushTx, which enqueues in
+	// the caller's transaction, and to hand the queue to the ops dashboard.
+	Queue *jobs.SQLQueue
+
+	// Workflows stores the checkpoints of durable workflows, in the same
+	// database. Nil without one, because workflows need a queue that can park.
+	Workflows *jobs.Workflows
+
 	Scheduler   *cron.Cron
 	Mail        email.Mail
 	SMS         sms.SMSProvider

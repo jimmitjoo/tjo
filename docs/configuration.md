@@ -264,13 +264,17 @@ LOG_FORMAT=json
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `JOB_WORKERS` | Number of worker goroutines | `5` | No |
-| `JOB_ENABLE_PERSISTENCE` | Persist jobs to database | `false` | No |
+| `JOB_ENABLE_PERSISTENCE` | Deprecated and ignored | - | No |
+
+With a database configured, `app.Background.Jobs` stores its jobs in it
+(`jobs.SQLQueue`, table `tjo_jobs`), so queued jobs survive a restart and
+workflows can sleep. `New` creates the tables. Without a database the queue is
+in memory, and enqueueing a job registered with `RegisterWorkflow` is an error.
 
 ### Example
 
 ```env
 JOB_WORKERS=10
-JOB_ENABLE_PERSISTENCE=true
 ```
 
 ---
@@ -475,7 +479,6 @@ LOG_FORMAT=json
 
 # Background Jobs
 JOB_WORKERS=10
-JOB_ENABLE_PERSISTENCE=true
 
 # CORS
 CORS_ALLOWED_ORIGINS=https://app.myapp.com

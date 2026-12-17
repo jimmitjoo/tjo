@@ -147,3 +147,27 @@ func TestSQLiteDriverIsPureGo(t *testing.T) {
 		t.Error("go.mod still requires github.com/mattn/go-sqlite3; all packages and tests must use modernc.org/sqlite")
 	}
 }
+
+// TestSQLiteWaitsForTheWriteLock: without a busy timeout every concurrent
+// write failed at once with SQLITE_BUSY, which the queue's workers hit on
+// their first poll, including when recording a completed job.
+func TestSQLiteWaitsForTheWriteLock(t *testing.T) {
+	g := &Tjo{}
+	for _, dsn := range []string{
+		filepath.Join(t.TempDir(), "plain.db"),
+		filepath.Join(t.TempDir(), "query.db") + "?_pragma=foreign_keys(1)",
+	} {
+		db, err := g.OpenDB("sqlite", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var timeout int
+		if err := db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if timeout < 1000 {
+			t.Errorf("%s: busy_timeout = %d ms", dsn, timeout)
+		}
+	}
+}

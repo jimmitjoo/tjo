@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
@@ -62,6 +63,53 @@ func postgresQueue(t *testing.T) *SQLQueue {
 		t.Fatal(err)
 	}
 	return q
+}
+
+// mysqlQueue is postgresQueue for MySQL. It runs where TJO_TEST_MYSQL_DSN is
+// set, which CI does for the root module, for example
+//
+//	TJO_TEST_MYSQL_DSN='root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC'
+//
+// parseTime and loc=UTC are what the framework's own DSN sets.
+func mysqlQueue(t *testing.T) *SQLQueue {
+	t.Helper()
+
+	dsn := os.Getenv("TJO_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TJO_TEST_MYSQL_DSN is not set")
+	}
+
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Ping(); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	t.Cleanup(func() {
+		db.Exec("DROP TABLE IF EXISTS tjo_jobs")
+		db.Close()
+	})
+
+	q := NewSQLQueue(db, "default", DialectMySQL)
+	if _, err := db.Exec("DROP TABLE IF EXISTS tjo_jobs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+// eachSQLQueue runs fn against SQLite, PostgreSQL and MySQL. The two servers
+// skip unless their DSN is set. A guarantee about claiming or settling that is
+// only tested on SQLite is tested on the one database that gets it from a
+// single writer instead of from row locks.
+func eachSQLQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
+	t.Helper()
+	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteQueue(t)) })
+	t.Run("postgres", func(t *testing.T) { fn(t, postgresQueue(t)) })
+	t.Run("mysql", func(t *testing.T) { fn(t, mysqlQueue(t)) })
 }
 
 // TestPushTxRollbackDoesNotEnqueue is the whole reason this queue exists.
@@ -238,7 +286,14 @@ func TestFailRetriesThenGivesUp(t *testing.T) {
 		t.Error("a job scheduled for retry was claimable immediately")
 	}
 
-	claimed.Attempts = claimed.MaxAttempts
+	// The second and last attempt, once the backoff has passed.
+	if _, err := q.db.Exec(`UPDATE tjo_jobs SET scheduled_at = ?`, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err = q.TryPop(ctx, "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := q.Fail(ctx, claimed, errors.New("still down")); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +313,7 @@ func TestCompleteRemovesTheJobFromTheQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Complete(ctx, job.ID); err != nil {
+	if err := q.Complete(ctx, job); err != nil {
 		t.Fatal(err)
 	}
 
@@ -270,18 +325,96 @@ func TestCompleteRemovesTheJobFromTheQueue(t *testing.T) {
 	}
 }
 
-func TestScheduledJobsAreNotClaimedEarly(t *testing.T) {
-	q := sqliteQueue(t)
-	ctx := context.Background()
+// A delayed job waits for its time and then runs.
+//
+// This used to assert only the first half, with a job an hour away, and that
+// half passed for the wrong reason: WithScheduledAt marks the job 'scheduled',
+// the claim took 'pending' and 'retrying', so the job was not claimed early
+// because it was never going to be claimed at all.
+func TestADelayedJobIsClaimedWhenItsTimeComesAndNotBefore(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
 
-	job := NewJob("work", "default", nil).WithScheduledAt(time.Now().Add(time.Hour))
-	if err := q.Push(job); err != nil {
-		t.Fatal(err)
-	}
+		due := time.Now().Add(400 * time.Millisecond)
+		job := NewJob("work", "default", nil).WithScheduledAt(due)
+		if err := q.Push(job); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
-		t.Error("a job scheduled for the future was claimed now")
-	}
+		if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
+			t.Fatalf("a job scheduled for later was claimed now: %v", err)
+		}
+		if n := q.Size(); n != 1 {
+			t.Errorf("Size() = %d, want 1: a delayed job is waiting", n)
+		}
+
+		time.Sleep(time.Until(due) + 100*time.Millisecond)
+
+		got, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatalf("a delayed job was not claimable after its time: %v", err)
+		}
+		if got.ID != job.ID {
+			t.Errorf("claimed %s, want %s", got.ID, job.ID)
+		}
+	})
+}
+
+// The same through the path an application takes: JobManager.EnqueueIn and a
+// worker. With a database this job stayed at 'scheduled' and never ran; it was
+// still there six seconds after a 10 ms delay.
+func TestEnqueueInRunsTheJobOnAnSQLQueue(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		cfg := DefaultManagerConfig()
+		cfg.DefaultWorkers = 2
+		cfg.MaxQueueSize = 0
+		cfg.NewQueue = func(string) Queue { return q }
+		jm := NewJobManager(cfg)
+
+		ran := make(chan struct{}, 1)
+		jm.RegisterHandlerFunc("later", func(context.Context, *Job) error {
+			ran <- struct{}{}
+			return nil
+		})
+		if err := jm.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer jm.Stop()
+
+		if err := jm.EnqueueIn(NewJob("later", "", nil), 10*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a job enqueued with a 10 ms delay had not run after 5 s")
+		}
+	})
+}
+
+// Rows written as 'scheduled' before the fix, or by an older binary during a
+// rolling deploy, must still run.
+func TestARowStoredAsScheduledIsStillClaimed(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		job := NewJob("work", "default", nil)
+		if err := q.Push(job); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.db.Exec(q.rebind(
+			`UPDATE tjo_jobs SET status = 'scheduled', scheduled_at = ? WHERE id = ?`),
+			time.Now().UTC().Add(-time.Minute), job.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := q.TryPop(context.Background(), "w1")
+		if err != nil {
+			t.Fatalf("a due row at status 'scheduled' was not claimed: %v", err)
+		}
+		if got.ID != job.ID {
+			t.Errorf("claimed %s, want %s", got.ID, job.ID)
+		}
+	})
 }
 
 // SQLQueue must satisfy the existing Queue interface, so it drops into the
@@ -359,4 +492,283 @@ func TestPostgresPushTxRollbackDoesNotEnqueue(t *testing.T) {
 	if n := q.Size(); n != 0 {
 		t.Fatalf("%d jobs survived a rolled-back transaction", n)
 	}
+}
+
+// TestConcurrentPopsAreExclusive is TestConcurrentClaimsAreExclusive through
+// Pop, the path Worker takes. Pop claimed under one fixed name, "pop", and the
+// SQLite claim reads its row back by that name, so a worker could read back
+// the row another worker had just claimed: one job ran twice and the other sat
+// claimed until its lock went stale. Harmless with one worker, and the
+// default once tjo.New staffs an SQLQueue with five (issue #98).
+func TestConcurrentPopsAreExclusive(t *testing.T) {
+	q := sqliteQueue(t)
+
+	const jobs = 40
+	for i := 0; i < jobs; i++ {
+		if err := q.Push(NewJob("work", "default", map[string]any{"n": i})); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu     sync.Mutex
+		claims = map[string]int{}
+		total  int
+		wg     sync.WaitGroup
+	)
+
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				done := total >= jobs
+				mu.Unlock()
+				if done {
+					return
+				}
+
+				// Short, so some deadlines land between a claim and its
+				// read-back. That used to strand the claimed row until
+				// LockTimeout, and it would count here as missing.
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				job, err := q.Pop(ctx)
+				cancel()
+				if err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
+						return
+					}
+					t.Errorf("Pop: %v", err)
+					return
+				}
+				mu.Lock()
+				claims[job.ID]++
+				total++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(claims) != jobs {
+		t.Errorf("claimed %d distinct jobs, want %d", len(claims), jobs)
+	}
+	for id, n := range claims {
+		if n > 1 {
+			t.Errorf("job %s was claimed %d times", id, n)
+		}
+	}
+}
+
+// Jobs of one priority run in the order they were enqueued. MySQL's DATETIME
+// without a precision keeps whole seconds, so jobs enqueued within one second
+// shared a created_at and were claimed in whatever order the index held them.
+func TestJobsEnqueuedInTheSameSecondAreClaimedInOrder(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+
+		// Start of a second, so that a few milliseconds cannot straddle one.
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+
+		var want []string
+		for i := 0; i < 20; i++ {
+			job := NewJob("work", "default", nil)
+			job.CreatedAt = base.Add(time.Duration(i) * time.Millisecond)
+			if err := q.Push(job); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, job.ID)
+		}
+
+		for i, id := range want {
+			got, err := q.TryPop(ctx, "w1")
+			if err != nil {
+				t.Fatalf("claim %d: %v", i, err)
+			}
+			if got.ID != id {
+				t.Fatalf("claim %d returned a job enqueued out of turn", i)
+			}
+		}
+	})
+}
+
+// When a job comes due must not depend on the zone its time was written in.
+//
+// SQLite stores a time as the text it was given and compares text. Jobs were
+// stored in local time and the claim compared against UTC, so a job due a
+// minute ago in +02:00 was two hours from running, and one due in a minute in
+// -05:00 ran now. The zones are explicit because CI runs in UTC, where local
+// time and UTC are the same text and a test relying on the machine's zone
+// could not fail.
+func TestWhenAJobIsDueDoesNotDependOnItsTimeZone(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+		east := time.FixedZone("east", 2*60*60)
+		west := time.FixedZone("west", -5*60*60)
+
+		notYet := NewJob("work", "default", nil)
+		at := time.Now().In(west).Add(time.Minute)
+		notYet.ScheduledAt = &at
+		if err := q.Push(notYet); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
+			t.Fatalf("a job due in a minute, written in -05:00, was claimed now: %v, %v", got, err)
+		}
+
+		due := NewJob("work", "default", nil)
+		at = time.Now().In(east).Add(-time.Minute)
+		due.ScheduledAt = &at
+		due.CreatedAt = time.Now().In(east)
+		if err := q.Push(due); err != nil {
+			t.Fatal(err)
+		}
+		got, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatalf("a job due a minute ago, written in +02:00, was not claimable: %v", err)
+		}
+		if got.ID != due.ID {
+			t.Errorf("claimed %s, want %s", got.ID, due.ID)
+		}
+	})
+}
+
+// lockOf reads who holds a row and how it stands.
+func lockOf(t *testing.T, q *SQLQueue, id string) (status string, attempts int, lockedBy sql.NullString) {
+	t.Helper()
+	if err := q.db.QueryRow(q.rebind(`SELECT status, attempts, locked_by FROM tjo_jobs WHERE id = ?`), id).
+		Scan(&status, &attempts, &lockedBy); err != nil {
+		t.Fatal(err)
+	}
+	return status, attempts, lockedBy
+}
+
+// claimPast claims the one job in q as a worker whose claim then expires and
+// is taken over by another, and returns both claims: the stale and the live.
+func claimPast(t *testing.T, q *SQLQueue) (stale, live *Job) {
+	t.Helper()
+	ctx := context.Background()
+	q.LockTimeout = 50 * time.Millisecond
+
+	stale, err := q.TryPop(ctx, "worker-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+
+	// The same name on purpose. Every instance has a "default-worker-1", so a
+	// write fenced on the worker's name would not tell these two apart.
+	live, err = q.TryPop(ctx, "worker-1")
+	if err != nil {
+		t.Fatalf("the expired claim was not taken over: %v", err)
+	}
+	if live.ID != stale.ID {
+		t.Fatalf("claimed %s, want %s", live.ID, stale.ID)
+	}
+	return stale, live
+}
+
+// A worker that lost its claim must not be able to write the job's outcome.
+//
+// Complete, Fail and Park named the row by id and nothing else. A handler that
+// outlived its lock had its job taken and finished by another worker, and then
+// wrote over the result: a late Fail turned a completed row into 'retrying',
+// and a job that had succeeded ran again.
+func TestAWorkerThatLostItsClaimCannotSettleTheJob(t *testing.T) {
+	late := map[string]func(q *SQLQueue, stale *Job) error{
+		"Fail": func(q *SQLQueue, stale *Job) error {
+			return q.Fail(context.Background(), stale, errors.New("late"))
+		},
+		"Complete": func(q *SQLQueue, stale *Job) error {
+			return q.Complete(context.Background(), stale)
+		},
+		"Park": func(q *SQLQueue, stale *Job) error {
+			return q.Park(context.Background(), stale, time.Now().Add(time.Hour))
+		},
+	}
+
+	for name, write := range late {
+		t.Run(name+" after the job was completed", func(t *testing.T) {
+			eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+				if err := q.Push(NewJob("work", "default", nil)); err != nil {
+					t.Fatal(err)
+				}
+				stale, live := claimPast(t, q)
+				if err := q.Complete(context.Background(), live); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := write(q, stale); !errors.Is(err, ErrLeaseLost) {
+					t.Errorf("the late write returned %v, want ErrLeaseLost", err)
+				}
+				if status, attempts, _ := lockOf(t, q, stale.ID); status != "completed" || attempts != 2 {
+					t.Errorf("row is %s with %d attempts, want completed with 2: the late write changed it", status, attempts)
+				}
+			})
+		})
+
+		t.Run(name+" while another worker holds the job", func(t *testing.T) {
+			eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+				if err := q.Push(NewJob("work", "default", nil)); err != nil {
+					t.Fatal(err)
+				}
+				stale, live := claimPast(t, q)
+
+				if err := write(q, stale); !errors.Is(err, ErrLeaseLost) {
+					t.Errorf("the late write returned %v, want ErrLeaseLost", err)
+				}
+				status, attempts, lockedBy := lockOf(t, q, stale.ID)
+				if status != "running" || attempts != 2 || lockedBy.String != live.lease {
+					t.Errorf("row is %s, %d attempts, held by %q; want running, 2, %q: the late write overwrote an active claim",
+						status, attempts, lockedBy.String, live.lease)
+				}
+
+				// And the worker that does hold it still can.
+				if err := q.Complete(context.Background(), live); err != nil {
+					t.Errorf("the holder could not complete its job: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// Writing an outcome twice is writing it once. A worker retries a settle that
+// failed, and if the first try was applied and only its answer was lost, the
+// second must not apply it again: Park gives an attempt back, and giving it
+// back twice would let a job outlive max_attempts.
+func TestSettlingTwiceIsSettlingOnce(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+		if err := q.Push(NewJob("work", "default", nil)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Two claims, so that there is more than one attempt to give back.
+		first, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Fail(ctx, first, errors.New("once")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.db.Exec(q.rebind(`UPDATE tjo_jobs SET scheduled_at = ?`), time.Now().UTC().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		second, err := q.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		until := time.Now().Add(time.Hour)
+		if err := q.Park(ctx, second, until); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Park(ctx, second, until); !errors.Is(err, ErrLeaseLost) {
+			t.Errorf("the repeated Park returned %v, want ErrLeaseLost", err)
+		}
+		if status, attempts, _ := lockOf(t, q, second.ID); status != "pending" || attempts != 1 {
+			t.Errorf("row is %s with %d attempts, want pending with 1", status, attempts)
+		}
+	})
 }
