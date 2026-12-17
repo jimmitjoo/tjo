@@ -58,9 +58,12 @@ func TestGeneratedTestsRunThroughTheRouter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// From the module cache only, so this needs no network; tidy writes the
-	// go.sum the replaced framework needs.
-	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+	// tidy writes the go.sum the replaced framework needs. It reads the module
+	// cache first and the proxy for what is missing. This ran with GOPROXY=off
+	// on the theory that the cache holds everything, which is true on a
+	// developer's machine and false on a CI runner: tidy also resolves the
+	// tests of every dependency, and nothing else in the run had fetched those.
+	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
 	for _, args := range [][]string{{"mod", "tidy"}, {"test", "-count=1", "-v", "./handlers"}} {
 		cmd := exec.Command(gobin, args...)
 		cmd.Dir = dir
