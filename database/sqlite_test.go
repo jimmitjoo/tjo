@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 func TestSQLiteIntegration(t *testing.T) {
@@ -18,7 +18,7 @@ func TestSQLiteIntegration(t *testing.T) {
 	defer os.Remove(tmpFile)
 
 	t.Run("SQLite connection", func(t *testing.T) {
-		db, err := sql.Open("sqlite3", tmpFile)
+		db, err := sql.Open("sqlite", tmpFile)
 		require.NoError(t, err)
 		defer db.Close()
 
@@ -27,14 +27,14 @@ func TestSQLiteIntegration(t *testing.T) {
 	})
 
 	t.Run("SQLite with query builder", func(t *testing.T) {
-		db, err := sql.Open("sqlite3", tmpFile)
+		db, err := sql.Open("sqlite", tmpFile)
 		require.NoError(t, err)
 		defer db.Close()
 
 		// Create a test table and clear any existing data
 		_, err = db.Exec(`DROP TABLE IF EXISTS users`)
 		require.NoError(t, err)
-		
+
 		_, err = db.Exec(`
 			CREATE TABLE users (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,7 +113,7 @@ func TestSQLiteIntegration(t *testing.T) {
 	})
 
 	t.Run("SQLite with health checker", func(t *testing.T) {
-		db, err := sql.Open("sqlite3", tmpFile)
+		db, err := sql.Open("sqlite", tmpFile)
 		require.NoError(t, err)
 		defer db.Close()
 
@@ -132,7 +132,7 @@ func TestSQLiteIntegration(t *testing.T) {
 	})
 
 	t.Run("SQLite with seeder", func(t *testing.T) {
-		db, err := sql.Open("sqlite3", tmpFile)
+		db, err := sql.Open("sqlite", tmpFile)
 		require.NoError(t, err)
 		defer db.Close()
 
@@ -191,7 +191,7 @@ func TestSQLiteIntegration(t *testing.T) {
 	})
 
 	t.Run("SQLite in-memory database", func(t *testing.T) {
-		db, err := sql.Open("sqlite3", ":memory:")
+		db, err := sql.Open("sqlite", ":memory:")
 		require.NoError(t, err)
 		defer db.Close()
 
@@ -259,10 +259,12 @@ func TestSQLiteIntegration(t *testing.T) {
 }
 
 func TestSQLiteConnectionPooling(t *testing.T) {
-	tmpFile := "/tmp/test_pool_tjo.db"
-	defer os.Remove(tmpFile)
+	tmpFile := t.TempDir() + "/pool.db"
 
-	db, err := sql.Open("sqlite3", tmpFile+"?cache=shared")
+	// modernc.org/sqlite defaults to a 0ms busy timeout, so concurrent writers
+	// across pooled connections immediately fail with SQLITE_BUSY unless WAL
+	// and a busy timeout pragma are configured.
+	db, err := sql.Open("sqlite", tmpFile+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	require.NoError(t, err)
 	defer db.Close()
 
