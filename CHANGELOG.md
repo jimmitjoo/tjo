@@ -83,6 +83,18 @@ An absolute `DATABASE_NAME` is used as it is and needs neither.
   a checkout that is not exactly on a release tag is still `dev`. Binaries
   already installed are unchanged: reinstall to get the fix.
 
+- **`Shutdown` left six goroutines running in an application that had not
+  served.** The job manager starts its workers when it is built, and `Stop`
+  refused to release them unless `Start` had run, which only `ListenAndServe`
+  does; `Shutdown` returned "job manager is not running" as well. The sixth was
+  the in-memory session store's sweep, which nothing stopped. scs offers a
+  `StopCleanup` for it that the race detector reports on every call, so
+  `SESSION_TYPE=cookie` now uses a store of the framework's own, and
+  `scs.New()` runs once per process and not once per application. Session
+  managers built by `session.InitSession` share a context key as a result: do
+  not pass one request through two of them. The MySQL and PostgreSQL session
+  stores have the same unstoppable sweep and are unchanged.
+
 ### Added: `tjotest`, an application inside a test
 
 The framework's rule is to test through the router, and applications had no
