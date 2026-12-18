@@ -19,9 +19,13 @@ import (
 	"github.com/jimmitjoo/tjo/webhook"
 )
 
-func regManager(t *testing.T, eng testEngine, d payments.Driver) *payments.Manager {
+func regManagerWithClock(t *testing.T, eng testEngine, d payments.Driver, clock func() time.Time) *payments.Manager {
 	t.Helper()
-	mgr, err := payments.NewManager(eng.open(t), eng.dialect)
+	var opts []payments.ManagerOption
+	if clock != nil {
+		opts = append(opts, payments.WithClock(clock))
+	}
+	mgr, err := payments.NewManager(eng.open(t), eng.dialect, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +38,10 @@ func regManager(t *testing.T, eng testEngine, d payments.Driver) *payments.Manag
 	return mgr
 }
 
+func regManager(t *testing.T, eng testEngine, d payments.Driver) *payments.Manager {
+	return regManagerWithClock(t, eng, d, nil)
+}
+
 func fastSwishRetryClient() *http.Client {
 	return httpclient.New(httpclient.WithBackoff(time.Millisecond, 2*time.Millisecond))
 }
@@ -44,17 +52,16 @@ func writeSwishRP09(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, `[{"errorCode":"RP09","errorMessage":"The given instructionUUID is not available"}]`)
 }
 
-// B1 / N1: Swish refund PUT that hits 504/500 and retries with the same
-// instructionUUID receives 422 RP09. RP09/RF09 must never be treated as
-// blindly permanent:
-//   - GET /api/v1/refunds/{uuid} == 200 matching originalPaymentReference and
-//     amount: adopt the existing refund (never double-refund).
-//   - GET /api/v1/refunds/{uuid} == 503 (unknown): hold pending reservation
-//     so a second refund is never paid out.
-//   - GET /api/v1/refunds/{uuid} == 404 after RP09 (UUID consumed without
-//     creating a refund): retry with a fresh generation UUID (recovers from
-//     transient 500), and if Swish confirms 404 on every generation too,
-//     release the pending reservation instead of stranding funds forever.
+// B1 / N1 / R3-1: Swish refund settle-window and tracked provider_attempts:
+//   - get200_adopts_refund: 504 -> RP09 -> GET 200 adopts the refund immediately.
+//   - delayed_read_no_double_refund (R3-1): 504 -> RP09 -> 1st GET 404 never
+//     sends gen1 in the same call; subsequent Reconcile/Refund reads 200 and adopts gen0.
+//   - get503_holds_pending: unknown GET 503 holds pending reservation forever.
+//   - transient500_recovers_after_settle: 500 consumed without creating a refund;
+//     inside 15m settle window retry refuses gen1; after 15m with GET 404 it
+//     sends gen1 (201 Created) and succeeds.
+//   - persistent500_releases_after_settle: 500 across both gen0 and gen1; after
+//     settle window with GET 404 for every recorded UUID, reservation releases cleanly.
 func TestSwishRefundLostResponseThenRP09_NoDoubleRefund(t *testing.T) {
 	if (&payments.SwishError{HTTPStatus: 422, ErrorCode: "RP09"}).Permanent() {
 		t.Fatal("Swish RP09 must not be permanent")
@@ -63,17 +70,37 @@ func TestSwishRefundLostResponseThenRP09_NoDoubleRefund(t *testing.T) {
 		t.Fatal("Swish RF09 must not be permanent")
 	}
 
-	for _, mode := range []string{"get200_adopts_refund", "get503_holds_pending", "transient500_recovers_gen1", "persistent500_releases_reservation"} {
+	modes := []string{
+		"get200_adopts_refund",
+		"delayed_read_no_double_refund",
+		"get503_holds_pending",
+		"transient500_recovers_after_settle",
+		"persistent500_releases_after_settle",
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			for _, eng := range testEngines(t) {
 				t.Run(eng.name, func(t *testing.T) {
 					var (
 						mu       sync.Mutex
+						curTime  = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 						pays     = map[string]string{}
 						usedUUID = map[string]bool{}
 						refunds  = map[string]string{}
+						reads    = map[string]int{}
 						nRefund  int
 					)
+					clockFn := func() time.Time {
+						mu.Lock()
+						defer mu.Unlock()
+						return curTime
+					}
+					advance := func(d time.Duration) {
+						mu.Lock()
+						curTime = curTime.Add(d)
+						mu.Unlock()
+					}
+
 					api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						mu.Lock()
 						defer mu.Unlock()
@@ -103,22 +130,22 @@ func TestSwishRefundLostResponseThenRP09_NoDoubleRefund(t *testing.T) {
 							usedUUID[id] = true
 							nRefund++
 							switch mode {
-							case "get200_adopts_refund", "get503_holds_pending":
+							case "get200_adopts_refund", "delayed_read_no_double_refund", "get503_holds_pending":
 								refunds[id] = fmt.Sprint(body["amount"])
 								if nRefund == 1 {
 									w.WriteHeader(http.StatusGatewayTimeout)
 									return
 								}
 								w.WriteHeader(http.StatusCreated)
-							case "transient500_recovers_gen1":
+							case "transient500_recovers_after_settle":
 								if nRefund == 1 {
-									w.WriteHeader(http.StatusInternalServerError) // consumed, not created
+									w.WriteHeader(http.StatusInternalServerError)
 									return
 								}
 								refunds[id] = fmt.Sprint(body["amount"])
 								w.WriteHeader(http.StatusCreated)
-							case "persistent500_releases_reservation":
-								w.WriteHeader(http.StatusInternalServerError) // always consumed, never created
+							case "persistent500_releases_after_settle":
+								w.WriteHeader(http.StatusInternalServerError)
 							}
 						case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/refunds/"):
 							if mode == "get503_holds_pending" {
@@ -126,8 +153,9 @@ func TestSwishRefundLostResponseThenRP09_NoDoubleRefund(t *testing.T) {
 								return
 							}
 							id := strings.TrimPrefix(p, "/api/v1/refunds/")
+							reads[id]++
 							amt, ok := refunds[id]
-							if !ok {
+							if !ok || (mode == "delayed_read_no_double_refund" && reads[id] == 1) {
 								w.WriteHeader(http.StatusNotFound)
 								return
 							}
@@ -152,7 +180,7 @@ func TestSwishRefundLostResponseThenRP09_NoDoubleRefund(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					mgr := regManager(t, eng, d)
+					mgr := regManagerWithClock(t, eng, d, clockFn)
 					ctx := context.Background()
 
 					in, err := mgr.CreateIntent(ctx, "swish", payments.CreateIntentRequest{
@@ -178,33 +206,69 @@ func TestSwishRefundLostResponseThenRP09_NoDoubleRefund(t *testing.T) {
 						if len(refunds) != 1 {
 							t.Fatalf("Swish executed %d refunds, want 1", len(refunds))
 						}
+					case "delayed_read_no_double_refund":
+						// Call 1: 504 -> RP09 -> 1st GET 404. Must NOT send gen1 in the same call!
+						_, err1 := mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+						if err1 == nil {
+							t.Fatal("expected ambiguous error on 1st GET 404")
+						}
+						if len(refunds) != 1 {
+							t.Fatalf("first call executed %d Swish refunds, want 1", len(refunds))
+						}
+						// Call 2: Reconcile (or Refund retry) does 2nd GET -> 200 OK -> adopts gen0!
+						ref2, err2 := mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+						if err2 != nil || ref2 == nil || ref2.ProviderRefundID == "" {
+							t.Fatalf("retry should adopt gen0 on 2nd GET, got ref=%+v err=%v", ref2, err2)
+						}
+						if len(refunds) != 1 {
+							t.Fatalf("Swish executed %d refunds total, want 1", len(refunds))
+						}
 					case "get503_holds_pending":
 						_, err1 := mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+						advance(20 * time.Minute)
+						_, err2 := mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
 						list, _ := mgr.ListRefunds(ctx, in.ID)
-						if err1 == nil || len(list) != 1 || list[0].Status != payments.RefundStatusPending {
-							t.Fatalf("expected pending reservation held on GET 503, got list=%+v err=%v", list, err1)
+						if err1 == nil || err2 == nil || len(list) != 1 || list[0].Status != payments.RefundStatusPending {
+							t.Fatalf("expected pending reservation held on GET 503, got list=%+v err1=%v err2=%v", list, err1, err2)
 						}
 						if len(refunds) != 1 {
 							t.Fatalf("Swish executed %d refunds, want 1", len(refunds))
 						}
-					case "transient500_recovers_gen1":
-						// Attempt 1 hits 500 (consumed); attempt 2 gets RP09 + GET 404 on gen0 and succeeds on gen1.
+					case "transient500_recovers_after_settle":
+						// t=0: gen0 hits 500 (consumed, not created).
 						_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+						// t=5m: still inside 15m settle window -> must NOT send gen1 yet.
+						advance(5 * time.Minute)
+						if _, errEarly := mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"}); errEarly == nil {
+							t.Fatal("expected settle-window refusal before 15m")
+						}
+						if len(usedUUID) != 1 {
+							t.Fatalf("sent %d UUIDs before settle window, want 1", len(usedUUID))
+						}
+						// t=16m: past settle window + GET gen0 == 404 -> sends gen1 (201 Created)!
+						advance(11 * time.Minute)
 						ref, err2 := mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
 						if err2 != nil || ref == nil || ref.ProviderRefundID == "" {
-							t.Fatalf("expected gen1 recovery after transient 500, got ref=%+v err=%v", ref, err2)
+							t.Fatalf("expected gen1 recovery after settle window, got ref=%+v err=%v", ref, err2)
 						}
 						if len(refunds) != 1 {
 							t.Fatalf("Swish executed %d refunds, want 1", len(refunds))
 						}
-					case "persistent500_releases_reservation":
-						for i := 0; i < 5; i++ {
-							_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+					case "persistent500_releases_after_settle":
+						// t=0: gen0 -> 500.
+						_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+						// t=16m: gen1 -> 500.
+						advance(16 * time.Minute)
+						_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "refund-1"})
+						// t=32m: Reconcile checks gen0 & gen1 (both 404 past settle window) -> releases!
+						advance(16 * time.Minute)
+						if _, err := mgr.Reconcile(ctx, in.ID); err != nil {
+							t.Fatalf("Reconcile after settle window: %v", err)
 						}
 						list, _ := mgr.ListRefunds(ctx, in.ID)
 						got, _ := mgr.GetIntent(ctx, in.ID)
 						if len(list) != 1 || list[0].Status != payments.RefundStatusFailed || got.RefundedAmount.Amount != 0 {
-							t.Fatalf("expected confirmed-absent release after persistent 500, got list=%+v refunded=%d", list, got.RefundedAmount.Amount)
+							t.Fatalf("expected confirmed-absent release after settle window, got list=%+v refunded=%d", list, got.RefundedAmount.Amount)
 						}
 					}
 				})
@@ -896,6 +960,80 @@ func TestKlarnaReviewRegressions(t *testing.T) {
 		canceled, err := mgr.Cancel(ctx, in2.ID)
 		if err != nil || canceled.Status != payments.StatusCanceled {
 			t.Fatalf("Cancel after permanent Confirm failure = %+v, %v", canceled, err)
+		}
+	})
+
+	t.Run("R3_2_klarna_incomplete_session_clears_confirm_attempted_and_cancels", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			sessStatus = "incomplete"
+			orderN     int
+		)
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			p := r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && p == "/payments/v1/sessions":
+				_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "sess_r3", "client_token": "ct"})
+			case r.Method == http.MethodGet && p == "/payments/v1/sessions/sess_r3":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": sessStatus})
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/order"):
+				orderN++
+				if orderN == 1 {
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error_code":"NOT_FOUND","error_messages":["The authorization does not exist"]}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer api.Close()
+
+		d, _ := payments.NewKlarnaDriver("u", "p", payments.WithKlarnaBaseURL(api.URL), payments.WithKlarnaHTTPClient(&http.Client{}))
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				mu.Lock()
+				orderN = 0
+				sessStatus = "incomplete"
+				mu.Unlock()
+				mgr := regManager(t, eng, d)
+				ctx := context.Background()
+
+				in, err := mgr.CreateIntent(ctx, "klarna", payments.CreateIntentRequest{Amount: money.New(5000, "SEK"), Reference: "o-r3"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Lost 504 on Confirm, then expired 404 on retry.
+				_, _ = mgr.Confirm(ctx, in.ID, payments.ConfirmRequest{AuthorizationToken: "tok"})
+				_, _ = mgr.Confirm(ctx, in.ID, payments.ConfirmRequest{AuthorizationToken: "tok"})
+
+				// If Klarna says session is complete, Reconcile and Cancel refuse.
+				mu.Lock()
+				sessStatus = "complete"
+				mu.Unlock()
+				if _, err := mgr.Reconcile(ctx, in.ID); !errors.Is(err, payments.ErrInvalidState) {
+					t.Fatalf("Reconcile on complete session err = %v, want ErrInvalidState", err)
+				}
+				if _, err := mgr.Cancel(ctx, in.ID); !errors.Is(err, payments.ErrInvalidState) {
+					t.Fatalf("Cancel on complete session err = %v, want ErrInvalidState", err)
+				}
+
+				// When Klarna says session is incomplete, Reconcile heals and Cancel succeeds!
+				mu.Lock()
+				sessStatus = "incomplete"
+				mu.Unlock()
+				if _, err := mgr.Reconcile(ctx, in.ID); err != nil {
+					t.Fatalf("Reconcile on incomplete session: %v", err)
+				}
+				canceled, err := mgr.Cancel(ctx, in.ID)
+				if err != nil || canceled.Status != payments.StatusCanceled {
+					t.Fatalf("Cancel on incomplete session = %+v, %v", canceled, err)
+				}
+			})
 		}
 	})
 }

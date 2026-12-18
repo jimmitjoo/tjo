@@ -193,6 +193,13 @@ type Intent struct {
 	confirmAttempted  bool
 }
 
+// refundAttempt records one provider-side refund instruction attempt (such as
+// a single-use Swish instructionUUID and the UTC time it was sent).
+type refundAttempt struct {
+	ID string `json:"id"`
+	At int64  `json:"at"` // Unix nanoseconds UTC
+}
+
 // Refund records one full or partial refund against a succeeded Intent.
 type Refund struct {
 	ID               string
@@ -206,6 +213,7 @@ type Refund struct {
 	FailureMessage   string
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
+	providerAttempts []refundAttempt
 }
 
 // SavedMethod records a reusable customer payment method (such as a Stripe
@@ -272,6 +280,34 @@ type intentAwareCanceler interface {
 	CancelIntent(ctx context.Context, intent *Intent, idempotencyKey string) (ProviderIntent, error)
 }
 
+// intentAwareFetcher is an optional Driver capability for providers that need
+// the local Intent state (for example Klarna checking GET /payments/v1/sessions
+// before an order_id exists in ProviderReference).
+type intentAwareFetcher interface {
+	FetchIntentState(ctx context.Context, intent *Intent) (ProviderIntent, error)
+}
+
+// trackedRefundDriver is an optional Driver capability for providers with
+// single-use refund instruction UUIDs (such as Swish) so Manager persists every
+// attempted UUID and enforces a settle window before advancing generations or
+// confirming absence.
+type trackedRefundDriver interface {
+	RefundTracked(
+		ctx context.Context,
+		intent *Intent,
+		refund *Refund,
+		providerIdemKey string,
+		now time.Time,
+		recordAttempt func(uuid string, at time.Time) error,
+	) (ProviderRefund, error)
+	ReconcilePendingRefund(
+		ctx context.Context,
+		intent *Intent,
+		refund *Refund,
+		now time.Time,
+	) (pr *ProviderRefund, confirmedAbsent bool, err error)
+}
+
 // RefundRequest configures Manager.Refund.
 type RefundRequest struct {
 	Amount         *money.Money // nil refunds the entire remaining captured amount
@@ -288,16 +324,17 @@ type SaveMethodRequest struct {
 
 // ProviderIntent is the provider-side state returned by Driver methods.
 type ProviderIntent struct {
-	ProviderID        string
-	ProviderReference string // optional provider settlement/bank reference (e.g. Swish paymentReference)
-	Status            Status
-	CapturedAmount    int64           // minor units captured so far (0 if not yet captured)
-	RefundedAmount    *int64          // optional authoritative cumulative refunded minor units
-	Refunds           []WebhookRefund // optional individual refunds reported by FetchIntent
-	ClientSecret      string
-	RedirectURL       string
-	FailureCode       string
-	FailureMessage    string
+	ProviderID            string
+	ProviderReference     string // optional provider settlement/bank reference (e.g. Swish paymentReference)
+	Status                Status
+	CapturedAmount        int64           // minor units captured so far (0 if not yet captured)
+	RefundedAmount        *int64          // optional authoritative cumulative refunded minor units
+	Refunds               []WebhookRefund // optional individual refunds reported by FetchIntent
+	ClientSecret          string
+	RedirectURL           string
+	FailureCode           string
+	FailureMessage        string
+	clearConfirmAttempted bool
 }
 
 // ProviderRefund is the provider-side result of Driver.Refund.
@@ -723,9 +760,24 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 	if err != nil {
 		return nil, err
 	}
-	pi, err := d.FetchIntent(ctx, intent.ProviderID)
+	var pi ProviderIntent
+	if iaf, ok := d.(intentAwareFetcher); ok {
+		pi, err = iaf.FetchIntentState(ctx, intent)
+	} else {
+		pi, err = d.FetchIntent(ctx, intent.ProviderID)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if pi.clearConfirmAttempted && intent.confirmAttempted {
+		if _, err := m.db.ExecContext(ctx, m.rebind(`
+			UPDATE tjo_payment_intents
+			SET confirm_attempted = 0, updated_at = ?
+			WHERE id = ? AND status = ? AND provider_reference = ''`),
+			m.clock(), intent.ID, string(StatusRequiresAction),
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	upd := WebhookUpdate{
@@ -744,6 +796,49 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 	if err := m.applyUpdate(ctx, intent, upd); err != nil {
 		return nil, err
 	}
+
+	// For providers with tracked single-use refund UUIDs (such as Swish),
+	// reconcile any pending refund rows whose provider_refund_id is still NULL.
+	if trd, ok := d.(trackedRefundDriver); ok {
+		curIntent, getErr := m.GetIntent(ctx, intent.ID)
+		if getErr == nil {
+			refunds, listErr := m.ListRefunds(ctx, curIntent.ID)
+			if listErr == nil {
+				now := m.clock()
+				for i := range refunds {
+					ref := &refunds[i]
+					if ref.Status != RefundStatusPending || ref.ProviderRefundID != "" || len(ref.providerAttempts) == 0 {
+						continue
+					}
+					pr, confirmedAbsent, rErr := trd.ReconcilePendingRefund(ctx, curIntent, ref, now)
+					if rErr != nil {
+						return nil, rErr
+					}
+					if pr != nil && pr.ProviderRefundID != "" {
+						st := pr.Status
+						if st == "" {
+							st = RefundStatusPending
+						}
+						if err := m.applyUpdate(ctx, curIntent, WebhookUpdate{
+							ProviderIntentID: curIntent.ProviderID,
+							Refunds: []WebhookRefund{{
+								ProviderRefundID: pr.ProviderRefundID,
+								LocalRefundID:    ref.ID,
+								Status:           st,
+								Amount:           pr.Amount,
+								FailureMessage:   pr.FailureMessage,
+							}},
+						}); err != nil {
+							return nil, err
+						}
+					} else if confirmedAbsent {
+						m.releaseFailedRefund(context.WithoutCancel(ctx), ref, "provider confirmed no refund exists for any attempted UUID after settle window")
+					}
+				}
+			}
+		}
+	}
+
 	return m.GetIntent(ctx, intent.ID)
 }
 
@@ -1056,7 +1151,14 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	// held across network round-trips. Scope the idempotency key to the intent
 	// so keys never collide account-wide at providers such as Stripe.
 	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
-	pr, err := d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
+	var pr ProviderRefund
+	if trd, ok := d.(trackedRefundDriver); ok {
+		pr, err = trd.RefundTracked(ctx, intent, refund, providerIdemKey, m.clock(), func(uuid string, at time.Time) error {
+			return m.recordRefundAttempt(context.WithoutCancel(ctx), refund, uuid, at)
+		})
+	} else {
+		pr, err = d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
+	}
 	if err != nil {
 		if (!retrying && isPermanentProviderError(err)) || isConfirmedNotCreatedError(err) {
 			// Definitive provider rejection on the initial attempt, or a
@@ -1217,7 +1319,7 @@ func (m *Manager) recomputeRefundedTx(ctx context.Context, tx *sql.Tx, intentID 
 // ListRefunds returns all refunds recorded for intentID, oldest first.
 func (m *Manager) ListRefunds(ctx context.Context, intentID string) ([]Refund, error) {
 	rows, err := m.db.QueryContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE intent_id = ?
 		ORDER BY created_at ASC, id ASC`), intentID)
@@ -1456,6 +1558,9 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		}
 		if errors.Is(rErr, ErrNotFound) && wr.IdempotencyKey != "" {
 			existing, rErr = m.getRefundByIdempotencyKeyTx(ctx, tx, intent.ID, wr.IdempotencyKey)
+		}
+		if errors.Is(rErr, ErrNotFound) {
+			existing, rErr = m.findRefundByProviderAttemptTx(ctx, tx, intent.ID, wr.ProviderRefundID)
 		}
 		if errors.Is(rErr, ErrNotFound) && !wr.MetadataTracked && wr.LocalRefundID == "" && wr.IdempotencyKey == "" {
 			// Fallback ONLY for drivers that do not attach per-refund metadata

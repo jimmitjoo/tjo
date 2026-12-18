@@ -470,6 +470,48 @@ func (d *KlarnaDriver) Confirm(ctx context.Context, _ string, req ConfirmRequest
 	}, nil
 }
 
+func (d *KlarnaDriver) fetchSessionStatus(ctx context.Context, sessionID string) (string, error) {
+	endpoint := "/payments/v1/sessions/" + url.PathEscape(sessionID)
+	var sess struct {
+		Status string `json:"status"`
+	}
+	if err := d.doJSON(ctx, http.MethodGet, endpoint, nil, "", &sess); err != nil {
+		return "", err
+	}
+	return strings.ToLower(strings.TrimSpace(sess.Status)), nil
+}
+
+// FetchIntentState implements intentAwareFetcher. Before Confirm has recorded
+// a Klarna order_id in ProviderReference, it queries Klarna Payments
+// GET /payments/v1/sessions/{session_id} instead of 404ing on Order Management.
+// An "incomplete" session proves no order was placed and clears confirmAttempted
+// so the session can be canceled locally; a "complete" session returns
+// ErrInvalidState instructing the caller to retry Confirm to record order_id.
+func (d *KlarnaDriver) FetchIntentState(ctx context.Context, intent *Intent) (ProviderIntent, error) {
+	if intent != nil && intent.Status == StatusRequiresAction && intent.ProviderReference == "" {
+		st, err := d.fetchSessionStatus(ctx, intent.ProviderID)
+		if err != nil {
+			return ProviderIntent{}, err
+		}
+		switch st {
+		case "incomplete":
+			return ProviderIntent{
+				ProviderID:            intent.ProviderID,
+				Status:                StatusRequiresAction,
+				clearConfirmAttempted: true,
+			}, nil
+		case "complete":
+			return ProviderIntent{}, fmt.Errorf("%w: Klarna session %s is complete (order already placed); retry Confirm with the same AuthorizationToken to record order_id", ErrInvalidState, intent.ProviderID)
+		default:
+			return ProviderIntent{
+				ProviderID: intent.ProviderID,
+				Status:     StatusRequiresAction,
+			}, nil
+		}
+	}
+	return d.FetchIntent(ctx, intent.ProviderID)
+}
+
 func (d *KlarnaDriver) FetchIntent(ctx context.Context, providerIntentID string) (ProviderIntent, error) {
 	endpoint := "/ordermanagement/v1/orders/" + url.PathEscape(providerIntentID)
 	var ord struct {
@@ -559,14 +601,17 @@ func (d *KlarnaDriver) Cancel(ctx context.Context, providerIntentID string, idem
 // session (StatusRequiresAction with no confirmed order in ProviderReference)
 // has no Order Management order yet, so it is canceled locally without posting
 // session_id to Order Management (which 404s). Once a Confirm attempt has been
-// started whose outcome is unknown (e.g. lost 504 response), local cancel is
-// refused so a captured Klarna order cannot be orphaned; callers must retry
-// Confirm with the same AuthorizationToken to recover the order_id first.
-// Placed orders (including fraud-PENDING orders) cancel through Order Management.
+// started whose outcome is unknown (e.g. lost 504 response), CancelIntent
+// queries GET /payments/v1/sessions/{session_id}: if Klarna reports "incomplete"
+// (no order placed), local cancel proceeds cleanly; if "complete" or unreadable,
+// local cancel is refused so a captured Klarna order cannot be orphaned.
 func (d *KlarnaDriver) CancelIntent(ctx context.Context, intent *Intent, idempotencyKey string) (ProviderIntent, error) {
 	if intent != nil && intent.Status == StatusRequiresAction && intent.ProviderReference == "" {
 		if intent.confirmAttempted {
-			return ProviderIntent{}, fmt.Errorf("%w: Klarna Confirm outcome is unknown; retry Confirm with the same AuthorizationToken to recover the order_id before canceling or refunding", ErrInvalidState)
+			st, err := d.fetchSessionStatus(ctx, intent.ProviderID)
+			if err != nil || st != "incomplete" {
+				return ProviderIntent{}, fmt.Errorf("%w: Klarna Confirm outcome is unknown or session is complete; retry Confirm with the same AuthorizationToken to recover the order_id before canceling or refunding", ErrInvalidState)
+			}
 		}
 		return ProviderIntent{
 			ProviderID: intent.ProviderID,

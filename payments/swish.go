@@ -32,6 +32,9 @@ const (
 	// callback verifier when a shared callback token is configured.
 	SwishCallbackTokenHeader = "X-Swish-Callback-Token"
 
+	defaultSwishRefundSettleWindow = 15 * time.Minute
+	maxSwishRefundAttempts         = 2
+
 	maxSwishResponse = 2 << 20 // 2 MiB
 )
 
@@ -219,9 +222,23 @@ func WithSwishVerifyCallbacksViaAPI(v bool) SwishOption {
 	}
 }
 
-// SwishDriver implements Driver against the Swish Commerce API v2 (mTLS,
-// payment requests, cancellation, asynchronous refunds, reconciliation, and
-// API-verified callbacks).
+// WithSwishRefundSettleWindow configures how long a Swish refund instructionUUID
+// that returned an ambiguous error (such as 504/500/RP09) must remain absent
+// (GET /api/v1/refunds/{uuid} == 404) before a later retry may send a fresh
+// generation UUID or release the reservation (default 15 minutes).
+func WithSwishRefundSettleWindow(window time.Duration) SwishOption {
+	return func(d *SwishDriver) error {
+		if window < 0 {
+			return errors.New("payments/swish: refund settle window cannot be negative")
+		}
+		d.refundSettleWindow = window
+		return nil
+	}
+}
+
+// SwishDriver implements Driver against the Swish Commerce API (v2 create,
+// v1 read/cancel, mTLS, payment requests, cancellation, asynchronous refunds,
+// reconciliation, and API-verified callbacks).
 type SwishDriver struct {
 	payeeAlias            string
 	callbackURL           string
@@ -230,6 +247,7 @@ type SwishDriver struct {
 	callbackToken         string
 	customVerifier        webhook.Verifier
 	verifyCallbacksViaAPI bool
+	refundSettleWindow    time.Duration
 }
 
 // NewSwishDriver creates a SwishDriver for Swedish SEK payments.
@@ -250,6 +268,7 @@ func NewSwishDriver(cfg SwishConfig, opts ...SwishOption) (*SwishDriver, error) 
 		baseURL:               baseURL,
 		client:                httpclient.New(),
 		verifyCallbacksViaAPI: true,
+		refundSettleWindow:    defaultSwishRefundSettleWindow,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -381,97 +400,193 @@ func (d *SwishDriver) Cancel(ctx context.Context, providerIntentID string, _ str
 	}, nil
 }
 
-func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amount money.Money, reason, idempotencyKey string) (ProviderRefund, error) {
-	if strings.ToUpper(amount.Currency) != "SEK" {
-		return ProviderRefund{}, fmt.Errorf("%w: Swish supports SEK only, got %q", ErrInvalidAmount, amount.Currency)
+func (d *SwishDriver) lookupOrigPaymentRef(ctx context.Context, providerIntentID, cachedRef string) (string, error) {
+	if cachedRef != "" {
+		return cachedRef, nil
 	}
-
 	var orig struct {
 		PaymentReference string `json:"paymentReference"`
 		Status           string `json:"status"`
 	}
 	if _, err := d.doJSON(ctx, http.MethodGet, "/api/v1/paymentrequests/"+url.PathEscape(providerIntentID), "", nil, &orig); err != nil {
-		return ProviderRefund{}, err
+		return "", err
 	}
 	if orig.PaymentReference == "" {
-		return ProviderRefund{}, fmt.Errorf("%w: Swish payment %q has no paymentReference yet", ErrInvalidState, providerIntentID)
+		return "", fmt.Errorf("%w: Swish payment %q has no paymentReference yet", ErrInvalidState, providerIntentID)
+	}
+	return orig.PaymentReference, nil
+}
+
+func (d *SwishDriver) fetchSwishRefund(ctx context.Context, refundUUID, origRef string, expectedAmount int64) (*ProviderRefund, bool, error) {
+	var existing swishCallbackPayload
+	_, getErr := d.doJSON(ctx, http.MethodGet, "/api/v1/refunds/"+url.PathEscape(refundUUID), "", nil, &existing)
+	if getErr == nil {
+		if existing.OriginalPaymentReference == origRef &&
+			parseSwishAmount(existing.Amount, existing.Currency) == expectedAmount &&
+			(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) {
+			return &ProviderRefund{
+				ProviderRefundID: refundUUID,
+				Status:           mapSwishRefundStatus(existing.Status),
+				Amount:           expectedAmount,
+				FailureMessage:   existing.ErrorMessage,
+			}, false, nil
+		}
+		return nil, false, fmt.Errorf("payments/swish: refund %s exists with mismatched payment reference or amount", refundUUID)
+	}
+	if isSwishNotFound(getErr) {
+		return nil, true, nil
+	}
+	return nil, false, getErr
+}
+
+// ReconcilePendingRefund checks every recorded Swish instructionUUID on a
+// pending refund row. If any UUID exists at Swish (200 OK matching payment and
+// amount), it is returned for adoption. Only when every recorded UUID returns
+// 404 AND the last attempt is older than refundSettleWindow AND all retry
+// generations have been tried does it report confirmedAbsent=true.
+func (d *SwishDriver) ReconcilePendingRefund(ctx context.Context, intent *Intent, refund *Refund, now time.Time) (*ProviderRefund, bool, error) {
+	if len(refund.providerAttempts) == 0 {
+		return nil, false, nil
+	}
+	origRef, err := d.lookupOrigPaymentRef(ctx, intent.ProviderID, intent.ProviderReference)
+	if err != nil {
+		return nil, false, err
+	}
+	var lastAt int64
+	for _, att := range refund.providerAttempts {
+		if att.At > lastAt {
+			lastAt = att.At
+		}
+		found, notFound, fetchErr := d.fetchSwishRefund(ctx, att.ID, origRef, refund.Amount.Amount)
+		if fetchErr != nil {
+			return nil, false, fetchErr
+		}
+		if found != nil {
+			return found, false, nil
+		}
+		if !notFound {
+			return nil, false, nil
+		}
+	}
+	settled := now.UTC().Sub(time.Unix(0, lastAt)) >= d.refundSettleWindow
+	if settled && len(refund.providerAttempts) >= maxSwishRefundAttempts {
+		return nil, true, nil
+	}
+	return nil, false, nil
+}
+
+// RefundTracked implements trackedRefundDriver for Swish:
+//  1. Never sends a second generation and never releases in the same call that
+//     encountered an ambiguous error or RP09.
+//  2. Records every instructionUUID on tjo_payment_refunds.provider_attempts
+//     before sending PUT /api/v2/refunds/{uuid}.
+//  3. On a later retry, checks GET /api/v1/refunds/{uuid} for every recorded
+//     UUID first. Only when all return 404 and the last PUT is older than
+//     refundSettleWindow may it advance to the next generation (or confirm
+//     absence once maxSwishRefundAttempts have been exhausted).
+func (d *SwishDriver) RefundTracked(
+	ctx context.Context,
+	intent *Intent,
+	refund *Refund,
+	providerIdemKey string,
+	now time.Time,
+	recordAttempt func(uuid string, at time.Time) error,
+) (ProviderRefund, error) {
+	if strings.ToUpper(refund.Amount.Currency) != "SEK" {
+		return ProviderRefund{}, fmt.Errorf("%w: Swish supports SEK only, got %q", ErrInvalidAmount, refund.Amount.Currency)
+	}
+	origRef, err := d.lookupOrigPaymentRef(ctx, intent.ProviderID, intent.ProviderReference)
+	if err != nil {
+		return ProviderRefund{}, err
 	}
 
+	// If previous attempts exist, verify every recorded UUID first and enforce
+	// the settle window before ever issuing a new generation UUID.
+	if len(refund.providerAttempts) > 0 {
+		var lastAt int64
+		for _, att := range refund.providerAttempts {
+			if att.At > lastAt {
+				lastAt = att.At
+			}
+			found, _, fetchErr := d.fetchSwishRefund(ctx, att.ID, origRef, refund.Amount.Amount)
+			if fetchErr != nil {
+				return ProviderRefund{}, fetchErr
+			}
+			if found != nil {
+				return *found, nil
+			}
+		}
+		age := now.UTC().Sub(time.Unix(0, lastAt))
+		if age < d.refundSettleWindow {
+			return ProviderRefund{}, &SwishError{
+				HTTPStatus: http.StatusGatewayTimeout,
+				ErrorCode:  "RP09",
+				Message:    fmt.Sprintf("previous refund instructionUUID still within %s settle window; wait before retrying", d.refundSettleWindow),
+			}
+		}
+		if len(refund.providerAttempts) >= maxSwishRefundAttempts {
+			return ProviderRefund{}, &SwishError{
+				HTTPStatus:          http.StatusUnprocessableEntity,
+				ErrorCode:           "RP09",
+				Message:             "Swish confirmed no refund exists for any attempted instructionUUID after settle window",
+				confirmedNotCreated: true,
+			}
+		}
+	}
+
+	gen := len(refund.providerAttempts)
+	seed := fmt.Sprintf("ref:%s:%s:g%d", intent.ProviderID, providerIdemKey, gen)
+	refundUUID := swishUUID(seed)
+	if recordAttempt != nil {
+		if err := recordAttempt(refundUUID, now); err != nil {
+			return ProviderRefund{}, err
+		}
+	}
+
+	body := map[string]any{
+		"originalPaymentReference": origRef,
+		"payerPaymentReference":    intent.ProviderID,
+		"callbackUrl":              d.callbackURL,
+		"payerAlias":               d.payeeAlias,
+		"amount":                   swishDecimalAmount(refund.Amount),
+		"currency":                 "SEK",
+	}
+	if refund.Reason != "" {
+		body["message"] = truncateRunes(refund.Reason, 50)
+	}
+
+	if _, err := d.doJSON(ctx, http.MethodPut, "/api/v2/refunds/"+refundUUID, "application/json", body, nil); err != nil {
+		if !isSwishAmbiguous(err) {
+			return ProviderRefund{}, err
+		}
+		// One read check in case the refund is already visible after a lost
+		// response / RP09; if 404 or error, NEVER send a second generation or
+		// release in this same call.
+		if found, _, fetchErr := d.fetchSwishRefund(ctx, refundUUID, origRef, refund.Amount.Amount); fetchErr == nil && found != nil {
+			return *found, nil
+		}
+		return ProviderRefund{}, err
+	}
+
+	return ProviderRefund{
+		ProviderRefundID: refundUUID,
+		Status:           RefundStatusPending,
+		Amount:           refund.Amount.Amount,
+	}, nil
+}
+
+func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amount money.Money, reason, idempotencyKey string) (ProviderRefund, error) {
 	refIdem := idempotencyKey
 	if refIdem == "" {
 		refIdem = newID("swishref")
 	}
-	body := map[string]any{
-		"originalPaymentReference": orig.PaymentReference,
-		"payerPaymentReference":    providerIntentID,
-		"callbackUrl":              d.callbackURL,
-		"payerAlias":               d.payeeAlias,
-		"amount":                   swishDecimalAmount(amount),
-		"currency":                 "SEK",
-	}
-	if reason != "" {
-		body["message"] = truncateRunes(reason, 50)
-	}
-
-	// Swish consumes an instructionUUID even when the previous PUT failed with
-	// 500 without creating a refund. On an ambiguous error (504 / 500 / RP09 /
-	// RF09), check GET /api/v1/refunds/{uuid} first:
-	//   - 200 OK matching originalPaymentReference and amount: adopt it.
-	//   - 404 Not Found after RP09/RF09: the UUID was consumed without creating
-	//     a refund, so retry once with a fresh generation UUID. If the fresh
-	//     UUID also returns RP09/RF09 + GET 404, mark the error confirmedNotCreated
-	//     so Manager releases the pending reservation instead of stranding it.
-	//   - Any other GET error: outcome is unknown, return ambiguous error so
-	//     Manager keeps the reservation held and never pays out twice.
-	const maxGenerations = 2
-	for gen := 0; gen < maxGenerations; gen++ {
-		seed := "ref:" + providerIntentID + ":" + refIdem
-		if gen > 0 {
-			seed = fmt.Sprintf("%s:g%d", seed, gen)
-		}
-		refundUUID := swishUUID(seed)
-
-		_, err := d.doJSON(ctx, http.MethodPut, "/api/v2/refunds/"+refundUUID, "application/json", body, nil)
-		if err == nil {
-			return ProviderRefund{
-				ProviderRefundID: refundUUID,
-				Status:           RefundStatusPending,
-				Amount:           amount.Amount,
-			}, nil
-		}
-		if !isSwishAmbiguous(err) {
-			return ProviderRefund{}, err
-		}
-
-		var existing swishCallbackPayload
-		_, getErr := d.doJSON(ctx, http.MethodGet, "/api/v1/refunds/"+url.PathEscape(refundUUID), "", nil, &existing)
-		if getErr == nil {
-			if existing.OriginalPaymentReference == orig.PaymentReference &&
-				parseSwishAmount(existing.Amount, existing.Currency) == amount.Amount &&
-				(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) {
-				return ProviderRefund{
-					ProviderRefundID: refundUUID,
-					Status:           mapSwishRefundStatus(existing.Status),
-					Amount:           amount.Amount,
-					FailureMessage:   existing.ErrorMessage,
-				}, nil
-			}
-			return ProviderRefund{}, err
-		}
-		if isSwishNotFound(getErr) && isSwishRP09OrRF09(err) {
-			if gen+1 < maxGenerations {
-				continue
-			}
-			var se *SwishError
-			if errors.As(err, &se) {
-				confirmed := *se
-				confirmed.confirmedNotCreated = true
-				return ProviderRefund{}, &confirmed
-			}
-		}
-		return ProviderRefund{}, err
-	}
-	return ProviderRefund{}, errors.New("payments/swish: refund exhausted retry generations")
+	return d.RefundTracked(ctx,
+		&Intent{ProviderID: providerIntentID},
+		&Refund{Amount: amount, Reason: reason},
+		refIdem,
+		time.Now().UTC(),
+		nil,
+	)
 }
 
 func (d *SwishDriver) SaveMethod(context.Context, SaveMethodRequest) (ProviderMethod, error) {
