@@ -7,6 +7,15 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **HTTP client (`#156`)**: `httpclient.New()` returns an `*http.Client`
+  with a 30 s timeout, retries with backoff and jitter for network errors and
+  429/502/503/504 on idempotent requests or ones with an `Idempotency-Key`
+  (never a plain POST), `Retry-After` honoured, and a debug log with
+  credentials redacted. `httpclient.NewFake()` records requests and answers
+  only the ones it was set up for. See docs/http-client.md.
+
 ## [0.19.0] - 2026-12-18
 
 Background work at scale: scheduled tasks that run once across instances,
