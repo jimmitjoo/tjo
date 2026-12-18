@@ -7,6 +7,19 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-18
+
+One logging pipeline. Everything the framework and generated code logs goes
+through `LoggingService.Logger`, including the HTTP server's own errors.
+
+### Upgrading from v0.15.0
+
+`go get github.com/jimmitjoo/tjo@v0.16.0`. Nothing else is required: the
+`Logging.Info` and `Logging.Error` fields still exist and existing handlers
+compile. Their output is now structured log lines at `INFO` and `ERROR`, so
+anything that parses the old plain lines needs to follow. New code should call
+`Logging.Logger` directly.
+
 ### Changed
 
 - **Single structured logging pipeline (`#110`)**: removed `startLoggers()` and
