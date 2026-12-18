@@ -7,6 +7,16 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Security
+
+- **HTML mail escapes its data**: the email module rendered the HTML part of a
+  mail with `text/template`, so data in it was not escaped. A user who signed
+  up with a name containing markup had it rendered as markup in the welcome
+  mail sent to them, and any template that showed user input (an order note,
+  a message) passed it through to recipients the same way. The HTML part is
+  now rendered with `html/template`. Templates that print trusted HTML on
+  purpose must pass it as `template.HTML`.
+
 ## [0.18.0] - 2026-12-18
 
 Requests and permissions, the first release on the road to v1.0: declarative
