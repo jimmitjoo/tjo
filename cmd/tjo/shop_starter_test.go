@@ -517,3 +517,29 @@ func TestInjectEnvHandlesEveryShapeOfEnvFile(t *testing.T) {
 		}
 	})
 }
+
+// The docs an agent reads first list the templates tjo new takes; a
+// template missing there is one nobody is told about.
+func TestTemplateListsInTheDocsNameEveryTemplate(t *testing.T) {
+	for _, file := range []string{"llms-full.txt", "skills/tjo/SKILL.md", "skills/tjo/reference/cli.md"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for i, line := range strings.Split(string(raw), "\n") {
+			if !strings.Contains(line, "tjo new ") || !strings.Contains(line, "saas") {
+				continue
+			}
+			found = true
+			for name := range validTemplates {
+				if !strings.Contains(line, name) {
+					t.Errorf("%s:%d lists the templates without %s: %s", file, i+1, name, line)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no template list", file)
+		}
+	}
+}
