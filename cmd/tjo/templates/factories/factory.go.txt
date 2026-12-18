@@ -1,0 +1,27 @@
+package factories
+
+import (
+	"fmt"
+
+	"$APPURL$/data"
+
+	"github.com/jimmitjoo/tjo/tjotest"
+)
+
+// $PLURAL$ builds valid data.$NAME$ rows for tests. n counts up, so columns
+// that must be unique can stay unique:
+//
+//	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = migrations })
+//	one := factories.$PLURAL$.Create(app)
+//	vip := factories.$PLURAL$.Create(app, func(m *data.$NAME$) { m.Name = "Ada" })
+//
+// This package is only imported from tests, so it is never compiled into the
+// application.
+var $PLURAL$ = tjotest.NewFactory("$TABLE$", func(n int) data.$NAME$ {
+	return data.$NAME${
+		// Set every column the table requires, for example:
+		// Email: fmt.Sprintf("$SNAKE$%d@example.com", n),
+	}
+})
+
+var _ = fmt.Sprintf // used by the example above once it is filled in

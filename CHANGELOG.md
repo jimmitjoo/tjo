@@ -21,6 +21,13 @@ major version is 0, breaking changes may land in a minor release.
   double execution on oversized responses or failed saves, and fail closed with
   `503` when the store or lock backend is missing or unreachable. See
   [docs/idempotency.md](docs/idempotency.md).
+- **Test factories and more to assert on (`#160`)**: `tjotest.NewFactory`
+  builds valid rows with `Make`, inserts them with `Create` and `CreateMany`
+  (setting the id), and `tjo make factory` writes one per model.
+  `app.Jobs()` shows what was enqueued and `app.Dispatched()` /
+  `tjotest.DispatchedOf[E]` what was dispatched, without running workers.
+  `events.Dispatcher.Observe` is the hook behind the latter. See
+  docs/testing.md.
 - **HTTP client (`#156`)**: `httpclient.New()` returns an `*http.Client`
   with a 30 s timeout, retries with backoff and jitter for network errors and
   429/502/503/504 on idempotent requests or ones with an `Idempotency-Key`

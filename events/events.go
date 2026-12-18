@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/jimmitjoo/tjo/jobs"
@@ -33,10 +34,19 @@ import (
 type Dispatcher struct {
 	jobs *jobs.JobManager
 
-	mu     sync.RWMutex
-	sync   map[reflect.Type][]func(context.Context, any) error
-	queued map[reflect.Type][]string // job types
-	names  map[string]bool           // queued listener names taken
+	mu      sync.RWMutex
+	sync    map[reflect.Type][]func(context.Context, any) error
+	queued  map[reflect.Type][]string // job types
+	names   map[string]bool           // queued listener names taken
+	observe []func(e any)
+}
+
+// Observe calls fn with every event dispatched, before its listeners. It is
+// how tjotest records what was dispatched.
+func (d *Dispatcher) Observe(fn func(e any)) {
+	d.mu.Lock()
+	d.observe = append(d.observe, fn)
+	d.mu.Unlock()
 }
 
 // New returns a Dispatcher. jm runs queued listeners; it may be nil when there
@@ -118,7 +128,12 @@ func dispatch(ctx context.Context, d *Dispatcher, e any, t reflect.Type, enqueue
 	d.mu.RLock()
 	listeners := append([]func(context.Context, any) error(nil), d.sync[t]...)
 	queued := append([]string(nil), d.queued[t]...)
+	observers := slices.Clone(d.observe)
 	d.mu.RUnlock()
+
+	for _, o := range observers {
+		o(e)
+	}
 
 	var errs []error
 	for _, l := range listeners {
