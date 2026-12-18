@@ -76,5 +76,6 @@ VAT number (VIES) is the application's job.
 ## Errors
 
 Lines in different currencies (`money.ErrCurrencyMismatch`), a total past
-int64 minor units (`money.ErrOverflow`) and a negative rate are errors.
+int64 minor units (`money.ErrOverflow`) and a rate outside 0 to 10000 basis
+points (0 to 100 %) are errors.
 Returns and discounts can be negative lines.

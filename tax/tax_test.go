@@ -2,6 +2,7 @@ package tax_test
 
 import (
 	"errors"
+	"math"
 	"math/rand/v2"
 	"testing"
 
@@ -127,8 +128,15 @@ func TestErrors(t *testing.T) {
 	if _, err := tax.Calculate([]tax.Line{{Price: sek(1 << 62), Quantity: 4, Rate: 2500}}, tax.Options{}); !errors.Is(err, money.ErrOverflow) {
 		t.Errorf("overflow: %v", err)
 	}
-	if _, err := tax.Calculate([]tax.Line{{Price: sek(100), Quantity: 1, Rate: -1}}, tax.Options{}); err == nil {
-		t.Error("a negative rate calculated")
+	// The line fits, its VAT fits, and net + VAT does not: an error, not a
+	// wrapped negative gross.
+	if _, err := tax.Calculate([]tax.Line{{Price: sek(math.MaxInt64 / 10 * 9), Quantity: 1, Rate: 2500}}, tax.Options{}); !errors.Is(err, money.ErrOverflow) {
+		t.Errorf("gross overflow: %v", err)
+	}
+	for _, rate := range []tax.Rate{-1, 10001, math.MaxInt64} {
+		if _, err := tax.Calculate([]tax.Line{{Price: sek(100), Quantity: 1, Rate: rate}}, tax.Options{Inclusive: true}); err == nil {
+			t.Errorf("rate %d calculated", rate)
+		}
 	}
 }
 

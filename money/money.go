@@ -175,7 +175,7 @@ func divRound(a, b, d int64, r Rounding) (int64, bool) {
 	if rem.Sign() == 0 {
 		return q.Int64(), q.IsInt64()
 	}
-	away := num.Sign() // the direction away from zero
+	away := num.Sign() * sign(d) // the direction away from zero
 	twice := new(big.Int).Abs(new(big.Int).Mul(rem, big.NewInt(2)))
 	cmp := twice.Cmp(new(big.Int).Abs(big.NewInt(d)))
 	bump := false
@@ -392,4 +392,14 @@ func (m *Money) Scan(src any) error {
 	}
 	*m = Money{n, code}
 	return nil
+}
+
+func sign(n int64) int {
+	switch {
+	case n < 0:
+		return -1
+	case n > 0:
+		return 1
+	}
+	return 0
 }

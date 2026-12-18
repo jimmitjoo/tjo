@@ -96,8 +96,8 @@ func Calculate(lines []Line, opt Options) (Breakdown, error) {
 	groups := map[Rate][]int{} // line indexes per rate
 	bases := make([]money.Money, len(lines))
 	for i, l := range lines {
-		if l.Rate < 0 {
-			return Breakdown{}, fmt.Errorf("tax: negative rate %d", l.Rate)
+		if l.Rate < 0 || l.Rate > 10000 {
+			return Breakdown{}, fmt.Errorf("tax: rate %d is not between 0 and 10000 basis points", l.Rate)
 		}
 		base, err := l.Price.Mul(l.Quantity)
 		if err != nil {
@@ -140,7 +140,10 @@ func Calculate(lines []Line, opt Options) (Breakdown, error) {
 
 		g := RateTotal{Rate: rate}
 		for k, i := range idx {
-			a := amounts(bases[i], vats[k], opt)
+			a, err := amounts(bases[i], vats[k], opt)
+			if err != nil {
+				return Breakdown{}, err
+			}
 			b.Lines[i] = LineResult{Rate: rate, Amounts: a}
 			if err := add(&g.Amounts, a); err != nil {
 				return Breakdown{}, err
@@ -175,22 +178,26 @@ func spread(vats []money.Money, idx []int, bases []money.Money, total money.Mone
 			big = k
 		}
 	}
-	vats[big].Amount += total.Amount - sum
+	vats[big].Amount += total.Amount - sum // a few öre: cannot overflow
 }
 
 // amounts turns a base and its VAT into net, VAT and gross. Under reverse
 // charge no VAT is charged, and an inclusive price loses the VAT it held.
-func amounts(base, vat money.Money, opt Options) Amounts {
+func amounts(base, vat money.Money, opt Options) (Amounts, error) {
 	net, gross := base, base
+	var err error
 	if opt.Inclusive {
-		net.Amount = base.Amount - vat.Amount
+		net, err = base.Sub(vat)
 	} else {
-		gross.Amount = base.Amount + vat.Amount
+		gross, err = base.Add(vat)
+	}
+	if err != nil {
+		return Amounts{}, err
 	}
 	if opt.ReverseCharge {
-		return Amounts{Net: net, VAT: money.New(0, base.Currency), Gross: net}
+		return Amounts{Net: net, VAT: money.New(0, base.Currency), Gross: net}, nil
 	}
-	return Amounts{Net: net, VAT: vat, Gross: gross}
+	return Amounts{Net: net, VAT: vat, Gross: gross}, nil
 }
 
 func add(to *Amounts, a Amounts) error {
