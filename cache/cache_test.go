@@ -1,217 +1,171 @@
 package cache
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
+)
 
 func TestRedisCache_Has(t *testing.T) {
-	err := testRedisCache.Forget("foo")
-	if err != nil {
+	ctx := context.Background()
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
 		t.Error(err)
 	}
 
-	inCache, err := testRedisCache.Has("foo")
+	inCache, err := testRedisCache.Has(ctx, "foo")
 	if err != nil {
 		t.Error(err)
 	}
-
 	if inCache {
 		t.Error("foo should not be in cache")
 	}
 
-	err = testRedisCache.Set("foo", "bar")
-	if err != nil {
+	if err := testRedisCache.Set(ctx, "foo", "bar"); err != nil {
 		t.Error(err)
 	}
 
-	inCache, err = testRedisCache.Has("foo")
+	inCache, err = testRedisCache.Has(ctx, "foo")
 	if err != nil {
 		t.Error(err)
 	}
-
 	if !inCache {
 		t.Error("foo should be in cache")
 	}
 }
 
 func TestRedisCache_Get(t *testing.T) {
-	err := testRedisCache.Forget("foo")
-	if err != nil {
+	ctx := context.Background()
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
 		t.Error(err)
 	}
 
-	_, err = testRedisCache.Get("foo")
-	if err == nil {
-		t.Error("foo should not be in cache")
+	if _, err := testRedisCache.Get(ctx, "foo"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing key err = %v, want ErrNotFound", err)
 	}
 
-	err = testRedisCache.Set("foo", "bar")
-	if err != nil {
+	if err := testRedisCache.Set(ctx, "foo", "bar"); err != nil {
 		t.Error(err)
 	}
 
-	val, err := testRedisCache.Get("foo")
+	val, err := testRedisCache.Get(ctx, "foo")
 	if err != nil {
 		t.Error(err)
 	}
-
 	if val != "bar" {
 		t.Error("foo should be bar")
 	}
 }
 
 func TestRedisCache_Set(t *testing.T) {
-	err := testRedisCache.Forget("foo")
-	if err != nil {
+	ctx := context.Background()
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
 		t.Error(err)
 	}
 
-	err = testRedisCache.Set("foo", "bar")
+	if err := testRedisCache.Set(ctx, "foo", "bar"); err != nil {
+		t.Error(err)
+	}
+	val, err := testRedisCache.Get(ctx, "foo")
 	if err != nil {
 		t.Error(err)
 	}
-
-	val, err := testRedisCache.Get("foo")
-	if err != nil {
-		t.Error(err)
-	}
-
 	if val != "bar" {
 		t.Error("foo should be bar")
 	}
 
-	err = testRedisCache.Set("time", "set", 60)
+	if err := testRedisCache.Set(ctx, "time", "set", 60); err != nil {
+		t.Error(err)
+	}
+	val, err = testRedisCache.Get(ctx, "time")
 	if err != nil {
 		t.Error(err)
 	}
-
-	val, err = testRedisCache.Get("time")
-	if err != nil {
-		t.Error(err)
-	}
-
 	if val != "set" {
 		t.Error("time should be set")
 	}
-
 }
 
 func TestRedisCache_Forget(t *testing.T) {
-	err := testRedisCache.Forget("foo")
-	if err != nil {
+	ctx := context.Background()
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
 		t.Error(err)
 	}
-
-	err = testRedisCache.Set("foo", "bar")
-	if err != nil {
+	if err := testRedisCache.Set(ctx, "foo", "bar"); err != nil {
 		t.Error(err)
 	}
-
-	err = testRedisCache.Forget("foo")
-	if err != nil {
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
 		t.Error(err)
 	}
-
-	_, err = testRedisCache.Get("foo")
-	if err == nil {
+	if _, err := testRedisCache.Get(ctx, "foo"); err == nil {
 		t.Error("foo should not be in cache")
 	}
 }
 
 func TestRedisCache_EmptyByMatch(t *testing.T) {
-	err := testRedisCache.Forget("foo")
-	if err != nil {
+	ctx := context.Background()
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
+		t.Error(err)
+	}
+	if err := testRedisCache.Set(ctx, "foo", "bar"); err != nil {
+		t.Error(err)
+	}
+	if err := testRedisCache.Set(ctx, "bar", "baz"); err != nil {
+		t.Error(err)
+	}
+	if err := testRedisCache.Set(ctx, "foo:bar", "baz"); err != nil {
 		t.Error(err)
 	}
 
-	err = testRedisCache.Set("foo", "bar")
-	if err != nil {
+	if err := testRedisCache.EmptyByMatch(ctx, "foo*"); err != nil {
 		t.Error(err)
 	}
-
-	err = testRedisCache.Set("bar", "baz")
-	if err != nil {
-		t.Error(err)
-	}
-
-	err = testRedisCache.Set("foo:bar", "baz")
-	if err != nil {
-		t.Error(err)
-	}
-
-	err = testRedisCache.EmptyByMatch("foo*")
-	if err != nil {
-		t.Error(err)
-	}
-
-	_, err = testRedisCache.Get("foo")
-	if err == nil {
+	if _, err := testRedisCache.Get(ctx, "foo"); err == nil {
 		t.Error("foo should not be in cache")
 	}
-
-	_, err = testRedisCache.Get("foo:bar")
-	if err == nil {
+	if _, err := testRedisCache.Get(ctx, "foo:bar"); err == nil {
 		t.Error("foo:bar should not be in cache")
 	}
-
-	_, err = testRedisCache.Get("bar")
-	if err != nil {
+	if _, err := testRedisCache.Get(ctx, "bar"); err != nil {
 		t.Error("bar should be in cache")
 	}
 }
 
 func TestRedisCache_Flush(t *testing.T) {
-	err := testRedisCache.Forget("foo")
-	if err != nil {
+	ctx := context.Background()
+	if err := testRedisCache.Forget(ctx, "foo"); err != nil {
+		t.Error(err)
+	}
+	if err := testRedisCache.Set(ctx, "foo", "bar"); err != nil {
+		t.Error(err)
+	}
+	if err := testRedisCache.Set(ctx, "bar", "baz"); err != nil {
+		t.Error(err)
+	}
+	if err := testRedisCache.Set(ctx, "foo:bar", "baz"); err != nil {
 		t.Error(err)
 	}
 
-	err = testRedisCache.Set("foo", "bar")
-	if err != nil {
+	if err := testRedisCache.Flush(ctx); err != nil {
 		t.Error(err)
 	}
-
-	err = testRedisCache.Set("bar", "baz")
-	if err != nil {
-		t.Error(err)
-	}
-
-	err = testRedisCache.Set("foo:bar", "baz")
-	if err != nil {
-		t.Error(err)
-	}
-
-	err = testRedisCache.Flush()
-	if err != nil {
-		t.Error(err)
-	}
-
-	_, err = testRedisCache.Get("foo")
-	if err == nil {
+	if _, err := testRedisCache.Get(ctx, "foo"); err == nil {
 		t.Error("foo should not be in cache")
 	}
-
-	_, err = testRedisCache.Get("foo:bar")
-	if err == nil {
+	if _, err := testRedisCache.Get(ctx, "foo:bar"); err == nil {
 		t.Error("foo:bar should not be in cache")
 	}
-
-	_, err = testRedisCache.Get("bar")
-	if err == nil {
+	if _, err := testRedisCache.Get(ctx, "bar"); err == nil {
 		t.Error("bar should not be in cache")
 	}
 }
 
 func TestEncodeDecode(t *testing.T) {
-
-	entry := Entry{}
-	entry["foo"] = "bar"
-
-	bytes, err := Encode(entry)
+	entry := Entry{"foo": "bar"}
+	b, err := Encode(entry)
 	if err != nil {
 		t.Error(err)
 	}
-
-	_, err = Decode(string(bytes))
-	if err != nil {
+	if _, err = Decode(string(b)); err != nil {
 		t.Error(err)
 	}
 }

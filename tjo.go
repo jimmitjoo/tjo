@@ -209,6 +209,12 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		g.Data.redisPool = g.Data.redisCache.Conn
 	}
 
+	if g.Config.App.Cache == "database" || g.Config.App.Cache == "sql" {
+		if err := g.setupSQLCache(); err != nil {
+			return err
+		}
+	}
+
 	// Structured logging registers health checks against the database and
 	// Redis handles, so it has to run after both are connected -- otherwise
 	// the nil guards inside it are always false and /health reports an empty
@@ -618,11 +624,13 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	// Stop the session store's cleanup sweep before closing the database pool.
-	// Nothing stopped it before, so an application that had been shut down kept
-	// one goroutine running.
+	// Stop the session store's cleanup sweep and SQL cache sweep before closing
+	// the database pool.
 	if g.HTTP != nil {
 		session.Stop(g.HTTP.Session)
+	}
+	if g.Data != nil && g.Data.sqlCache != nil {
+		g.Data.sqlCache.StopCleanup()
 	}
 
 	// Close database connection
@@ -716,5 +724,36 @@ func (g *Tjo) setupSQLQueue(cfg *jobs.ManagerConfig) error {
 
 	g.Background.Queue = queue
 	g.Background.Workflows = workflows
+	return nil
+}
+
+// setupSQLCache wires a database-backed cache (tjo_cache and tjo_cache_locks)
+// when CACHE=database (or CACHE=sql) is configured.
+func (g *Tjo) setupSQLCache() error {
+	if g.Data.DB.Pool == nil {
+		return errors.New("CACHE=database requires a configured database (DATABASE_TYPE)")
+	}
+	dialect := cache.DialectSQLite
+	switch g.Config.Database.Type {
+	case "postgres", "postgresql", "pgx":
+		dialect = cache.DialectPostgres
+	case "mysql", "mariadb":
+		dialect = cache.DialectMySQL
+	}
+
+	prefix := g.Config.Redis.Prefix
+	if prefix == "" && g.AppName != "" {
+		prefix = strings.ToLower(g.AppName) + ":"
+	}
+
+	sqlCache := cache.NewSQLCache(g.Data.DB.Pool, dialect, prefix)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := sqlCache.Migrate(ctx); err != nil {
+		return fmt.Errorf("cache migration: %w", err)
+	}
+	sqlCache.StartCleanup(5 * time.Minute)
+	g.Data.sqlCache = sqlCache
+	g.Data.Cache = sqlCache
 	return nil
 }

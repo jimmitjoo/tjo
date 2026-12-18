@@ -24,7 +24,7 @@ KEY=your-32-character-encryption-key
 | `DEBUG` | Enable debug mode | `false` | No |
 | `KEY` | 32-character encryption key; signs activation and password-reset links | - | Yes, unless `DEBUG=true` |
 | `RENDERER` | Template engine (`go`, standard `html/template`) | `go` | No |
-| `CACHE` | Cache driver: `redis`, `badger` (needs `badgercache.NewModule()`), or empty | - | No |
+| `CACHE` | Cache driver: `redis`, `database` (SQLite/PostgreSQL/MySQL), `badger` (needs `badgercache.NewModule()`), or empty | - | No |
 
 ### Generating an Encryption Key
 
