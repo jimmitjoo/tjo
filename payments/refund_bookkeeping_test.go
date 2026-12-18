@@ -770,3 +770,72 @@ func TestBookkeeping_ReleaseFailedRefundCASPreservesAttachedProviderID(t *testin
 		}
 	})
 }
+
+
+// Regression (#231): our 400 refund succeeds, then fails (lowering Stripe's
+// charge.amount_refunded). A 600 dashboard refund follows and delivers a
+// total-only charge.refunded(600) (as on Stripe endpoints older than
+// 2024-10-28). Because this intent has a failed provider refund, Manager must
+// disambiguate via FetchIntent's per-refund list so RefundedAmount becomes 600
+// (not 200) and a subsequent 500 refund fails closed locally, while a stale
+// total-only charge.refunded still never resurrects a failed refund (N1).
+func TestBookkeeping_TotalOnlyChargeRefundedAfterFailedRefund(t *testing.T) {
+	forAllEngines(t, func(t *testing.T, eng testEngine) {
+		var hasDash atomic.Bool
+		e := newBookkeepingEnv(t, eng, nil, func(e *bookkeepingEnv) {
+			e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+				bkWriteJSON(w, 200, bkRefundObj(fmt.Sprintf("re_%d", n), 400, "succeeded", e.piID))
+			}
+			e.onGet = func(w http.ResponseWriter, r *http.Request) {
+				refunds := []any{e.refundObj("re_1", 400, "failed", "k1")}
+				var amtRef int64
+				if hasDash.Load() {
+					amtRef = 600
+					refunds = append(refunds, bkRefundObj("re_dash_231", 600, "succeeded", e.piID))
+				}
+				bkWriteJSON(w, 200, map[string]any{
+					"id": e.piID, "status": "succeeded", "amount": 1000, "amount_received": 1000, "currency": "sek",
+					"latest_charge": map[string]any{
+						"payment_intent": e.piID, "currency": "sek", "amount_refunded": amtRef,
+						"refunds": map[string]any{"data": refunds},
+					},
+				})
+			}
+		})
+		ctx := context.Background()
+
+		// 1. Our 400 refund succeeds, then fails.
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(400), IdempotencyKey: "k1"}); err != nil {
+			t.Fatal(err)
+		}
+		e.mustHook("refund.failed", e.refundObj("re_1", 400, "failed", "k1"))
+		if got := e.refunded(); got != 0 {
+			t.Fatalf("after refund.failed RefundedAmount = %d, want 0", got)
+		}
+
+		// 2. Stale total-only charge.refunded(400) before any dashboard refund
+		// must NOT resurrect the failed refund (N1 invariant).
+		e.mustHook("charge.refunded", map[string]any{"payment_intent": e.piID, "amount_refunded": 400, "currency": "sek"})
+		if got := e.refunded(); got != 0 {
+			t.Fatalf("stale charge.refunded after failure: RefundedAmount = %d, want 0", got)
+		}
+
+		// 3. Dashboard refund of 600 happens and delivers total-only charge.refunded(600).
+		hasDash.Store(true)
+		e.mustHook("charge.refunded", map[string]any{"payment_intent": e.piID, "amount_refunded": 600, "currency": "sek"})
+		if got := e.refunded(); got != 600 {
+			t.Fatalf("fresh total-only charge.refunded(600) after failed 400 refund: RefundedAmount = %d, want 600", got)
+		}
+
+		// 4. Local over-refund guard must reject 500 (only 400 remains) and allow 400.
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(500), IdempotencyKey: "k-over"}); !errors.Is(err, payments.ErrRefundExceedsCaptured) {
+			t.Fatalf("500 refund with 600 already refunded: err=%v, want ErrRefundExceedsCaptured", err)
+		}
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(400), IdempotencyKey: "k-rem"}); err != nil {
+			t.Fatalf("remaining 400 refund failed: %v", err)
+		}
+		if got := e.refunded(); got != 1000 {
+			t.Fatalf("final RefundedAmount = %d, want 1000", got)
+		}
+	})
+}

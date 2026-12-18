@@ -1634,7 +1634,59 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	if err != nil {
 		return err
 	}
+	// When a total-only refund snapshot (e.g. Stripe charge.refunded without
+	// expanded refunds.data on API versions older than 2024-10-28) arrives for
+	// an intent that has previously failed/canceled provider refunds, the
+	// cumulative total alone cannot distinguish a stale snapshot (N1) from a
+	// fresh total after Stripe lowered amount_refunded and a new out-of-band
+	// refund occurred (#231). Disambiguate via FetchIntent's authoritative
+	// per-refund list outside the SQL transaction.
+	if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
+		hasFailed, fErr := m.hasFailedProviderRefund(ctx, intent.ID)
+		if fErr != nil {
+			return fErr
+		}
+		if hasFailed {
+			var (
+				pi       ProviderIntent
+				fetchErr error
+			)
+			if iaf, ok := d.(intentAwareFetcher); ok {
+				pi, fetchErr = iaf.FetchIntentState(ctx, intent)
+			} else {
+				pi, fetchErr = d.FetchIntent(ctx, intent.ProviderID)
+			}
+			if fetchErr != nil {
+				if !errors.Is(fetchErr, ErrUnsupported) {
+					return fmt.Errorf("payments: disambiguate total-only refund webhook via FetchIntent: %w", fetchErr)
+				}
+			} else if len(pi.Refunds) > 0 {
+				upd.Refunds = pi.Refunds
+				upd.TotalRefundedAmount = nil
+			}
+		}
+	}
 	return m.applyUpdate(ctx, intent, upd)
+}
+
+func (m *Manager) hasFailedProviderRefund(ctx context.Context, intentID string) (bool, error) {
+	var one int
+	err := m.db.QueryRowContext(ctx, m.rebind(`
+		SELECT 1
+		FROM tjo_payment_refunds
+		WHERE intent_id = ?
+		  AND status IN ('failed', 'canceled')
+		  AND provider_refund_id IS NOT NULL
+		LIMIT 1`),
+		intentID,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 const sqlStatusRankExpr = `CASE status
