@@ -9,6 +9,21 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Klarna and Swish payment drivers (`#168`)**: adds `payments.KlarnaDriver`
+  (Klarna Payments v1 sessions, `Confirm` with `authorization_token` inheriting
+  intent amount/currency/country/locale and sending `auto_capture` for
+  automatic capture, exact line-total validation with `type: "discount"` for
+  negative lines, local cancel before confirm, Order Management v1 capture,
+  cancel, refund, `fraud_status`-aware `FetchIntent` reconciliation, and
+  Order-Management-verified `FRAUD_RISK_*` notifications via
+  `merchant_urls.notification`) and `payments.SwishDriver` (Swish Commerce v2
+  create with v1 read/cancel paths and lowercase `"cancelled"`, mTLS via
+  `WithSwishCertPEM`/`WithSwishTLSConfig`, `payeePaymentReference` validation,
+  ambiguous `RP09`/`RF09` recovery via v1 `GET`, `PayerPhone`,
+  `ProviderReference` bank reference tracking, API-verified callbacks over
+  mTLS GET, asynchronous refund rollback), plus a shared driver conformance
+  test suite covering `fake`, `stripe`, `klarna`, and `swish` across SQLite,
+  PostgreSQL, MySQL, and MariaDB. See [docs/payments.md](docs/payments.md).
 - **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
   provider-neutral intents, server-side confirmation (`Confirm`),
   reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic

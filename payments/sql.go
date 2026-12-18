@@ -3,16 +3,20 @@ package payments
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 )
 
-const intentColumns = `id, provider, provider_id, provider_reference, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, reported_refunded_amount, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
+const intentColumns = `id, provider, provider_id, provider_reference, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, reported_refunded_amount, confirm_attempted, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
+
+const refundColumns = `id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, provider_attempts, created_at, updated_at`
 
 func (m *Manager) rebind(query string) string {
 	if m.dialect != jobs.DialectPostgres {
@@ -62,6 +66,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					captured_amount          BIGINT NOT NULL DEFAULT 0,
 					refunded_amount          BIGINT NOT NULL DEFAULT 0,
 					reported_refunded_amount BIGINT NOT NULL DEFAULT 0,
+					confirm_attempted        INTEGER NOT NULL DEFAULT 0,
 					capture_mode             TEXT NOT NULL,
 					status                   TEXT NOT NULL,
 					client_secret            TEXT NOT NULL DEFAULT '',
@@ -113,6 +118,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					reason             TEXT NOT NULL DEFAULT '',
 					status             TEXT NOT NULL,
 					failure_message    TEXT NOT NULL DEFAULT '',
+					provider_attempts  TEXT,
 					created_at         TIMESTAMPTZ NOT NULL,
 					updated_at         TIMESTAMPTZ NOT NULL
 				)`,
@@ -179,6 +185,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					captured_amount          BIGINT NOT NULL DEFAULT 0,
 					refunded_amount          BIGINT NOT NULL DEFAULT 0,
 					reported_refunded_amount BIGINT NOT NULL DEFAULT 0,
+					confirm_attempted        TINYINT NOT NULL DEFAULT 0,
 					capture_mode             VARCHAR(32) NOT NULL,
 					status                   VARCHAR(32) NOT NULL,
 					client_secret            TEXT NOT NULL,
@@ -230,6 +237,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					reason             VARCHAR(191) NOT NULL DEFAULT '',
 					status             VARCHAR(32) NOT NULL,
 					failure_message    TEXT NOT NULL,
+					provider_attempts  TEXT,
 					created_at         DATETIME(6) NOT NULL,
 					updated_at         DATETIME(6) NOT NULL
 				)`,
@@ -293,6 +301,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					captured_amount          INTEGER NOT NULL DEFAULT 0,
 					refunded_amount          INTEGER NOT NULL DEFAULT 0,
 					reported_refunded_amount INTEGER NOT NULL DEFAULT 0,
+					confirm_attempted        INTEGER NOT NULL DEFAULT 0,
 					capture_mode             TEXT NOT NULL,
 					status                   TEXT NOT NULL,
 					client_secret            TEXT NOT NULL DEFAULT '',
@@ -344,6 +353,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					reason             TEXT NOT NULL DEFAULT '',
 					status             TEXT NOT NULL,
 					failure_message    TEXT NOT NULL DEFAULT '',
+					provider_attempts  TEXT,
 					created_at         DATETIME NOT NULL,
 					updated_at         DATETIME NOT NULL
 				)`,
@@ -406,7 +416,62 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			return fmt.Errorf("payments: create %s: %w", obj.name, err)
 		}
 	}
+	if err := m.ensureColumn(ctx, "tjo_payment_intents", "confirm_attempted", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureColumn(ctx, "tjo_payment_refunds", "provider_attempts", "TEXT"); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (m *Manager) ensureColumn(ctx context.Context, table, col, colDef string) error {
+	var exists bool
+	switch m.dialect {
+	case jobs.DialectPostgres:
+		var n int
+		if err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`,
+			table, col).Scan(&n); err != nil {
+			return err
+		}
+		exists = n > 0
+	case jobs.DialectMySQL:
+		var n int
+		if err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
+			table, col).Scan(&n); err != nil {
+			return err
+		}
+		exists = n > 0
+	default:
+		rows, err := m.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+				return err
+			}
+			if name == col {
+				exists = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if exists {
+		return nil
+	}
+	_, err := m.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef))
+	return err
 }
 
 func (m *Manager) objectExists(ctx context.Context, obj ddlObject) (bool, error) {
@@ -450,7 +515,7 @@ func (m *Manager) insertIntent(ctx context.Context, in *Intent) error {
 	_, err := m.db.ExecContext(ctx, m.rebind(`
 		INSERT INTO tjo_payment_intents
 			(`+intentColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		in.ID, in.Provider, in.ProviderID, in.ProviderReference, in.IdempotencyKey, in.CustomerID, in.Reference,
 		in.Amount.Amount, in.Amount.Currency, in.CapturedAmount.Amount, in.RefundedAmount.Amount,
 		string(in.CaptureMode), string(in.Status), in.ClientSecret, in.RedirectURL,
@@ -501,18 +566,20 @@ func scanIntent(s rowScanner) (*Intent, error) {
 	var (
 		in                                  Intent
 		amt, capAmt, refAmt, reportedRefAmt int64
+		confirmAttempted                    int
 		currency, capMode, status           string
 		metaJSON                            string
 	)
 	if err := s.Scan(
 		&in.ID, &in.Provider, &in.ProviderID, &in.ProviderReference, &in.IdempotencyKey, &in.CustomerID, &in.Reference,
-		&amt, &currency, &capAmt, &refAmt, &reportedRefAmt, &capMode, &status,
+		&amt, &currency, &capAmt, &refAmt, &reportedRefAmt, &confirmAttempted, &capMode, &status,
 		&in.ClientSecret, &in.RedirectURL, &in.MethodID, &in.Description,
 		&in.FailureCode, &in.FailureMessage, &metaJSON, &in.CreatedAt, &in.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
 	_ = reportedRefAmt
+	in.confirmAttempted = confirmAttempted != 0
 	currency = strings.TrimSpace(currency)
 	in.Amount = money.New(amt, currency)
 	in.CapturedAmount = money.New(capAmt, currency)
@@ -523,32 +590,83 @@ func scanIntent(s rowScanner) (*Intent, error) {
 	return &in, nil
 }
 
-func scanRefund(s rowScanner) (*Refund, error) {
+func encodeRefundAttempts(attempts []refundAttempt) string {
+	if len(attempts) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(attempts)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func (m *Manager) decodeRefundAttempts(refundID string, raw sql.NullString) []refundAttempt {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return nil
+	}
+	var out []refundAttempt
+	if err := json.Unmarshal([]byte(raw.String), &out); err != nil {
+		if m != nil && m.logger != nil {
+			m.logger.Warn("payments: ignoring corrupt provider_attempts JSON on refund row",
+				"refund_id", refundID, "error", err)
+		}
+		return nil
+	}
+	return out
+}
+
+func (m *Manager) scanRefund(s rowScanner) (*Refund, error) {
 	var (
 		r                Refund
 		provRefID        sql.NullString
+		attemptsRaw      sql.NullString
 		amt              int64
 		currency, status string
 	)
 	if err := s.Scan(
 		&r.ID, &r.IntentID, &r.Provider, &provRefID, &r.IdempotencyKey,
 		&amt, &currency, &r.Reason, &status, &r.FailureMessage,
-		&r.CreatedAt, &r.UpdatedAt,
+		&attemptsRaw, &r.CreatedAt, &r.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
 	r.ProviderRefundID = provRefID.String
 	r.Amount = money.New(amt, strings.TrimSpace(currency))
 	r.Status = RefundStatus(status)
+	r.providerAttempts = m.decodeRefundAttempts(r.ID, attemptsRaw)
 	return &r, nil
+}
+
+func (m *Manager) recordRefundAttempt(ctx context.Context, r *Refund, uuid string, at time.Time) error {
+	for _, a := range r.providerAttempts {
+		if a.ID == uuid {
+			return nil
+		}
+	}
+	updated := append(append([]refundAttempt(nil), r.providerAttempts...), refundAttempt{
+		ID: uuid,
+		At: at.UTC().UnixNano(),
+	})
+	encoded := encodeRefundAttempts(updated)
+	if _, err := m.db.ExecContext(ctx, m.rebind(`
+		UPDATE tjo_payment_refunds
+		SET provider_attempts = ?, updated_at = ?
+		WHERE id = ?`),
+		encoded, at.UTC(), r.ID,
+	); err != nil {
+		return err
+	}
+	r.providerAttempts = updated
+	return nil
 }
 
 func (m *Manager) getRefundByIdempotencyKey(ctx context.Context, intentID, key string) (*Refund, error) {
 	row := m.db.QueryRowContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -557,10 +675,10 @@ func (m *Manager) getRefundByIdempotencyKey(ctx context.Context, intentID, key s
 
 func (m *Manager) getRefundByIdempotencyKeyTx(ctx context.Context, tx *sql.Tx, intentID, key string) (*Refund, error) {
 	row := tx.QueryRowContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -569,10 +687,10 @@ func (m *Manager) getRefundByIdempotencyKeyTx(ctx context.Context, tx *sql.Tx, i
 
 func (m *Manager) getRefundByProviderID(ctx context.Context, provider, provRefundID string) (*Refund, error) {
 	row := m.db.QueryRowContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -581,10 +699,10 @@ func (m *Manager) getRefundByProviderID(ctx context.Context, provider, provRefun
 
 func (m *Manager) getRefundByProviderIDTx(ctx context.Context, tx *sql.Tx, provider, provRefundID string) (*Refund, error) {
 	row := tx.QueryRowContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -593,24 +711,57 @@ func (m *Manager) getRefundByProviderIDTx(ctx context.Context, tx *sql.Tx, provi
 
 func (m *Manager) getRefundByIDTx(ctx context.Context, tx *sql.Tx, id, intentID string) (*Refund, error) {
 	row := tx.QueryRowContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE id = ? AND intent_id = ?`), id, intentID)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return r, err
 }
 
+// findRefundByProviderAttemptTx finds an unattached refund row (provider_refund_id
+// IS NULL) whose persisted provider_attempts contains provRefundID. Filtering
+// provider_refund_id IS NULL ensures that if two retry generations both executed
+// at the provider, the second generation never collides with the row that already
+// carries the first generation's provider_refund_id and instead inserts a distinct
+// refund row so both payouts are accounted for.
+func (m *Manager) findRefundByProviderAttemptTx(ctx context.Context, tx *sql.Tx, intentID, provRefundID string) (*Refund, error) {
+	rows, err := tx.QueryContext(ctx, m.rebind(`
+		SELECT `+refundColumns+`
+		FROM tjo_payment_refunds
+		WHERE intent_id = ? AND provider_refund_id IS NULL AND provider_attempts IS NOT NULL AND provider_attempts <> ''
+		ORDER BY created_at ASC, id ASC`), intentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		r, err := m.scanRefund(rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range r.providerAttempts {
+			if a.ID == provRefundID {
+				return r, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, ErrNotFound
+}
+
 func (m *Manager) findOrphanPendingRefundTx(ctx context.Context, tx *sql.Tx, intentID string, amount int64) (*Refund, error) {
 	row := tx.QueryRowContext(ctx, m.rebind(`
-		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE intent_id = ? AND provider_refund_id IS NULL AND status = 'pending' AND amount = ?
 		ORDER BY created_at ASC, id ASC
 		LIMIT 1`), intentID, amount)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

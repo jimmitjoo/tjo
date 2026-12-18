@@ -148,7 +148,61 @@ so a rows-only production role boots cleanly once tables exist.
 
 ## Providers
 
-| Provider | Intents | Manual capture | Cancel | Partial refund | Saved methods | Webhooks |
-|---|---|---|---|---|---|---|
-| `stripe` | Yes | Yes | Yes | Yes | Yes | `Stripe-Signature` (`webhook.StripeVerifier`) |
-| `fake` | Yes | Yes | Yes | Yes | Yes | `X-Tjo-Signature` (`webhook.HMACVerifier`) |
+| Provider | Intents | Confirm | FetchIntent | Manual capture | Cancel | Partial refund | Saved methods | Currencies | Webhooks |
+|---|---|---|---|---|---|---|---|---|---|
+| `stripe` | Yes | Yes | Yes | Yes | Yes | Yes (sync) | Yes | Multi-currency | `Stripe-Signature` (`webhook.StripeVerifier`) |
+| `klarna` | Yes (session) | Yes (auth token -> order) | Yes | Yes | Yes | Yes (sync) | No (`ErrUnsupported`) | Multi-currency | HMAC (`webhook.HMACVerifier`) |
+| `swish` | Yes (payment request) | No (`ErrUnsupported`) | Yes | No (`ErrUnsupported`) | Yes | Yes (async callback) | No (`ErrUnsupported`) | `SEK` only | Callback token / custom verifier + mTLS GET verification |
+| `fake` | Yes | Yes | Yes | Yes | Yes | Yes (sync) | Yes | Multi-currency | `X-Tjo-Signature` (`webhook.HMACVerifier`) |
+
+### Klarna Payments
+
+```go
+klarna, err := payments.NewKlarnaDriver(
+    os.Getenv("KLARNA_USERNAME"),
+    os.Getenv("KLARNA_PASSWORD"),
+    payments.WithKlarnaCountryAndLocale("SE", "sv-SE"),
+    payments.WithKlarnaNotificationURL("https://shop.example/webhooks/klarna?token="+url.QueryEscape(notifToken)),
+    payments.WithKlarnaNotificationToken(notifToken),
+)
+```
+
+1. Call `CreateIntent` (passing `Lines` with `TaxRateBP`, `TaxAmount`, and
+   `DiscountAmount`, summing to `Amount`) to open a Klarna Payments session and
+   pass `intent.ClientSecret` (`client_token`) to Klarna's frontend widget.
+   Negative line items are emitted with `type: "discount"`.
+2. Once the buyer authorizes, call `mgr.Confirm(ctx, intent.ID,
+   payments.ConfirmRequest{AuthorizationToken: token})` (inheriting the intent's
+   amount, currency, country, locale, and capture mode). For
+   `CaptureAutomatic`, Klarna receives `auto_capture: true` and settles
+   immediately when fraud review accepts; for `CaptureManual`, the intent moves
+   to `StatusAuthorized`. Pending-order fraud notifications
+   (`FRAUD_RISK_ACCEPTED`, `FRAUD_RISK_REJECTED`, `FRAUD_RISK_STOPPED`) are
+   always verified against Klarna Order Management before updating state.
+   Canceling an unconfirmed session cancels locally without calling Order
+   Management.
+
+### Swish Commerce
+
+```go
+swish, err := payments.NewSwishDriver(payments.SwishConfig{
+    PayeeAlias:  os.Getenv("SWISH_PAYEE_ALIAS"),
+    CallbackURL: "https://shop.example/webhooks/swish?token=" + url.QueryEscape(cbToken),
+},
+    payments.WithSwishCertPEM(certPEM, keyPEM, caPEM),
+    payments.WithSwishCallbackToken(cbToken),
+)
+```
+
+`CreateIntent` opens a Swish v2 payment request (`PUT /api/v2/paymentrequests/{id}`)
+in `SEK` (validating `Reference` against Swish's `[a-zA-Z0-9-]{1,35}` rule and
+omitting it when empty) and returns `PaymentRequestToken` as
+`intent.ClientSecret`. Reads and cancellations use Swish's documented v1 paths
+(`GET`/`PATCH /api/v1/paymentrequests/{id}` with lowercase `"cancelled"`, and
+`GET /api/v1/refunds/{id}`). `RP09` and `RF09` (reused `instructionUUID` after
+a lost 504 response) are treated as ambiguous and reconciled via v1 `GET` so
+payment requests are not orphaned and refunds are never paid out twice. By
+default, `ParseWebhook` verifies every unsigned Swish callback directly against
+Swish's mTLS v1 GET API before trusting it, stores Swish's bank
+`paymentReference` on `Intent.ProviderReference`, and maps refund callbacks back
+cleanly.
