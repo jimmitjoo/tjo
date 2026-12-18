@@ -101,62 +101,6 @@ func TestTjo_Init(t *testing.T) {
 	}
 }
 
-func TestTjo_CreateDirIfNotExists(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "tjo_dir_test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	g := Tjo{}
-	testDir := filepath.Join(tempDir, "newdir")
-
-	// Test creating a new directory
-	err = g.CreateDirIfNotExists(testDir)
-	if err != nil {
-		t.Errorf("Expected no error creating directory, got %v", err)
-	}
-
-	// Verify directory exists
-	if _, err := os.Stat(testDir); os.IsNotExist(err) {
-		t.Error("Expected directory to be created")
-	}
-
-	// Test with existing directory (should not error)
-	err = g.CreateDirIfNotExists(testDir)
-	if err != nil {
-		t.Errorf("Expected no error for existing directory, got %v", err)
-	}
-}
-
-func TestTjo_CreateFileIfNotExists(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "tjo_file_test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	g := Tjo{}
-	testFile := filepath.Join(tempDir, "test.txt")
-
-	// Test creating a new file
-	err = g.CreateFileIfNotExists(testFile)
-	if err != nil {
-		t.Errorf("Expected no error creating file, got %v", err)
-	}
-
-	// Verify file exists
-	if _, err := os.Stat(testFile); os.IsNotExist(err) {
-		t.Error("Expected file to be created")
-	}
-
-	// Test with existing file (should not error)
-	err = g.CreateFileIfNotExists(testFile)
-	if err != nil {
-		t.Errorf("Expected no error for existing file, got %v", err)
-	}
-}
-
 func TestConfig_Cookie(t *testing.T) {
 	c := config.CookieConfig{
 		Name:     "test_cookie",
@@ -196,7 +140,7 @@ func TestServer_Configuration(t *testing.T) {
 	}
 }
 
-func TestBuildDSN(t *testing.T) {
+func TestDatabaseDSN(t *testing.T) {
 	g := &Tjo{}
 
 	tests := []struct {
@@ -233,21 +177,18 @@ func TestBuildDSN(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set environment variables
 			for k, v := range tt.env {
-				os.Setenv(k, v)
-				defer os.Unsetenv(k)
+				t.Setenv(k, v)
 			}
 			t.Setenv("KEY", "12345678901234567890123456789012")
 
-			// Load config after setting environment variables
 			cfg, err := config.Load()
 			if err != nil {
 				t.Fatalf("Failed to load config: %v", err)
 			}
 			g.Config = cfg
 
-			dsn := g.BuildDSN()
+			dsn := g.Config.Database.DSN(g.RootPath)
 			if dsn != tt.expected {
 				t.Errorf("Expected DSN %s, got %s", tt.expected, dsn)
 			}
@@ -277,14 +218,24 @@ func TestTjo_SessionManager(t *testing.T) {
 		t.Error("Expected SessionLoad to return a handler")
 	}
 
-	// Test NoSurf middleware
-	handler = g.NoSurf(nil)
+	// Test CSRF middleware
+	handler = g.CSRF(nil)
 	if handler == nil {
-		t.Error("Expected NoSurf to return a handler")
+		t.Error("Expected CSRF to return a handler")
 	}
 }
 
 func TestNewRegistersHealthChecks(t *testing.T) {
+	// Earlier tests call godotenv.Load on .env files with DATABASE_TYPE=, which
+	// leaves an empty variable in the process environment that blocks godotenv
+	// from reading this test's .env.
+	os.Unsetenv("DATABASE_TYPE")
+	os.Unsetenv("DATABASE_NAME")
+	t.Cleanup(func() {
+		os.Unsetenv("DATABASE_TYPE")
+		os.Unsetenv("DATABASE_NAME")
+	})
+
 	tempDir, err := os.MkdirTemp("", "tjo_health_test")
 	if err != nil {
 		t.Fatal(err)
@@ -430,11 +381,11 @@ func TestSchedulerActuallyRuns(t *testing.T) {
 // TestRouterHasSessionAndCSRFMiddleware guards an initialisation-order bug
 // that disabled two security middlewares in every application.
 //
-// routes() gates SessionLoad and NoSurf behind a non-nil g.HTTP.Session:
+// routes() gates SessionLoad and CSRF behind a non-nil g.HTTP.Session:
 //
 //	if g.HTTP != nil && g.HTTP.Session != nil {
 //		mux.Use(g.SessionLoad)
-//		mux.Use(g.NoSurf)
+//		mux.Use(g.CSRF)
 //	}
 //
 // New() built the router before assigning g.HTTP.Session, so the condition was

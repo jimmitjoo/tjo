@@ -7,65 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
 )
-
-const (
-	randomString = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+"
-)
-
-func (g Tjo) RandomString(length int) string {
-	s, r := make([]rune, length), []rune(randomString)
-	
-	for i := range s {
-		// Use crypto/rand for secure random number generation
-		b := make([]byte, 1)
-		for {
-			_, err := rand.Read(b)
-			if err != nil {
-				// In case of error, try again
-				continue
-			}
-			// Use modulo only if within valid range to avoid bias
-			if int(b[0]) < 256-(256%len(r)) {
-				s[i] = r[int(b[0])%len(r)]
-				break
-			}
-		}
-	}
-
-	return string(s)
-}
-
-func (g Tjo) CreateDirIfNotExists(path string) error {
-	const mode = 0755
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		err := os.Mkdir(path, mode)
-
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (g Tjo) CreateFileIfNotExists(path string) error {
-	var _, err = os.Stat(path)
-
-	if os.IsNotExist(err) {
-		var file, err = os.Create(path)
-		if err != nil {
-			return err
-		}
-
-		defer func(file *os.File) {
-			_ = file.Close()
-		}(file)
-	}
-
-	return nil
-}
 
 type Encryption struct {
 	Key []byte
