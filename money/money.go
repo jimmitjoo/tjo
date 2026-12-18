@@ -1,0 +1,359 @@
+// Package money holds amounts as integer minor units with their currency, so
+// an öre is never lost to floating point, two currencies are never added, and
+// a discount split over order lines adds up to the discount.
+//
+//	price, _ := money.Parse("199.50", "SEK")  // 19950 öre
+//	vat, _ := price.Percent(2500, money.HalfUp) // 25 %
+//	total, _ := price.Add(vat)
+//	total.Format("sv-SE")                     // "249,38 kr"
+//	parts, _ := discount.Allocate(3, 1)       // three quarters and a quarter, summing exactly
+//
+// Only the standard library is imported, so a price links nothing else.
+package money
+
+import (
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+)
+
+// Money is an amount in the currency's minor unit (öre, cent; yen have none).
+// The zero value is no amount in no currency, and Add and Sub give it the
+// other operand's currency, so a sum can start from var total money.Money.
+type Money struct {
+	Amount   int64
+	Currency string
+}
+
+// ErrCurrencyMismatch is returned by arithmetic on two currencies.
+var ErrCurrencyMismatch = errors.New("money: different currencies")
+
+// ErrOverflow is returned when a result does not fit in int64 minor units,
+// rather than wrapping into a wrong (perhaps negative) amount.
+var ErrOverflow = errors.New("money: amount out of range")
+
+// ErrUnknownCurrency is returned for a code this package does not know.
+var ErrUnknownCurrency = errors.New("money: unknown currency")
+
+// currency is what the package knows about an ISO 4217 code.
+type currency struct {
+	digits int    // minor-unit digits
+	symbol string // as written next to the amount in the currency's own countries
+}
+
+var currencies = map[string]currency{
+	"SEK": {2, "kr"}, "NOK": {2, "kr"}, "DKK": {2, "kr."}, "ISK": {0, "kr"},
+	"EUR": {2, "€"}, "USD": {2, "$"}, "GBP": {2, "£"}, "CHF": {2, "CHF"},
+	"PLN": {2, "zł"}, "CZK": {2, "Kč"}, "JPY": {0, "¥"}, "CNY": {2, "¥"},
+	"CAD": {2, "$"}, "AUD": {2, "$"}, "NZD": {2, "$"}, "KWD": {3, "KD"},
+}
+
+// home is where a currency's symbol is unambiguous: elsewhere its code is
+// written, so "$" in Stockholm is not mistaken for kronor or Canadian dollars.
+var home = map[string][]string{
+	"SEK": {"sv"}, "NOK": {"nb", "nn", "no"}, "DKK": {"da"}, "ISK": {"is"},
+	"USD": {"en"}, "GBP": {"en"}, "PLN": {"pl"}, "CZK": {"cs"}, "JPY": {"ja", "en"},
+	"EUR": {"de", "fr", "fi", "nl", "es", "it", "pt", "sv", "en", "da", "nb", "pl"},
+}
+
+// New returns minor units of currency. An unknown currency is caught by Parse,
+// JSON and Scan; New trusts its caller, as a constant does.
+func New(minor int64, currency string) Money { return Money{Amount: minor, Currency: currency} }
+
+// Parse reads a decimal amount such as "199.50" or "199,5" exactly. More
+// decimals than the currency has is an error rather than a rounding.
+func Parse(s, code string) (Money, error) {
+	c, ok := currencies[code]
+	if !ok {
+		return Money{}, fmt.Errorf("%w: %q", ErrUnknownCurrency, code)
+	}
+	s = strings.ReplaceAll(strings.TrimSpace(s), ",", ".")
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	whole, frac, _ := strings.Cut(s, ".")
+	if whole == "" || len(frac) > c.digits || strings.ContainsAny(whole+frac, "+-.") {
+		return Money{}, fmt.Errorf("money: %q is not an amount in %s", s, code)
+	}
+	frac += strings.Repeat("0", c.digits-len(frac))
+	n, err := strconv.ParseInt(whole+frac, 10, 64)
+	if err != nil {
+		return Money{}, fmt.Errorf("money: %q is not an amount in %s", s, code)
+	}
+	if neg {
+		n = -n
+	}
+	return Money{Amount: n, Currency: code}, nil
+}
+
+// Add returns m + o.
+func (m Money) Add(o Money) (Money, error) {
+	code, err := common(m, o)
+	if err != nil {
+		return Money{}, err
+	}
+	r := m.Amount + o.Amount
+	if (o.Amount > 0 && r < m.Amount) || (o.Amount < 0 && r > m.Amount) {
+		return Money{}, ErrOverflow
+	}
+	return Money{Amount: r, Currency: code}, nil
+}
+
+// Sub returns m - o.
+func (m Money) Sub(o Money) (Money, error) {
+	code, err := common(m, o)
+	if err != nil {
+		return Money{}, err
+	}
+	r := m.Amount - o.Amount
+	if (o.Amount > 0 && r > m.Amount) || (o.Amount < 0 && r < m.Amount) {
+		return Money{}, ErrOverflow
+	}
+	return Money{Amount: r, Currency: code}, nil
+}
+
+// common is the currency of m and o; the zero value takes the other's.
+func common(m, o Money) (string, error) {
+	switch {
+	case m == Money{}:
+		return o.Currency, nil
+	case o == Money{} || m.Currency == o.Currency:
+		return m.Currency, nil
+	}
+	return "", fmt.Errorf("%w: %s and %s", ErrCurrencyMismatch, m.Currency, o.Currency)
+}
+
+// Mul returns m times n, as for a quantity.
+func (m Money) Mul(n int64) (Money, error) {
+	r := new(big.Int).Mul(big.NewInt(m.Amount), big.NewInt(n))
+	if !r.IsInt64() {
+		return Money{}, ErrOverflow
+	}
+	return Money{Amount: r.Int64(), Currency: m.Currency}, nil
+}
+
+// Rounding decides where a result between two minor units goes.
+type Rounding int
+
+const (
+	HalfUp   Rounding = iota // half away from zero: 2.5 -> 3, -2.5 -> -3
+	HalfEven                 // banker's: 2.5 -> 2, 3.5 -> 4
+	Down                     // toward zero
+	Up                       // away from zero
+)
+
+// Percent returns bp basis points of m (2500 is 25 %), rounded with r.
+func (m Money) Percent(bp int64, r Rounding) (Money, error) {
+	n, ok := divRound(m.Amount, bp, 10000, r)
+	if !ok {
+		return Money{}, ErrOverflow
+	}
+	return Money{Amount: n, Currency: m.Currency}, nil
+}
+
+// divRound returns a*b/d rounded with r, exactly, and whether it fits int64.
+func divRound(a, b, d int64, r Rounding) (int64, bool) {
+	num := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
+	q, rem := new(big.Int).QuoRem(num, big.NewInt(d), new(big.Int)) // truncated toward zero
+	if rem.Sign() == 0 {
+		return q.Int64(), q.IsInt64()
+	}
+	away := num.Sign() // the direction away from zero
+	twice := new(big.Int).Abs(new(big.Int).Mul(rem, big.NewInt(2)))
+	cmp := twice.Cmp(new(big.Int).Abs(big.NewInt(d)))
+	bump := false
+	switch r {
+	case Up:
+		bump = true
+	case HalfUp:
+		bump = cmp >= 0
+	case HalfEven:
+		bump = cmp > 0 || (cmp == 0 && q.Bit(0) == 1)
+	}
+	if bump {
+		q.Add(q, big.NewInt(int64(away)))
+	}
+	return q.Int64(), q.IsInt64()
+}
+
+// Allocate splits m by ratios without losing a minor unit: each part is
+// rounded down and the remainder goes one unit at a time to the first parts.
+// Use it to spread a discount or shipping over order lines.
+func (m Money) Allocate(ratios ...int64) ([]Money, error) {
+	var total int64
+	for _, r := range ratios {
+		if r < 0 {
+			return nil, errors.New("money: a negative ratio")
+		}
+		if total > math.MaxInt64-r {
+			return nil, ErrOverflow
+		}
+		total += r
+	}
+	if total == 0 {
+		return nil, errors.New("money: ratios sum to zero")
+	}
+	parts := make([]Money, len(ratios))
+	var given int64
+	for i, r := range ratios {
+		share, _ := divRound(m.Amount, r, total, Down) // |share| <= |m.Amount|
+		parts[i] = Money{Amount: share, Currency: m.Currency}
+		given += share
+	}
+	left := m.Amount - given
+	step := int64(1)
+	if left < 0 {
+		step = -1
+	}
+	for i := 0; left != 0; i = (i + 1) % len(parts) {
+		if ratios[i] == 0 {
+			continue
+		}
+		parts[i].Amount += step
+		left -= step
+	}
+	return parts, nil
+}
+
+// conventions per language: separators and where the symbol goes.
+type convention struct {
+	decimal, group string
+	suffix         bool // "1 234,50 kr" rather than "$1,234.50"
+}
+
+var conventions = map[string]convention{
+	"sv": {",", "\u00a0", true}, "nb": {",", "\u00a0", true}, "nn": {",", "\u00a0", true}, "no": {",", "\u00a0", true},
+	"da": {",", ".", true}, "fi": {",", "\u00a0", true}, "de": {",", ".", true}, "fr": {",", "\u202f", true},
+	"es": {",", ".", true}, "it": {",", ".", true}, "nl": {",", ".", true}, "pl": {",", "\u00a0", true},
+	"cs": {",", "\u00a0", true}, "is": {",", ".", true}, "pt": {",", ".", true},
+	"en": {".", ",", false}, "ja": {".", ",", false},
+}
+
+// Format writes m the way readers of locale ("sv-SE", "en", the tag of an
+// i18n.Printer) expect: "1 234,50 kr" in Swedish, "$1,234.50" in English. A
+// currency foreign to the language is written with its code ("SEK 1,234.50"),
+// so "$" in Stockholm is not mistaken for anything. Spaces are non-breaking,
+// so an amount never wraps across lines. An unknown language reads as English.
+func (m Money) Format(locale string) string {
+	b, _, _ := strings.Cut(strings.ToLower(strings.ReplaceAll(locale, "_", "-")), "-")
+	conv, ok := conventions[b]
+	if !ok {
+		b, conv = "en", conventions["en"]
+	}
+	c, known := currencies[m.Currency]
+	if !known {
+		c = currency{digits: 2, symbol: m.Currency}
+	}
+
+	abs := m.Amount
+	sign := ""
+	if abs < 0 {
+		abs, sign = -abs, "\u2212" // a minus sign, not a hyphen
+	}
+	digits := strconv.FormatInt(abs, 10)
+	if len(digits) <= c.digits {
+		digits = strings.Repeat("0", c.digits-len(digits)+1) + digits
+	}
+	whole, frac := digits[:len(digits)-c.digits], digits[len(digits)-c.digits:]
+	var g strings.Builder
+	for i, d := range whole {
+		if i > 0 && (len(whole)-i)%3 == 0 {
+			g.WriteString(conv.group)
+		}
+		g.WriteRune(d)
+	}
+	number := g.String()
+	if c.digits > 0 {
+		number += conv.decimal + frac
+	}
+
+	symbol, local := m.Currency, false
+	for _, l := range home[m.Currency] {
+		if l == b {
+			symbol, local = c.symbol, true
+		}
+	}
+	switch {
+	case conv.suffix:
+		return sign + number + "\u00a0" + symbol
+	case local:
+		return sign + symbol + number
+	default:
+		return sign + symbol + "\u00a0" + number
+	}
+}
+
+// String is the amount with its code, for logs: "199.50 SEK".
+func (m Money) String() string {
+	c, ok := currencies[m.Currency]
+	if !ok || c.digits == 0 {
+		return strconv.FormatInt(m.Amount, 10) + " " + m.Currency
+	}
+	p := new(big.Rat).SetFrac64(m.Amount, pow10(c.digits))
+	return p.FloatString(c.digits) + " " + m.Currency
+}
+
+func pow10(n int) int64 {
+	p := int64(1)
+	for i := 0; i < n; i++ {
+		p *= 10
+	}
+	return p
+}
+
+type jsonMoney struct {
+	Amount   int64  `json:"amount"`
+	Currency string `json:"currency"`
+}
+
+// MarshalJSON writes {"amount": minor units, "currency": code}.
+func (m Money) MarshalJSON() ([]byte, error) {
+	return json.Marshal(jsonMoney{m.Amount, m.Currency})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes and refuses unknown currencies.
+func (m *Money) UnmarshalJSON(b []byte) error {
+	var j jsonMoney
+	if err := json.Unmarshal(b, &j); err != nil {
+		return err
+	}
+	if _, ok := currencies[j.Currency]; !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownCurrency, j.Currency)
+	}
+	*m = Money{j.Amount, j.Currency}
+	return nil
+}
+
+// Value stores m in one text column as "SEK:19950". Two columns (an integer
+// amount and a currency code) are better for sums and ranges in SQL; this is
+// for a single field that is only read back whole.
+func (m Money) Value() (driver.Value, error) {
+	return m.Currency + ":" + strconv.FormatInt(m.Amount, 10), nil
+}
+
+// Scan reads what Value stores.
+func (m *Money) Scan(src any) error {
+	var s string
+	switch v := src.(type) {
+	case string:
+		s = v
+	case []byte:
+		s = string(v)
+	default:
+		return fmt.Errorf("money: cannot scan %T", src)
+	}
+	code, amount, ok := strings.Cut(s, ":")
+	n, err := strconv.ParseInt(amount, 10, 64)
+	if !ok || err != nil {
+		return fmt.Errorf("money: %q is not a stored amount", s)
+	}
+	if _, known := currencies[code]; !known {
+		return fmt.Errorf("%w: %q", ErrUnknownCurrency, code)
+	}
+	*m = Money{n, code}
+	return nil
+}

@@ -9,6 +9,12 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Money (`#165`)**: package `money` holds amounts as int64 minor units with
+  an ISO 4217 currency. Arithmetic refuses mixed currencies and overflow,
+  `Percent` rounds with a chosen mode, `Allocate` splits without losing a
+  minor unit, and `Format("sv-SE")` writes `1 234,50 kr`. JSON, `sql.Scanner`
+  and `driver.Valuer` included; only the standard library is imported. See
+  docs/money.md.
 - **Realtime across instances (`#164`)**: package `pubsub` (memory,
   Postgres LISTEN/NOTIFY, Redis) and a `Relay` on `sse.Broker` and
   `websocket.Config`, so a broadcast on one app server reaches clients on the
