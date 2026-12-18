@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -114,20 +115,28 @@ func New(app *tjo.Tjo) *Notifier {
 // Register makes T known to the workers that deliver queued notifications.
 // It must be JSON-encodable; Queue refuses an unregistered type.
 func Register[T Notification](n *Notifier) {
-	var zero T
+	name := typeName((*T)(nil))
 	n.mu.Lock()
-	n.types[typeName(zero)] = func() Notification { var v T; return v }
+	n.types[name] = func() Notification { var v T; return v }
 	n.mu.Unlock()
 }
 
+// typeName names a notification type by what a pointer points at, so *T and
+// T share a name and two pointer types do not share an empty one.
 func typeName(v any) string {
 	t := reflect.TypeOf(v)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
 	return t.PkgPath() + "." + t.Name()
 }
 
 // Send delivers note on every channel it names, now. All channels are tried,
 // and their errors are joined.
 func (n *Notifier) Send(ctx context.Context, to Recipient, note Notification) error {
+	if note == nil {
+		return errors.New("notify: nil notification")
+	}
 	var errs []error
 	for _, ch := range note.Channels(to) {
 		if err := n.deliver(ctx, ch, to, note); err != nil {
@@ -140,6 +149,9 @@ func (n *Notifier) Send(ctx context.Context, to Recipient, note Notification) er
 // Queue enqueues one job per channel, so a channel that fails is retried on
 // its own and the ones that succeeded are not sent again.
 func (n *Notifier) Queue(ctx context.Context, to Recipient, note Notification) error {
+	if note == nil {
+		return errors.New("notify: nil notification")
+	}
 	if n.app.Background == nil || n.app.Background.Jobs == nil {
 		return errors.New("notify: no job manager to queue on")
 	}
@@ -194,9 +206,15 @@ func (n *Notifier) deliverJob(ctx context.Context, job *jobs.Job) error {
 
 // deliver sends one channel, with text rendered in the recipient's language.
 func (n *Notifier) deliver(ctx context.Context, ch string, to Recipient, note Notification) error {
-	if to.Locale != "" {
-		ctx = i18n.WithPrinter(ctx, i18n.Default().Printer(language.Make(to.Locale)))
+	// Always the recipient's language, never the request's: a Swedish admin
+	// shipping an English customer's order sends English, and Send and Queue
+	// (whose worker has no request) agree. A missing or malformed locale is
+	// the fallback language.
+	tag, err := language.Parse(to.Locale)
+	if err != nil {
+		tag = language.Und
 	}
+	ctx = i18n.WithPrinter(ctx, i18n.Default().Printer(tag))
 	switch ch {
 	case Mail:
 		m, ok := note.(MailNotification)
@@ -208,6 +226,12 @@ func (n *Notifier) deliver(ctx context.Context, ch string, to Recipient, note No
 		m, ok := note.(SMSNotification)
 		if !ok {
 			return missing(note, "ToSMS")
+		}
+		if n.app.Background == nil || n.app.Background.SMS == nil {
+			return errors.New("no SMS module")
+		}
+		if to.Phone == "" {
+			return errors.New("the recipient has no phone number")
 		}
 		return n.app.Background.SMS.Send(to.Phone, m.ToSMS(ctx, to), true)
 	case Database:
@@ -246,43 +270,79 @@ func (n *Notifier) post(ctx context.Context, url string, body any) error {
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer func() {
+		// Drained so the connection can be reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		res.Body.Close()
+	}()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return fmt.Errorf("webhook answered %d", res.StatusCode)
 	}
 	return nil
 }
 
-// Migrate creates the table the database channel writes to.
+// Migrate creates the table the database channel writes to, and its index.
+//
+// It looks in the catalogue first and runs DDL only for what is missing, so
+// an application running as a role that may only read and write rows starts
+// fine once the table exists (on Postgres even CREATE ... IF NOT EXISTS needs
+// CREATE on the schema). A failed CREATE is checked again, because another
+// instance starting at the same moment may have made it.
 func (n *Notifier) Migrate(ctx context.Context) error {
 	if n.db == nil {
 		return errors.New("notify: no database")
 	}
-	var ddl []string
+	type object struct{ name, ddl string }
+	var objects []object
 	switch n.dialect {
 	case "postgres", "postgresql", "pgx":
-		ddl = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_notifications (id VARCHAR(32) PRIMARY KEY, recipient_id VARCHAR(255) NOT NULL, type VARCHAR(255) NOT NULL, data TEXT NOT NULL, read_at TIMESTAMPTZ NULL, created_at TIMESTAMPTZ NOT NULL)`,
-			`CREATE INDEX IF NOT EXISTS tjo_notifications_recipient ON tjo_notifications (recipient_id, read_at)`,
+		objects = []object{
+			{"tjo_notifications", `CREATE TABLE IF NOT EXISTS tjo_notifications (id VARCHAR(32) PRIMARY KEY, recipient_id VARCHAR(255) NOT NULL, type VARCHAR(255) NOT NULL, data TEXT NOT NULL, read_at TIMESTAMPTZ NULL, created_at TIMESTAMPTZ NOT NULL)`},
+			{"tjo_notifications_unread", `CREATE INDEX IF NOT EXISTS tjo_notifications_unread ON tjo_notifications (recipient_id, read_at, created_at DESC)`},
 		}
 	case "mysql", "mariadb":
-		// MySQL has no CREATE INDEX IF NOT EXISTS, so the index is part of
-		// the table.
-		ddl = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_notifications (id VARCHAR(32) PRIMARY KEY, recipient_id VARCHAR(255) NOT NULL, type VARCHAR(255) NOT NULL, data TEXT NOT NULL, read_at DATETIME(6) NULL, created_at DATETIME(6) NOT NULL, INDEX tjo_notifications_recipient (recipient_id, read_at))`,
+		// No CREATE INDEX IF NOT EXISTS here, so the index is part of the table.
+		objects = []object{
+			{"tjo_notifications", `CREATE TABLE IF NOT EXISTS tjo_notifications (id VARCHAR(32) PRIMARY KEY, recipient_id VARCHAR(255) NOT NULL, type VARCHAR(255) NOT NULL, data TEXT NOT NULL, read_at DATETIME(6) NULL, created_at DATETIME(6) NOT NULL, INDEX tjo_notifications_unread (recipient_id, read_at, created_at DESC))`},
 		}
 	default:
-		ddl = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_notifications (id TEXT PRIMARY KEY, recipient_id TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL, read_at DATETIME NULL, created_at DATETIME NOT NULL)`,
-			`CREATE INDEX IF NOT EXISTS tjo_notifications_recipient ON tjo_notifications (recipient_id, read_at)`,
+		objects = []object{
+			{"tjo_notifications", `CREATE TABLE IF NOT EXISTS tjo_notifications (id TEXT PRIMARY KEY, recipient_id TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL, read_at DATETIME NULL, created_at DATETIME NOT NULL)`},
+			{"tjo_notifications_unread", `CREATE INDEX IF NOT EXISTS tjo_notifications_unread ON tjo_notifications (recipient_id, read_at, created_at DESC)`},
 		}
 	}
-	for _, q := range ddl {
-		if _, err := n.db.ExecContext(ctx, q); err != nil {
+	for _, o := range objects {
+		exists, err := n.exists(ctx, o.name)
+		if err != nil {
+			return fmt.Errorf("notify: migrate: looking for %s: %w", o.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := n.db.ExecContext(ctx, o.ddl); err != nil {
+			if again, checkErr := n.exists(ctx, o.name); checkErr == nil && again {
+				continue
+			}
 			return fmt.Errorf("notify: migrate: %w", err)
 		}
 	}
 	return nil
+}
+
+// exists reports whether a table or index of that name is in the catalogue.
+func (n *Notifier) exists(ctx context.Context, name string) (bool, error) {
+	var query string
+	switch n.dialect {
+	case "postgres", "postgresql", "pgx":
+		query = `SELECT to_regclass($1) IS NOT NULL`
+	case "mysql", "mariadb":
+		query = `SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
+	default:
+		query = `SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = ?`
+	}
+	var found bool
+	err := n.db.QueryRowContext(ctx, query, name).Scan(&found)
+	return found, err
 }
 
 func (n *Notifier) store(ctx context.Context, to Recipient, typ string, data map[string]any) error {

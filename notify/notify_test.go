@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/notify"
 	"github.com/jimmitjoo/tjo/tjotest"
+	"golang.org/x/text/language"
 )
 
 // orderShipped goes out by mail, SMS, the database and a webhook.
@@ -163,4 +165,64 @@ func TestQueueNeedsTheTypeRegistered(t *testing.T) {
 	if err := n.Queue(context.Background(), ada, orderShipped{}); err == nil {
 		t.Fatal("queued a notification type that cannot be decoded by a worker")
 	}
+}
+
+type greeting struct{}
+
+func (greeting) Channels(notify.Recipient) []string { return []string{notify.Mail} }
+func (greeting) ToMail(ctx context.Context, to notify.Recipient) tjo.MailMessage {
+	return tjo.MailMessage{To: to.Email, Template: "greeting"}
+}
+
+// The recipient's language, not the request's: a Swedish admin shipping an
+// order for an English customer sends English. An empty or malformed locale
+// means the fallback language, and never a panic.
+func TestTextIsInTheRecipientsLanguage(t *testing.T) {
+	i18n.Default().SetString(language.English, "notifytest.hello", "Hello")
+	i18n.Default().SetString(language.Swedish, "notifytest.hello", "Hej")
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Views = fstest.MapFS{"mail/greeting.html": {Data: []byte(`{{ t "notifytest.hello" }}`)}}
+	})
+	n := notify.New(app.Tjo)
+	swedishRequest := i18n.WithPrinter(context.Background(), i18n.Default().Printer(language.Swedish))
+
+	for _, c := range []struct{ locale, want string }{{"", "Hello"}, {"sv", "Hej"}, {"sv_SE.UTF-8", "Hello"}, {"en", "Hello"}} {
+		before := len(app.Mails())
+		if err := n.Send(swedishRequest, notify.Recipient{Email: "a@example.com", Locale: c.locale}, greeting{}); err != nil {
+			t.Fatalf("locale %q: %v", c.locale, err)
+		}
+		if got := app.Mails()[before].HTML; got != c.want {
+			t.Errorf("locale %q: mail says %q, want %q", c.locale, got, c.want)
+		}
+	}
+}
+
+// Without an SMS module the channel fails with an error, not a nil pointer.
+func TestSMSWithoutAnSMSModuleIsAnError(t *testing.T) {
+	n := notify.New(&tjo.Tjo{Background: &tjo.BackgroundService{}})
+	if err := n.Send(context.Background(), ada, smsOnly{}); err == nil {
+		t.Fatal("no error without an SMS module")
+	}
+}
+
+type smsOnly struct{}
+
+func (smsOnly) Channels(notify.Recipient) []string             { return []string{notify.SMS} }
+func (smsOnly) ToSMS(context.Context, notify.Recipient) string { return "hi" }
+
+// A pointer type is named by what it points at, so two pointer types do not
+// share a name, and a value registered as T can be queued as *T.
+func TestPointerNotificationsAreNamedByTheirType(t *testing.T) {
+	app, n := setup(t)
+	notify.Register[*smsOnly](n)
+	if err := n.Queue(context.Background(), ada, &orderShipped{OrderID: "1"}); err != nil {
+		t.Fatalf("*orderShipped after Register[orderShipped]: %v", err)
+	}
+	if err := n.Queue(context.Background(), ada, &smsOnly{}); err != nil {
+		t.Fatalf("Register[*smsOnly]: %v", err)
+	}
+	if err := n.Send(context.Background(), ada, nil); err == nil {
+		t.Fatal("a nil notification was accepted")
+	}
+	_ = app
 }
