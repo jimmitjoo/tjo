@@ -21,6 +21,16 @@ major version is 0, breaking changes may land in a minor release.
   third-party SDKs, built on `httpclient`, pinned `Stripe-Version`, ISK/UGX
   minor-unit conversion, account-scoped idempotency keys) and
   `payments.FakeDriver`. See [docs/payments.md](docs/payments.md).
+
+- **PDF invoices and receipts (`#170`)**: opt-in `pdf` package rendering A4
+  PDF 1.4 invoices (`pdf.RenderInvoice`) and payment receipts
+  (`pdf.RenderReceipt`) in pure Go with zero cgo, zero headless browser, and
+  zero third-party dependencies. Uses `money.Money` formatting and basis-point
+  VAT rates, supports Swedish legal invoice fields (org.nr, `Momsreg.nr`,
+  `Säte`, `Godkänd för F-skatt`, per-rate VAT breakdown, EU B2B reverse charge,
+  Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR, automatic multi-page pagination), plus
+  `pdf.Store` for `filesystems.FS` and `pdf.Attach` for `tjo.MailMessage`. See
+  [docs/pdf.md](docs/pdf.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse
   charge and a breakdown per rate for receipts. Rates are the application's
@@ -42,7 +52,6 @@ major version is 0, breaking changes may land in a minor release.
 - **Mail API drivers dropped attachments (`#224`)**: with mailgun, sparkpost
   or sendgrid, attachments were added to a copy of the message and never
   sent, with no error. SMTP was not affected.
-
 ## [0.21.0] - 2026-12-18
 
 Files, search and realtime: images resized and converted to WebP as queued
