@@ -187,14 +187,37 @@ func (g *Tjo) CSRF(next http.Handler) http.Handler {
 	})
 }
 
+// ExemptCSRF exempts exact request paths (such as inbound webhook receivers
+// like "/webhooks/stripe") from token CSRF checking. Exempt paths remain
+// covered by CrossOriginProtection and must enforce their own request
+// authentication (for example HMAC signature verification).
+func (g *Tjo) ExemptCSRF(paths ...string) {
+	g.csrfExemptMu.Lock()
+	if g.csrfExemptPaths == nil {
+		g.csrfExemptPaths = make(map[string]bool, len(paths))
+	}
+	for _, p := range paths {
+		if p != "" {
+			g.csrfExemptPaths[p] = true
+		}
+	}
+	g.csrfExemptMu.Unlock()
+}
+
 // csrfExempt reports whether path is outside CSRF checking.
 //
 // /api/ is exempt because token CSRF is meaningless for clients that
-// authenticate with a bearer token rather than a cookie -- there is no ambient
-// credential for an attacker to ride. Those routes are covered by
-// CrossOriginProtection and by the API's own auth.
+// authenticate with a bearer token rather than a cookie. Individual webhook
+// receiver routes opt in via ExemptCSRF(path) so sibling routes (such as
+// session-authenticated webhook management pages) keep full CSRF protection.
 func (g *Tjo) csrfExempt(path string) bool {
-	return strings.HasPrefix(path, "/api/")
+	if strings.HasPrefix(path, "/api/") {
+		return true
+	}
+	g.csrfExemptMu.RLock()
+	ok := g.csrfExemptPaths[path]
+	g.csrfExemptMu.RUnlock()
+	return ok
 }
 
 func (g *Tjo) csrfFailed(w http.ResponseWriter, r *http.Request) {

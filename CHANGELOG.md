@@ -34,6 +34,18 @@ major version is 0, breaking changes may land in a minor release.
   settings that way, so tests using `tjotest.New` can call `t.Parallel()`;
   each application still has its own database. Malformed configuration
   values are now collected per load rather than in a package variable.
+- **Inbound webhooks (`#157`)**: package `webhook` verifies signed webhooks
+  (`HMACVerifier` signing `<id>.<unix>.<raw_body>` with timestamp replay
+  protection and key rotation, `StripeVerifier`, `GitHubVerifier` deduplicating
+  on `sha256(body)`, and custom `VerifierFunc`), adds exact-path
+  `app.ExemptCSRF(paths...)` so inbound webhook receivers bypass token CSRF
+  while sibling routes keep full CSRF protection, atomically stores binary
+  payloads and deduplicates deliveries in `tjo_inbound_webhooks` alongside
+  `JobManager.EnqueueTx`, answers 2xx quickly (`202` for new, `200` for
+  duplicates), rejects invalid signatures and stale timestamps with `400` and
+  a warning log, supports slim-row retention via `Inbound.Prune` (preserving
+  dedup keys), and retries failed processing through the job queue (visible
+  and retryable in ops). See [docs/webhooks.md](docs/webhooks.md).
 - **HTTP client (`#156`)**: `httpclient.New()` returns an `*http.Client`
   with a 30 s timeout, retries with backoff and jitter for network errors and
   429/502/503/504 on idempotent requests or ones with an `Idempotency-Key`
