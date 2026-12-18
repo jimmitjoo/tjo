@@ -1505,3 +1505,195 @@ func TestSwishRefundLateCallbackAndMultiGenRegression(t *testing.T) {
 		}
 	})
 }
+
+// Regression (#230 review): Swish uses trackedRefundDriver with its own
+// proof-of-absence and settle-window design. The non-tracked retry-release
+// rule must not apply to Swish, and releaseFailedRefund must guard on
+// provider_refund_id IS NULL so a concurrent CREATED callback is never
+// overwritten to failed.
+func TestSwishRefundRetryPreservesPendingOn403AndRF08AndCAS(t *testing.T) {
+	t.Run("403_on_verification_get_holds_reservation", func(t *testing.T) {
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				var (
+					mu       sync.Mutex
+					order    []string
+					getCalls int
+					visible  bool
+					parentID string
+				)
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					p := r.URL.Path
+					id := p[strings.LastIndex(p, "/")+1:]
+					switch {
+					case r.Method == http.MethodPut && strings.HasPrefix(p, "/api/v2/paymentrequests/"):
+						w.WriteHeader(http.StatusCreated)
+					case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/paymentrequests/"):
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": "PAID", "paymentReference": "BANKREF1", "payeeAlias": "1231181189", "amount": 1000.00, "currency": "SEK"})
+					case r.Method == http.MethodPut && strings.HasPrefix(p, "/api/v2/refunds/"):
+						order = append(order, id)
+						w.WriteHeader(http.StatusGatewayTimeout)
+					case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/refunds/"):
+						if visible {
+							_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"amount":300.00,"currency":"SEK","status":"PAID"}`, id, parentID))
+							return
+						}
+						getCalls++
+						// Call 1 (after PUT 504) and Call 2 (pre-retry Reconcile) get 404;
+						// Call 3 (RefundTracked's verification GET) returns 403 (Permanent() == true).
+						if getCalls <= 2 {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `[{"errorCode":"ACMT03","errorMessage":"forbidden"}]`)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer api.Close()
+
+				d, err := payments.NewSwishDriver(payments.SwishConfig{
+					PayeeAlias: "1231181189", CallbackURL: "https://shop.example/cb", BaseURL: api.URL,
+				}, payments.WithSwishHTTPClient(fastSwishRetryClient()), payments.WithSwishCallbackToken("tok"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+				var clkMu sync.Mutex
+				clk := func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return now }
+				mgr := regManagerWithClock(t, eng, d, clk)
+				ctx := context.Background()
+
+				in, err := mgr.CreateIntent(ctx, "swish", payments.CreateIntentRequest{Amount: money.New(100000, "SEK"), Reference: "order1", IdempotencyKey: "k-sw403"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				parentID = in.ProviderID
+				mu.Unlock()
+				cb := fmt.Sprintf(`{"id":%q,"status":"PAID","paymentReference":"BANKREF1"}`, in.ProviderID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(cb)}); err != nil {
+					t.Fatal(err)
+				}
+
+				amt := money.New(30000, "SEK")
+				_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "ref-sw403"})
+				clkMu.Lock()
+				now = now.Add(1 * time.Minute)
+				clkMu.Unlock()
+				// Retry hits Reconcile (404) then RefundTracked GET (403): must NOT release!
+				_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "ref-sw403"})
+
+				mu.Lock()
+				visible = true
+				g0 := order[0]
+				mu.Unlock()
+				paidCB := fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"amount":300.00,"currency":"SEK","status":"PAID"}`, g0, parentID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(paidCB)}); err != nil {
+					t.Fatal(err)
+				}
+				got, _ := mgr.GetIntent(ctx, in.ID)
+				if got.RefundedAmount.Amount != 30000 {
+					t.Fatalf("RefundedAmount = %d, want 30000 after 403 verification GET + PAID callback", got.RefundedAmount.Amount)
+				}
+			})
+		}
+	})
+
+	t.Run("422_RF08_after_settle_window_preserves_late_paid_callback", func(t *testing.T) {
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				var (
+					mu       sync.Mutex
+					order    []string
+					consumed = map[string]bool{}
+					visible  bool
+					parentID string
+				)
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					p := r.URL.Path
+					id := p[strings.LastIndex(p, "/")+1:]
+					switch {
+					case r.Method == http.MethodPut && strings.HasPrefix(p, "/api/v2/paymentrequests/"):
+						w.WriteHeader(http.StatusCreated)
+					case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/paymentrequests/"):
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": "PAID", "paymentReference": "BANKREF1", "payeeAlias": "1231181189", "amount": 1000.00, "currency": "SEK"})
+					case r.Method == http.MethodPut && strings.HasPrefix(p, "/api/v2/refunds/"):
+						if consumed[id] {
+							writeSwishRP09(w)
+							return
+						}
+						consumed[id] = true
+						order = append(order, id)
+						if len(order) == 1 {
+							w.WriteHeader(http.StatusGatewayTimeout)
+							return
+						}
+						// gen1 gets 422 RF08 precisely because gen0 refunded the payment!
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						_, _ = io.WriteString(w, `[{"errorCode":"RF08","errorMessage":"Amount value is too large"}]`)
+					case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/refunds/"):
+						if visible && len(order) > 0 && id == order[0] {
+							_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"amount":1000.00,"currency":"SEK","status":"PAID"}`, id, parentID))
+							return
+						}
+						w.WriteHeader(http.StatusNotFound)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer api.Close()
+
+				d, err := payments.NewSwishDriver(payments.SwishConfig{
+					PayeeAlias: "1231181189", CallbackURL: "https://shop.example/cb", BaseURL: api.URL,
+				}, payments.WithSwishHTTPClient(fastSwishRetryClient()), payments.WithSwishCallbackToken("tok"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+				var clkMu sync.Mutex
+				clk := func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return now }
+				mgr := regManagerWithClock(t, eng, d, clk)
+				ctx := context.Background()
+
+				in, err := mgr.CreateIntent(ctx, "swish", payments.CreateIntentRequest{Amount: money.New(100000, "SEK"), Reference: "order1", IdempotencyKey: "k-rf08"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				parentID = in.ProviderID
+				mu.Unlock()
+				cb := fmt.Sprintf(`{"id":%q,"status":"PAID","paymentReference":"BANKREF1"}`, in.ProviderID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(cb)}); err != nil {
+					t.Fatal(err)
+				}
+
+				amt := money.New(100000, "SEK")
+				_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "ref-rf08"})
+				clkMu.Lock()
+				now = now.Add(16 * time.Minute)
+				clkMu.Unlock()
+				// gen1 gets 422 RF08 after settle window: must NOT mark row failed without settle prefix.
+				_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "ref-rf08"})
+
+				mu.Lock()
+				visible = true
+				g0 := order[0]
+				mu.Unlock()
+				paidCB := fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"amount":1000.00,"currency":"SEK","status":"PAID"}`, g0, parentID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(paidCB)}); err != nil {
+					t.Fatal(err)
+				}
+				got, _ := mgr.GetIntent(ctx, in.ID)
+				if got.RefundedAmount.Amount != 100000 {
+					t.Fatalf("RefundedAmount = %d, want 100000 after RF08 + late PAID callback", got.RefundedAmount.Amount)
+				}
+			})
+		}
+	})
+}

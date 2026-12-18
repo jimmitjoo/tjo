@@ -660,3 +660,113 @@ func TestBookkeeping_RetryPermanent4xxAfterReconcileReleasesReservation(t *testi
 		}
 	})
 }
+
+// Regression (#230 review): when FetchIntent reports only a total (no
+// per-refund list, e.g. Stripe without expanded refunds.data / Klarna / Fake),
+// pre-retry Reconcile counts our pending row as tracked and records 0 untracked.
+// After the retry POST fails with permanent 4xx and our pending row is
+// released, a best-effort post-release Reconcile must recompute the untracked
+// total so RefundedAmount stays 1000 (not 0) and a fresh 1000 refund is refused.
+func TestBookkeeping_RetryReleaseReconcilesTotalOnlyOutOfBandRefund(t *testing.T) {
+	forAllEngines(t, func(t *testing.T, eng testEngine) {
+		var dashRefunded atomic.Bool
+		e := newBookkeepingEnv(t, eng, nil, func(e *bookkeepingEnv) {
+			e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+				if n == 1 {
+					bkWriteJSON(w, 504, map[string]any{"error": map[string]any{"message": "timeout"}})
+					return
+				}
+				bkWriteJSON(w, 400, map[string]any{"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "charge_already_refunded",
+					"message": "Charge has already been refunded.",
+				}})
+			}
+			e.onGet = func(w http.ResponseWriter, r *http.Request) {
+				var amtRef int64
+				if dashRefunded.Load() {
+					amtRef = 1000
+				}
+				// Total-only FetchIntent response (no refunds.data array).
+				bkWriteJSON(w, 200, map[string]any{
+					"id": e.piID, "status": "succeeded", "amount": 1000, "amount_received": 1000, "currency": "sek",
+					"latest_charge": map[string]any{
+						"payment_intent": e.piID, "currency": "sek", "amount_refunded": amtRef,
+					},
+				})
+			}
+		})
+		ctx := context.Background()
+
+		r1, err1 := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230-tot"})
+		if err1 == nil || r1 == nil || r1.Status != payments.RefundStatusPending {
+			t.Fatalf("first Refund = (%+v, %v), want pending + error", r1, err1)
+		}
+
+		dashRefunded.Store(true)
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230-tot"}); err == nil {
+			t.Fatal("retry Refund succeeded unexpectedly")
+		}
+
+		if got := e.refunded(); got != 1000 {
+			t.Fatalf("RefundedAmount = %d, want 1000 after releasing pending row with total-only Reconcile", got)
+		}
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230-fresh"}); !errors.Is(err, payments.ErrRefundExceedsCaptured) {
+			t.Fatalf("fresh 1000 refund after total-only release: err=%v, want ErrRefundExceedsCaptured", err)
+		}
+	})
+}
+
+// Regression (#230 review): releaseFailedRefund must guard on
+// provider_refund_id IS NULL so a concurrent webhook attaching a real
+// provider_refund_id (while status is still pending) is never overwritten to
+// failed when the in-flight retry POST returns 4xx.
+func TestBookkeeping_ReleaseFailedRefundCASPreservesAttachedProviderID(t *testing.T) {
+	forAllEngines(t, func(t *testing.T, eng testEngine) {
+		var envRef *bookkeepingEnv
+		e := newBookkeepingEnv(t, eng, nil, func(e *bookkeepingEnv) {
+			envRef = e
+			e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+				if n == 1 {
+					bkWriteJSON(w, 504, map[string]any{"error": map[string]any{"message": "timeout"}})
+					return
+				}
+				// Concurrent pending webhook attaches provider_refund_id before the 400 returns.
+				envRef.mustHook("refund.created", envRef.refundObj("re_live_cas", 1000, "pending", "k-230-cas"))
+				bkWriteJSON(w, 400, map[string]any{"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "charge_already_refunded",
+					"message": "Charge has already been refunded.",
+				}})
+			}
+			e.onGet = func(w http.ResponseWriter, r *http.Request) {
+				bkWriteJSON(w, 200, map[string]any{
+					"id": e.piID, "status": "succeeded", "amount": 1000, "amount_received": 1000, "currency": "sek",
+					"latest_charge": map[string]any{
+						"payment_intent": e.piID, "currency": "sek", "amount_refunded": 0,
+						"refunds": map[string]any{"data": []any{}},
+					},
+				})
+			}
+		})
+		ctx := context.Background()
+
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230-cas"}); err == nil {
+			t.Fatal("first Refund succeeded unexpectedly")
+		}
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230-cas"}); err == nil {
+			t.Fatal("retry Refund succeeded unexpectedly")
+		}
+
+		if got := e.refunded(); got != 1000 {
+			t.Fatalf("RefundedAmount = %d, want 1000 (attached pending refund must not be overwritten to failed)", got)
+		}
+		rs, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rs) != 1 || rs[0].Status != payments.RefundStatusPending || rs[0].ProviderRefundID != "re_live_cas" {
+			t.Fatalf("refund row = %+v, want pending with provider_refund_id=re_live_cas", rs)
+		}
+	})
+}
