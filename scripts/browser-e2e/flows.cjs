@@ -15,7 +15,7 @@
 //
 //	E2E_BASE_URL   the app, e.g. http://localhost:4111 (required)
 //	E2E_MAIL_DIR   where smtpsink writes messages (required)
-//	E2E_TEMPLATE   default, blog, saas or api (selects the starter's pages)
+//	E2E_TEMPLATE   default, blog, saas, api or shop (selects the starter's pages)
 //	E2E_CHROMIUM   a Chromium binary to use instead of Playwright's own
 //	E2E_ARTIFACTS  where to write a screenshot when a step fails
 "use strict";
@@ -47,7 +47,12 @@ const problems = [];
 
 function watch(page) {
   page.on("console", (msg) => {
-    if (msg.type() === "error") problems.push(`console error on ${page.url()}: ${msg.text()}`);
+    if (msg.type() !== "error") return;
+    // Chromium asks for /favicon.ico on its own, on some page loads and not
+    // others, though no page links to it; the 404 for that is not something
+    // the app references, and counting it would make the job flaky.
+    if (browserFavicon(msg.location().url)) return;
+    problems.push(`console error on ${page.url()}: ${msg.text()}`);
   });
   page.on("pageerror", (err) => problems.push(`uncaught error on ${page.url()}: ${err.message}`));
   page.on("response", (res) => {
@@ -58,6 +63,15 @@ function watch(page) {
   page.on("requestfailed", (req) => {
     problems.push(`request failed: ${req.resourceType()} ${req.url()} (${req.failure()?.errorText})`);
   });
+}
+
+function browserFavicon(url) {
+  try {
+    const u = new URL(url);
+    return u.origin === base && u.pathname === "/favicon.ico";
+  } catch {
+    return false;
+  }
 }
 
 // The browser reports CSP violations to the console as errors, but only some
@@ -231,6 +245,23 @@ async function signIn(page, pass) {
         await linksResolve(page);
         await page.goto(base + "/posts/new");
         await expectPath(page, "/posts/new", "when signed in");
+      });
+    }
+
+    if (template === "shop") {
+      await step("shop catalogue, cart and admin panel after logging in", async () => {
+        await page.goto(base + "/products");
+        await expectPath(page, "/products", "when browsing the catalogue");
+        await linksResolve(page);
+        const product = await page.$$eval('a[href^="/products/"]', (as) => as.map((a) => a.getAttribute("href"))[0]);
+        if (!product) throw new Error(`${stepName}: the seeded catalogue lists no products`);
+        await page.goto(base + product);
+        await submit(page, 'form[action="/cart/items"]');
+        await expectPath(page, "/cart", "after adding to the cart");
+        await linksResolve(page);
+        await page.goto(base + "/admin");
+        await expectPath(page, "/admin/", "as the admin user");
+        await linksResolve(page);
       });
     }
 

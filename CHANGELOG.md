@@ -345,7 +345,8 @@ major version is 0, breaking changes may land in a minor release.
   generates an app from every starter, adds `tjo make auth`, starts it with
   `DEBUG=false` so the production CSP applies, and drives it in headless
   Chromium through registration, activation by mail, login, logout and a
-  password reset by mail, plus the saas dashboard and the blog's posts. It
+  password reset by mail, plus the saas dashboard, the blog's posts and the
+  shop's catalogue, cart and admin panel. It
   fails on any CSP violation, console error, or 4xx/5xx for a page, an asset or
   a link on those pages. Playwright runs through `npx` in CI only; neither the
   framework nor generated apps gain a dependency. Run it locally with

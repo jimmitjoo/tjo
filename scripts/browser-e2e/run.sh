@@ -4,7 +4,7 @@
 # headless Chromium (flows.cjs). Mail goes to smtpsink, so the activation and
 # reset links are followed like a user follows them.
 #
-#   scripts/browser-e2e/run.sh <default|blog|saas|api>
+#   scripts/browser-e2e/run.sh <default|blog|saas|api|shop>
 #
 # Locally, point E2E_CHROMIUM at a Chromium binary to skip Playwright's
 # browser download, e.g. E2E_CHROMIUM=/usr/bin/chromium.
@@ -13,7 +13,7 @@
 # E2E_SMTP_PORT (2526), PLAYWRIGHT_VERSION (pinned below).
 set -euo pipefail
 
-template=${1:?usage: run.sh <default|blog|saas|api>}
+template=${1:?usage: run.sh <default|blog|saas|api|shop>}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 here="$repo/scripts/browser-e2e"
 work=${E2E_WORKDIR:-$(mktemp -d)}
@@ -69,6 +69,12 @@ set_env MAIL_FROM_NAME "$template app"
 
 go build -o ./e2eapp .
 ./e2eapp migrate >/dev/null
+if [ "$template" = shop ]; then
+  # The user the flows register is the first, so id 1; the demo catalogue
+  # gives the storefront products to show and the panel rows to list.
+  set_env SHOP_ADMIN_USER_IDS 1
+  ./e2eapp seed >/dev/null
+fi
 
 mail="$work/mail-$template"
 rm -rf "$mail"

@@ -460,7 +460,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        template: [default, blog, saas, api]
+        template: [default, blog, saas, api, shop]
 
     env:
       PLAYWRIGHT_VERSION: 1.66.1
