@@ -83,8 +83,15 @@ func TestAuthenticate(t *testing.T) {
 	// Only returned after the password is verified, so it discloses nothing to
 	// someone who does not already have it.
 	t.Run("inactive account with the right password", func(t *testing.T) {
-		if _, err := Authenticate(ctx, store, "inactive@example.com", "a long enough passphrase"); !errors.Is(err, ErrNotActivated) {
-			t.Errorf("err = %v, want ErrNotActivated", err)
+		// The account comes back with the error: a caller that resends the
+		// activation link needs to know whose it is, and the generated login
+		// handler dereferenced a nil account here and crashed.
+		account, err := Authenticate(ctx, store, "inactive@example.com", "a long enough passphrase")
+		if !errors.Is(err, ErrNotActivated) || account == nil {
+			t.Errorf("account = %v, err = %v, want the account and ErrNotActivated", account, err)
+		}
+		if account, err := AuthenticateAndUpgrade(ctx, store, "inactive@example.com", "a long enough passphrase", nil); !errors.Is(err, ErrNotActivated) || account == nil {
+			t.Errorf("AuthenticateAndUpgrade: account = %v, err = %v", account, err)
 		}
 	})
 
