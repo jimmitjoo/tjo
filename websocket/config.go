@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"github.com/jimmitjoo/tjo/pubsub"
 	"net/http"
 	"time"
 )
@@ -14,6 +15,12 @@ type Config struct {
 	RoomMessageBuffer int
 	ClientBuffer      int
 	AllowedOrigins    []string // List of allowed origins for WebSocket connections
+
+	// Relay carries broadcasts to the hubs of the application's other
+	// instances (pubsub.NewPostgres, pubsub.NewRedis). With a relay, every
+	// broadcast goes through it, so each client gets a message once
+	// whichever instance sent it. Nil means one instance.
+	Relay pubsub.PubSub
 
 	// AuthenticateConnection validates the WebSocket connection and returns a verified user ID.
 	// If nil, connections are treated as anonymous with auto-generated IDs.
@@ -106,6 +113,11 @@ func WithAllowedOrigins(origins []string) Option {
 	return func(c *Config) {
 		c.AllowedOrigins = origins
 	}
+}
+
+// WithRelay shares broadcasts with the hubs of other instances.
+func WithRelay(r pubsub.PubSub) Option {
+	return func(c *Config) { c.Relay = r }
 }
 
 // WithAuthenticateConnection sets the authentication callback for WebSocket connections.

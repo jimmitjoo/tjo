@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/jimmitjoo/tjo/pubsub"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -525,5 +526,36 @@ func TestHubConcurrentUnregisterAndBroadcast(t *testing.T) {
 	case <-waited:
 	case <-time.After(5 * time.Second):
 		t.Fatal("hub deadlocked under concurrent unregister and broadcast")
+	}
+}
+
+// Two instances share a relay: a broadcast on one reaches a client connected
+// to the other, once.
+func TestHubsShareBroadcastsThroughARelay(t *testing.T) {
+	relay := pubsub.NewMemory()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := NewHub(NewConfig(WithAllowedOrigins([]string{"*"}), WithRelay(relay)))
+	b := NewHub(NewConfig(WithAllowedOrigins([]string{"*"}), WithRelay(relay)))
+	go a.Run(ctx)
+	go b.Run(ctx)
+
+	server := httptest.NewServer(http.HandlerFunc(b.ServeWS))
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	a.BroadcastToAll([]byte(`{"type":"order.paid"}`))
+
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, msg, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"order.paid"}`, string(msg))
+
+	conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, extra, err := conn.ReadMessage(); err == nil {
+		t.Fatalf("received a second copy: %s", extra)
 	}
 }
