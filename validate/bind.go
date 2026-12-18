@@ -106,7 +106,8 @@ func decodeForm(ctx context.Context, r *http.Request, dst any) Errors {
 
 	for i := 0; i < rt.NumField(); i++ {
 		sf := rt.Field(i)
-		if !sf.IsExported() {
+		// form:"-" is set by the handler, never by the client.
+		if !sf.IsExported() || sf.Tag.Get("form") == "-" {
 			continue
 		}
 		name := ClientName(sf)

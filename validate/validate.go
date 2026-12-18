@@ -188,6 +188,8 @@ func Parse(tag string) ([]Rule, error) {
 }
 
 // ClientName is the name a field is sent under: form tag, json tag, Go name.
+// A form:"-" field is never bound from a form, and keeps its Go name for
+// messages.
 func ClientName(f reflect.StructField) string {
 	for _, key := range []string{"form", "json"} {
 		if name, _, _ := strings.Cut(f.Tag.Get(key), ","); name != "" && name != "-" {
