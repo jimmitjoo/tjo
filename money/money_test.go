@@ -214,3 +214,21 @@ func TestOnlyTheStandardLibrary(t *testing.T) {
 		}
 	}
 }
+
+// Ratio is a*num/den rounded once: inclusive VAT is gross*25/125.
+func TestRatio(t *testing.T) {
+	if m, err := sek(19900).Ratio(2500, 12500, money.HalfUp); err != nil || m.Amount != 3980 {
+		t.Fatalf("199 kr * 25/125 = %v, %v", m, err)
+	}
+	// The sign of the denominator counts: 5 * 1/-2 = -2.5, away from zero -3.
+	for _, c := range []struct{ amount, num, den, want int64 }{
+		{5, 1, -2, -3}, {-5, 1, -2, 3}, {5, -1, 2, -3}, {-5, -1, -2, -3},
+	} {
+		if m, _ := sek(c.amount).Ratio(c.num, c.den, money.HalfUp); m.Amount != c.want {
+			t.Errorf("%d * %d/%d = %d, want %d", c.amount, c.num, c.den, m.Amount, c.want)
+		}
+	}
+	if _, err := sek(1).Ratio(1, 0, money.HalfUp); err == nil {
+		t.Fatal("division by zero")
+	}
+}

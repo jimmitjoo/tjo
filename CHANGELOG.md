@@ -7,6 +7,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
+  with or without VAT, rounded per line or once per order, with reverse
+  charge and a breakdown per rate for receipts. Rates are the application's
+  data (`tax.Rates.Find(country, category)`), not built in.
+  `money.Money.Ratio(num, den, rounding)` divides exactly. See docs/tax.md.
+
 ### Fixed
 
 - **Mail API drivers dropped attachments (`#224`)**: with mailgun, sparkpost
