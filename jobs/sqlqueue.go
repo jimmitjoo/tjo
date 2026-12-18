@@ -73,6 +73,11 @@ type SQLQueue struct {
 	// timeline of claims, crashes and restarts without sleeping through it.
 	now func() time.Time
 
+	// beforeFold runs in Migrate right after ensureSchema and before folding
+	// legacy waiting statuses, so tests can cancel ctx as a slow index build
+	// would.
+	beforeFold func()
+
 	// swept is when this process last returned expired claims to the queue.
 	// It starts at zero and lives in memory only, so the first claim a
 	// process makes sweeps, however recently some other process, or this one
@@ -188,22 +193,56 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		)`
 	}
 
-	// The claim reads the waiting rows of one queue and the sweep its running
-	// ones, so the index leads with queue and status, or every poll is a scan
-	// once the table is large.
+	// The claim reads the waiting rows of one queue in priority and creation
+	// order, and the sweep its running ones, so the index leads with queue and
+	// status followed by priority DESC, created_at ASC. Without the matching
+	// sort order every claim sorts the entire waiting backlog, and on MySQL
+	// FOR UPDATE SKIP LOCKED holds every row it sorted before LIMIT 1.
 	//
 	// A statement of its own on every database, MySQL included. MySQL has no
 	// CREATE INDEX IF NOT EXISTS, so for a while its index was part of CREATE
 	// TABLE instead, and a table that already existed never got one: before
 	// that, Migrate on MySQL created the table and then failed on the index,
 	// every time, so every MySQL table made by it is such a table.
-	index := `CREATE INDEX tjo_jobs_claim ON tjo_jobs (queue, status, priority, created_at)`
+	index := `CREATE INDEX ` + claimIndex + ` ON tjo_jobs (queue, status, priority DESC, created_at ASC)`
 
-	return ensureSchema(ctx, q.db, q.dialect,
+	if err := ensureSchema(ctx, q.db, q.dialect,
 		schemaObject{name: "tjo_jobs", ddl: table},
-		schemaObject{name: "tjo_jobs_claim", indexOn: "tjo_jobs", ddl: index},
-	)
+		schemaObject{name: claimIndex, indexOn: "tjo_jobs", ddl: index},
+	); err != nil {
+		return err
+	}
+
+	// Legacy tjo_jobs_claim is intentionally kept during this release: dropping
+	// it during a rolling deploy causes older instances starting up afterwards
+	// to rebuild it (blocking inserts on Postgres). Operators can drop it once
+	// every instance runs v0.17.0.
+
+	if q.beforeFold != nil {
+		q.beforeFold()
+	}
+
+	// Fold rows left at legacy waiting statuses ('retrying', 'scheduled') into
+	// 'pending' so the single-status claim sees them immediately. Best effort:
+	// on a large table a slow index build can exhaust setupSQLQueue's startup
+	// context before this runs, and sweep plus the empty-claim fallback fold
+	// those rows anyway. Scoped to this queue so it uses the (queue, status)
+	// index prefix and never scans settled rows.
+	if _, err := q.normalizeLegacyStatuses(ctx); err != nil {
+		slog.Warn("jobs: could not normalize legacy waiting statuses during migrate; sweep will fold them",
+			"queue", q.name, "error", err)
+	}
+	return nil
 }
+
+const (
+	// claimIndex serves the claim query in priority and creation order without
+	// sorting the waiting rows.
+	claimIndex = "tjo_jobs_claim_order"
+
+	// legacyClaimIndex is the earlier ascending index replaced by claimIndex.
+	legacyClaimIndex = "tjo_jobs_claim"
+)
 
 // schemaObject is a table or an index the queue needs, and how to make it.
 type schemaObject struct {
@@ -305,12 +344,13 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 		return nil, err
 	}
 
-	// A delayed job is pending with a scheduled_at, which is also how Park
-	// leaves one. WithScheduledAt marks the job 'scheduled', the in-memory
-	// queue's word for it, and stored as that the row matched no claim: with a
-	// database, EnqueueIn and EnqueueAt enqueued jobs that never ran.
+	// A delayed or retrying job is pending with a scheduled_at, which is also
+	// how Park and Fail leave one. WithScheduledAt marks the job 'scheduled',
+	// the in-memory queue's word for it, and stored as that the row matched no
+	// claim: with a database, EnqueueIn and EnqueueAt enqueued jobs that never
+	// ran.
 	status := job.Status
-	if status == "" || status == JobStatusScheduled {
+	if status == "" || status == JobStatusScheduled || status == JobStatusRetrying {
 		status = JobStatusPending
 	}
 
@@ -398,6 +438,20 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 		job, err = q.claimSQLite(ctx, token, now)
 	} else {
 		job, err = q.claimSkipLocked(ctx, token, now)
+	}
+
+	if errors.Is(err, ErrNoJob) {
+		moved, normErr := q.normalizeLegacyStatusesIfAny(ctx)
+		if normErr != nil {
+			return nil, normErr
+		}
+		if moved > 0 {
+			if q.dialect == DialectSQLite {
+				job, err = q.claimSQLite(ctx, token, now)
+			} else {
+				job, err = q.claimSkipLocked(ctx, token, now)
+			}
+		}
 	}
 
 	switch {
@@ -492,14 +546,56 @@ const maxSweepEvery = 15 * time.Second
 // max_attempts = 1 said not to try that twice unasked, so the row is left at
 // 'failed' with the reason, where an operator can see it and retry it.
 func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
-	_, err := q.db.ExecContext(ctx, q.rebind(
+	if _, err := q.db.ExecContext(ctx, q.rebind(
 		`UPDATE tjo_jobs SET
 			status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
 			last_error = CASE WHEN attempts >= max_attempts THEN ? ELSE last_error END,
 			locked_at = NULL, locked_by = NULL, updated_at = ?
 		 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
-		abandoned, now, q.name, now.Add(-q.LockTimeout))
+		abandoned, now, q.name, now.Add(-q.LockTimeout)); err != nil {
+		return err
+	}
+
+	// During a rolling deploy, an older binary still writes 'retrying' (or
+	// 'scheduled'). Fold those into 'pending' so the single-status claim sees
+	// them. Uses the (queue, status) index prefix and touches nothing once the
+	// deploy is done.
+	_, err := q.normalizeLegacyStatuses(ctx)
 	return err
+}
+
+// normalizeLegacyStatuses rewrites legacy waiting statuses ('retrying' and
+// 'scheduled') to 'pending' on this queue, preserving scheduled_at, attempts
+// and last_error.
+func (q *SQLQueue) normalizeLegacyStatuses(ctx context.Context) (int64, error) {
+	res, err := q.db.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs SET status = 'pending' WHERE queue = ? AND status IN ('retrying', 'scheduled')`),
+		q.name)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// normalizeLegacyStatusesIfAny checks with an indexed read whether any row on
+// this queue sits at a legacy waiting status before issuing an UPDATE, so idle
+// polling on SQLite does not take a write lock when no legacy rows exist.
+func (q *SQLQueue) normalizeLegacyStatusesIfAny(ctx context.Context) (int64, error) {
+	var found int
+	err := q.db.QueryRowContext(ctx, q.rebind(
+		`SELECT 1 FROM tjo_jobs WHERE queue = ? AND status IN ('retrying', 'scheduled') LIMIT 1`),
+		q.name).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return q.normalizeLegacyStatuses(ctx)
 }
 
 // abandoned is the last_error of a job that failed because its worker
@@ -509,23 +605,20 @@ const abandoned = "abandoned: the worker running this job stopped extending its 
 // nextJob is the FROM, WHERE, ORDER BY and LIMIT shared by both claim
 // strategies: this queue, waiting, due to run, best first.
 //
-// ponytail: the ORDER BY sorts every waiting row of the queue, because three
-// statuses cannot be read from the index in priority order. That is nothing at
-// a backlog of hundreds and a real cost at tens of thousands, and on MySQL the
-// locking read holds every row it sorted, so claims there queue up behind each
-// other while a backlog lasts. The fix is one claimable status and a
-// (queue, status, priority DESC, created_at) index, which is a schema change.
+// One claimable status ('pending') matching claimIndex (queue, status,
+// priority DESC, created_at ASC) lets all three databases walk the index in
+// claim order and stop at the first unlocked due row without sorting waiting
+// rows. Rows left at 'retrying' or 'scheduled' by an older binary are folded
+// into 'pending' by Migrate, sweep and the empty-claim fallback.
 const nextJob = `FROM tjo_jobs
-	WHERE queue = ? AND status IN ` + waiting + `
+	WHERE queue = ? AND status = 'pending'
 	  AND (scheduled_at IS NULL OR scheduled_at <= ?)
 	ORDER BY priority DESC, created_at ASC
 	LIMIT 1`
 
-// waiting is every status a job has while it is in the queue and not claimed.
-//
-// 'scheduled' is no longer written, but rows written before that was fixed are
-// still in tables, and during a rolling deploy an older binary still writes
-// them. Leaving it out would strand those jobs for good.
+// waiting is every status a job can have while waiting in the queue, including
+// legacy values that may still exist during a rolling deploy from an older
+// binary.
 const waiting = `('pending', 'retrying', 'scheduled')`
 
 func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.Time) (*Job, error) {
@@ -734,7 +827,7 @@ func (q *SQLQueue) Fail(ctx context.Context, job *Job, cause error) error {
 	}
 
 	return q.fenced(ctx, job,
-		`status = 'retrying', locked_at = NULL, locked_by = NULL,
+		`status = 'pending', locked_at = NULL, locked_by = NULL,
 		 scheduled_at = ?, last_error = ?, updated_at = ?`,
 		now.Add(backoff), cause.Error(), now)
 }
@@ -761,10 +854,31 @@ func (q *SQLQueue) Size() int {
 }
 
 // CountByStatus reports how many jobs are in the given state.
+//
+// Retrying jobs are stored at status 'pending' with attempts > 0 so claims
+// scan one status in index order. Both JobStatusRetrying and JobStatusPending
+// reflect that distinction while still counting legacy 'retrying' rows written
+// by an older binary during a rolling deploy.
 func (q *SQLQueue) CountByStatus(status JobStatus) int {
-	var n int
-	_ = q.db.QueryRow(q.rebind(
-		`SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status = ?`), q.name, string(status)).Scan(&n)
+	var (
+		n     int
+		query string
+		args  []any
+	)
+	switch status {
+	case JobStatusRetrying:
+		// Top-level status IN keeps the planner on the (queue, status) index
+		// prefix rather than scanning settled rows on SQLite.
+		query = `SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status IN ('pending', 'retrying') AND (status = 'retrying' OR attempts > 0)`
+		args = []any{q.name}
+	case JobStatusPending:
+		query = `SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status = 'pending' AND attempts = 0`
+		args = []any{q.name}
+	default:
+		query = `SELECT COUNT(*) FROM tjo_jobs WHERE queue = ? AND status = ?`
+		args = []any{q.name, string(status)}
+	}
+	_ = q.db.QueryRow(q.rebind(query), args...).Scan(&n)
 	return n
 }
 
@@ -790,10 +904,28 @@ func (q *SQLQueue) Recent(ctx context.Context, status JobStatus, limit int) ([]S
 		limit = 50
 	}
 
-	rows, err := q.db.QueryContext(ctx, q.rebind(
-		`SELECT id, type, status, attempts, max_attempts, scheduled_at, last_error, updated_at
-		 FROM tjo_jobs WHERE queue = ? AND status = ? ORDER BY updated_at DESC LIMIT ?`),
-		q.name, string(status), limit)
+	var (
+		query string
+		args  []any
+	)
+	switch status {
+	case JobStatusRetrying:
+		query = `SELECT id, type, status, attempts, max_attempts, scheduled_at, last_error, updated_at
+		 FROM tjo_jobs WHERE queue = ? AND status IN ('pending', 'retrying') AND (status = 'retrying' OR attempts > 0)
+		 ORDER BY updated_at DESC LIMIT ?`
+		args = []any{q.name, limit}
+	case JobStatusPending:
+		query = `SELECT id, type, status, attempts, max_attempts, scheduled_at, last_error, updated_at
+		 FROM tjo_jobs WHERE queue = ? AND status = 'pending' AND attempts = 0
+		 ORDER BY updated_at DESC LIMIT ?`
+		args = []any{q.name, limit}
+	default:
+		query = `SELECT id, type, status, attempts, max_attempts, scheduled_at, last_error, updated_at
+		 FROM tjo_jobs WHERE queue = ? AND status = ? ORDER BY updated_at DESC LIMIT ?`
+		args = []any{q.name, string(status), limit}
+	}
+
+	rows, err := q.db.QueryContext(ctx, q.rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -812,6 +944,9 @@ func (q *SQLQueue) Recent(ctx context.Context, status JobStatus, limit int) ([]S
 			return nil, err
 		}
 		s.Status = JobStatus(statusIn)
+		if status == JobStatusRetrying {
+			s.Status = JobStatusRetrying
+		}
 		s.LastError = lastError.String
 		if scheduled.Valid {
 			t := scheduled.Time
