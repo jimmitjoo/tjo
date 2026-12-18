@@ -73,8 +73,8 @@ rebuilds it too).
 ## Images
 
 An image uploaded in the admin panel goes through `shop.UploadImage` and the
-`images` pipeline: it must decode whole as an image within 20 MB and 40
-million pixels (a file that is cut short is refused with the reason, rather
+`images` pipeline: it must decode whole as an image within 20 MB and 25
+million pixels, the image pipeline's own limit (a file that is cut short is refused with the reason, rather
 than stored without variants), the original is stored under
 `SHOP_MEDIA_DIR`, and a job generates the `thumb` and `large` WebP variants.
 `/media` serves those generated variants and nothing else: not the

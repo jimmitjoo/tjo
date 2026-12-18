@@ -129,7 +129,7 @@ func ImageVariants() []images.Variant {
 // The bounds of an uploaded product image, given to the image pipeline too.
 const (
 	MaxImageBytes  = 20 << 20
-	MaxImagePixels = 40_000_000
+	MaxImagePixels = 25_000_000 // the image pipeline's default
 )
 
 // ErrImage is an upload that is not an image the shop can use. Its message

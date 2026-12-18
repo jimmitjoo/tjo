@@ -5,13 +5,16 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/png"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -490,5 +493,52 @@ func TestUploadImageRefusesAnImageThatDoesNotDecode(t *testing.T) {
 	key, err := s.UploadImage(ctx, "products/x", "x.png", bytes.NewReader(whole))
 	if err != nil || key != "products/x/x.png" {
 		t.Errorf("a whole image: %q, %v", key, err)
+	}
+}
+
+// pngClaiming is a PNG whose header claims w x h RGB pixels while it
+// carries almost none: a decompression bomb in a few dozen bytes.
+func pngClaiming(w, h uint32) []byte {
+	chunk := func(typ string, data []byte) []byte {
+		var b bytes.Buffer
+		_ = binary.Write(&b, binary.BigEndian, uint32(len(data)))
+		b.WriteString(typ)
+		b.Write(data)
+		_ = binary.Write(&b, binary.BigEndian, crc32.ChecksumIEEE(append([]byte(typ), data...)))
+		return b.Bytes()
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:], w)
+	binary.BigEndian.PutUint32(ihdr[4:], h)
+	ihdr[8], ihdr[9] = 8, 2 // 8-bit RGB
+	out := []byte("\x89PNG\r\n\x1a\n")
+	out = append(out, chunk("IHDR", ihdr)...)
+	out = append(out, chunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})...)
+	return append(out, chunk("IEND", nil)...)
+}
+
+func TestUploadImageRefusesTooManyPixelsBeforeDecoding(t *testing.T) {
+	s := newShop(t)
+	bomb := pngClaiming(8000, 8000) // 64 MP: as RGBA it would take 256 MB
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := s.UploadImage(context.Background(), "products/x", "bomb.png", bytes.NewReader(bomb))
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, shop.ErrImage) {
+		t.Fatalf("UploadImage(%d-byte bomb) = %v, want ErrImage", len(bomb), err)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+		t.Errorf("refusing a %d-byte file allocated %d MB: it was decoded before its pixel count was checked", len(bomb), alloc>>20)
+	}
+}
+
+func TestUploadImageKeepsToTheFrameworksPixelLimit(t *testing.T) {
+	// The image pipeline's default is 25 MP. A 16-bit image at that size
+	// already costs some 200 MB per request, so the shop asks no more.
+	if shop.MaxImagePixels > 25_000_000 {
+		t.Errorf("MaxImagePixels = %d, want at most 25_000_000", shop.MaxImagePixels)
 	}
 }
