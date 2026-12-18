@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jimmitjoo/tjo/httpclient"
 	"github.com/jimmitjoo/tjo/money"
@@ -155,13 +156,16 @@ func fromStripeAmount(stripeAmt int64, currency string) int64 {
 }
 
 type stripePaymentIntent struct {
-	ID               string `json:"id"`
-	Status           string `json:"status"`
-	Amount           int64  `json:"amount"`
-	AmountReceived   int64  `json:"amount_received"`
-	AmountCapturable int64  `json:"amount_capturable"`
-	Currency         string `json:"currency"`
-	ClientSecret     string `json:"client_secret"`
+	ID               string            `json:"id"`
+	Status           string            `json:"status"`
+	Created          int64             `json:"created"`
+	Amount           int64             `json:"amount"`
+	AmountReceived   int64             `json:"amount_received"`
+	AmountCapturable int64             `json:"amount_capturable"`
+	Currency         string            `json:"currency"`
+	ClientSecret     string            `json:"client_secret"`
+	PaymentMethod    json.RawMessage   `json:"payment_method"`
+	Metadata         map[string]string `json:"metadata"`
 	LastPaymentError *struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -172,6 +176,29 @@ type stripePaymentIntent struct {
 		} `json:"redirect_to_url"`
 	} `json:"next_action"`
 	LatestCharge json.RawMessage `json:"latest_charge"`
+}
+
+func stripeIDField(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var id string
+		if err := json.Unmarshal(raw, &id); err == nil {
+			return strings.TrimSpace(id)
+		}
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &obj); err == nil {
+			return strings.TrimSpace(obj.ID)
+		}
+	}
+	return ""
 }
 
 type stripeRefund struct {
@@ -209,6 +236,34 @@ type stripePaymentMethod struct {
 	} `json:"card"`
 }
 
+// CreateCustomer creates a Stripe Customer (POST /v1/customers) and returns its
+// cus_... ID. Pass a stable IdempotencyKey so retries return the same customer.
+func (d *StripeDriver) CreateCustomer(ctx context.Context, req CreateCustomerRequest) (string, error) {
+	form := url.Values{}
+	if req.Email != "" {
+		form.Set("email", req.Email)
+	}
+	if req.Name != "" {
+		form.Set("name", req.Name)
+	}
+	if req.Reference != "" {
+		form.Set("metadata[reference]", req.Reference)
+	}
+	for k, v := range req.Metadata {
+		form.Set("metadata["+k+"]", v)
+	}
+	var cust struct {
+		ID string `json:"id"`
+	}
+	if err := d.doForm(ctx, http.MethodPost, "/v1/customers", form, req.IdempotencyKey, &cust); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(cust.ID) == "" {
+		return "", errors.New("payments/stripe: empty customer id in response")
+	}
+	return cust.ID, nil
+}
+
 func (d *StripeDriver) CreateIntent(ctx context.Context, req CreateIntentRequest, providerMethodID string) (ProviderIntent, error) {
 	stripeAmt, err := toStripeAmount(req.Amount)
 	if err != nil {
@@ -231,6 +286,13 @@ func (d *StripeDriver) CreateIntent(ctx context.Context, req CreateIntentRequest
 	if providerMethodID != "" {
 		form.Set("payment_method", providerMethodID)
 	}
+	if req.SetupFutureUsage != "" {
+		form.Set("setup_future_usage", req.SetupFutureUsage)
+	}
+	if req.OffSession {
+		form.Set("off_session", "true")
+		form.Set("confirm", "true")
+	}
 	if req.Reference != "" {
 		form.Set("metadata[reference]", req.Reference)
 	}
@@ -252,6 +314,9 @@ func (d *StripeDriver) Confirm(ctx context.Context, providerIntentID string, req
 	}
 	if req.ReturnURL != "" {
 		form.Set("return_url", req.ReturnURL)
+	}
+	if req.OffSession {
+		form.Set("off_session", "true")
 	}
 	var pi stripePaymentIntent
 	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "/confirm"
@@ -298,6 +363,72 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 		}
 	}
 	return out, nil
+}
+
+// FindPendingIntent performs a strictly read-only lookup for an unresolved
+// off-session pending:<id> intent by listing the customer's PaymentIntents
+// (GET /v1/payment_intents?customer=...&limit=100, newest-first, strongly
+// consistent, and valid beyond Stripe's 24h idempotency window) and matching
+// metadata[tjo_idempotency_key]. It returns confirmedAbsent=true when the list
+// ends without a match OR once pagination reaches PaymentIntents created before
+// the local reservation minus clock skew (#236 I3).
+func (d *StripeDriver) FindPendingIntent(ctx context.Context, intent *Intent) (*ProviderIntent, bool, error) {
+	if intent == nil {
+		return nil, false, nil
+	}
+	cusID := strings.TrimSpace(intent.CustomerID)
+	key := strings.TrimSpace(intent.IdempotencyKey)
+	if cusID == "" || key == "" {
+		return nil, false, nil
+	}
+	const (
+		maxPages       = 20
+		clockSkewSlack = time.Hour
+	)
+	var cutoff int64
+	if !intent.CreatedAt.IsZero() {
+		cutoff = intent.CreatedAt.Add(-clockSkewSlack).Unix()
+	}
+	startingAfter := ""
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{}
+		q.Set("customer", cusID)
+		q.Set("limit", "100")
+		if startingAfter != "" {
+			q.Set("starting_after", startingAfter)
+		}
+		var listResp struct {
+			Data    []stripePaymentIntent `json:"data"`
+			HasMore bool                  `json:"has_more"`
+		}
+		if err := d.doForm(ctx, http.MethodGet, "/v1/payment_intents?"+q.Encode(), nil, "", &listResp); err != nil {
+			return nil, false, err
+		}
+		for i := range listResp.Data {
+			item := listResp.Data[i]
+			if item.Metadata != nil && item.Metadata["tjo_idempotency_key"] == key {
+				mapped := mapStripeIntent(item)
+				return &mapped, false, nil
+			}
+		}
+		if !listResp.HasMore {
+			return nil, true, nil
+		}
+		if len(listResp.Data) == 0 {
+			return nil, false, nil
+		}
+		last := listResp.Data[len(listResp.Data)-1]
+		if cutoff > 0 && last.Created > 0 && last.Created < cutoff {
+			// Stripe returns PaymentIntents newest-first; every subsequent page
+			// is older than the reservation minus clock skew, so absence is proven.
+			return nil, true, nil
+		}
+		if last.ID == "" || last.ID == startingAfter {
+			return nil, false, nil
+		}
+		startingAfter = last.ID
+	}
+	return nil, false, nil
 }
 
 func (d *StripeDriver) Capture(ctx context.Context, providerIntentID string, amount *money.Money, idempotencyKey string) (ProviderIntent, error) {
@@ -439,6 +570,8 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 		mapped := mapStripeIntent(pi)
 		upd := WebhookUpdate{
 			ProviderIntentID: mapped.ProviderID,
+			IdempotencyKey:   strings.TrimSpace(pi.Metadata["tjo_idempotency_key"]),
+			MethodID:         mapped.MethodID,
 			Status:           mapped.Status,
 			FailureCode:      mapped.FailureCode,
 			FailureMessage:   mapped.FailureMessage,
@@ -585,6 +718,7 @@ func (d *StripeDriver) doForm(ctx context.Context, method, path string, form url
 func mapStripeIntent(pi stripePaymentIntent) ProviderIntent {
 	out := ProviderIntent{
 		ProviderID:     pi.ID,
+		MethodID:       stripeIDField(pi.PaymentMethod),
 		Status:         mapStripeStatus(pi.Status),
 		CapturedAmount: fromStripeAmount(pi.AmountReceived, pi.Currency),
 		ClientSecret:   pi.ClientSecret,

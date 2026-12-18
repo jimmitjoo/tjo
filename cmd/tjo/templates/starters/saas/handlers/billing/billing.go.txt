@@ -91,9 +91,11 @@ func WithClock(now func() time.Time) Option {
 //     cancel-at-period-end and no automatic refund).
 //   - Changing to a different paid plan charges the new plan price for a new
 //     monthly billing period.
-//   - ExpireOverdue transitions active paid subscriptions whose
-//     current_period_end has passed to past_due so access fails closed until
-//     the team re-subscribes.
+//   - ExpireOverdue attempts idempotent off-session renewal for overdue active
+//     paid subscriptions that hold a Stripe Customer and saved payment method;
+//     if renewal cannot complete (missing method, decline, or 3DS required),
+//     the subscription transitions to past_due so entitlement fails closed
+//     until the team updates its payment method or re-subscribes.
 type Handlers struct {
 	App          *tjo.Tjo
 	Models       data.Models
@@ -545,6 +547,18 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	customerID, err := h.ensureStripeCustomer(ctx, team, sub)
+	if err != nil {
+		h.logError("billing: ensure stripe customer", err)
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to initialize billing customer"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Failed to start payment checkout")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
 	buildReq := func(idemKey string) payments.CreateIntentRequest {
 		req := payments.CreateIntentRequest{
 			Amount:         money.New(int64(plan.PriceMonth), "USD"),
@@ -559,14 +573,30 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		// Only pass CustomerID when we hold a real Stripe customer ID (cus_...);
 		// Stripe rejects arbitrary application strings such as "team:1".
-		if strings.HasPrefix(sub.StripeCustomerID, "cus_") {
-			req.CustomerID = sub.StripeCustomerID
+		// Request off_session setup_future_usage so the confirmed payment method
+		// can be saved and reused for automatic monthly renewals.
+		if hasRealStripeCustomer(customerID) {
+			req.CustomerID = customerID
+			req.SetupFutureUsage = payments.SetupFutureUsageOffSession
 		}
 		return req
 	}
 
+	createCheckoutIntent := func(key string) (*payments.Intent, error) {
+		intent, err := h.Payments.CreateIntent(ctx, h.driverName, buildReq(key))
+		if err != nil && hasRealStripeCustomer(customerID) && isMissingCustomerError(err) {
+			// Stale cus_ ID (deleted in Stripe Dashboard or created under test
+			// keys before switching to live keys): recreate via CAS and retry once.
+			if newCusID, recErr := h.recreateStripeCustomer(ctx, team, sub, customerID); recErr == nil && hasRealStripeCustomer(newCusID) {
+				customerID = newCusID
+				intent, err = h.Payments.CreateIntent(ctx, h.driverName, buildReq(key+":cus:"+newCusID))
+			}
+		}
+		return intent, err
+	}
+
 	idemKey, explicitHeader := h.checkoutIdempotencyKey(r, team.ID, plan.ID)
-	intent, err := h.Payments.CreateIntent(ctx, h.driverName, buildReq(idemKey))
+	intent, err := createCheckoutIntent(idemKey)
 	if err != nil {
 		h.logError("billing: create payment intent", err)
 		if wantsJSON(r) {
@@ -586,7 +616,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		freshKey := randomToken()
 		h.rotateCheckoutKeys(ctx, team.ID)
 		h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_idem_%d_%s", team.ID, plan.ID), freshKey)
-		intent, err = h.Payments.CreateIntent(ctx, h.driverName, buildReq(freshKey))
+		intent, err = createCheckoutIntent(freshKey)
 		if err != nil {
 			h.logError("billing: create payment intent after key rotation", err)
 			if wantsJSON(r) {
@@ -952,6 +982,11 @@ func (h *Handlers) syncTeamPendingIntent(ctx context.Context, sub *data.Subscrip
 	if err != nil {
 		return false, err
 	}
+	if intent.Status == payments.StatusPending && strings.HasPrefix(intent.ProviderID, "pending:") {
+		if reconciled, recErr := h.Payments.Reconcile(ctx, intent.ID); recErr == nil && reconciled != nil {
+			intent = reconciled
+		}
+	}
 	switch intent.Status {
 	case payments.StatusSucceeded:
 		if err := h.activatePendingIntent(ctx, intent); err != nil {
@@ -960,19 +995,34 @@ func (h *Handlers) syncTeamPendingIntent(ctx context.Context, sub *data.Subscrip
 		return true, nil
 	case payments.StatusFailed:
 		changed, err := h.failPendingIntent(ctx, intent)
+		if err == nil && strings.HasPrefix(intent.ProviderID, "pending:") {
+			// A failed pre-reserved off-session intent has no payable Stripe
+			// PaymentIntent; clear pending_intent_id so future checkouts and
+			// cancellations proceed without extra round-trips.
+			_, _ = h.db.ExecContext(ctx, h.rebind(`
+				UPDATE subscriptions
+				SET pending_plan_id = '', pending_intent_id = '', updated_at = ?
+				WHERE id = ? AND pending_intent_id = ?`),
+				h.now(), sub.ID, intent.ID,
+			)
+		}
 		return changed, err
 	default:
 		return false, nil
 	}
 }
 
-// ExpireOverdue first heals any pending activations and then transitions
-// active paid subscriptions whose current_period_end has passed to past_due
-// via statemachine so entitlement fails closed until the team re-subscribes.
+// ExpireOverdue first heals any pending activations, then attempts idempotent
+// off-session renewals for overdue active paid subscriptions that hold a
+// Stripe Customer and saved payment method. Subscriptions that cannot be
+// renewed immediately (no saved method, declined card, or async/3DS pending)
+// transition to past_due via statemachine so entitlement fails closed until
+// payment succeeds. Returns the count of subscriptions transitioned to past_due.
 func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
 	if _, err := h.SyncPendingActivations(ctx); err != nil {
 		h.logError("billing: sync pending activations during expire sweep", err)
 	}
+	h.retryPendingRenewalRefunds(ctx)
 
 	now := h.now()
 	overdue, err := h.Models.Subscriptions.ListOverdue(ctx, now)
@@ -981,6 +1031,17 @@ func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
 	}
 	transitioned := 0
 	for _, sub := range overdue {
+		handled, becamePastDue, renewErr := h.tryAutoRenew(ctx, sub, now)
+		if renewErr != nil {
+			h.logError("billing: automatic off-session renewal failed", renewErr)
+		}
+		if handled {
+			if becamePastDue {
+				transitioned++
+			}
+			continue
+		}
+
 		tx, err := h.db.BeginTx(ctx, nil)
 		if err != nil {
 			return transitioned, err
@@ -992,9 +1053,20 @@ func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
 			}
 			return transitioned, err
 		}
-		if _, err := tx.ExecContext(ctx, h.rebind(`UPDATE subscriptions SET updated_at = ? WHERE id = ?`), now, sub.ID); err != nil {
+		res, err := tx.ExecContext(ctx, h.rebind(`
+			UPDATE subscriptions SET updated_at = ?
+			WHERE id = ? AND active_intent_id = ?`),
+			now, sub.ID, sub.ActiveIntentID,
+		)
+		if err != nil {
 			_ = tx.Rollback()
 			return transitioned, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			// A concurrent checkout replaced active_intent_id; do not mark the
+			// freshly paid subscription past_due.
+			_ = tx.Rollback()
+			continue
 		}
 		if err := tx.Commit(); err != nil {
 			return transitioned, err
@@ -1002,6 +1074,176 @@ func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
 		transitioned++
 	}
 	return transitioned, nil
+}
+
+// retryPendingRenewalRefunds retries any automatic renewal refunds whose
+// initial provider call returned an ambiguous error (5xx/timeout) and left an
+// orphan pending refund row (provider_refund_id IS NULL).
+func (h *Handlers) retryPendingRenewalRefunds(ctx context.Context) {
+	orphans, err := h.Payments.ListOrphanPendingRefunds(ctx, "refund-canceled-renewal:", 50)
+	if err != nil {
+		h.logError("billing: list orphan pending renewal refunds", err)
+		return
+	}
+	for _, r := range orphans {
+		amt := r.Amount
+		if _, refErr := h.Payments.Refund(ctx, r.IntentID, payments.RefundRequest{
+			Amount:         &amt,
+			Reason:         r.Reason,
+			IdempotencyKey: r.IdempotencyKey,
+		}); refErr != nil {
+			h.logError("billing: retry pending renewal refund", refErr)
+		}
+	}
+}
+
+// tryAutoRenew attempts one idempotent off-session renewal charge for an
+// overdue active subscription. Returns (handled=true, becamePastDue, nil) when
+// the subscription was extended in place, safely refunded after a concurrent
+// cancel or plan switch, or staged as a pending async/ambiguous renewal in
+// past_due.
+func (h *Handlers) tryAutoRenew(ctx context.Context, sub *data.Subscription, now time.Time) (handled bool, becamePastDue bool, err error) {
+	if sub == nil || sub.CurrentPeriodEnd == nil || sub.PendingIntentID != "" {
+		return false, false, nil
+	}
+	if !hasRealStripeCustomer(sub.StripeCustomerID) {
+		return false, false, nil
+	}
+	plan, ok := data.PlanByID(sub.PlanID)
+	if !ok || plan.PriceMonth <= 0 {
+		return false, false, nil
+	}
+	methods, err := h.Payments.ListMethods(ctx, sub.StripeCustomerID)
+	if err != nil || len(methods) == 0 {
+		return false, false, err
+	}
+
+	periodKey := sub.CurrentPeriodEnd.UTC().Format(time.RFC3339)
+	renewalKey := fmt.Sprintf("renew:%d:%s:%s", sub.TeamID, sub.PlanID, periodKey)
+	intent, err := h.Payments.CreateIntent(ctx, h.driverName, payments.CreateIntentRequest{
+		Amount:         money.New(int64(plan.PriceMonth), "USD"),
+		CustomerID:     sub.StripeCustomerID,
+		MethodID:       methods[0].ID,
+		OffSession:     true,
+		Reference:      fmt.Sprintf("team:%d:plan:%s", sub.TeamID, plan.ID),
+		Description:    fmt.Sprintf("%s plan renewal for team %d", plan.Name, sub.TeamID),
+		IdempotencyKey: renewalKey,
+		Metadata: map[string]string{
+			"team_id":               strconv.Itoa(sub.TeamID),
+			"plan_id":               plan.ID,
+			"renewal":               "true",
+			"period":                periodKey,
+			"base_active_intent_id": sub.ActiveIntentID,
+		},
+	})
+	if err != nil {
+		if intent == nil {
+			// Definitive provider rejection (e.g. card_declined) or unsupported
+			// driver: let ExpireOverdue transition active -> past_due.
+			return false, false, err
+		}
+		// Ambiguous error (5xx, timeout, 409 idempotency_key_in_use): Manager
+		// pre-reserved a local pending intent row carrying renewalKey in
+		// metadata. Stage pending_intent_id and fail closed into past_due so
+		// the payment_intent.succeeded webhook adopts and activates it.
+		h.logError("billing: ambiguous off-session renewal error; staging pending intent", err)
+		became, stageErr := h.stagePendingRenewal(ctx, sub, intent.ID, now)
+		if stageErr != nil {
+			return false, false, stageErr
+		}
+		return true, became, nil
+	}
+
+	switch intent.Status {
+	case payments.StatusSucceeded:
+		applied, applyErr := h.tryApplyRenewalCAS(ctx, sub.TeamID, intent, sub.ActiveIntentID, now)
+		if applyErr != nil {
+			// Charge succeeded; never fall through to active -> past_due.
+			return true, false, applyErr
+		}
+		if applied {
+			return true, false, nil
+		}
+		// Any other concurrent state change (canceled, downgraded to free, or
+		// switched to another plan / re-subscribed with a new active_intent_id,
+		// optionally followed by cancel): active_intent_id is preserved across
+		// cancel and switchToFree, so tryApplyRenewalCAS returned false only
+		// when this renewal was never applied and cannot be applied. Refund it
+		// automatically (and retry on subsequent sweeps if transient) and NEVER
+		// fall through to past_due (#236 I6/I7/J1).
+		if !h.intentHasActiveRefund(ctx, intent) {
+			if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
+				Reason:         "requested_by_customer",
+				IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
+			}); refErr != nil {
+				h.logError("billing: refund superseded renewal charge", refErr)
+			}
+		}
+		return true, false, nil
+
+	case payments.StatusPending, payments.StatusRequiresAction:
+		became, stageErr := h.stagePendingRenewal(ctx, sub, intent.ID, now)
+		if stageErr != nil {
+			return false, false, stageErr
+		}
+		return true, became, nil
+
+	default:
+		return false, false, nil
+	}
+}
+
+// stagePendingRenewal transitions an overdue active subscription to past_due
+// and records pending_plan_id/pending_intent_id for an async or ambiguous
+// renewal charge. If a racing sweep already moved active -> past_due without
+// staging pending_intent_id, it still attaches pending_intent_id via CAS so
+// the settlement webhook activates the subscription.
+func (h *Handlers) stagePendingRenewal(ctx context.Context, sub *data.Subscription, intentID string, now time.Time) (bool, error) {
+	if h.intentHasActiveRefund(ctx, &payments.Intent{ID: intentID}) {
+		return false, nil
+	}
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), data.SubStatusActive, data.SubStatusPastDue); err != nil {
+		_ = tx.Rollback()
+		if errors.Is(err, statemachine.ErrStale) {
+			_, _ = h.db.ExecContext(ctx, h.rebind(`
+				UPDATE subscriptions
+				SET pending_plan_id = ?, pending_intent_id = ?, updated_at = ?
+				WHERE id = ? AND status = ? AND active_intent_id = ?
+				  AND (pending_intent_id = '' OR pending_intent_id IS NULL)`),
+				sub.PlanID, intentID, now, sub.ID, string(data.SubStatusPastDue), sub.ActiveIntentID,
+			)
+			return false, nil
+		}
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET pending_plan_id = ?, pending_intent_id = ?, updated_at = ?
+		WHERE id = ? AND active_intent_id = ?
+		  AND (pending_intent_id = '' OR pending_intent_id IS NULL)`),
+		sub.PlanID, intentID, now, sub.ID, sub.ActiveIntentID,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// A concurrent plan switch, resubscribe, or open checkout replaced
+		// active_intent_id or pending_intent_id after ListOverdue; roll back
+		// active -> past_due so the competing checkout/plan is preserved. If
+		// this superseded renewal later settles, activatePendingIntent refunds
+		// it automatically (#236 B2/J8).
+		_ = tx.Rollback()
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // handlePaymentEvent reacts strictly to verified state transitions from
@@ -1043,10 +1285,151 @@ func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
 	}
 }
 
+// intentHasActiveRefund reports whether intent already has captured funds
+// refunded or a pending/succeeded refund recorded, so apply paths refuse to
+// activate a subscription backed by a refunded payment (#236 J1).
+func (h *Handlers) intentHasActiveRefund(ctx context.Context, intent *payments.Intent) bool {
+	if intent == nil {
+		return false
+	}
+	if intent.RefundedAmount.Amount > 0 {
+		return true
+	}
+	if fresh, err := h.Payments.GetIntent(ctx, intent.ID); err == nil && fresh.RefundedAmount.Amount > 0 {
+		return true
+	}
+	refunds, err := h.Payments.ListRefunds(ctx, intent.ID)
+	if err != nil {
+		return false
+	}
+	for _, r := range refunds {
+		if r.Status == payments.RefundStatusPending || r.Status == payments.RefundStatusSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+// tryApplyRenewalCAS atomically applies a succeeded renewal intent to teamID's
+// subscription when it still matches baseActive in status active or past_due
+// (with no competing pending_intent_id) and has no active refund. Returns
+// applied=true if this call or a concurrent caller already applied intent.ID,
+// and applied=false when the renewal can no longer be applied (#236 J1).
+func (h *Handlers) tryApplyRenewalCAS(ctx context.Context, teamID int, intent *payments.Intent, baseActive string, now time.Time) (bool, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if h.intentHasActiveRefund(ctx, intent) {
+			return false, nil
+		}
+		cur, err := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+		if err != nil {
+			return false, err
+		}
+		if cur.ActiveIntentID == intent.ID {
+			return true, nil
+		}
+		canApply := baseActive != "" &&
+			cur.ActiveIntentID == baseActive &&
+			(cur.Status == string(data.SubStatusActive) || cur.Status == string(data.SubStatusPastDue)) &&
+			(cur.PendingIntentID == "" || cur.PendingIntentID == intent.ID)
+		if !canApply {
+			return false, nil
+		}
+		nextPeriodEnd := now.AddDate(0, 1, 0)
+		tx, txErr := h.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return false, txErr
+		}
+		if cur.Status == string(data.SubStatusPastDue) {
+			if trErr := h.StateMachine.Transition(ctx, tx, strconv.Itoa(cur.ID), data.SubStatusPastDue, data.SubStatusActive); trErr != nil {
+				_ = tx.Rollback()
+				if errors.Is(trErr, statemachine.ErrStale) {
+					continue
+				}
+				return false, trErr
+			}
+		}
+		res, upErr := tx.ExecContext(ctx, h.rebind(`
+			UPDATE subscriptions
+			SET active_intent_id = ?, pending_plan_id = '', pending_intent_id = '',
+			    current_period_end = ?, updated_at = ?
+			WHERE id = ? AND status = ? AND active_intent_id = ?
+			  AND (pending_intent_id = '' OR pending_intent_id IS NULL OR pending_intent_id = ?)`),
+			intent.ID, nextPeriodEnd, now, cur.ID, string(data.SubStatusActive), baseActive, intent.ID,
+		)
+		if upErr != nil {
+			_ = tx.Rollback()
+			return false, upErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if cmErr := tx.Commit(); cmErr != nil {
+				return false, cmErr
+			}
+			if hasRealStripeCustomer(intent.CustomerID) && intent.MethodID != "" {
+				if _, saveErr := h.Payments.SaveMethod(ctx, h.driverName, payments.SaveMethodRequest{
+					CustomerID:       intent.CustomerID,
+					ProviderMethodID: intent.MethodID,
+				}); saveErr != nil {
+					h.logError("billing: save payment method for renewals", saveErr)
+				}
+			}
+			return true, nil
+		}
+		_ = tx.Rollback()
+	}
+
+	fresh, freshErr := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if freshErr != nil {
+		return false, freshErr
+	}
+	return fresh.ActiveIntentID == intent.ID, nil
+}
+
 func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.Intent) error {
+	if h.intentHasActiveRefund(ctx, intent) {
+		// Never activate a refunded intent, and clear any stale pending pointer
+		// via CAS so the team is never wedged in 409 (#236 J7b).
+		_, _ = h.db.ExecContext(ctx, h.rebind(`
+			UPDATE subscriptions
+			SET pending_plan_id = '', pending_intent_id = '', updated_at = ?
+			WHERE pending_intent_id = ?`),
+			h.now(), intent.ID,
+		)
+		return nil
+	}
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			// Invariant (#236 I1/I2/I6/J1): a succeeded renewal intent must end
+			// up either as the subscription's applied active_intent_id or
+			// refunded, never kept silently and never both applied and refunded.
+			// First try to apply via CAS (active or past_due on baseActive with
+			// no competing checkout); refund only when CAS cannot apply and a
+			// fresh read confirms cur.ActiveIntentID != intent.ID.
+			if intent.Metadata["renewal"] == "true" {
+				if teamID := parseTeamIDFromReference(intent.Reference); teamID > 0 {
+					baseActive := intent.Metadata["base_active_intent_id"]
+					applied, applyErr := h.tryApplyRenewalCAS(ctx, teamID, intent, baseActive, h.now())
+					if applyErr != nil {
+						return applyErr
+					}
+					if applied {
+						return nil
+					}
+					if cur, curErr := h.Models.Subscriptions.GetByTeam(ctx, teamID); curErr == nil && cur.ActiveIntentID != intent.ID {
+						if cur.Status == string(data.SubStatusActive) && baseActive == "" {
+							return nil
+						}
+						if !h.intentHasActiveRefund(ctx, intent) {
+							if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
+								Reason:         "requested_by_customer",
+								IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
+							}); refErr != nil {
+								h.logError("billing: refund superseded async renewal", refErr)
+							}
+						}
+					}
+				}
+			}
 			return nil
 		}
 		return err
@@ -1082,7 +1465,20 @@ func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.I
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Best-effort: save the confirmed payment method for future off-session
+	// renewals after the paid subscription is durably activated.
+	if hasRealStripeCustomer(intent.CustomerID) && intent.MethodID != "" {
+		if _, saveErr := h.Payments.SaveMethod(ctx, h.driverName, payments.SaveMethodRequest{
+			CustomerID:       intent.CustomerID,
+			ProviderMethodID: intent.MethodID,
+		}); saveErr != nil {
+			h.logError("billing: save payment method for renewals", saveErr)
+		}
+	}
+	return nil
 }
 
 func (h *Handlers) failPendingIntent(ctx context.Context, intent *payments.Intent) (bool, error) {
@@ -1172,6 +1568,93 @@ func parseTeamIDFromReference(ref string) int {
 	return id
 }
 
+const pendingCustomerPrefix = "cus_pending:"
+
+func hasRealStripeCustomer(id string) bool {
+	return strings.HasPrefix(id, "cus_") && !strings.HasPrefix(id, pendingCustomerPrefix)
+}
+
+func isMissingCustomerError(err error) bool {
+	var se *payments.StripeError
+	return errors.As(err, &se) && se.Code == "resource_missing"
+}
+
+func (h *Handlers) ensureStripeCustomer(ctx context.Context, team *data.Team, sub *data.Subscription) (string, error) {
+	if sub != nil && hasRealStripeCustomer(sub.StripeCustomerID) {
+		return sub.StripeCustomerID, nil
+	}
+	// Persist a per-database random pending key on subscriptions.stripe_customer_id
+	// before calling Stripe so separate databases sharing one Stripe account
+	// never collide on "customer:team:1" for 24h while retries within the same
+	// database stay idempotent.
+	pendingKey := pendingCustomerPrefix + randomToken()
+	if sub != nil && strings.HasPrefix(sub.StripeCustomerID, pendingCustomerPrefix) {
+		pendingKey = sub.StripeCustomerID
+	} else {
+		res, err := h.db.ExecContext(ctx, h.rebind(`
+			UPDATE subscriptions
+			SET stripe_customer_id = ?, updated_at = ?
+			WHERE id = ? AND (stripe_customer_id = '' OR stripe_customer_id IS NULL)`),
+			pendingKey, h.now(), sub.ID,
+		)
+		if err != nil {
+			return "", err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			if refreshed, rErr := h.Models.Subscriptions.GetByTeam(ctx, team.ID); rErr == nil {
+				if hasRealStripeCustomer(refreshed.StripeCustomerID) {
+					sub.StripeCustomerID = refreshed.StripeCustomerID
+					return refreshed.StripeCustomerID, nil
+				}
+				if strings.HasPrefix(refreshed.StripeCustomerID, pendingCustomerPrefix) {
+					pendingKey = refreshed.StripeCustomerID
+				}
+			}
+		}
+	}
+	return h.createAndStoreCustomer(ctx, team, sub, pendingKey, pendingKey)
+}
+
+func (h *Handlers) recreateStripeCustomer(ctx context.Context, team *data.Team, sub *data.Subscription, staleCusID string) (string, error) {
+	pendingKey := pendingCustomerPrefix + randomToken()
+	return h.createAndStoreCustomer(ctx, team, sub, pendingKey, staleCusID)
+}
+
+func (h *Handlers) createAndStoreCustomer(ctx context.Context, team *data.Team, sub *data.Subscription, idemKey, expectedOld string) (string, error) {
+	cusID, err := h.Payments.CreateCustomer(ctx, h.driverName, payments.CreateCustomerRequest{
+		Name:           team.Name,
+		Reference:      fmt.Sprintf("team:%d", team.ID),
+		IdempotencyKey: idemKey,
+		Metadata: map[string]string{
+			"team_id":   strconv.Itoa(team.ID),
+			"team_slug": team.Slug,
+		},
+	})
+	if err != nil {
+		if errors.Is(err, payments.ErrUnsupported) {
+			return "", nil
+		}
+		return "", err
+	}
+	res, err := h.db.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET stripe_customer_id = ?, updated_at = ?
+		WHERE id = ? AND stripe_customer_id = ?`),
+		cusID, h.now(), sub.ID, expectedOld,
+	)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if refreshed, rErr := h.Models.Subscriptions.GetByTeam(ctx, team.ID); rErr == nil && hasRealStripeCustomer(refreshed.StripeCustomerID) {
+			sub.StripeCustomerID = refreshed.StripeCustomerID
+			return refreshed.StripeCustomerID, nil
+		}
+	}
+	sub.StripeCustomerID = cusID
+	return cusID, nil
+}
+
 func (h *Handlers) ensureSubscription(ctx context.Context, teamID int) (*data.Subscription, error) {
 	sub, err := h.Models.Subscriptions.GetByTeam(ctx, teamID)
 	if err == nil {
@@ -1210,10 +1693,26 @@ func (h *Handlers) cancelPendingIntentBeforeChange(ctx context.Context, sub *dat
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 	}
+	if oldIntent.Status == payments.StatusPending && strings.HasPrefix(oldIntent.ProviderID, "pending:") {
+		if reconciled, recErr := h.Payments.Reconcile(ctx, sub.PendingIntentID); recErr == nil && reconciled != nil {
+			oldIntent = reconciled
+		}
+	}
 	switch oldIntent.Status {
 	case payments.StatusCanceled:
 		return nil
 	case payments.StatusSucceeded:
+		if h.intentHasActiveRefund(ctx, oldIntent) {
+			// A refunded pending intent cannot be activated and must not wedge
+			// Cancel, Switch to Free, or a new checkout; clear it via CAS (#236 J7b).
+			_, _ = h.db.ExecContext(ctx, h.rebind(`
+				UPDATE subscriptions
+				SET pending_plan_id = '', pending_intent_id = '', updated_at = ?
+				WHERE id = ? AND pending_intent_id = ?`),
+				h.now(), sub.ID, oldIntent.ID,
+			)
+			return nil
+		}
 		_ = h.activatePendingIntent(ctx, oldIntent)
 		return ErrPaymentInFlight
 	default:
@@ -1263,10 +1762,12 @@ func (h *Handlers) switchToFree(ctx context.Context, sub *data.Subscription) err
 			return err
 		}
 	}
+	// Preserve active_intent_id across switchToFree so renewal handlers can
+	// prove whether an intent was already applied before the downgrade (#236 I6).
 	if _, err := tx.ExecContext(ctx, h.rebind(`
 		UPDATE subscriptions
 		SET plan_id = 'free', pending_plan_id = '', pending_intent_id = '',
-		    active_intent_id = '', current_period_end = NULL, canceled_at = NULL, updated_at = ?
+		    current_period_end = NULL, canceled_at = NULL, updated_at = ?
 		WHERE id = ?`),
 		now, sub.ID,
 	); err != nil {
@@ -1294,9 +1795,11 @@ func (h *Handlers) cancelSubscription(ctx context.Context, sub *data.Subscriptio
 	if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusCanceled); err != nil {
 		return err
 	}
+	// Preserve active_intent_id across cancel so renewal handlers can prove
+	// whether an intent was already applied before cancellation (#236 I6/I7).
 	if _, err := tx.ExecContext(ctx, h.rebind(`
 		UPDATE subscriptions
-		SET pending_plan_id = '', pending_intent_id = '', active_intent_id = '',
+		SET pending_plan_id = '', pending_intent_id = '',
 		    canceled_at = ?, updated_at = ?
 		WHERE id = ?`),
 		now, now, sub.ID,

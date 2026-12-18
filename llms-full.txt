@@ -179,6 +179,49 @@ single-use. Generated models (`tjo make model`) wrap this: a row struct plus a
 `<Name>Model` holding the application's `data.DB`, called as
 `h.Models.Posts.Find(r.Context(), id)`.
 
+## payments
+
+```go
+mgr, _ := payments.NewManager(db, jobs.DialectPostgres)
+_ = mgr.Migrate(ctx)
+sd, _ := payments.NewStripeDriver(os.Getenv("STRIPE_SECRET_KEY"),
+    payments.WithStripeWebhookSecret(os.Getenv("STRIPE_WEBHOOK_SECRET")))
+_ = mgr.RegisterDriver(sd)
+
+cusID, _ := mgr.CreateCustomer(ctx, "stripe", payments.CreateCustomerRequest{
+    Name: team.Name, IdempotencyKey: persistedTeamNonce,
+})
+// Save payment method during checkout:
+in, _ := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+    Amount: money.New(4900, "USD"), CustomerID: cusID,
+    SetupFutureUsage: payments.SetupFutureUsageOffSession,
+    IdempotencyKey: checkoutKey,
+})
+// On succeeded webhook, intent.MethodID holds Stripe's pm_...:
+_, _ = mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{
+    CustomerID: cusID, ProviderMethodID: in.MethodID,
+})
+// Off-session renewal (pre-reserves a local pending row before calling Stripe):
+_, _ = mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+    Amount: money.New(4900, "USD"), CustomerID: cusID,
+    MethodID: savedMethodID, OffSession: true, IdempotencyKey: renewalKey,
+})
+```
+
+`CustomerDriver` and `PendingIntentFinder` are optional driver capabilities
+(implemented by `StripeDriver`; `FakeDriver` also implements `CustomerDriver`),
+and driver decorators can implement `DriverUnwrapper` (`Unwrap() Driver`) so
+`Manager` discovers them through wrappers. Off-session `CreateIntent`
+pre-reserves a local `pending:<id>` row with `metadata[tjo_idempotency_key]`;
+`Manager.Reconcile` resolves it read-only (marking absent only after a 5-minute
+settle window), `Manager.Cancel` can locally cancel an unresolved off-session
+placeholder after that 5-minute window following a read-only `Reconcile` check,
+and `ApplyWebhook` still adopts late `payment_intent.succeeded` webhooks onto
+locally canceled `pending:<id>` rows. Klarna and Swish return
+`payments.ErrUnsupported` when `OffSession` is set. Use
+`mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep to
+retry refunds whose initial call returned an ambiguous error.
+
 ## Conventions in this codebase
 
 - Comments explain why, not what. Several record a bug that a change prevents.

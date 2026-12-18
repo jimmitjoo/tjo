@@ -240,19 +240,43 @@ type Event struct {
 	Refund         *Refund
 }
 
+// SetupFutureUsage values accepted by CreateIntentRequest.SetupFutureUsage.
+const (
+	SetupFutureUsageOffSession = "off_session"
+	SetupFutureUsageOnSession  = "on_session"
+)
+
+// CreateCustomerRequest configures Manager.CreateCustomer.
+type CreateCustomerRequest struct {
+	Email          string
+	Name           string
+	Reference      string
+	IdempotencyKey string
+	Metadata       map[string]string
+}
+
+// CustomerDriver is an optional Driver capability for providers that create
+// customer objects (such as Stripe Customers for saved payment methods and
+// off-session renewals).
+type CustomerDriver interface {
+	CreateCustomer(ctx context.Context, req CreateCustomerRequest) (string, error)
+}
+
 // CreateIntentRequest configures Manager.CreateIntent.
 type CreateIntentRequest struct {
-	Amount         money.Money
-	CaptureMode    CaptureMode // defaults to CaptureAutomatic
-	CustomerID     string
-	PayerPhone     string // optional payer phone number in E.164 / Swish format (e.g. "46701234567")
-	Reference      string
-	Description    string
-	MethodID       string // optional local SavedMethod.ID or provider method ID
-	IdempotencyKey string
-	ReturnURL      string
-	Lines          []LineItem
-	Metadata       map[string]string
+	Amount           money.Money
+	CaptureMode      CaptureMode // defaults to CaptureAutomatic
+	CustomerID       string
+	PayerPhone       string // optional payer phone number in E.164 / Swish format (e.g. "46701234567")
+	Reference        string
+	Description      string
+	MethodID         string // optional local SavedMethod.ID or provider method ID
+	SetupFutureUsage string // optional: SetupFutureUsageOffSession or SetupFutureUsageOnSession
+	OffSession       bool   // when true, confirms immediately off-session using CustomerID + MethodID
+	IdempotencyKey   string
+	ReturnURL        string
+	Lines            []LineItem
+	Metadata         map[string]string
 }
 
 // ConfirmRequest configures Manager.Confirm (for example, confirming a Stripe
@@ -264,6 +288,7 @@ type ConfirmRequest struct {
 	MethodID           string // optional local SavedMethod.ID or provider method ID
 	AuthorizationToken string // e.g. Klarna Payments authorization_token
 	ReturnURL          string
+	OffSession         bool // when true, confirms off-session (e.g. Stripe off_session=true)
 	IdempotencyKey     string
 	Amount             money.Money
 	CaptureMode        CaptureMode
@@ -285,6 +310,41 @@ type intentAwareCanceler interface {
 // before an order_id exists in ProviderReference).
 type intentAwareFetcher interface {
 	FetchIntentState(ctx context.Context, intent *Intent) (ProviderIntent, error)
+}
+
+// PendingIntentFinder is an optional read-only Driver capability used by
+// Manager.Reconcile to resolve an off-session pending:<id> placeholder whose
+// initial CreateIntent call failed with an ambiguous error (429, 5xx, timeout).
+// Implementations MUST be strictly read-only (never create or charge an intent)
+// and set confirmedAbsent=true only when the provider exhaustively confirms no
+// matching intent exists.
+type PendingIntentFinder interface {
+	FindPendingIntent(ctx context.Context, intent *Intent) (pi *ProviderIntent, confirmedAbsent bool, err error)
+}
+
+// DriverUnwrapper may be implemented by Driver decorators (such as logging or
+// metrics wrappers) so Manager can discover optional capabilities
+// (CustomerDriver, PendingIntentFinder, and internal provider hooks) on the
+// underlying driver.
+type DriverUnwrapper interface {
+	Unwrap() Driver
+}
+
+func unwrapDriver[T any](d Driver) (T, bool) {
+	const maxUnwrapDepth = 16
+	var zero T
+	cur := d
+	for i := 0; i < maxUnwrapDepth && cur != nil; i++ {
+		if target, ok := cur.(T); ok {
+			return target, true
+		}
+		u, ok := cur.(DriverUnwrapper)
+		if !ok {
+			break
+		}
+		cur = u.Unwrap()
+	}
+	return zero, false
 }
 
 // trackedRefundDriver is an optional Driver capability for providers with
@@ -333,6 +393,7 @@ type SaveMethodRequest struct {
 type ProviderIntent struct {
 	ProviderID            string
 	ProviderReference     string // optional provider settlement/bank reference (e.g. Swish paymentReference)
+	MethodID              string // optional provider payment method ID (e.g. Stripe pm_...)
 	Status                Status
 	CapturedAmount        int64           // minor units captured so far (0 if not yet captured)
 	RefundedAmount        *int64          // optional authoritative cumulative refunded minor units
@@ -373,10 +434,27 @@ type WebhookRefund struct {
 	FailureMessage   string
 }
 
+// pendingIntentPrefix marks a locally pre-reserved off-session intent row
+// whose provider-side PaymentIntent ID has not yet been recorded (e.g. while
+// the off-session CreateIntent HTTP call is in flight or after an ambiguous
+// 5xx/timeout/409 error). A subsequent webhook carrying
+// metadata[tjo_idempotency_key] adopts the row by replacing this placeholder
+// with the authoritative provider_id.
+const pendingIntentPrefix = "pending:"
+
+// pendingAbsenceMinAge is the minimum age a pending:<id> off-session
+// reservation must reach before Reconcile may mark it failed on confirmed
+// absence or Cancel may locally cancel it without a provider PaymentIntent.
+// This covers the window where a client gave up on an ambiguous 5xx/timeout
+// while Stripe is still executing the request or updating its list (#236 I1).
+const pendingAbsenceMinAge = 5 * time.Minute
+
 // WebhookUpdate is the normalized payment update extracted by Driver.ParseWebhook.
 type WebhookUpdate struct {
 	ProviderIntentID    string
 	ProviderReference   string // optional provider settlement/bank reference (e.g. Swish paymentReference / originalPaymentReference)
+	IdempotencyKey      string // optional local Intent.IdempotencyKey echoed via provider metadata
+	MethodID            string // optional provider payment method ID (e.g. Stripe pm_...)
 	Status              Status // optional when update is refund-only
 	CapturedAmount      *int64 // optional minor units captured
 	FailureCode         string
@@ -503,6 +581,24 @@ func (m *Manager) emit(ctx context.Context, ev Event) {
 	}
 }
 
+// CreateCustomer creates a customer object at the named driver (for providers
+// implementing CustomerDriver, such as Stripe) and returns its provider ID.
+func (m *Manager) CreateCustomer(ctx context.Context, driverName string, req CreateCustomerRequest) (string, error) {
+	d, err := m.driver(driverName)
+	if err != nil {
+		return "", err
+	}
+	cd, ok := unwrapDriver[CustomerDriver](d)
+	if !ok {
+		return "", fmt.Errorf("%w: driver %q does not support customer creation", ErrUnsupported, driverName)
+	}
+	driverReq := req
+	if driverReq.IdempotencyKey != "" {
+		driverReq.IdempotencyKey = "customer:" + driverReq.IdempotencyKey
+	}
+	return cd.CreateCustomer(ctx, driverReq)
+}
+
 // CreateIntent creates a payment intent with the named driver and persists it.
 // If req.IdempotencyKey matches an existing intent for the same provider and
 // parameters, the existing intent is returned without creating a duplicate.
@@ -522,6 +618,12 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 	}
 	if req.CaptureMode != CaptureAutomatic && req.CaptureMode != CaptureManual {
 		return nil, fmt.Errorf("%w: invalid capture mode %q", ErrInvalidState, req.CaptureMode)
+	}
+	if req.SetupFutureUsage != "" && req.SetupFutureUsage != SetupFutureUsageOffSession && req.SetupFutureUsage != SetupFutureUsageOnSession {
+		return nil, fmt.Errorf("%w: invalid setup_future_usage %q", ErrInvalidState, req.SetupFutureUsage)
+	}
+	if req.OffSession && (strings.TrimSpace(req.CustomerID) == "" || strings.TrimSpace(req.MethodID) == "") {
+		return nil, fmt.Errorf("%w: off-session payment requires CustomerID and MethodID", ErrInvalidState)
 	}
 	req.Amount.Currency = strings.ToUpper(strings.TrimSpace(req.Amount.Currency))
 
@@ -548,12 +650,104 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 
 	driverReq := req
 	driverReq.IdempotencyKey = "create:" + req.IdempotencyKey
+	if req.OffSession {
+		// Off-session creates charge the customer during POST /v1/payment_intents.
+		// Reserve the local intent row BEFORE the provider call (carrying a unique
+		// pending:<id> placeholder and confirm_attempted=1) and echo the local
+		// idempotency key in provider metadata so an ambiguous 5xx/timeout/409
+		// still leaves a durable local row that a later payment_intent.succeeded
+		// webhook can adopt (#236).
+		now := m.clock()
+		localID := newID("pi")
+		placeholderPID := pendingIntentPrefix + localID
+		reserved := &Intent{
+			ID:               localID,
+			Provider:         driverName,
+			ProviderID:       placeholderPID,
+			IdempotencyKey:   req.IdempotencyKey,
+			CustomerID:       req.CustomerID,
+			Reference:        req.Reference,
+			Amount:           req.Amount,
+			CapturedAmount:   money.New(0, req.Amount.Currency),
+			RefundedAmount:   money.New(0, req.Amount.Currency),
+			CaptureMode:      req.CaptureMode,
+			Status:           StatusPending,
+			MethodID:         req.MethodID,
+			Description:      req.Description,
+			Metadata:         cloneMap(req.Metadata),
+			CreatedAt:        now,
+			UpdatedAt:        now,
+			confirmAttempted: true,
+		}
+		if err := m.insertIntent(ctx, reserved); err != nil {
+			if isUniqueViolation(err) {
+				if existing, lookupErr := m.getIntentByIdempotencyKey(ctx, driverName, req.IdempotencyKey); lookupErr == nil {
+					if existing.Amount != req.Amount || existing.CustomerID != req.CustomerID ||
+						existing.Reference != req.Reference || existing.CaptureMode != req.CaptureMode {
+						return nil, ErrIdempotencyConflict
+					}
+					return existing, nil
+				}
+			}
+			return nil, err
+		}
+
+		driverReq.Metadata = cloneMap(req.Metadata)
+		if driverReq.Metadata == nil {
+			driverReq.Metadata = make(map[string]string, 1)
+		}
+		if _, exists := driverReq.Metadata["tjo_idempotency_key"]; !exists {
+			driverReq.Metadata["tjo_idempotency_key"] = req.IdempotencyKey
+		}
+
+		m.beginConfirm(reserved.ID)
+		pi, err := d.CreateIntent(ctx, driverReq, providerMethodID)
+		m.endConfirm(reserved.ID)
+		if err != nil {
+			if isPermanentProviderError(err) || errors.Is(err, ErrUnsupported) {
+				failCtx, failCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_, _ = m.db.ExecContext(failCtx, m.rebind(`
+					UPDATE tjo_payment_intents
+					SET status = ?, failure_message = ?, updated_at = ?
+					WHERE id = ? AND status = 'pending' AND provider_id = ?`),
+					string(StatusFailed), err.Error(), m.clock(), reserved.ID, placeholderPID,
+				)
+				failCancel()
+				return nil, err
+			}
+			// Ambiguous error (5xx, timeout, 429, 409 idempotency_key_in_use):
+			// if a fast webhook already adopted and succeeded the reserved row
+			// before the error returned, return that authoritative intent.
+			// Otherwise keep the pending placeholder and return the latest row
+			// alongside err so callers can stage it and webhooks or read-only
+			// Reconcile can resolve it safely.
+			if cur, getErr := m.GetIntent(context.WithoutCancel(ctx), reserved.ID); getErr == nil && cur != nil {
+				if cur.Status == StatusSucceeded {
+					return cur, nil
+				}
+				return cur, err
+			}
+			return cloneIntent(reserved), err
+		}
+		updated, upErr := m.completePendingOffSessionIntent(ctx, driverName, reserved, placeholderPID, req.MethodID, pi)
+		if upErr != nil {
+			return updated, upErr
+		}
+		m.emit(context.WithoutCancel(ctx), Event{Type: "intent.created", Intent: cloneIntent(updated)})
+		return updated, nil
+	}
+
 	pi, err := d.CreateIntent(ctx, driverReq, providerMethodID)
 	if err != nil {
 		return nil, err
 	}
 	if pi.Status == "" {
 		pi.Status = StatusPending
+	}
+
+	methodID := req.MethodID
+	if methodID == "" && pi.MethodID != "" {
+		methodID = pi.MethodID
 	}
 
 	now := m.clock()
@@ -572,7 +766,7 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 		Status:            pi.Status,
 		ClientSecret:      pi.ClientSecret,
 		RedirectURL:       pi.RedirectURL,
-		MethodID:          req.MethodID,
+		MethodID:          methodID,
 		Description:       req.Description,
 		FailureCode:       pi.FailureCode,
 		FailureMessage:    pi.FailureMessage,
@@ -592,6 +786,56 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 
 	m.emit(ctx, Event{Type: "intent.created", Intent: cloneIntent(intent)})
 	return intent, nil
+}
+
+func (m *Manager) completePendingOffSessionIntent(ctx context.Context, driverName string, reserved *Intent, placeholderPID, reqMethodID string, pi ProviderIntent) (*Intent, error) {
+	if pi.Status == "" {
+		pi.Status = StatusPending
+	}
+	methodID := reqMethodID
+	if methodID == "" && pi.MethodID != "" {
+		methodID = pi.MethodID
+	}
+	bookCtx, bookCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer bookCancel()
+	nextRank := statusRank(pi.Status)
+	_, upErr := m.db.ExecContext(bookCtx, m.rebind(`
+		UPDATE tjo_payment_intents
+		SET provider_id = CASE WHEN provider_id = ? THEN ? ELSE provider_id END,
+		    provider_reference = CASE WHEN ? <> '' AND provider_reference = '' THEN ? ELSE provider_reference END,
+		    method_id = CASE WHEN ? <> '' THEN ? ELSE method_id END,
+		    client_secret = CASE WHEN ? <> '' THEN ? ELSE client_secret END,
+		    redirect_url = CASE WHEN ? <> '' THEN ? ELSE redirect_url END,
+		    failure_code = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_code ELSE ? END,
+		    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
+		    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
+		    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
+		    updated_at = ?
+		WHERE id = ?`),
+		placeholderPID, pi.ProviderID,
+		pi.ProviderReference, pi.ProviderReference,
+		methodID, methodID,
+		pi.ClientSecret, pi.ClientSecret,
+		pi.RedirectURL, pi.RedirectURL,
+		nextRank, pi.FailureCode,
+		nextRank, pi.FailureMessage,
+		nextRank, string(pi.Status),
+		pi.CapturedAmount, pi.CapturedAmount,
+		m.clock(), reserved.ID,
+	)
+	if upErr != nil {
+		if isUniqueViolation(upErr) && pi.ProviderID != "" {
+			if existing, lookupErr := m.GetIntentByProviderID(bookCtx, driverName, pi.ProviderID); lookupErr == nil {
+				return existing, nil
+			}
+		}
+		return cloneIntent(reserved), upErr
+	}
+	updated, getErr := m.GetIntent(bookCtx, reserved.ID)
+	if getErr != nil {
+		return cloneIntent(reserved), getErr
+	}
+	return updated, nil
 }
 
 func (m *Manager) resolveMethodID(ctx context.Context, driverName, methodID string) (string, error) {
@@ -741,6 +985,12 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	if pi.RedirectURL != "" {
 		nextRedirect = pi.RedirectURL
 	}
+	nextMethodID := intent.MethodID
+	if pi.MethodID != "" {
+		nextMethodID = pi.MethodID
+	} else if req.MethodID != "" {
+		nextMethodID = req.MethodID
+	}
 
 	// Detach post-Confirm bookkeeping from caller cancellation so a placed or
 	// captured provider order cannot be dropped after the provider accepted it.
@@ -755,6 +1005,7 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
 		    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
 		    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
+		    method_id = CASE WHEN ? <> '' THEN ? ELSE method_id END,
 		    redirect_url = ?,
 		    updated_at = ?
 		WHERE id = ? AND status NOT IN ('succeeded', 'canceled')`),
@@ -764,6 +1015,7 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		nextRank, pi.FailureMessage,
 		nextRank, string(nextStatus),
 		nextCaptured, nextCaptured,
+		nextMethodID, nextMethodID,
 		nextRedirect, now, intent.ID,
 	)
 	if err != nil {
@@ -867,8 +1119,60 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 	if err != nil {
 		return nil, err
 	}
+	if strings.HasPrefix(intent.ProviderID, pendingIntentPrefix) {
+		// Reconcile is strictly read-only: never replay POST /v1/payment_intents
+		// on an unresolved pending:<id> placeholder (which would trigger an
+		// off-session charge during Cancel/Switch/GET /billing or double-charge
+		// after Stripe's 24h idempotency window). Instead, ask the driver to
+		// look up any provider-side intent carrying our tjo_idempotency_key
+		// metadata (#236).
+		if intent.Status == StatusFailed || intent.Status == StatusCanceled || m.isConfirmInFlight(intent.ID) {
+			return intent, nil
+		}
+		finder, ok := unwrapDriver[PendingIntentFinder](d)
+		if !ok {
+			return intent, nil
+		}
+		pi, confirmedAbsent, findErr := finder.FindPendingIntent(ctx, intent)
+		if findErr != nil {
+			return intent, findErr
+		}
+		if pi != nil && pi.ProviderID != "" {
+			prev := intent.Status
+			updated, upErr := m.completePendingOffSessionIntent(ctx, intent.Provider, intent, intent.ProviderID, intent.MethodID, *pi)
+			if upErr != nil {
+				return updated, upErr
+			}
+			if updated.Status != prev || updated.ProviderID != intent.ProviderID {
+				m.emit(context.WithoutCancel(ctx), Event{Type: "intent.updated", PreviousStatus: prev, Intent: cloneIntent(updated)})
+			}
+			return updated, nil
+		}
+		if confirmedAbsent && !m.isConfirmInFlight(intent.ID) && m.clock().Sub(intent.CreatedAt) >= pendingAbsenceMinAge {
+			failCtx, failCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer failCancel()
+			prev := intent.Status
+			res, execErr := m.db.ExecContext(failCtx, m.rebind(`
+				UPDATE tjo_payment_intents
+				SET status = ?, failure_message = ?, updated_at = ?
+				WHERE id = ? AND status = 'pending' AND provider_id = ?`),
+				string(StatusFailed), "off-session intent not created at provider", m.clock(), intent.ID, intent.ProviderID,
+			)
+			updated, getErr := m.GetIntent(failCtx, intent.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if execErr == nil {
+				if n, _ := res.RowsAffected(); n > 0 && updated.Status != prev {
+					m.emit(failCtx, Event{Type: "intent.updated", PreviousStatus: prev, Intent: cloneIntent(updated)})
+				}
+			}
+			return updated, nil
+		}
+		return intent, nil
+	}
 	var pi ProviderIntent
-	if iaf, ok := d.(intentAwareFetcher); ok {
+	if iaf, ok := unwrapDriver[intentAwareFetcher](d); ok {
 		pi, err = iaf.FetchIntentState(ctx, intent)
 	} else {
 		pi, err = d.FetchIntent(ctx, intent.ProviderID)
@@ -890,6 +1194,7 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 	upd := WebhookUpdate{
 		ProviderIntentID:    intent.ProviderID,
 		ProviderReference:   pi.ProviderReference,
+		MethodID:            pi.MethodID,
 		Status:              pi.Status,
 		FailureCode:         pi.FailureCode,
 		FailureMessage:      pi.FailureMessage,
@@ -906,7 +1211,7 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 
 	// For providers with tracked single-use refund UUIDs (such as Swish),
 	// reconcile any pending refund rows whose provider_refund_id is still NULL.
-	if trd, ok := d.(trackedRefundDriver); ok {
+	if trd, ok := unwrapDriver[trackedRefundDriver](d); ok {
 		curIntent, getErr := m.GetIntent(ctx, intent.ID)
 		if getErr == nil {
 			refunds, listErr := m.ListRefunds(ctx, curIntent.ID)
@@ -1076,12 +1381,68 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	if m.isConfirmInFlight(intent.ID) {
 		return nil, fmt.Errorf("%w: Confirm is currently in flight for intent %s", ErrInvalidState, intent.ID)
 	}
+	if strings.HasPrefix(intent.ProviderID, pendingIntentPrefix) && intent.Status == StatusPending {
+		if m.clock().Sub(intent.CreatedAt) < pendingAbsenceMinAge {
+			return nil, fmt.Errorf("%w: cannot cancel unconfirmed off-session intent %s with pending provider state", ErrInvalidState, intent.ID)
+		}
+		// Past the absence settle window: run a read-only Reconcile check first
+		// so we never locally cancel an intent that already exists at the
+		// provider. Fail closed on transient provider errors.
+		reconciled, recErr := m.Reconcile(ctx, intent.ID)
+		if recErr != nil {
+			return nil, recErr
+		}
+		if reconciled != nil {
+			intent = reconciled
+			if intent.Status == StatusCanceled {
+				return intent, nil
+			}
+			if intent.Status == StatusSucceeded {
+				return nil, fmt.Errorf("%w: cannot cancel succeeded intent; use Refund", ErrInvalidState)
+			}
+		}
+	}
+	if strings.HasPrefix(intent.ProviderID, pendingIntentPrefix) {
+		if intent.Status != StatusFailed && (intent.Status != StatusPending || m.clock().Sub(intent.CreatedAt) < pendingAbsenceMinAge) {
+			return nil, fmt.Errorf("%w: cannot cancel unconfirmed off-session intent %s with pending provider state", ErrInvalidState, intent.ID)
+		}
+		// Either definitively rejected before any provider PaymentIntent existed,
+		// or still an unresolved placeholder past pendingAbsenceMinAge after a
+		// read-only Reconcile check (for example behind a wrapped driver or
+		// exhausted list pagination): cancel locally via CAS without calling
+		// d.Cancel on a placeholder ID. ApplyWebhook still adopts any late
+		// succeeded webhook onto a locally canceled pending:<id> row so callers
+		// can refund it (#236 I1/I3/I5).
+		now := m.clock()
+		res, err := m.db.ExecContext(ctx, m.rebind(`
+			UPDATE tjo_payment_intents
+			SET status = ?, updated_at = ?
+			WHERE id = ? AND status IN (?, ?) AND provider_id = ?`),
+			string(StatusCanceled), now, intent.ID, string(StatusPending), string(StatusFailed), intent.ProviderID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			cur, curErr := m.GetIntent(ctx, intent.ID)
+			if curErr == nil && cur.Status == StatusCanceled {
+				return cur, nil
+			}
+			return nil, fmt.Errorf("%w: intent %s changed state concurrently during cancel", ErrInvalidState, intent.ID)
+		}
+		updated, err := m.GetIntent(ctx, intent.ID)
+		if err != nil {
+			return nil, err
+		}
+		m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: intent.Status, Intent: cloneIntent(updated)})
+		return updated, nil
+	}
 
 	d, err := m.driver(intent.Provider)
 	if err != nil {
 		return nil, err
 	}
-	if ic, ok := d.(intentAwareCanceler); ok {
+	if ic, ok := unwrapDriver[intentAwareCanceler](d); ok {
 		if _, err := ic.CancelIntent(ctx, intent, "cancel:"+intent.ID); err != nil {
 			return nil, err
 		}
@@ -1273,7 +1634,7 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	// so keys never collide account-wide at providers such as Stripe.
 	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
 	var pr ProviderRefund
-	trd, tracked := d.(trackedRefundDriver)
+	trd, tracked := unwrapDriver[trackedRefundDriver](d)
 	if tracked {
 		pr, err = trd.RefundTracked(ctx, intent, refund, providerIdemKey, m.clock, func(uuid string, at time.Time) error {
 			return m.recordRefundAttempt(context.WithoutCancel(ctx), refund, uuid, at)
@@ -1489,6 +1850,53 @@ func (m *Manager) ListRefunds(ctx context.Context, intentID string) ([]Refund, e
 	return out, rows.Err()
 }
 
+// ListOrphanPendingRefunds returns up to limit pending refunds that have no
+// provider_refund_id yet (for example after a 5xx or timeout on Refund),
+// oldest first, so a periodic sweep can retry them safely with the same
+// idempotency key. When keyPrefix is non-empty, only refunds whose
+// idempotency_key starts with keyPrefix are returned (filtered in SQL so
+// unrelated orphans cannot starve the query).
+func (m *Manager) ListOrphanPendingRefunds(ctx context.Context, keyPrefix string, limit int) ([]Refund, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if keyPrefix != "" {
+		escaped := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(keyPrefix) + "%"
+		rows, err = m.db.QueryContext(ctx, m.rebind(`
+			SELECT `+refundColumns+`
+			FROM tjo_payment_refunds
+			WHERE status = 'pending' AND provider_refund_id IS NULL
+			  AND idempotency_key LIKE ? ESCAPE '!'
+			ORDER BY created_at ASC, id ASC
+			LIMIT ?`), escaped, limit)
+	} else {
+		rows, err = m.db.QueryContext(ctx, m.rebind(`
+			SELECT `+refundColumns+`
+			FROM tjo_payment_refunds
+			WHERE status = 'pending' AND provider_refund_id IS NULL
+			ORDER BY created_at ASC, id ASC
+			LIMIT ?`), limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Refund
+	for rows.Next() {
+		r, err := m.scanRefund(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
 // SaveMethod attaches or records a reusable payment method for a customer.
 func (m *Manager) SaveMethod(ctx context.Context, driverName string, req SaveMethodRequest) (*SavedMethod, error) {
 	d, err := m.driver(driverName)
@@ -1497,6 +1905,14 @@ func (m *Manager) SaveMethod(ctx context.Context, driverName string, req SaveMet
 	}
 	if strings.TrimSpace(req.CustomerID) == "" {
 		return nil, errors.New("payments: SaveMethod requires CustomerID")
+	}
+	if strings.TrimSpace(req.ProviderMethodID) != "" {
+		if existing, lookupErr := m.getMethodByProviderID(ctx, driverName, req.ProviderMethodID); lookupErr == nil {
+			if existing.CustomerID != req.CustomerID {
+				return nil, fmt.Errorf("%w: payment method already belongs to another customer", ErrInvalidState)
+			}
+			return existing, nil
+		}
 	}
 	pm, err := d.SaveMethod(ctx, req)
 	if err != nil {
@@ -1623,6 +2039,14 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	if (intent == nil || errors.Is(err, ErrNotFound)) && upd.ProviderReference != "" {
 		intent, err = m.GetIntentByProviderReference(ctx, driverName, upd.ProviderReference)
 	}
+	if (intent == nil || errors.Is(err, ErrNotFound)) && upd.IdempotencyKey != "" {
+		candidate, kErr := m.getIntentByIdempotencyKey(ctx, driverName, upd.IdempotencyKey)
+		if kErr == nil && strings.HasPrefix(candidate.ProviderID, pendingIntentPrefix) {
+			intent, err = candidate, nil
+		} else if kErr != nil && !errors.Is(kErr, ErrNotFound) {
+			return kErr
+		}
+	}
 	if errors.Is(err, ErrNotFound) {
 		if m.ignoreUnknownIntents {
 			m.logger.Warn("payments: ignoring webhook for unknown intent",
@@ -1686,14 +2110,14 @@ type refundListProvider interface {
 }
 
 func (m *Manager) fetchIntentForRefundDisambiguation(ctx context.Context, d Driver, intent *Intent) (ProviderIntent, bool, error) {
-	if rlp, ok := d.(refundListProvider); !ok || !rlp.supportsRefundList() {
+	if rlp, ok := unwrapDriver[refundListProvider](d); !ok || !rlp.supportsRefundList() {
 		return ProviderIntent{}, false, nil
 	}
 	var (
 		pi       ProviderIntent
 		fetchErr error
 	)
-	if iaf, ok := d.(intentAwareFetcher); ok {
+	if iaf, ok := unwrapDriver[intentAwareFetcher](d); ok {
 		pi, fetchErr = iaf.FetchIntentState(ctx, intent)
 	} else {
 		pi, fetchErr = d.FetchIntent(ctx, intent.ProviderID)
@@ -1803,7 +2227,16 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 	nextFailMsg := intent.FailureMessage
 	statusChanged := false
 
-	if canAdvanceStatus(intent.Status, upd.Status) {
+	// Narrowly permit adopting a locally canceled pending:<id> placeholder when
+	// the provider authoritatively reports that money was actually captured or
+	// authorized (for example a late payment_intent.succeeded webhook after
+	// Manager.Cancel canceled a placeholder locally). Real provider-canceled
+	// intents remain strictly terminal (#236 I1).
+	adoptLocallyCanceled := strings.HasPrefix(intent.ProviderID, pendingIntentPrefix) &&
+		intent.Status == StatusCanceled &&
+		upd.ProviderIntentID != "" &&
+		(upd.Status == StatusSucceeded || upd.Status == StatusAuthorized)
+	if canAdvanceStatus(intent.Status, upd.Status) || adoptLocallyCanceled {
 		nextStatus = upd.Status
 		if upd.Status == StatusSucceeded || upd.Status == StatusAuthorized {
 			nextFailCode = ""
@@ -1825,7 +2258,9 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		capturedChanged = true
 	}
 
+	provIDChanged := upd.ProviderIntentID != "" && strings.HasPrefix(intent.ProviderID, pendingIntentPrefix)
 	provRefChanged := upd.ProviderReference != "" && intent.ProviderReference == ""
+	methodChanged := upd.MethodID != "" && intent.MethodID != upd.MethodID
 
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1958,24 +2393,30 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		}
 	}
 
-	if statusChanged || capturedChanged || provRefChanged {
+	if statusChanged || capturedChanged || provRefChanged || provIDChanged || methodChanged {
 		nextRank := statusRank(nextStatus)
 		// Enforce monotonic status rank in SQL as well as Go so racing workers
-		// can never move an intent backwards. failure_code/failure_message come
-		// before status so MySQL/MariaDB evaluate CASE against the pre-update status.
+		// can never move an intent backwards, except adopting a locally canceled
+		// pending:<id> placeholder when a real provider succeeded/authorized
+		// event arrives. failure_code, failure_message, and status come before
+		// provider_id so MySQL/MariaDB evaluate CASE against pre-update columns.
 		_, err = tx.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_intents
-			SET provider_reference = CASE WHEN ? <> '' AND provider_reference = '' THEN ? ELSE provider_reference END,
-			    failure_code = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_code ELSE ? END,
-			    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
-			    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
+			SET failure_code = CASE WHEN (status = 'canceled' AND provider_id LIKE 'pending:%' AND ? IN ('succeeded', 'authorized') AND ? <> '') OR `+sqlStatusRankExpr+` < ? THEN ? ELSE failure_code END,
+			    failure_message = CASE WHEN (status = 'canceled' AND provider_id LIKE 'pending:%' AND ? IN ('succeeded', 'authorized') AND ? <> '') OR `+sqlStatusRankExpr+` < ? THEN ? ELSE failure_message END,
+			    status = CASE WHEN (status = 'canceled' AND provider_id LIKE 'pending:%' AND ? IN ('succeeded', 'authorized') AND ? <> '') OR `+sqlStatusRankExpr+` < ? THEN ? ELSE status END,
+			    provider_id = CASE WHEN ? <> '' AND provider_id LIKE 'pending:%' THEN ? ELSE provider_id END,
+			    provider_reference = CASE WHEN ? <> '' AND provider_reference = '' THEN ? ELSE provider_reference END,
+			    method_id = CASE WHEN ? <> '' THEN ? ELSE method_id END,
 			    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
 			    updated_at = ?
 			WHERE id = ?`),
+			string(nextStatus), upd.ProviderIntentID, nextRank, nextFailCode,
+			string(nextStatus), upd.ProviderIntentID, nextRank, nextFailMsg,
+			string(nextStatus), upd.ProviderIntentID, nextRank, string(nextStatus),
+			upd.ProviderIntentID, upd.ProviderIntentID,
 			upd.ProviderReference, upd.ProviderReference,
-			nextRank, nextFailCode,
-			nextRank, nextFailMsg,
-			nextRank, string(nextStatus),
+			upd.MethodID, upd.MethodID,
 			nextCaptured, nextCaptured,
 			now, intent.ID,
 		)

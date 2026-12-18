@@ -351,6 +351,9 @@ func (d *KlarnaDriver) buildOrderLines(lines []LineItem, fallbackName string, ex
 }
 
 func (d *KlarnaDriver) CreateIntent(ctx context.Context, req CreateIntentRequest, _ string) (ProviderIntent, error) {
+	if req.OffSession {
+		return ProviderIntent{}, fmt.Errorf("%w: Klarna does not support off-session payments", ErrUnsupported)
+	}
 	country := d.purchaseCountry
 	if c := strings.TrimSpace(req.Metadata["purchase_country"]); c != "" {
 		country = strings.ToUpper(c)
@@ -389,6 +392,9 @@ func (d *KlarnaDriver) CreateIntent(ctx context.Context, req CreateIntentRequest
 // Confirm places a Klarna order using req.AuthorizationToken returned by
 // Klarna's frontend Payments widget and returns the resulting Klarna order_id.
 func (d *KlarnaDriver) Confirm(ctx context.Context, _ string, req ConfirmRequest) (ProviderIntent, error) {
+	if req.OffSession {
+		return ProviderIntent{}, fmt.Errorf("%w: Klarna does not support off-session payments", ErrUnsupported)
+	}
 	authToken := strings.TrimSpace(req.AuthorizationToken)
 	if authToken == "" {
 		authToken = strings.TrimSpace(req.MethodID)

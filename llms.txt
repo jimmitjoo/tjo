@@ -66,6 +66,7 @@ appear in generated code because the training data predates them.
 - `security`: throttling, headers, validation, CSRF configuration
 - `cache`, `session`: Redis and Badger backends
 - `core`: helpers usable without the framework
+- `payments`: multi-provider payment intents, customers (`CreateCustomer` / `CustomerDriver`), saved methods (`SetupFutureUsage`, `MethodID`), off-session charges (`OffSession`), refunds, and verified webhooks (Stripe, Klarna, Swish, Fake)
 
 ## Optional
 

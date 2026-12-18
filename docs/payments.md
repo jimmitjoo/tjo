@@ -113,7 +113,48 @@ payment server-side (or place an order with a Klarna authorization token), and
 `mgr.Reconcile(ctx, intent.ID)` to fetch authoritative state from the provider
 via `Driver.FetchIntent` when a webhook was missed or delayed.
 
-## Saved payment methods
+## Customers, saved payment methods, and off-session renewals
+
+Drivers that implement the optional `payments.CustomerDriver` interface (such
+as `StripeDriver` and `FakeDriver`) support creating customer records via
+`Manager.CreateCustomer`:
+
+```go
+cusID, err := mgr.CreateCustomer(ctx, "stripe", payments.CreateCustomerRequest{
+    Email:          user.Email,
+    Name:           team.Name,
+    Reference:      fmt.Sprintf("team:%d", team.ID),
+    IdempotencyKey: persistedTeamNonce,
+})
+```
+
+To save a payment method during on-session checkout and reuse it later for
+off-session renewals:
+
+1. Pass `CustomerID: cusID` and
+   `SetupFutureUsage: payments.SetupFutureUsageOffSession` to `CreateIntent`.
+2. When the intent succeeds, read `intent.MethodID` (populated from Stripe's
+   `payment_method` field in both API responses and webhooks) and call
+   `mgr.SaveMethod`.
+3. For scheduled renewals, call `CreateIntent` with `CustomerID`, `MethodID`,
+   and `OffSession: true` (or `Confirm` with `OffSession: true`). `Manager`
+   pre-reserves the local intent row before calling the provider and attaches
+   `metadata[tjo_idempotency_key]` so an ambiguous 5xx/timeout/429/409 still
+   leaves a durable local row that the settlement webhook or a strictly
+   read-only `mgr.Reconcile` (`PendingIntentFinder`, implemented by
+   `StripeDriver` via `GET /v1/payment_intents?customer=...` stopping once
+   entries predate the reservation minus clock skew, never replaying `POST`)
+   can adopt or mark `failed` once confirmed absent after a 5-minute settle
+   window. Past that 5-minute window, `mgr.Cancel` runs a read-only `Reconcile`
+   check and cancels any still-unresolved off-session `pending:<id>`
+   placeholder locally so callers are never wedged. Driver decorators can
+   implement `DriverUnwrapper` (`Unwrap() Driver`) to expose `CustomerDriver`,
+   `PendingIntentFinder`, and other optional capabilities; late
+   `payment_intent.succeeded` webhooks still adopt locally canceled
+   `pending:<id>` rows so callers can refund or apply them. Klarna and Swish
+   fail closed with `payments.ErrUnsupported` when `OffSession` is set.
+4. Use `mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep
+   to retry any refund whose initial attempt hit an ambiguous error.
 
 ```go
 pm, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{

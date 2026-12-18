@@ -32,6 +32,32 @@ major version is 0, breaking changes may land in a minor release.
   `.env.example`, and paths to `.gitignore`. A variable already set (also as
   `export KEY=`) or a path already listed is left as it is, and none is
   written twice.
+- **Automatic off-session subscription renewal (`#236`)**:
+  - `payments` adds `CreateCustomerRequest`, the optional `CustomerDriver`,
+    `PendingIntentFinder`, and `DriverUnwrapper` interfaces,
+    `Manager.CreateCustomer`, `CreateIntentRequest.SetupFutureUsage`
+    (`off_session` / `on_session`), `CreateIntentRequest.OffSession`,
+    `ConfirmRequest.OffSession`, `Intent.MethodID` extraction from Stripe
+    PaymentIntents/webhooks, and `Manager.ListOrphanPendingRefunds`.
+  - Off-session `CreateIntent` pre-reserves a local `pending:<id>` row with
+    `confirm_attempted=1` and echoes `metadata[tjo_idempotency_key]` before
+    calling Stripe so an ambiguous 5xx/timeout/429/409 still leaves a local row
+    that either a `payment_intent.succeeded` webhook (even onto a locally
+    canceled `pending:<id>` placeholder) or read-only `Manager.Reconcile` (via
+    `GET /v1/payment_intents` by customer and `metadata[tjo_idempotency_key]`
+    with a 5-minute settle window and `created` cutoff, never issuing a new
+    charge) resolves cleanly. Klarna and Swish fail closed with
+    `ErrUnsupported` on `OffSession: true`.
+  - The SaaS starter (`tjo new -t saas`) creates a real Stripe Customer
+    (`cus_...`) per team with a per-database random idempotency key (and
+    CAS-recreates stale customers on `resource_missing`), passes
+    `setup_future_usage=off_session` on checkout, saves the confirmed payment
+    method, and runs idempotent off-session renewals in `ExpireOverdue`
+    (refunding superseded renewals if a concurrent cancel or plan switch wins
+    and retrying orphan pending refunds on subsequent sweeps). Existing SaaS
+    apps upgrading from v0.22.0 should port `handlers/billing/billing.go` from
+    the updated starter; teams without a stored `cus_` ID begin automatic
+    renewal after their next checkout.
 
 ### Fixed
 

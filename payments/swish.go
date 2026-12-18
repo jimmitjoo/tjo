@@ -289,6 +289,9 @@ func NewSwishDriver(cfg SwishConfig, opts ...SwishOption) (*SwishDriver, error) 
 func (d *SwishDriver) Name() string { return "swish" }
 
 func (d *SwishDriver) CreateIntent(ctx context.Context, req CreateIntentRequest, _ string) (ProviderIntent, error) {
+	if req.OffSession {
+		return ProviderIntent{}, fmt.Errorf("%w: Swish does not support off-session payments", ErrUnsupported)
+	}
 	if req.CaptureMode == CaptureManual {
 		return ProviderIntent{}, fmt.Errorf("%w: Swish captures immediately and does not support manual capture", ErrUnsupported)
 	}
