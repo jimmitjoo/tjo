@@ -104,7 +104,7 @@ func (v *Validator) Check(ctx context.Context, dst any, errs Errors) error {
 	default:
 		return err
 	}
-	if errs != nil {
+	if len(errs) > 0 {
 		return errs
 	}
 	return nil

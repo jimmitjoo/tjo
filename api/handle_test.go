@@ -219,3 +219,55 @@ func TestHandleWith204WritesNoBody(t *testing.T) {
 		t.Fatalf("op = %+v", op)
 	}
 }
+
+// HTTP/2 and chunked requests have ContentLength -1 and, over HTTP/2, no
+// Transfer-Encoding. Their body must still be read.
+func TestHandleReadsABodyOfUnknownLength(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/shops/7/orders", strings.NewReader(`{"email":"a@example.com","quantity":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant", "acme")
+	req.ContentLength = -1
+	res := httptest.NewRecorder()
+	ordersRouter().ServeHTTP(res, req)
+	if res.Code != http.StatusCreated {
+		t.Fatalf("status = %d: %s", res.Code, res.Body.String())
+	}
+}
+
+// A form body naming a path field with a bad value must not leave an error
+// for a field the path then sets correctly.
+func TestABodyValueForAPathFieldLeavesNoError(t *testing.T) {
+	type in struct {
+		ShopID int    `path:"shop"`
+		Name   string `form:"name" validate:"required"`
+	}
+	r := chi.NewRouter()
+	r.Method(http.MethodPost, "/shops/{shop}", Handle(validate.New(), Op{},
+		func(ctx context.Context, in in) (int, error) { return in.ShopID, nil }))
+	req := httptest.NewRequest(http.MethodPost, "/shops/7", strings.NewReader("shop=abc&name=x"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res := httptest.NewRecorder()
+	r.ServeHTTP(res, req)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"data":7`) {
+		t.Fatalf("status = %d: %s", res.Code, res.Body.String())
+	}
+}
+
+func TestHandleRefusesMistakesAtSetup(t *testing.T) {
+	type bad struct {
+		N int `query:"n" validate:"min=lots"`
+	}
+	for name, setup := range map[string]func(){
+		"nil validator": func() { Handle(nil, Op{}, func(context.Context, createOrder) (order, error) { return order{}, nil }) },
+		"bad tag":       func() { Handle(validate.New(), Op{}, func(context.Context, bad) (order, error) { return order{}, nil }) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: no panic at setup", name)
+				}
+			}()
+			setup()
+		}()
+	}
+}

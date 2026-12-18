@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -52,9 +53,18 @@ var paramTags = []string{"path", "query", "header"}
 // query and header parameters with their validation rules, the success body,
 // and 400 and 422. Fields of Op that are set win over what is derived.
 func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Context, in In) (Out, error)) http.Handler {
+	if v == nil {
+		panic("api: Handle needs a validator, such as app.Validate")
+	}
 	inType := reflect.TypeOf((*In)(nil)).Elem()
 	if inType.Kind() != reflect.Struct {
 		panic("api: Handle needs a struct for its input, got " + inType.String())
+	}
+	// A malformed rule fails at startup, not on the first request.
+	for i := 0; i < inType.NumField(); i++ {
+		if _, err := validate.Parse(inType.Field(i).Tag.Get("validate")); err != nil {
+			panic(fmt.Sprintf("api: %s.%s: %v", inType.Name(), inType.Field(i).Name, err))
+		}
 	}
 	status := op.Status
 	if status == 0 {
@@ -87,12 +97,14 @@ func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Conte
 			}
 		}
 
-		// Whatever the body said about server-side fields is discarded
-		// before they are read from where they belong.
+		// Whatever the body said about server-side fields, value or
+		// conversion error, is discarded before they are read from where
+		// they belong.
 		rv := reflect.ValueOf(&in).Elem()
 		for i := 0; i < inType.NumField(); i++ {
-			if isParam(inType.Field(i)) {
+			if sf := inType.Field(i); isParam(sf) {
 				rv.Field(i).SetZero()
+				delete(errs, validate.ClientName(sf))
 			}
 		}
 		errs = merge(errs, validate.DecodeValues(ctx, &in, "path", pathValues(r, inType)))
@@ -135,8 +147,10 @@ func internalError(w http.ResponseWriter, r *http.Request, err error) {
 	InternalServerError(w, "Internal server error")
 }
 
+// hasBody is true for any body that may have bytes: ContentLength is -1 for
+// chunked requests and for HTTP/2 requests without a declared length.
 func hasBody(r *http.Request) bool {
-	return r.Body != nil && r.Body != http.NoBody && (r.ContentLength > 0 || len(r.TransferEncoding) > 0)
+	return r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0
 }
 
 func isParam(sf reflect.StructField) bool {
@@ -152,7 +166,11 @@ func pathValues(r *http.Request, t reflect.Type) map[string][]string {
 	values := map[string][]string{}
 	for i := 0; i < t.NumField(); i++ {
 		if name := t.Field(i).Tag.Get("path"); name != "" {
-			if v := chi.URLParam(r, name); v != "" {
+			v := chi.URLParam(r, name)
+			if v == "" {
+				v = r.PathValue(name) // the standard library's ServeMux
+			}
+			if v != "" {
 				values[name] = []string{v}
 			}
 		}
