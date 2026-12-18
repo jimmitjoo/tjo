@@ -248,7 +248,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        template: [default, blog, saas, api]
+        template: [default, blog, saas, api, shop]
 
     steps:
       - uses: actions/checkout@v7
@@ -347,6 +347,17 @@ jobs:
             echo "::error::the app wrote log lines that are not JSON (above)"
             exit 1
           fi
+
+      # The shop's own walk through the running app: migrate and seed twice,
+      # then the storefront, an image variant, and a product added to the
+      # cart through the real form with its CSRF token. Its generated tests
+      # run in the build below; this is what they cannot see.
+      - name: Smoke test the shop
+        if: matrix.template == 'shop'
+        working-directory: ${{ runner.temp }}/demo
+        run: |
+          go build -o "$RUNNER_TEMP/demo-app" .
+          "$GITHUB_WORKSPACE/.github/scripts/shop-smoke.sh" "$RUNNER_TEMP/demo-app" 4119
 
       # The committed CSS has no other alarm on it: its only regeneration step
       # lives in the skeleton Makefiles, which nothing else in CI runs.
