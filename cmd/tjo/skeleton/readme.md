@@ -1,6 +1,6 @@
 # Tjo Skeleton
 
-![Tjo Logo](https://raw.githubusercontent.com/jimmitjoo/tjo-bare/main/public/images/tjo-logo.webp)
+![Tjo Logo](public/images/tjo-logo.webp)
 
 Minimal starting point for Tjo applications.
 
@@ -19,11 +19,6 @@ $EDITOR .env
 # Run
 tjo run
 ```
-
-Cloning this repository directly instead of using `tjo new`? Then you do need
-`cp .env.example .env`, and you must generate `KEY` yourself — see the comment
-above it in `.env.example`.
-
 
 Open [http://localhost:4000](http://localhost:4000)
 
@@ -94,11 +89,11 @@ npm run watch
 
 ### Working against a local framework checkout
 
-Use a `go.work` (gitignored) — never a `replace` in `go.mod`, that breaks the
-build for everyone who does not have the framework as a sibling directory:
+Use a `go.work` (gitignored), never a `replace` in `go.mod`, because that breaks
+the build for everyone who does not have the framework as a sibling directory:
 
 ```bash
-go work init . ../tjo ../tjo/email ../tjo/otel ../tjo/sms ../tjo/websocket
+go work init . ../tjo
 ```
 
 ## Documentation
