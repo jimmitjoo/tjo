@@ -1,0 +1,486 @@
+package shop_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/webhook"
+)
+
+// The shop on the real Stripe driver, against the fault-injecting Stripe in
+// stripefake_test.go.
+
+type stripeCheckout struct {
+	s     *shop.Shop
+	st    *stripeFake
+	clock *testClock
+	mug   int64 // 125,00, 3 in stock
+	seq   int
+}
+
+func newStripeCheckout(t *testing.T) *stripeCheckout {
+	t.Helper()
+	clock := &testClock{t: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	s := newShopAt(t, clock.Now)
+	st := newStripeFake(t, clock.Now)
+	// A plain client: one 5xx is one unclear answer, not retried away.
+	d, err := payments.NewStripeDriver("sk_test_x", payments.WithStripeBaseURL(st.URL()),
+		payments.WithStripeWebhookSecrets("whsec_x"), payments.WithStripeHTTPClient(&http.Client{Timeout: 5 * time.Second}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnablePayments(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	p := addProduct(t, s, "mug", "standard", true)
+	return &stripeCheckout{s: s, st: st, clock: clock, mug: addVariant(t, s, p, "MUG", 12500, 3, true)}
+}
+
+func (c *stripeCheckout) place(t *testing.T, qty int64) *shop.Order {
+	t.Helper()
+	c.seq++
+	o, err := c.s.PlaceOrder(context.Background(), shop.Cart{c.mug: qty}, "kim@example.com", "key-"+string(rune('a'+c.seq)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// started places an order of qty and starts its payment.
+func (c *stripeCheckout) started(t *testing.T, qty int64) *shop.Order {
+	t.Helper()
+	o, err := c.s.StartPayment(context.Background(), c.place(t, qty).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func (c *stripeCheckout) get(t *testing.T, pid string) *shop.Order {
+	t.Helper()
+	o, err := c.s.OrderByPublicID(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func (c *stripeCheckout) available(t *testing.T) int64 {
+	t.Helper()
+	n, err := c.s.Available(context.Background(), c.mug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func (c *stripeCheckout) providerID(t *testing.T, o *shop.Order) string {
+	t.Helper()
+	in, err := c.s.Payments.GetIntent(context.Background(), c.get(t, o.PublicID).PaymentIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in.ProviderID
+}
+
+func (c *stripeCheckout) deliver(t *testing.T, typ string, obj any) {
+	t.Helper()
+	err := c.s.Payments.ApplyWebhook(context.Background(), "stripe",
+		&webhook.InboundEvent{Provider: "stripe", EventType: typ, Payload: stripeEvent(typ, obj)})
+	if err != nil {
+		t.Fatalf("webhook %s: %v", typ, err)
+	}
+}
+
+// pay is the customer paying at Stripe, received of it, and Stripe saying so.
+func (c *stripeCheckout) pay(t *testing.T, o *shop.Order, received int64) {
+	t.Helper()
+	id := c.providerID(t, o)
+	c.st.setStatus(id, "succeeded", received)
+	c.deliver(t, "payment_intent.succeeded", c.st.pi(id))
+}
+
+func (c *stripeCheckout) paid(t *testing.T) *shop.Order {
+	t.Helper()
+	o := c.started(t, 1)
+	c.pay(t, o, 12500)
+	if got := c.get(t, o.PublicID).Status; got != shop.OrderPaid {
+		t.Fatalf("status %s, want paid", got)
+	}
+	return o
+}
+
+func (c *stripeCheckout) wantStatus(t *testing.T, o *shop.Order, want shop.OrderStatus) {
+	t.Helper()
+	if got := c.get(t, o.PublicID); got.Status != want {
+		t.Errorf("status = %s (%q), want %s", got.Status, got.ReviewReason, want)
+	}
+}
+
+// Stripe made the payment and the answer was lost: the retry sends the same
+// key and gets the same payment back.
+func TestStripeALostCreateAnswerIsOnePayment(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.place(t, 1)
+	c.st.set(func(f *stripeFake) { f.createLose = 1 })
+	if _, err := c.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("first try: %v, want ErrPaymentUncertain", err)
+	}
+	if o, err := c.s.StartPayment(ctx, o.PublicID); err != nil || o.PaymentIntentID == "" {
+		t.Fatalf("retry: %+v, %v", o, err)
+	}
+	if n := len(c.st.intents()); n != 1 {
+		t.Fatalf("Stripe holds %d payments, want 1", n)
+	}
+}
+
+// A payment whose create was never answered was never shown to the customer,
+// who therefore cannot pay it. Past its hold the sweep cancels the order
+// without asking Stripe anything, even while Stripe is down, and nothing
+// later makes a second payment for it, not even after Stripe has forgotten
+// the first create's key.
+func TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.place(t, 1)
+	c.st.set(func(f *stripeFake) { f.createLose = 1 })
+	if _, err := c.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatal(err)
+	}
+	calls := c.st.count("create") + c.st.count("fetch") + c.st.count("cancel")
+
+	c.st.set(func(f *stripeFake) { f.allDown = true })
+	c.clock.Travel(shop.HoldFor + time.Minute)
+	res, err := c.s.SweepOrders(ctx)
+	if err != nil || res.Cancelled != 1 || res.Renewed != 0 {
+		t.Fatalf("sweep = %+v, %v; want the order cancelled", res, err)
+	}
+	c.wantStatus(t, o, shop.OrderCancelled)
+	if n := c.available(t); n != 3 {
+		t.Errorf("available %d, want 3", n)
+	}
+
+	c.st.set(func(f *stripeFake) { f.allDown = false })
+	c.clock.Travel(25 * time.Hour)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.s.StartPayment(ctx, o.PublicID); err != nil || got.Status != shop.OrderCancelled {
+		t.Errorf("StartPayment of the cancelled order: %v, %v", got.Status, err)
+	}
+	if err := c.s.CancelOrder(ctx, o.PublicID); err != nil {
+		t.Errorf("cancelling it again: %v", err)
+	}
+	if now := c.st.count("create") + c.st.count("fetch") + c.st.count("cancel"); now != calls {
+		t.Errorf("Stripe was asked %d more times after the create, want none", now-calls)
+	}
+	if n := len(c.st.intents()); n != 1 {
+		t.Errorf("Stripe holds %d payments for the order, want the one", n)
+	}
+}
+
+// A payment is not started for an order past its hold, even when the sweep
+// has not run yet: the order is cancelled instead, so the create's key is
+// only ever sent while the order is young.
+func TestStripeAnExpiredOrderStartsNoPayment(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.place(t, 1)
+	c.st.set(func(f *stripeFake) { f.createDown = 1 })
+	if _, err := c.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatal(err)
+	}
+	c.clock.Travel(shop.HoldFor)
+	if _, err := c.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderExpired) {
+		t.Fatalf("StartPayment past the hold: %v, want ErrOrderExpired", err)
+	}
+	c.wantStatus(t, o, shop.OrderCancelled)
+	if n := c.st.count("create"); n != 1 {
+		t.Errorf("%d creates, want only the first", n)
+	}
+	if n := c.available(t); n != 3 {
+		t.Errorf("available %d, want 3", n)
+	}
+}
+
+// Fix 1: an order is refunded when its refund has succeeded, not when Stripe
+// accepted it as pending.
+func TestStripeAPendingRefundKeepsTheOrderPaidUntilItSucceeds(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	if state, err := c.s.RefundState(ctx, c.get(t, o.PublicID)); err != nil || state != shop.RefundPending {
+		t.Errorf("refund state = %q, %v; want pending", state, err)
+	}
+	// A second click while it is pending makes no second refund.
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Fatalf("%d refunds at Stripe, want 1", n)
+	}
+	for _, rf := range c.st.settleRefunds("succeeded") {
+		c.deliver(t, "refund.updated", rf)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("%d refunds at Stripe, want 1", n)
+	}
+}
+
+// A partial refund of the shop's own, pending or done, leaves the order
+// paid: the order is refunded only when all of it is.
+func TestStripeAPartialRefundOfTheShopsOwnLeavesTheOrderPaid(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	part := c.s.Money(2500)
+	if _, err := c.s.Payments.Refund(ctx, c.get(t, o.PublicID).PaymentIntentID, payments.RefundRequest{Amount: &part, IdempotencyKey: "part"}); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := c.s.Payments.GetIntent(ctx, c.get(t, o.PublicID).PaymentIntentID)
+	if err := c.s.ApplyIntent(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+}
+
+// Fix 1: a refund that fails after it was accepted leaves the order paid,
+// and it can be refunded again.
+func TestStripeAFailedRefundLeavesTheOrderRefundable(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	for _, rf := range c.st.settleRefunds("failed") {
+		c.deliver(t, "refund.failed", rf)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	if state, _ := c.s.RefundState(ctx, c.get(t, o.PublicID)); state != shop.RefundNone {
+		t.Errorf("refund state after a failure = %q, want none", state)
+	}
+
+	c.st.set(func(f *stripeFake) { f.refundStatus = "succeeded" })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatalf("refunding again: %v", err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	if n := len(c.st.madeRefunds()); n != 2 {
+		t.Errorf("%d refunds at Stripe, want the failed one and the new one", n)
+	}
+}
+
+// Fix 2: a refund Stripe refuses can be tried again, as a new refund with a
+// new key, and clicks after the refusal still make one refund.
+func TestStripeARefusedRefundCanBeTriedAgain(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	c.st.set(func(f *stripeFake) { f.refundRefuse = 1 })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err == nil {
+		t.Fatal("a refused refund reported success")
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func() { defer wg.Done(); errs[i] = c.s.RefundOrder(ctx, o.PublicID) }()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Errorf("a click after the refusal: %v", err)
+		}
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("Stripe made %d refunds, want 1", n)
+	}
+}
+
+// Two admins refund at once: one refund.
+func TestStripeConcurrentRefundsAreOne(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = c.s.RefundOrder(ctx, o.PublicID) }()
+	}
+	wg.Wait()
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("Stripe made %d refunds, want 1", n)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+}
+
+// A refund of part of the order, in Stripe's dashboard, leaves it paid.
+func TestStripeAPartialRefundLeavesTheOrderPaid(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	id := c.providerID(t, o)
+	c.deliver(t, "charge.refunded", map[string]any{"object": "charge", "payment_intent": id, "currency": "sek", "amount_refunded": 2500,
+		"refunds": map[string]any{"data": []any{map[string]any{"id": "re_dash", "amount": 2500, "currency": "sek", "status": "succeeded", "payment_intent": id}}}})
+	c.wantStatus(t, o, shop.OrderPaid)
+}
+
+// Stripe captured less than the order: review, and the stock goes back.
+func TestStripeACaptureThatDoesNotMatchGoesToReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.started(t, 2)
+	c.pay(t, o, 100)
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+	if n := c.available(t); n != 3 {
+		t.Errorf("available %d, want 3", n)
+	}
+}
+
+// A declined card keeps the order and its hold, since Stripe keeps the
+// payment payable; a second card that works pays it.
+func TestStripeAFailureThenASuccessPays(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.started(t, 1)
+	id := c.providerID(t, o)
+	c.st.setStatus(id, "requires_payment_method", 0)
+	c.deliver(t, "payment_intent.payment_failed", c.st.pi(id))
+	c.wantStatus(t, o, shop.OrderPending)
+	if n := c.available(t); n != 2 {
+		t.Errorf("available after a decline %d, want 2", n)
+	}
+	c.pay(t, o, 12500)
+	c.wantStatus(t, o, shop.OrderPaid)
+}
+
+// Stripe will not cancel a payment that is processing. The order keeps its
+// hold. Stripe also answers a cancel sent again with the same key with the
+// same refusal for 24 hours (#264), so the sweep renews the hold until then,
+// and cancels the order once Stripe lets the payment go.
+func TestStripeARefusedCancelKeepsTheHoldUntilStripeLetsGo(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.started(t, 1)
+	c.st.setStatus(c.providerID(t, o), "processing", 0)
+	if err := c.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Fatalf("cancel: %v, want ErrPaymentInFlight", err)
+	}
+	// It fails at the bank, and the customer walks away.
+	c.st.setStatus(c.providerID(t, o), "requires_payment_method", 0)
+	c.clock.Travel(shop.HoldFor + time.Minute)
+	if res, err := c.s.SweepOrders(ctx); err != nil || res.Renewed != 1 {
+		t.Fatalf("sweep with the refusal still cached: %+v, %v; want the hold renewed", res, err)
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+	if n := c.available(t); n != 2 {
+		t.Errorf("available %d, want 2: the hold is kept", n)
+	}
+	c.clock.Travel(24 * time.Hour)
+	if res, err := c.s.SweepOrders(ctx); err != nil || res.Cancelled != 1 {
+		t.Fatalf("sweep a day later: %+v, %v; want the order cancelled", res, err)
+	}
+	c.wantStatus(t, o, shop.OrderCancelled)
+	if pi := c.st.pi(c.providerID(t, o)); pi.Status != "canceled" {
+		t.Errorf("Stripe's payment is %s, want canceled", pi.Status)
+	}
+}
+
+// Many checkouts of the last unit at once sell it once.
+func TestStripeTheLastUnitSellsOnce(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	v := addVariant(t, c.s, addProduct(t, c.s, "last", "standard", true), "LAST", 5000, 1, true)
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[i] = c.s.PlaceOrder(ctx, shop.Cart{v: 1}, "kim@example.com", "last-"+string(rune('a'+i)))
+		}()
+	}
+	close(start)
+	wg.Wait()
+	placed := 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			placed++
+		case !errors.Is(err, shop.ErrOutOfStock):
+			t.Errorf("a checkout failed with %v, not out of stock", err)
+		}
+	}
+	if left, _ := c.s.Available(ctx, v); placed != 1 || left != 0 {
+		t.Errorf("placed %d orders for 1 unit, %d left", placed, left)
+	}
+}
+
+// A full refund under way that the shop did not make (in Stripe's
+// dashboard, say) leaves nothing to refund: a click is no error and makes
+// no second refund, and the order is refunded when that one succeeds.
+func TestStripeARefundUnderWayElsewhereLeavesNothingToRefund(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	if _, err := c.s.Payments.Refund(ctx, c.get(t, o.PublicID).PaymentIntentID, payments.RefundRequest{IdempotencyKey: "dashboard"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Errorf("refund with the whole amount under way: %v", err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("%d refunds at Stripe, want 1", n)
+	}
+}
+
+// Part refunded, the rest pending: still paid.
+func TestStripeTheRestOfAPartRefundedOrderPendingLeavesItPaid(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	part := c.s.Money(2500)
+	if _, err := c.s.Payments.Refund(ctx, c.get(t, o.PublicID).PaymentIntentID, payments.RefundRequest{Amount: &part, IdempotencyKey: "part"}); err != nil {
+		t.Fatal(err)
+	}
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+}
+
+// Stripe not knowing the payment (a 404) is not proof that it cannot be
+// paid (another account's keys, say): the order and its hold are kept.
+func TestStripeNotKnowingThePaymentKeepsTheOrder(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.started(t, 1)
+	id := c.providerID(t, o)
+	c.st.set(func(f *stripeFake) { delete(f.pis, id) })
+	if err := c.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Errorf("cancel: %v, want ErrPaymentInFlight", err)
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+}

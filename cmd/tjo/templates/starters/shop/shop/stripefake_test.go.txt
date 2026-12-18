@@ -1,0 +1,271 @@
+package shop_test
+
+// A fault-injecting Stripe for the shop's tests. It speaks the parts of the
+// Stripe API the shop uses (create, fetch and cancel a PaymentIntent, and
+// create a refund), honours Idempotency-Key for 24 hours as Stripe does,
+// answers a replayed key with the first answer, and can be told to fail as a
+// real provider fails: act and then lose the answer, answer 5xx without
+// acting, refuse a refund, or make refunds pending.
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakePI struct {
+	ID             string            `json:"id"`
+	Object         string            `json:"object"`
+	Status         string            `json:"status"`
+	Amount         int64             `json:"amount"`
+	AmountReceived int64             `json:"amount_received"`
+	Currency       string            `json:"currency"`
+	ClientSecret   string            `json:"client_secret"`
+	Metadata       map[string]string `json:"metadata"`
+}
+
+type fakeRefund struct {
+	ID            string            `json:"id"`
+	Object        string            `json:"object"`
+	Amount        int64             `json:"amount"`
+	Currency      string            `json:"currency"`
+	Status        string            `json:"status"`
+	PaymentIntent string            `json:"payment_intent"`
+	FailureReason string            `json:"failure_reason,omitempty"`
+	Metadata      map[string]string `json:"metadata"`
+}
+
+type savedAnswer struct {
+	status int
+	body   []byte
+	at     time.Time
+}
+
+type stripeFake struct {
+	t   *testing.T
+	srv *httptest.Server
+	now func() time.Time
+
+	mu      sync.Mutex
+	seq     int
+	pis     map[string]*fakePI
+	refunds map[string]*fakeRefund
+	keys    map[string]savedAnswer
+	calls   map[string]int
+
+	// Faults, each for the next n calls of its kind.
+	createLose   int // act, then answer 500
+	createDown   int // answer 503 without acting
+	cancelDown   int // answer 503 without acting
+	allDown      bool
+	refundStatus string // status of a new refund: "succeeded" (default) or "pending"
+	refundRefuse int    // answer the next n refunds 400 without acting
+}
+
+func newStripeFake(t *testing.T, now func() time.Time) *stripeFake {
+	f := &stripeFake{t: t, now: now, pis: map[string]*fakePI{}, refunds: map[string]*fakeRefund{},
+		keys: map[string]savedAnswer{}, calls: map[string]int{}, refundStatus: "succeeded"}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *stripeFake) URL() string { return f.srv.URL }
+
+func (f *stripeFake) count(k string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[k]
+}
+
+func (f *stripeFake) intents() []*fakePI {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*fakePI
+	for _, p := range f.pis {
+		c := *p
+		out = append(out, &c)
+	}
+	return out
+}
+
+func (f *stripeFake) pi(id string) *fakePI {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.pis[id]; p != nil {
+		c := *p
+		return &c
+	}
+	return nil
+}
+
+func (f *stripeFake) setStatus(id, status string, received int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.pis[id]
+	p.Status = status
+	p.AmountReceived = received
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) []byte {
+	b, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+	return b
+}
+
+func stripeErr(status int, typ, code, msg string) map[string]any {
+	return map[string]any{"error": map[string]string{"type": typ, "code": code, "message": msg}}
+}
+
+func (f *stripeFake) serve(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := r.URL.Path
+	kind := r.Method + " " + path
+	switch {
+	case r.Method == http.MethodPost && path == "/v1/payment_intents":
+		kind = "create"
+	case strings.HasSuffix(path, "/cancel"):
+		kind = "cancel"
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v1/payment_intents/"):
+		kind = "fetch"
+	case path == "/v1/refunds":
+		kind = "refund"
+	}
+	f.calls[kind]++
+
+	if f.allDown {
+		writeJSON(w, 503, stripeErr(503, "api_error", "", "down"))
+		return
+	}
+	if kind == "create" && f.createDown > 0 {
+		f.createDown--
+		writeJSON(w, 503, stripeErr(503, "api_error", "", "down"))
+		return
+	}
+	if kind == "cancel" && f.cancelDown > 0 {
+		f.cancelDown--
+		writeJSON(w, 503, stripeErr(503, "api_error", "", "down"))
+		return
+	}
+
+	key := r.Header.Get("Idempotency-Key")
+	if key != "" {
+		if a, ok := f.keys[key]; ok && f.now().Sub(a.at) < 24*time.Hour {
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(a.status)
+			_, _ = w.Write(a.body)
+			return
+		}
+	}
+	save := func(status int, body []byte) {
+		if key != "" {
+			f.keys[key] = savedAnswer{status: status, body: body, at: f.now()}
+		}
+	}
+
+	switch kind {
+	case "create":
+		f.seq++
+		amt, _ := strconv.ParseInt(r.PostForm.Get("amount"), 10, 64)
+		p := &fakePI{ID: fmt.Sprintf("pi_%d", f.seq), Object: "payment_intent", Status: "requires_payment_method",
+			Amount: amt, Currency: r.PostForm.Get("currency"), ClientSecret: fmt.Sprintf("pi_%d_secret_x", f.seq),
+			Metadata: map[string]string{"reference": r.PostForm.Get("metadata[reference]")}}
+		f.pis[p.ID] = p
+		b, _ := json.Marshal(p)
+		save(200, b)
+		if f.createLose > 0 {
+			f.createLose--
+			writeJSON(w, 500, stripeErr(500, "api_error", "", "lost"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	case "fetch":
+		id := strings.TrimPrefix(path, "/v1/payment_intents/")
+		p := f.pis[id]
+		if p == nil {
+			writeJSON(w, 404, stripeErr(404, "invalid_request_error", "resource_missing", "no such intent"))
+			return
+		}
+		writeJSON(w, 200, p)
+	case "cancel":
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/payment_intents/"), "/cancel")
+		p := f.pis[id]
+		switch p.Status {
+		case "requires_payment_method", "requires_confirmation", "requires_action", "requires_capture":
+			p.Status = "canceled"
+			save(200, writeJSON(w, 200, p))
+		default:
+			save(400, writeJSON(w, 400, stripeErr(400, "invalid_request_error", "payment_intent_unexpected_state",
+				"You cannot cancel this PaymentIntent because it has a status of "+p.Status+".")))
+		}
+	case "refund":
+		if f.refundRefuse > 0 {
+			f.refundRefuse--
+			save(400, writeJSON(w, 400, stripeErr(400, "invalid_request_error", "balance_insufficient", "Insufficient balance for the refund.")))
+			return
+		}
+		id := r.PostForm.Get("payment_intent")
+		p := f.pis[id]
+		amt, _ := strconv.ParseInt(r.PostForm.Get("amount"), 10, 64)
+		f.seq++
+		rf := &fakeRefund{ID: fmt.Sprintf("re_%d", f.seq), Object: "refund", Amount: amt, Currency: p.Currency,
+			Status: f.refundStatus, PaymentIntent: id,
+			Metadata: map[string]string{"tjo_idempotency_key": r.PostForm.Get("metadata[tjo_idempotency_key]")}}
+		f.refunds[rf.ID] = rf
+		save(200, writeJSON(w, 200, rf))
+	default:
+		writeJSON(w, 404, stripeErr(404, "invalid_request_error", "", "unknown "+kind))
+	}
+}
+
+// event is a Stripe webhook payload for obj.
+func stripeEvent(typ string, obj any) []byte {
+	b, _ := json.Marshal(map[string]any{"id": "evt_" + typ, "type": typ, "data": map[string]any{"object": obj}})
+	return b
+}
+
+// set changes the fake's faults under its lock.
+func (f *stripeFake) set(fn func(*stripeFake)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+// madeRefunds is how many refunds Stripe made.
+func (f *stripeFake) madeRefunds() []fakeRefund {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fakeRefund
+	for _, r := range f.refunds {
+		out = append(out, *r)
+	}
+	return out
+}
+
+// settleRefunds gives every refund status, as Stripe does when a pending
+// refund succeeds or fails, and returns them.
+func (f *stripeFake) settleRefunds(status string) []fakeRefund {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fakeRefund
+	for _, r := range f.refunds {
+		r.Status = status
+		if status == "failed" {
+			r.FailureReason = "expired_or_canceled_card"
+		}
+		out = append(out, *r)
+	}
+	return out
+}

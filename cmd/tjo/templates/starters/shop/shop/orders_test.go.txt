@@ -11,6 +11,7 @@ import (
 
 	"${APP_NAME}/shop"
 
+	"github.com/jimmitjoo/tjo/inventory"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/webhook"
@@ -58,6 +59,7 @@ type testDriver struct {
 	failNext     error  // answer this without acting
 	cancelError  error  // every cancel answers this, until cleared
 	refuseCancel string // a cancel of this provider payment is refused
+	onCreate     func() // runs while a create is in flight
 }
 
 func newTestDriver() *testDriver {
@@ -83,6 +85,9 @@ func (d *testDriver) Calls() map[string]int {
 
 func (d *testDriver) CreateIntent(ctx context.Context, req payments.CreateIntentRequest, method string) (payments.ProviderIntent, error) {
 	d.count("create")
+	if d.onCreate != nil {
+		d.onCreate()
+	}
 	d.mu.Lock()
 	d.createKeys = append(d.createKeys, req.IdempotencyKey)
 	if err := d.failNext; err != nil {
@@ -590,8 +595,9 @@ func (f *checkoutFixture) providerID(t *testing.T, o *shop.Order) string {
 }
 
 // Point 5: the sweep syncs first, cancels what the provider cancels, renews
-// the hold of a payment in flight, and asks again about an unclear create
-// with the same key before cancelling it.
+// the hold of a payment in flight, cancels an order whose create was never
+// answered without asking the provider (its payment was never shown, so it
+// cannot be paid), and releases holds nothing renewed.
 func TestTheSweepSyncsCancelsAndRenews(t *testing.T) {
 	f := newCheckout(t)
 	ctx := context.Background()
@@ -607,6 +613,11 @@ func TestTheSweepSyncsCancelsAndRenews(t *testing.T) {
 		t.Fatal(err)
 	}
 	neverPaid := f.place(t) // checkout left before the pay page
+	// A hold no order renews: the backstop releases it.
+	if err := f.s.Inventory.Reserve(ctx, "order:gone", []inventory.Item{{SKU: shop.StockKey(f.honey), Quantity: 1}}, shop.HoldFor); err != nil {
+		t.Fatal(err)
+	}
+	creates := f.d.Calls()["create"]
 
 	if res, err := f.s.SweepOrders(ctx); err != nil || res != (shop.SweepResult{}) {
 		t.Fatalf("a sweep before any hold expired: %+v, %v", res, err)
@@ -620,8 +631,8 @@ func TestTheSweepSyncsCancelsAndRenews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Paid != 1 || res.Cancelled != 3 || res.Renewed != 1 {
-		t.Errorf("sweep = %+v, want 1 paid, 3 cancelled, 1 renewed", res)
+	if res.Paid != 1 || res.Cancelled != 3 || res.Renewed != 1 || res.Released < 1 {
+		t.Errorf("sweep = %+v, want 1 paid, 3 cancelled, 1 renewed, the lost hold released", res)
 	}
 	for pid, want := range map[string]shop.OrderStatus{
 		missed.PublicID:    shop.OrderPaid,
@@ -634,12 +645,11 @@ func TestTheSweepSyncsCancelsAndRenews(t *testing.T) {
 			t.Errorf("order %s = %s, want %s", pid[:6], got, want)
 		}
 	}
+	if n := f.d.Calls()["create"]; n != creates {
+		t.Errorf("the sweep sent %d creates, want none", n-creates)
+	}
 	if n := f.d.providerIntents("create:order:" + unclear.PublicID); n != 1 {
 		t.Errorf("the unclear order has %d payments at the provider, want the one", n)
-	}
-	pi, _ := f.d.FakeDriver.FetchIntent(ctx, f.providerID(t, unclear))
-	if pi.Status != payments.StatusCanceled {
-		t.Errorf("the unclear order's payment is %s at the provider, want canceled", pi.Status)
 	}
 	// 10 honey: one sold, one still held by the payment in flight.
 	if n := f.available(t, f.honey); n != 8 {
@@ -707,6 +717,9 @@ func TestOrderActionsFollowTheStatus(t *testing.T) {
 		t.Errorf("refunding a pending order: %v", err)
 	}
 	o, _ = f.s.StartPayment(ctx, o.PublicID)
+	if err := f.s.RefundOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Errorf("refunding a pending order with a payment: %v", err)
+	}
 	_ = f.webhook(t, o, payments.StatusSucceeded, 36200)
 	if err := f.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderState) {
 		t.Errorf("cancelling a paid order: %v", err)
@@ -734,13 +747,33 @@ func TestPaymentsFromEnvFailsClosed(t *testing.T) {
 	if d, _, err := shop.PaymentsFromEnv(env(map[string]string{"PAYMENTS_DRIVER": "fake"}), true); err != nil || d == nil || d.Name() != "fake" {
 		t.Errorf("fake with DEBUG: %v, %v", d, err)
 	}
-	stripe := map[string]string{"PAYMENTS_DRIVER": "stripe", "STRIPE_SECRET_KEY": "sk_test_x", "STRIPE_WEBHOOK_SECRET": "whsec_x"}
+	stripe := map[string]string{"PAYMENTS_DRIVER": "stripe", "STRIPE_SECRET_KEY": "sk_test_x", "STRIPE_WEBHOOK_SECRET": "whsec_x", "APP_URL": "https://shop.example"}
 	if _, _, err := shop.PaymentsFromEnv(env(stripe), false); err == nil {
 		t.Error("stripe without a publishable key was accepted")
 	}
 	stripe["STRIPE_PUBLISHABLE_KEY"] = "pk_test_x"
-	if d, cfg, err := shop.PaymentsFromEnv(env(stripe), false); err != nil || d.Name() != "stripe" || cfg.PublishableKey != "pk_test_x" {
+	if d, cfg, err := shop.PaymentsFromEnv(env(stripe), false); err != nil || d.Name() != "stripe" || cfg.PublishableKey != "pk_test_x" || cfg.AppURL != "https://shop.example" {
 		t.Errorf("stripe: %v, %+v, %v", d, cfg, err)
+	}
+	// Stripe sends the customer back to APP_URL after 3-D Secure, so it
+	// must be absolute, and https outside development.
+	for appURL, debugOK := range map[string]bool{
+		"":                      false,
+		"/shop":                 false,
+		"shop.example":          false,
+		"ftp://shop.example":    false,
+		"http://localhost:4000": true,
+		"https://shop.example/": true,
+		"https://":              false,
+		"http://shop.example":   true,
+	} {
+		stripe["APP_URL"] = appURL
+		_, _, prodErr := shop.PaymentsFromEnv(env(stripe), false)
+		_, _, debugErr := shop.PaymentsFromEnv(env(stripe), true)
+		wantProd := debugOK && strings.HasPrefix(appURL, "https://")
+		if (prodErr == nil) != wantProd || (debugErr == nil) != debugOK {
+			t.Errorf("APP_URL %q: without DEBUG %v, with DEBUG %v", appURL, prodErr, debugErr)
+		}
 	}
 	if _, _, err := shop.PaymentsFromEnv(env(map[string]string{"PAYMENTS_DRIVER": "paypal"}), true); err == nil {
 		t.Error("an unknown driver was accepted")
@@ -753,5 +786,165 @@ func TestCheckoutIsClosedWithoutADriver(t *testing.T) {
 	mug := addVariant(t, s, addProduct(t, s, "mug", "standard", true), "MUG", 100, 1, true)
 	if _, err := s.PlaceOrder(context.Background(), shop.Cart{mug: 1}, "kim@example.com", "k"); !errors.Is(err, shop.ErrCheckoutClosed) {
 		t.Errorf("PlaceOrder without payments: %v", err)
+	}
+}
+
+// A payment in another currency, of the order's amount, is not the order's
+// payment.
+func TestAPaymentInAnotherCurrencyGoesToReview(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	o := f.place(t)
+	in, err := f.s.Payments.CreateIntent(ctx, "fake", payments.CreateIntentRequest{
+		Amount: money.New(36200, "EUR"), Reference: shop.OrderReference(o.PublicID), IdempotencyKey: "euros",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.webhookFor(t, in.ProviderID, payments.StatusSucceeded, 36200); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderNeedsReview || !strings.Contains(got.ReviewReason, "EUR") {
+		t.Errorf("order = %s (%q), want needs_review naming the currency", got.Status, got.ReviewReason)
+	}
+	// Delivered again, it changes nothing and is no error.
+	if err := f.webhookFor(t, in.ProviderID, payments.StatusSucceeded, 36200); err != nil {
+		t.Errorf("the success delivered again: %v", err)
+	}
+	again, _ := f.s.Payments.GetIntent(ctx, in.ID)
+	if err := f.s.ApplyIntent(ctx, again); err != nil {
+		t.Errorf("applying the success to the order in review again: %v", err)
+	}
+	if h := f.history(t, o.PublicID); len(h) != 1 {
+		t.Errorf("history = %v, want one move", h)
+	}
+}
+
+// A cancel of some other payment for the order's reference does not cancel
+// the order its own payment belongs to.
+func TestACancelOfAnotherPaymentLeavesTheOrder(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	o, err := f.s.StartPayment(ctx, f.place(t).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.s.Payments.CreateIntent(ctx, "fake", payments.CreateIntentRequest{
+		Amount: money.New(36200, "SEK"), Reference: shop.OrderReference(o.PublicID), IdempotencyKey: "other",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.webhookFor(t, other.ProviderID, payments.StatusCanceled, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderPending {
+		t.Errorf("status = %s, want pending: its own payment is still payable", got.Status)
+	}
+	if n := f.available(t, f.mug); n != 1 {
+		t.Errorf("mugs available = %d, want the 2 still held", n)
+	}
+}
+
+// A payment is created once per order: starting it again, while it is
+// payable, asks the provider nothing.
+func TestStartingAPaymentAgainCreatesNothing(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	o := f.place(t)
+	for range 3 {
+		if _, err := f.s.StartPayment(ctx, o.PublicID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := f.d.Calls()["create"]; n != 1 {
+		t.Errorf("%d creates, want 1", n)
+	}
+}
+
+// The fake driver keeps its payments in memory. After a restart it knows
+// none of them, and none can be paid any more: a cancel cancels the order,
+// instead of keeping it held for ever.
+func TestTheFakeDriverForgettingAPaymentLetsTheOrderBeCancelled(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	o, err := f.s.StartPayment(ctx, f.place(t).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.d.FakeDriver = payments.NewFakeDriver() // a restart
+	if err := f.s.CancelOrder(ctx, o.PublicID); err != nil {
+		t.Fatalf("cancel after the fake forgot the payment: %v", err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderCancelled {
+		t.Errorf("status = %s, want cancelled", got.Status)
+	}
+	if n := f.available(t, f.mug); n != 3 {
+		t.Errorf("mugs available = %d, want 3", n)
+	}
+}
+
+// A payment in flight whose stock was sold after its hold lapsed keeps its
+// order: the hold cannot be renewed, but the order's is, so a success goes
+// to review instead of the order being lost.
+func TestTheSweepKeepsAnOrderInFlightWhoseStockWasSold(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	f.cart = shop.Cart{f.mug: 2}
+	o, err := f.s.StartPayment(ctx, f.place(t).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.d.refuseCancel = f.providerID(t, o)
+	f.clock.Travel(shop.HoldFor + time.Minute)
+	// Another instance's backstop released the lapsed hold, and its mugs
+	// were sold.
+	if _, err := f.s.Inventory.ReleaseExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.cart = shop.Cart{f.mug: 3}
+	f.place(t)
+
+	res, err := f.s.SweepOrders(ctx)
+	if err != nil || res.Renewed != 1 {
+		t.Fatalf("sweep = %+v, %v; want the order renewed", res, err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderPending || got.ExpiresAt <= f.clock.Now().UnixMilli() {
+		t.Errorf("order = %s expiring %d, want pending and renewed", got.Status, got.ExpiresAt)
+	}
+	if err := f.webhook(t, o, payments.StatusSucceeded, 36200); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderNeedsReview {
+		t.Errorf("its late success = %s, want needs_review: the stock is gone", got.Status)
+	}
+}
+
+// The order is cancelled (by the sweep, say) while its payment is being
+// created. The payment is not attached to the cancelled order, whose stock
+// has gone back: it was never shown, and it is cancelled at the provider.
+func TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	o := f.place(t)
+	f.d.onCreate = func() {
+		f.d.onCreate = nil
+		if err := f.s.CancelOrder(ctx, o.PublicID); err != nil {
+			t.Errorf("cancel during the create: %v", err)
+		}
+	}
+	got, err := f.s.StartPayment(ctx, o.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != shop.OrderCancelled || got.PaymentIntentID != "" {
+		t.Fatalf("order = %s with payment %q, want cancelled without one", got.Status, got.PaymentIntentID)
+	}
+	if n := f.available(t, f.mug); n != 3 {
+		t.Errorf("mugs available = %d, want 3", n)
+	}
+	list, _ := f.s.Payments.ListIntentsByReference(ctx, shop.OrderReference(o.PublicID))
+	if len(list) != 1 || list[0].Status != payments.StatusCanceled {
+		t.Errorf("the unused payment = %+v, want it cancelled", list)
 	}
 }

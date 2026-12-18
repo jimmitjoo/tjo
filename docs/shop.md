@@ -76,7 +76,13 @@ touch it. The form carries a key, so a double submit places one order.
 
 An order has a random 128-bit id (`public_id`) in its URLs. Its pages and
 actions answer only the session that placed it (the session remembers its
-last 20 orders); any other gets 404.
+last 20 orders, and gets a new token when it places one); any other gets
+404. The session is stored on the server: with `SESSION_TYPE=cookie`, an
+in-memory store, a restart forgets it, and so does a browser other than
+the one that placed the order (a bank's app opening a link after 3-D
+Secure, say). The order page then answers 404, but the payment still
+settles by webhook and the order is paid; use a database or Redis session
+store in production. Receipts by email come with the next part.
 
 | Status | Means | Moves to |
 |---|---|---|
@@ -98,18 +104,37 @@ empty, which closes checkout (503) and leaves the catalogue and cart as they
 are. Payments go through the framework's `payments.Manager`; the order's
 reference there is `order:<public_id>`.
 
-- **One payment per order.** Placing the order claims payment attempt 1 on
-  the order before the provider is asked, and the payment is created with
-  the idempotency key `order:<public_id>:1`. When the provider's answer is
-  unclear (a timeout, a 5xx, a 409), the order says so and the pay page
-  offers to try again, which sends the same key: the provider answers with
-  the payment it made the first time, if it made one, and never makes a
-  second. A clear refusal (another 4xx) cancels the order.
+- **One payment the customer can pay.** Placing the order claims payment
+  attempt 1 on the order before the provider is asked, and the payment is
+  created with the idempotency key `order:<public_id>:1`. A clear refusal
+  (a 4xx other than 408, 409 and 429) cancels the order. When the answer is
+  unclear (a timeout, a 5xx, a 409), the order has no payment attached and
+  the pay page offers to try again, which sends the same key: the provider
+  answers with the payment it made the first time, if it made one. That
+  retry is made only while the order holds its stock (30 minutes); past
+  that, trying again cancels the order, well inside the 24 hours Stripe
+  keeps a key.
+- **An order with no payment attached is cancelled without asking the
+  provider.** Its client secret never reached the customer's browser, so a
+  payment the provider made for it cannot be paid by anyone. The sweep
+  cancels such an order once its hold has expired, even while the provider
+  is down, and returns its stock. The provider may keep that unpaid payment
+  (for Stripe, a PaymentIntent in `requires_payment_method`): it is never
+  shown and never charged, but it is in the dashboard. A payment attached
+  and the order cancelled are each a compare and set against the other, so
+  a retry racing the sweep either attaches its payment to a pending order
+  or finds the order cancelled, and then cancels that payment.
 - **Webhooks** arrive at `/webhooks/<driver>` (for Stripe, `/webhooks/stripe`:
   point the endpoint there and set `STRIPE_WEBHOOK_SECRET`). They are
   verified, stored and applied by a job, which retries an event for a
   payment that is not stored yet. A success delivered twice pays once; a
-  cancel after a success changes nothing.
+  cancel after a success changes nothing. Once the payment is stored, the
+  order is moved by the Manager's event callback, which cannot fail the
+  webhook: if moving the order fails (the database is down, say), it is
+  logged at error level and the event is not delivered again. A pending
+  order is synced by the sweep once its hold expires; a refund is applied
+  again by the next click on Refund; a success for a cancelled order is left
+  to the log line and the provider's dashboard.
 - **A payment that does not match** the order's total or currency moves it
   to `needs_review` with the reason, and its stock goes back.
 - **A success after the order was cancelled** (the customer paid at the
@@ -118,31 +143,51 @@ reference there is `order:<public_id>`.
 - **Page views never ask the provider.** The order and pay pages show what
   the shop knows; webhooks keep it current, and the sweep catches those that
   never come.
-- **Cancelling** (the customer on the order page, or the admin) asks the
-  provider for the payment's state first, then to cancel it, and cancels
-  the order only when the provider confirms. A payment the provider will
-  not cancel (it is being processed) answers 409 and keeps the order and its
-  stock. One that went through makes the order paid.
+- **Cancelling** (the customer on the order page, or the admin) an order
+  with a payment asks the provider for the payment's state first, then to
+  cancel it, and cancels the order only when the provider confirms. A
+  payment the provider will not cancel (it is being processed), or a
+  provider that does not answer, gives 409 and keeps the order and its
+  stock. One that went through makes the order paid. The `payments`
+  Manager sends one idempotency key for every cancel of a payment (#264),
+  and Stripe answers a key with its first answer for 24 hours, so a cancel
+  refused while the payment was processing is refused again for a day even
+  if the payment failed meanwhile: the order stays pending and holds its
+  stock until then, which is safe, and is cancelled by the sweep after.
 - **The sweep** runs every minute (`app.Schedule`). For each pending order
   past its hold it does what cancelling does; when the provider will not
-  cancel, the payment is in flight and the hold is renewed for another 30
-  minutes. An unclear create is asked again with its key first. Holds past
-  their expiry that nothing renewed are released last. Every move is a
-  compare and set, so it is safe on several instances.
+  cancel, or does not answer, the payment may be in flight and the hold is
+  renewed for another 30 minutes. If the stock went to someone else
+  meanwhile the order is kept anyway, and a success for it goes to review.
+  Holds past their expiry that nothing renewed are released last. Every move
+  is a compare and set, so it is safe on several instances.
+- **The fake driver** keeps its payments in memory. After a restart it knows
+  none of them: cancelling such an order cancels it (nothing can pay it any
+  more), and its pay button fails. Place a new order.
 - **The pay page** alone gets Stripe's Content-Security-Policy (`js.stripe.com`
   scripts and frames, `api.stripe.com`, inline styles for the Payment
   Element). Its script is `/public/js/shop-pay.js`, so `script-src` has no
   `unsafe-inline` even there. Stripe returns the customer to the order page,
-  whose `return_url` is built from `APP_URL`.
+  whose `return_url` is built from `APP_URL`: with the Stripe driver the app
+  does not start unless `APP_URL` is an absolute URL, and https without
+  `DEBUG=true`. With checkout closed after orders were placed, their pay
+  page answers 503 and their order page still works.
 
 ### Admin
 
 The panel's Order actions page lists the newest orders with what each
 allows: mark a paid order sent, cancel a pending one (as above), refund a
-paid, sent or reviewed one. A refund is for the whole amount and is keyed by
-the order (`refund:order:<public_id>`), so a second click, or a retry after
-an unclear answer, finds the first refund instead of making another; the
-order becomes `refunded` when it succeeds. Refunded stock is not put back:
+paid, sent or reviewed one. A refund is for the whole amount. Its
+idempotency key is the order's refund attempt
+(`refund:order:<public_id>:<n>`), so a second click, a concurrent one, or a
+retry after an unclear answer finds the refund under way instead of making
+another. The order becomes `refunded` only when refunds that have
+succeeded cover what was paid: while the provider still processes one
+(Stripe can take days), the order keeps its status and the page says
+"refund pending". When the provider refuses the refund, or fails it later
+(a closed card, say), the order is still paid and can be refunded again:
+the next click claims a new attempt, with a new key, by a compare and set,
+so concurrent clicks still make one refund. Refunded stock is not put back:
 set it on the Stock page if the goods come back. Orders are read only in the
 panel's Orders list: they change only through these actions.
 
@@ -203,6 +248,7 @@ the variable empty, nobody gets in.
 | `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Outside `storage/media`, add it to `.gitignore` yourself. |
 | `PAYMENTS_DRIVER` | empty | `stripe`, or `fake` with `DEBUG=true`. Empty closes checkout. Anything else stops the app. |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` | empty | All three are needed with `PAYMENTS_DRIVER=stripe`, or the app stops. |
+| `APP_URL` | from `tjo new` | With `PAYMENTS_DRIVER=stripe`: the shop's absolute address, https unless `DEBUG=true`, or the app stops. Stripe sends customers back to it. |
 
 ## Tests
 

@@ -77,6 +77,8 @@ var (
 	ErrPaymentInFlight = errors.New("shop: the payment is still in progress and cannot be cancelled now")
 	// ErrAlreadyPaid is a cancel of an order whose payment went through.
 	ErrAlreadyPaid = errors.New("shop: the order is paid")
+	// ErrOrderExpired is a payment started for an order past its hold.
+	ErrOrderExpired = errors.New("shop: the order expired before it was paid")
 	// ErrOrderState is an action the order's status does not allow.
 	ErrOrderState = errors.New("shop: the order cannot do that in its current state")
 )
@@ -95,6 +97,7 @@ type Order struct {
 	VATMinor        int64       `db:"vat_minor"`
 	PaymentProvider string      `db:"payment_provider"`
 	PaymentAttempt  int64       `db:"payment_attempt"`
+	RefundAttempt   int64       `db:"refund_attempt"`
 	PaymentIntentID string      `db:"payment_intent_id"`
 	ReviewReason    string      `db:"review_reason"`
 	ExpiresAt       int64       `db:"expires_at"` // Unix milliseconds
@@ -128,9 +131,13 @@ func paymentKey(o *Order) string {
 	return fmt.Sprintf("order:%s:%d", o.PublicID, o.PaymentAttempt)
 }
 
-// refundKey is the idempotency key of an order's refund: one per order, so
-// a second click finds the first refund.
-func refundKey(o *Order) string { return "refund:" + OrderReference(o.PublicID) }
+// refundKey is the idempotency key of an order's refund attempt: the same
+// for every click of one attempt, so a second click, or a retry after an
+// unclear answer, finds the first refund. A new attempt, with a new key, is
+// claimed only once the provider has refused or failed the last one.
+func refundKey(o *Order) string {
+	return fmt.Sprintf("refund:%s:%d", OrderReference(o.PublicID), o.RefundAttempt)
+}
 
 // NewCheckoutKey returns a fresh key for one checkout form. Placing an order
 // with a key that was used already returns that order, so a double submit
@@ -286,15 +293,28 @@ func (s *Shop) items(ctx context.Context, o *Order) ([]inventory.Item, error) {
 // The attempt is claimed first with a compare and set on payment_attempt,
 // so the order always says a payment may exist before the provider is
 // asked. An unclear answer leaves it claimed: ErrPaymentUncertain, and the
-// next try, or the expiry sweep, sends the same idempotency key, which the
-// provider answers with the payment it made the first time, if it made one.
-// A refusal cancels the order.
+// customer's next try sends the same idempotency key, which the provider
+// answers with the payment it made the first time, if it made one. That
+// retry is only made while the order holds its stock: past its hold the
+// order is cancelled instead (ErrOrderExpired), so the key is never sent
+// again after the provider may have forgotten it. A refusal cancels the
+// order.
 func (s *Shop) StartPayment(ctx context.Context, pid string) (*Order, error) {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
 		return nil, err
 	}
 	if o.Status != OrderPending || o.PaymentIntentID != "" {
+		return o, nil
+	}
+	if !s.now().Before(time.UnixMilli(o.ExpiresAt)) {
+		if err := s.cancelUnsent(ctx, o); err != nil {
+			return o, err
+		}
+		o, _ = s.OrderByPublicID(ctx, pid)
+		if o.Status == OrderCancelled {
+			return o, ErrOrderExpired
+		}
 		return o, nil
 	}
 	if s.Payments == nil {
@@ -319,7 +339,7 @@ func (s *Shop) StartPayment(ctx context.Context, pid string) (*Order, error) {
 			// Refused for good: nothing was created, and the same key
 			// would be refused again. The order cannot be paid.
 			slog.WarnContext(ctx, "shop: the payment provider refused an order's payment", "order", pid, "error", err)
-			if cerr := s.cancelLocally(ctx, o); cerr != nil {
+			if cerr := s.cancelUnsent(ctx, o); cerr != nil {
 				return o, cerr
 			}
 			o, _ = s.OrderByPublicID(ctx, pid)
@@ -330,6 +350,18 @@ func (s *Shop) StartPayment(ctx context.Context, pid string) (*Order, error) {
 	}
 	if err := s.attachIntent(ctx, o, in); err != nil {
 		return o, err
+	}
+	if o, err = s.OrderByPublicID(ctx, pid); err != nil {
+		return nil, err
+	}
+	if o.PaymentIntentID != in.ID {
+		// Cancelled meanwhile, its stock gone back: this payment was never
+		// shown, so it cannot be paid. Cancel it at the provider too, as a
+		// courtesy; nothing depends on it.
+		if _, err := s.Payments.Cancel(ctx, in.ID); err != nil {
+			slog.WarnContext(ctx, "shop: could not cancel an unused payment", "order", pid, "intent", in.ID, "error", err)
+		}
+		return o, nil
 	}
 	if err := s.ApplyIntent(ctx, in); err != nil {
 		return o, err
@@ -352,11 +384,13 @@ func (s *Shop) createIntent(ctx context.Context, o *Order) (*payments.Intent, er
 }
 
 // attachIntent records the order's payment, once: a compare and set on the
-// empty column and the attempt it was made for.
+// empty column, the attempt it was made for, and the order still pending.
+// cancelUnsent sets the other way round, so of a payment being attached and
+// the order being cancelled without one, exactly one happens.
 func (s *Shop) attachIntent(ctx context.Context, o *Order, in *payments.Intent) error {
 	_, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_intent_id = ?, updated_at = ?
-		WHERE public_id = ? AND payment_intent_id = '' AND payment_attempt = ?`),
-		in.ID, s.now().UTC(), o.PublicID, o.PaymentAttempt)
+		WHERE public_id = ? AND payment_intent_id = '' AND payment_attempt = ? AND status = ?`),
+		in.ID, s.now().UTC(), o.PublicID, o.PaymentAttempt, string(OrderPending))
 	return err
 }
 
@@ -374,9 +408,11 @@ func (s *Shop) ApplyIntent(ctx context.Context, in *payments.Intent) error {
 		if err := s.settlePaid(ctx, pid, in); err != nil {
 			return err
 		}
-		if in.CapturedAmount.Amount > 0 && in.RefundedAmount.Amount >= in.CapturedAmount.Amount {
-			return s.settleRefunded(ctx, pid)
+		refunded, err := s.refundedInFull(ctx, in)
+		if err != nil || !refunded {
+			return err
 		}
+		return s.settleRefunded(ctx, pid)
 	case payments.StatusCanceled:
 		return s.settleCancelled(ctx, pid, in)
 	}
@@ -518,6 +554,66 @@ func (s *Shop) cancelLocally(ctx context.Context, o *Order) error {
 	return err
 }
 
+// cancelUnsent cancels a pending order that has no payment attached: its
+// payment, if the provider made one, was never shown to the customer, so
+// nobody can pay it. A compare and set on the empty payment column comes
+// first, in the same transaction, so a payment attached meanwhile (see
+// attachIntent) keeps the order; the caller looks again.
+func (s *Shop) cancelUnsent(ctx context.Context, o *Order) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, s.q(`UPDATE orders SET updated_at = ?
+			WHERE public_id = ? AND status = ? AND payment_intent_id = ''`),
+			s.now().UTC(), o.PublicID, string(OrderPending))
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			if err == nil {
+				err = statemachine.ErrStale
+			}
+			return err
+		}
+		if err := s.orders.Transition(ctx, tx, o.PublicID, OrderPending, OrderCancelled); err != nil {
+			return err
+		}
+		if err := s.Inventory.ReleaseTx(ctx, tx, OrderReference(o.PublicID)); err != nil && !errors.Is(err, inventory.ErrNoReservation) {
+			return err
+		}
+		return nil
+	})
+	if errors.Is(err, statemachine.ErrStale) {
+		return nil // a payment was attached, or the order moved: look again
+	}
+	return err
+}
+
+// refundedInFull reports whether the refunds of in that have succeeded
+// cover what was captured. A refund the provider accepted but has not
+// finished is not money returned: the provider may still fail it, and the
+// Manager counts it in RefundedAmount from the moment it is asked for.
+// Without any refund records (a provider that reports only a total), the
+// total is taken.
+func (s *Shop) refundedInFull(ctx context.Context, in *payments.Intent) (bool, error) {
+	captured := in.CapturedAmount.Amount
+	if captured <= 0 || in.RefundedAmount.Amount < captured {
+		return false, nil
+	}
+	refunds, err := s.Payments.ListRefunds(ctx, in.ID)
+	if err != nil {
+		return false, err
+	}
+	if len(refunds) == 0 {
+		return true, nil
+	}
+	var succeeded int64
+	for _, r := range refunds {
+		if r.Status == payments.RefundStatusSucceeded {
+			succeeded += r.Amount.Amount
+		}
+	}
+	return succeeded >= captured, nil
+}
+
 func (s *Shop) settleRefunded(ctx context.Context, pid string) error {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
@@ -542,6 +638,10 @@ func (s *Shop) settleRefunded(ctx context.Context, pid string) error {
 // payment's state first, and then to cancel it. A payment that cannot be
 // cancelled now keeps the order and its stock: ErrPaymentInFlight. One that
 // went through makes the order paid: ErrAlreadyPaid.
+//
+// An order with no payment attached is cancelled without asking the
+// provider: a payment it made after an unclear answer was never shown to the
+// customer and cannot be paid (see cancelUnsent).
 func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
@@ -553,35 +653,31 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 		}
 		return ErrOrderState
 	}
-
-	if o.PaymentIntentID == "" && o.PaymentAttempt > 0 {
-		// A payment was asked for and the answer was unclear: it may exist.
-		// Ask again with the same key, which returns it if it does.
-		if s.Payments == nil {
-			return ErrPaymentInFlight
-		}
-		in, err := s.createIntent(ctx, o)
-		if err != nil {
-			if !permanent(err) {
-				return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
-			}
-			return s.cancelLocally(ctx, o)
-		}
-		if err := s.attachIntent(ctx, o, in); err != nil {
+	if o.PaymentIntentID == "" {
+		if err := s.cancelUnsent(ctx, o); err != nil {
 			return err
 		}
 		if o, err = s.OrderByPublicID(ctx, pid); err != nil {
 			return err
 		}
-	}
-	if o.PaymentIntentID == "" {
-		return s.cancelLocally(ctx, o) // never sent to a provider
+		if o.Status == OrderCancelled {
+			return nil
+		}
+		if o.Status != OrderPending || o.PaymentIntentID == "" {
+			return ErrOrderState
+		}
+		// A payment was attached meanwhile: cancel it as below.
 	}
 
 	if s.Payments == nil {
 		return ErrPaymentInFlight
 	}
 	in, err := s.Payments.Reconcile(ctx, o.PaymentIntentID)
+	if errors.Is(err, payments.ErrNotFound) && s.driver == "fake" {
+		// The fake driver keeps its payments in memory and has lost this
+		// one in a restart. Nobody can pay it any more.
+		return s.cancelLocally(ctx, o)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 	}
@@ -592,6 +688,11 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 		return ErrAlreadyPaid
 	}
 	if in.Status != payments.StatusCanceled {
+		// Until #264 is fixed the Manager sends one key for every cancel of
+		// a payment, and Stripe answers it with its first answer for 24
+		// hours: a refusal while the payment was processing is repeated
+		// that long. The order and its hold are kept meanwhile, which is
+		// safe: the payment may still go through.
 		if in, err = s.Payments.Cancel(ctx, o.PaymentIntentID); err != nil {
 			return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 		}
@@ -626,10 +727,13 @@ func (s *Shop) FulfilOrder(ctx context.Context, pid string) error {
 	return err
 }
 
-// RefundOrder refunds an order's payment in full. The refund's
-// idempotency key is the order's, so a second click, or a retry after an
-// unclear answer, finds the first refund instead of making another. The
-// order becomes refunded when the provider confirms it.
+// RefundOrder refunds an order's payment in full. The refund's idempotency
+// key is the order's current refund attempt (see refundKey), so clicks while
+// a refund is under way find it instead of making another. Once the
+// provider has refused or failed that refund, the next click claims a new
+// attempt with a compare and set, so concurrent clicks still make one. The
+// order becomes refunded when the refund has succeeded; while it is pending
+// the order keeps its status (see RefundState).
 func (s *Shop) RefundOrder(ctx context.Context, pid string) error {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
@@ -645,10 +749,26 @@ func (s *Shop) RefundOrder(ctx context.Context, pid string) error {
 	if s.Payments == nil || o.PaymentIntentID == "" {
 		return ErrOrderState
 	}
-	if _, err := s.Payments.Refund(ctx, o.PaymentIntentID, payments.RefundRequest{
-		Reason:         "requested_by_customer",
-		IdempotencyKey: refundKey(o),
-	}); err != nil {
+	if o.RefundAttempt == 0 {
+		if o, err = s.claimRefundAttempt(ctx, o); err != nil {
+			return err
+		}
+	}
+	_, err = s.refund(ctx, o)
+	if errors.Is(err, payments.ErrRefundFailed) {
+		// This attempt's refund was refused or failed: it is over, and
+		// asking with its key again only repeats that. Start the next.
+		if o, err = s.claimRefundAttempt(ctx, o); err != nil {
+			return err
+		}
+		_, err = s.refund(ctx, o)
+	}
+	if errors.Is(err, payments.ErrRefundExceedsCaptured) {
+		// Nothing is left to refund: a refund made at the same time, by
+		// another click or in the provider's dashboard, holds the rest.
+		err = nil
+	}
+	if err != nil {
 		return err
 	}
 	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
@@ -656,6 +776,23 @@ func (s *Shop) RefundOrder(ctx context.Context, pid string) error {
 		return err
 	}
 	return s.ApplyIntent(ctx, in)
+}
+
+func (s *Shop) refund(ctx context.Context, o *Order) (*payments.Refund, error) {
+	return s.Payments.Refund(ctx, o.PaymentIntentID, payments.RefundRequest{
+		Reason:         "requested_by_customer",
+		IdempotencyKey: refundKey(o),
+	})
+}
+
+// claimRefundAttempt moves o's refund attempt on by one, unless another
+// click did first, and returns the order with the attempt to use.
+func (s *Shop) claimRefundAttempt(ctx context.Context, o *Order) (*Order, error) {
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET refund_attempt = refund_attempt + 1, updated_at = ?
+		WHERE public_id = ? AND refund_attempt = ?`), s.now().UTC(), o.PublicID, o.RefundAttempt); err != nil {
+		return o, err
+	}
+	return s.OrderByPublicID(ctx, o.PublicID)
 }
 
 // SweepResult is what one run of SweepOrders did.
@@ -769,4 +906,33 @@ func (s *Shop) q(query string) string {
 		b.WriteByte(query[i])
 	}
 	return b.String()
+}
+
+// RefundStatus is where an order's refund is.
+type RefundStatus string
+
+const (
+	// RefundNone is no refund under way: none asked for, or the last one
+	// refused or failed, so the order can be refunded (again).
+	RefundNone RefundStatus = ""
+	// RefundPending is a refund the provider has not finished.
+	RefundPending RefundStatus = "pending"
+)
+
+// RefundState says whether o has a refund under way, for the admin panel.
+// It reads the shop's own records only.
+func (s *Shop) RefundState(ctx context.Context, o *Order) (RefundStatus, error) {
+	if s.Payments == nil || o.PaymentIntentID == "" {
+		return RefundNone, nil
+	}
+	refunds, err := s.Payments.ListRefunds(ctx, o.PaymentIntentID)
+	if err != nil {
+		return RefundNone, err
+	}
+	for _, r := range refunds {
+		if r.Status == payments.RefundStatusPending {
+			return RefundPending, nil
+		}
+	}
+	return RefundNone, nil
 }

@@ -22,13 +22,23 @@ import (
 // environment and mounts its routes on mux. Without a payment driver the
 // shop shows its catalogue and cart, and checkout answers 503.
 func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
-	cfg, err := shop.ConfigFromEnv(os.Getenv)
+	// The application's settings, which tests set without touching the
+	// process environment, then the environment.
+	getenv := func(key string) string {
+		if app.Env != nil {
+			if v, ok := app.Env(key); ok {
+				return v
+			}
+		}
+		return os.Getenv(key)
+	}
+	cfg, err := shop.ConfigFromEnv(getenv)
 	if err != nil {
 		return nil, err
 	}
 	// Before anything is built: a fake driver without DEBUG stops the
 	// application here.
-	driver, payCfg, err := shop.PaymentsFromEnv(os.Getenv, app.Debug)
+	driver, payCfg, err := shop.PaymentsFromEnv(getenv, app.Debug)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +78,7 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 		}
 	}
 
-	h := &storefront.Handlers{App: app, Shop: s, PublishableKey: payCfg.PublishableKey}
+	h := &storefront.Handlers{App: app, Shop: s, PublishableKey: payCfg.PublishableKey, AppURL: payCfg.AppURL}
 	mux.Get("/", h.Home)
 	mux.Get("/products", h.Products)
 	mux.Get("/products/{slug}", h.Product)

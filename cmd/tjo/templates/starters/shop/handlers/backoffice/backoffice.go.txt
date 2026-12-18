@@ -338,12 +338,14 @@ var ordersTemplate = template.Must(template.New("orders").Parse(`
 <p>Fulfil a paid order once it is sent. Cancel a pending order its customer
 will not pay: the payment is cancelled at the provider first, and the order
 is kept while the provider still processes it. Refund repays the order in
-full; a second click finds the first refund.</p>
+full; a second click finds the first refund. The order is refunded once the
+provider has made the refund; a refund the provider refuses or fails can be
+tried again.</p>
 <table>
 <thead><tr><th>Order</th><th>Status</th><th>Email</th><th>Total</th><th>Placed</th><th></th></tr></thead>
 <tbody>
 {{range .Orders}}<tr>
-<td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td><td>{{.Email}}</td>
+<td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .RefundPending}}, refund pending{{end}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td><td>{{.Email}}</td>
 <td>{{.Total}}</td><td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
 <td>{{range .Actions}}<form method="post" action="{{$.Action}}">{{$.CSRF}}<input type="hidden" name="order" value="{{.Order}}">
 <input type="hidden" name="do" value="{{.Do}}"><button type="submit">{{.Label}}</button></form>{{end}}</td>
@@ -359,8 +361,12 @@ type orderAction struct{ Order, Do, Label string }
 
 type orderRow struct {
 	*shop.Order
-	Total   string
-	Actions []orderAction
+	Total string
+	// RefundPending is a refund the provider has not finished: the order
+	// keeps its status until it succeeds, and can be refunded again if it
+	// fails.
+	RefundPending bool
+	Actions       []orderAction
 }
 
 func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
@@ -375,14 +381,22 @@ func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
 			act := func(do, label string) {
 				row.Actions = append(row.Actions, orderAction{Order: o.PublicID, Do: do, Label: label})
 			}
+			refund, err := s.RefundState(ctx, o)
+			if err != nil {
+				return "", err
+			}
+			row.RefundPending = refund == shop.RefundPending
 			switch o.Status {
 			case shop.OrderPending:
 				act("cancel", "Cancel")
 			case shop.OrderPaid:
 				act("fulfil", "Mark sent")
-				act("refund", "Refund")
-			case shop.OrderFulfilled, shop.OrderNeedsReview:
-				act("refund", "Refund")
+			}
+			switch o.Status {
+			case shop.OrderPaid, shop.OrderFulfilled, shop.OrderNeedsReview:
+				if !row.RefundPending {
+					act("refund", "Refund")
+				}
 			}
 			rows = append(rows, row)
 		}

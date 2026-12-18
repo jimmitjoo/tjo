@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS orders (
     vat_minor INTEGER NOT NULL CHECK (vat_minor >= 0),
     payment_provider TEXT NOT NULL DEFAULT '',
     payment_attempt INTEGER NOT NULL DEFAULT 0,
+    refund_attempt INTEGER NOT NULL DEFAULT 0,
     payment_intent_id TEXT NOT NULL DEFAULT '',
     review_reason TEXT NOT NULL DEFAULT '',
     expires_at INTEGER NOT NULL,

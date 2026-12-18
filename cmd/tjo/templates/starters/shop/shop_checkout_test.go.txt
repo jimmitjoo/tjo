@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"${APP_NAME}/shop"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/security"
 	"github.com/jimmitjoo/tjo/tjotest"
@@ -317,5 +319,134 @@ func TestAdminFulfilsAndRefundsOrders(t *testing.T) {
 	}
 	if got := orderStatus(t, a, pid); got != shop.OrderRefunded {
 		t.Errorf("the panel edited the order to %s", got)
+	}
+}
+
+// An unclear create leaves the pay page offering to try again. Showing the
+// page never starts the payment: only the form's POST does.
+func TestThePayPageNeverStartsThePayment(t *testing.T) {
+	app, a, f, fake := newCheckoutApp(t)
+	fake.SetNextCreateError(errors.New("provider: 503 service unavailable"))
+	pid := checkout(t, app, f)
+	for range 3 {
+		page := app.Get("/orders/" + pid + "/pay")
+		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Try again") {
+			t.Fatalf("pay page after an unclear create = %d:\n%s", page.Code, page.Body.String())
+		}
+	}
+	if list, _ := a.Shop.Payments.ListIntentsByReference(context.Background(), shop.OrderReference(pid)); len(list) != 0 {
+		t.Fatalf("page views made %d payments", len(list))
+	}
+	if res := app.Post("/orders/"+pid+"/pay", url.Values{}); res.Code != http.StatusSeeOther {
+		t.Fatalf("POST pay = %d", res.Code)
+	}
+	if page := app.Get("/orders/" + pid + "/pay").Body.String(); !strings.Contains(page, "/fake-pay") {
+		t.Error("trying again did not start the payment")
+	}
+}
+
+// Placing an order gives the session a new token, as signing in does: a
+// session id planted before the checkout does not see the order.
+func TestPlacingAnOrderRenewsTheSession(t *testing.T) {
+	app, _, f, _ := newCheckoutApp(t)
+	name := app.HTTP.Session.Cookie.Name
+	token := func(res *httptest.ResponseRecorder) string {
+		for _, c := range res.Result().Cookies() {
+			if c.Name == name {
+				return c.Value
+			}
+		}
+		return ""
+	}
+	before := token(app.Post("/cart/items", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}}))
+	key := checkoutKeyField.FindStringSubmatch(app.Get("/checkout").Body.String())[1]
+	after := token(app.Post("/checkout", url.Values{"email": {"kim@example.com"}, "checkout_key": {key}}))
+	if before == "" || after == "" || before == after {
+		t.Errorf("session token before the order %q, after %q: want a new one", before, after)
+	}
+}
+
+// A session remembers its last 20 orders; the oldest is forgotten.
+func TestASessionRemembersItsLastTwentyOrders(t *testing.T) {
+	app, a, f, _ := newCheckoutApp(t)
+	if err := a.Shop.Inventory.SetStock(context.Background(), shop.StockKey(f.mugBlue), 100); err != nil {
+		t.Fatal(err)
+	}
+	var pids []string
+	for range 21 {
+		pids = append(pids, checkout(t, app, f))
+	}
+	if res := app.Get("/orders/" + pids[0]); res.Code != http.StatusNotFound {
+		t.Errorf("the 21st order back = %d, want 404", res.Code)
+	}
+	for _, pid := range pids[1:] {
+		if res := app.Get("/orders/" + pid); res.Code != http.StatusOK {
+			t.Errorf("one of the last 20 orders = %d, want 200", res.Code)
+		}
+	}
+}
+
+// The fake driver's pay button is routed only with the fake driver.
+func TestFakePayIsRoutedOnlyForTheFakeDriver(t *testing.T) {
+	routed := func(app *tjotest.App) bool {
+		return app.Router().Match(chi.NewRouteContext(), http.MethodPost, "/orders/0123456789abcdef0123456789abcdef/fake-pay")
+	}
+	fakeApp, _, _, _ := newCheckoutApp(t)
+	if !routed(fakeApp) {
+		t.Fatal("fake-pay is not routed with the fake driver; this test checks nothing")
+	}
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_x")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_x")
+	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_x")
+	t.Setenv("APP_URL", "https://shop.example")
+	stripeApp, _ := newShopAppWith(t, "stripe", false)
+	if routed(stripeApp) {
+		t.Error("fake-pay is routed with the Stripe driver")
+	}
+}
+
+// Stripe sends the customer back to APP_URL, so the shop does not start
+// with Stripe unless it is absolute and, outside development, https.
+func TestStripeNeedsAnHTTPSAppURL(t *testing.T) {
+	requireSQLiteProject(t)
+	t.Setenv("SHOP_MEDIA_DIR", t.TempDir())
+	t.Setenv("PAYMENTS_DRIVER", "stripe")
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_x")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_x")
+	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_x")
+	t.Setenv("APP_URL", "http://shop.example")
+	app := tjotest.New(t)
+	s, err := shopRoutes(app.Tjo, app.Router())
+	if err == nil {
+		_ = s.Close()
+		t.Fatal("the shop started with Stripe and an http APP_URL without DEBUG")
+	}
+	if !strings.Contains(err.Error(), "APP_URL") {
+		t.Errorf("error = %v, want it to name APP_URL", err)
+	}
+}
+
+// Orders placed while checkout was open stay viewable when it is closed;
+// their pay page says payments are unavailable instead of failing.
+func TestThePayPageWithCheckoutClosedIs503(t *testing.T) {
+	app, a, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
+	a.Shop.Payments = nil // PAYMENTS_DRIVER emptied, and the app restarted
+	if res := app.Get("/orders/" + pid + "/pay"); res.Code != http.StatusServiceUnavailable {
+		t.Errorf("pay page with checkout closed = %d, want 503", res.Code)
+	}
+	if res := app.Get("/orders/" + pid); res.Code != http.StatusOK {
+		t.Errorf("order page with checkout closed = %d, want 200", res.Code)
+	}
+}
+
+// The admin is offered what each order's status allows, and nothing else.
+func TestAdminOffersWhatTheStatusAllows(t *testing.T) {
+	app, _, f, _ := newCheckoutApp(t)
+	checkout(t, app, f)
+	login(t, app, testAdminID)
+	page := app.Get("/admin/p/order-actions").Body.String()
+	if !strings.Contains(page, `value="cancel"`) || strings.Contains(page, `value="fulfil"`) || strings.Contains(page, `value="refund"`) {
+		t.Errorf("a pending order's actions are not just cancel:\n%s", page)
 	}
 }

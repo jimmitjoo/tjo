@@ -173,6 +173,13 @@ func (h *Handlers) startPayment(w http.ResponseWriter, r *http.Request, pid stri
 		h.App.HTTP.Session.Put(r.Context(), "error", "The payment could not be started, so the order was cancelled.")
 		http.Redirect(w, r, "/orders/"+pid, http.StatusSeeOther)
 		return
+	case errors.Is(err, shop.ErrOrderExpired):
+		h.App.HTTP.Session.Put(r.Context(), "error", "The order expired before it was paid, so it was cancelled. Nothing was charged.")
+		http.Redirect(w, r, "/orders/"+pid, http.StatusSeeOther)
+		return
+	case errors.Is(err, shop.ErrCheckoutClosed):
+		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
+		return
 	case err != nil && !errors.Is(err, shop.ErrPaymentUncertain):
 		h.fail(w, r, err)
 		return
@@ -192,6 +199,11 @@ func (h *Handlers) PayPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
 		return
 	}
+	if h.Shop.Payments == nil {
+		// Checkout was closed (PAYMENTS_DRIVER emptied) after the order.
+		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
+		return
+	}
 	data := payPage{ID: o.PublicID, Total: h.Shop.Format(o.Money(o.TotalMinor)), Uncertain: o.PaymentIntentID == ""}
 	if o.PaymentIntentID != "" {
 		in, err := h.Shop.Payments.GetIntent(r.Context(), o.PaymentIntentID)
@@ -203,7 +215,7 @@ func (h *Handlers) PayPage(w http.ResponseWriter, r *http.Request) {
 		if in.Provider == "stripe" {
 			data.ClientSecret = in.ClientSecret
 			data.PublishableKey = h.PublishableKey
-			data.ReturnURL = strings.TrimRight(h.App.Config.Server.URL, "/") + "/orders/" + o.PublicID
+			data.ReturnURL = h.AppURL + "/orders/" + o.PublicID
 		}
 	}
 	if err := h.App.HTTP.Render.Page(w, r, "shop/pay", data); err != nil {

@@ -26,20 +26,26 @@ major version is 0, breaking changes may land in a minor release.
 - **Shop starter, part two (#177)**: checkout, orders and payments. An
   order is priced by the server and holds its stock for 30 minutes in the
   same transaction; its pages answer only the session that placed it. It is
-  paid with Stripe (`PAYMENTS_DRIVER=stripe`) or, with `DEBUG=true` only, a
-  fake driver. A payment is created under a stable idempotency key claimed
-  on the order first, so an unclear answer from the provider is retried as
-  the same request and never charges twice. Webhooks at
-  `/webhooks/<driver>` move orders through a compare-and-set state machine:
-  a success delivered twice pays once, a payment that does not match the
-  order goes to `needs_review`, and a success after a cancel revives the
-  order or sends it to review. Cancelling waits for the provider to confirm
-  (409 otherwise, and the stock stays held); a sweep every minute syncs
-  expired orders, cancels them or renews the hold of a payment in flight,
-  and releases expired holds. Page views never call the provider. The pay
-  page alone gets Stripe's CSP, with its script in a file. The admin panel
-  marks orders sent and refunds them, once per order however often it is
-  clicked. CI's smoke test pays an order with the fake driver.
+  paid with Stripe (`PAYMENTS_DRIVER=stripe`, which needs an absolute,
+  https `APP_URL`) or, with `DEBUG=true` only, a fake driver. A payment is
+  created under a stable idempotency key claimed on the order first, so an
+  unclear answer from the provider is retried as the same request, and only
+  while the order holds its stock; an order whose payment was never
+  attached, and so never shown, is cancelled when its hold expires without
+  asking the provider. Webhooks at `/webhooks/<driver>` move orders through
+  a compare-and-set state machine: a success delivered twice pays once, a
+  payment that does not match the order goes to `needs_review`, and a
+  success after a cancel revives the order or sends it to review.
+  Cancelling waits for the provider to confirm (409 otherwise, and the
+  stock stays held); a sweep every minute syncs expired orders, cancels
+  them or renews the hold of a payment in flight, and releases expired
+  holds. Page views never call the provider. The pay page alone gets
+  Stripe's CSP, with its script in a file. The admin panel marks orders
+  sent and refunds them: an order is refunded when its refund has
+  succeeded, not while the provider still processes it, a refused or failed
+  refund can be tried again under a new attempt, and concurrent clicks make
+  one refund. The generated tests include a fault-injecting Stripe fake.
+  CI's smoke test pays an order with the fake driver.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form
   with `Available` and saving it unchanged dropped what checkouts held.

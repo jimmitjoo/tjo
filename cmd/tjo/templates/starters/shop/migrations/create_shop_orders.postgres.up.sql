@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS orders (
     vat_minor BIGINT NOT NULL CHECK (vat_minor >= 0),
     payment_provider character varying(32) NOT NULL DEFAULT '',
     payment_attempt INT NOT NULL DEFAULT 0,
+    refund_attempt INT NOT NULL DEFAULT 0,
     payment_intent_id character varying(64) NOT NULL DEFAULT '',
     review_reason character varying(255) NOT NULL DEFAULT '',
     expires_at BIGINT NOT NULL,

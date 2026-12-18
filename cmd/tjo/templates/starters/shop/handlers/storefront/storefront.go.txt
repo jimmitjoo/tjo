@@ -32,6 +32,9 @@ type Handlers struct {
 	Shop *shop.Shop
 	// PublishableKey is Stripe's publishable key, for the pay page.
 	PublishableKey string
+	// AppURL is the shop's absolute address, which Stripe sends the
+	// customer back to.
+	AppURL string
 }
 
 type productCard struct {

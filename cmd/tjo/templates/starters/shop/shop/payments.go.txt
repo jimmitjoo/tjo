@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/jimmitjoo/tjo/payments"
@@ -17,6 +18,8 @@ type PaymentsConfig struct {
 	Driver string
 	// PublishableKey is STRIPE_PUBLISHABLE_KEY, for the pay page.
 	PublishableKey string
+	// AppURL is APP_URL.
+	AppURL string
 }
 
 // PaymentsFromEnv builds the payment driver PAYMENTS_DRIVER names, or nil
@@ -36,6 +39,11 @@ func PaymentsFromEnv(getenv func(string) string, debug bool) (payments.Driver, P
 		}
 		return payments.NewFakeDriver(), cfg, nil
 	case "stripe":
+		appURL, err := checkAppURL(getenv("APP_URL"), debug)
+		if err != nil {
+			return nil, cfg, err
+		}
+		cfg.AppURL = appURL
 		secret := strings.TrimSpace(getenv("STRIPE_SECRET_KEY"))
 		webhookSecret := strings.TrimSpace(getenv("STRIPE_WEBHOOK_SECRET"))
 		cfg.PublishableKey = strings.TrimSpace(getenv("STRIPE_PUBLISHABLE_KEY"))
@@ -50,6 +58,20 @@ func PaymentsFromEnv(getenv func(string) string, debug bool) (payments.Driver, P
 	default:
 		return nil, cfg, fmt.Errorf("shop: PAYMENTS_DRIVER %q is not one this shop knows: use stripe, or fake with DEBUG=true", cfg.Driver)
 	}
+}
+
+// checkAppURL is APP_URL for Stripe, which sends the customer back to it
+// after 3-D Secure: an absolute URL, https unless debug is true.
+func checkAppURL(raw string, debug bool) (string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=stripe needs APP_URL, the shop's absolute address (https://...), for Stripe to send customers back to; it is %q", raw)
+	}
+	if u.Scheme != "https" && !debug {
+		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=stripe needs an https APP_URL outside development (DEBUG=true); it is %q", raw)
+	}
+	return raw, nil
 }
 
 // EnablePayments opens checkout with driver: it builds the payments Manager,
@@ -87,8 +109,12 @@ func (s *Shop) Driver() payments.Driver { return s.payDriver }
 
 // onPaymentEvent applies a payment event, from a webhook, a sync or a call
 // of our own, to its order. It cannot return an error to the Manager, so a
-// failure is logged; the expiry sweep syncs every pending order past its
-// hold, so an event lost here is picked up there.
+// failure is logged at error level, and the event is not delivered again.
+// What picks it up depends on the order: a pending order is synced by the
+// expiry sweep once past its hold; a refund is applied again by the next
+// click on Refund. A success for a cancelled order is not picked up by
+// anything: the log line is the alarm, and the payment is in the provider's
+// dashboard.
 func (s *Shop) onPaymentEvent(ctx context.Context, ev payments.Event) {
 	in := ev.Intent
 	if in == nil && ev.Refund != nil && s.Payments != nil {
