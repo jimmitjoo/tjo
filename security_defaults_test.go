@@ -108,9 +108,7 @@ func TestSecurityHeadersOptOutIsExplicit(t *testing.T) {
 // build by hand. Debug drops HSTS and relaxes CSP; CORS_ALLOWED_ORIGINS is the
 // variable CrossOriginProtection already reads.
 func TestSecurityDefaultsFollowDebugAndCORS(t *testing.T) {
-	t.Setenv("CORS_ALLOWED_ORIGINS", " https://a.example , https://b.example")
-
-	prod := defaultSecurityConfig(false)
+	prod := defaultSecurityConfig(false, " https://a.example , https://b.example")
 	if prod.HSTSMaxAge == 0 {
 		t.Error("production defaults have no HSTS")
 	}
@@ -118,7 +116,7 @@ func TestSecurityDefaultsFollowDebugAndCORS(t *testing.T) {
 		t.Errorf("AllowedOrigins = %q", prod.AllowedOrigins)
 	}
 
-	if dev := defaultSecurityConfig(true); dev.HSTSMaxAge != 0 {
+	if dev := defaultSecurityConfig(true, ""); dev.HSTSMaxAge != 0 {
 		t.Errorf("debug defaults send HSTS (max-age %d)", dev.HSTSMaxAge)
 	}
 }

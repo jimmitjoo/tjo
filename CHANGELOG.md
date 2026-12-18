@@ -28,6 +28,12 @@ major version is 0, breaking changes may land in a minor release.
   `tjotest.DispatchedOf[E]` what was dispatched, without running workers.
   `events.Dispatcher.Observe` is the hook behind the latter. See
   docs/testing.md.
+- **Parallel application tests (`#208`)**: `tjo.Tjo.Env`, set before `New`,
+  is where configuration is read instead of `.env` and the process
+  environment, through the new `config.LoadFrom(lookup)`. tjotest passes its
+  settings that way, so tests using `tjotest.New` can call `t.Parallel()`;
+  each application still has its own database. Malformed configuration
+  values are now collected per load rather than in a package variable.
 - **HTTP client (`#156`)**: `httpclient.New()` returns an `*http.Client`
   with a 30 s timeout, retries with backoff and jitter for network errors and
   429/502/503/504 on idempotent requests or ones with an `Idempotency-Key`

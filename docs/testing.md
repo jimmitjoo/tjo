@@ -22,8 +22,9 @@ func TestCheckout(t *testing.T) {
 ```
 
 Each `tjotest.New` has its own database, so tests do not see each other's
-rows. They cannot run with `t.Parallel()` yet, because the application is
-configured through the environment.
+rows, and its configuration is passed to it as a value rather than set in the
+process environment, so tests can call `t.Parallel()`. A test that sets
+variables of its own with `t.Setenv` cannot, by Go's rules for `t.Setenv`.
 
 ## Factories
 

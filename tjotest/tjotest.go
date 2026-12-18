@@ -12,8 +12,10 @@
 //	res := app.Get("/things")
 //
 // Each App has its own temporary root, an SQLite database in it, the in-memory
-// session store, and fakes for mail and SMS. It is configured through the
-// process environment with t.Setenv, so it cannot be used from parallel tests.
+// session store, and fakes for mail and SMS. Its configuration is passed to
+// the application as a value (tjo.Tjo.Env), not set in the process
+// environment, so tests may call t.Parallel(). A test that sets variables of
+// its own with t.Setenv cannot, by Go's rules for t.Setenv.
 //
 // # What is on the request path
 //
@@ -123,7 +125,11 @@ func New(t testing.TB, opts ...Option) *App {
 		t.Fatal(err)
 	}
 
-	for k, v := range map[string]string{
+	// Passed as the application's Env rather than set in the process
+	// environment, so applications in parallel tests do not see each other's
+	// settings. Variables a test sets with t.Setenv still take part, except
+	// these.
+	settings := map[string]string{
 		"APP_NAME":        "tjotest",
 		"DEBUG":           "false",
 		"KEY":             hex.EncodeToString(key),
@@ -136,11 +142,15 @@ func New(t testing.TB, opts ...Option) *App {
 		// in-memory SQLite connection is a separate, empty database.
 		"DATABASE_TYPE": "sqlite",
 		"DATABASE_NAME": filepath.Join(root, "test.db"),
-	} {
-		t.Setenv(k, v)
 	}
 
 	app := &App{Tjo: &tjo.Tjo{}, t: t, cookies: map[string]*http.Cookie{}}
+	app.Env = func(key string) (string, bool) {
+		if v, ok := settings[key]; ok {
+			return v, true
+		}
+		return os.LookupEnv(key)
+	}
 	for _, opt := range opts {
 		opt(app.Tjo)
 	}

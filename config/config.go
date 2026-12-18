@@ -13,6 +13,9 @@ import (
 // Config holds all application configuration grouped by domain.
 // Use Load() to create a validated Config from environment variables.
 type Config struct {
+	// parseErrors are malformed values LoadFrom saw, reported by Validate.
+	parseErrors []string
+
 	App      AppConfig
 	Server   ServerConfig
 	Database DatabaseConfig
@@ -145,98 +148,107 @@ type OTelConfig struct {
 // Load reads configuration from environment variables and validates it.
 // Returns an error if required values are missing or invalid.
 func Load() (*Config, error) {
-	envParseErrors = nil
+	return LoadFrom(os.LookupEnv)
+}
+
+// LoadFrom is Load with the variables read through lookup instead of the
+// process environment, so two applications in one process (parallel tests)
+// can be configured differently. lookup has the signature of os.LookupEnv.
+func LoadFrom(lookup func(key string) (string, bool)) (*Config, error) {
+	s := &source{lookup: lookup}
 	cfg := &Config{}
 
 	// App config
-	cfg.App.Name = os.Getenv("APP_NAME")
-	cfg.App.Debug = envBool("DEBUG", false)
-	cfg.App.EncryptionKey = os.Getenv("KEY")
-	cfg.App.Renderer = envDefault("RENDERER", "go")
-	cfg.App.Cache = os.Getenv("CACHE")
-	cfg.App.SMSProvider = os.Getenv("SMS_PROVIDER")
+	cfg.App.Name = s.get("APP_NAME")
+	cfg.App.Debug = s.bool("DEBUG", false)
+	cfg.App.EncryptionKey = s.get("KEY")
+	cfg.App.Renderer = s.def("RENDERER", "go")
+	cfg.App.Cache = s.get("CACHE")
+	cfg.App.SMSProvider = s.get("SMS_PROVIDER")
 
 	// Server config
-	cfg.Server.Port = envInt("PORT", 4000)
-	cfg.Server.ServerName = os.Getenv("SERVER_NAME")
-	cfg.Server.URL = os.Getenv("APP_URL")
-	cfg.Server.Secure = envBool("SECURE", true)
+	cfg.Server.Port = s.int("PORT", 4000)
+	cfg.Server.ServerName = s.get("SERVER_NAME")
+	cfg.Server.URL = s.get("APP_URL")
+	cfg.Server.Secure = s.bool("SECURE", true)
 
 	// Database config
-	cfg.Database.Type = os.Getenv("DATABASE_TYPE")
-	cfg.Database.Host = os.Getenv("DATABASE_HOST")
-	cfg.Database.Port = envInt("DATABASE_PORT", 5432)
-	cfg.Database.User = os.Getenv("DATABASE_USER")
-	cfg.Database.Password = os.Getenv("DATABASE_PASS")
-	cfg.Database.Name = os.Getenv("DATABASE_NAME")
-	cfg.Database.SSLMode = envDefault("DATABASE_SSL_MODE", "disable")
-	cfg.Database.TablePrefix = os.Getenv("DATABASE_TABLE_PREFIX")
+	cfg.Database.Type = s.get("DATABASE_TYPE")
+	cfg.Database.Host = s.get("DATABASE_HOST")
+	cfg.Database.Port = s.int("DATABASE_PORT", 5432)
+	cfg.Database.User = s.get("DATABASE_USER")
+	cfg.Database.Password = s.get("DATABASE_PASS")
+	cfg.Database.Name = s.get("DATABASE_NAME")
+	cfg.Database.SSLMode = s.def("DATABASE_SSL_MODE", "disable")
+	cfg.Database.TablePrefix = s.get("DATABASE_TABLE_PREFIX")
 
 	// Redis config
-	cfg.Redis.Host = envDefault("REDIS_HOST", "localhost")
-	cfg.Redis.Port = envInt("REDIS_PORT", 6379)
-	cfg.Redis.Password = os.Getenv("REDIS_PASSWORD")
-	cfg.Redis.Prefix = os.Getenv("REDIS_PREFIX")
+	cfg.Redis.Host = s.def("REDIS_HOST", "localhost")
+	cfg.Redis.Port = s.int("REDIS_PORT", 6379)
+	cfg.Redis.Password = s.get("REDIS_PASSWORD")
+	cfg.Redis.Prefix = s.get("REDIS_PREFIX")
 
 	// Session config
-	cfg.Session.Type = envDefault("SESSION_TYPE", "cookie")
+	cfg.Session.Type = s.def("SESSION_TYPE", "cookie")
 
 	// Cookie config
-	cfg.Cookie.Name = envDefault("COOKIE_NAME", "tjo_session")
-	cfg.Cookie.Lifetime = envInt("COOKIE_LIFETIME", 1440) // 24 hours default
-	cfg.Cookie.Persist = envBool("COOKIE_PERSISTS", true)
-	cfg.Cookie.Secure = envBool("COOKIE_SECURE", true)
-	cfg.Cookie.Domain = os.Getenv("COOKIE_DOMAIN")
+	cfg.Cookie.Name = s.def("COOKIE_NAME", "tjo_session")
+	cfg.Cookie.Lifetime = s.int("COOKIE_LIFETIME", 1440) // 24 hours default
+	cfg.Cookie.Persist = s.bool("COOKIE_PERSISTS", true)
+	cfg.Cookie.Secure = s.bool("COOKIE_SECURE", true)
+	cfg.Cookie.Domain = s.get("COOKIE_DOMAIN")
 
 	// Mail config
-	cfg.Mail.SMTPHost = os.Getenv("SMTP_HOST")
-	cfg.Mail.SMTPPort = envInt("SMTP_PORT", 587)
-	cfg.Mail.SMTPUsername = os.Getenv("SMTP_USERNAME")
-	cfg.Mail.SMTPPassword = os.Getenv("SMTP_PASSWORD")
-	cfg.Mail.SMTPEncryption = envDefault("SMTP_ENCRYPTION", "tls")
-	cfg.Mail.FromAddress = os.Getenv("MAIL_FROM_ADDRESS")
-	cfg.Mail.FromName = os.Getenv("MAIL_FROM_NAME")
-	cfg.Mail.Domain = os.Getenv("MAIL_DOMAIN")
-	cfg.Mail.API = os.Getenv("MAILER_API")
-	cfg.Mail.APIKey = os.Getenv("MAILER_KEY")
-	cfg.Mail.APIURL = os.Getenv("MAILER_URL")
+	cfg.Mail.SMTPHost = s.get("SMTP_HOST")
+	cfg.Mail.SMTPPort = s.int("SMTP_PORT", 587)
+	cfg.Mail.SMTPUsername = s.get("SMTP_USERNAME")
+	cfg.Mail.SMTPPassword = s.get("SMTP_PASSWORD")
+	cfg.Mail.SMTPEncryption = s.def("SMTP_ENCRYPTION", "tls")
+	cfg.Mail.FromAddress = s.get("MAIL_FROM_ADDRESS")
+	cfg.Mail.FromName = s.get("MAIL_FROM_NAME")
+	cfg.Mail.Domain = s.get("MAIL_DOMAIN")
+	cfg.Mail.API = s.get("MAILER_API")
+	cfg.Mail.APIKey = s.get("MAILER_KEY")
+	cfg.Mail.APIURL = s.get("MAILER_URL")
 
 	// Storage config - S3
-	cfg.Storage.S3Key = os.Getenv("S3_KEY")
-	cfg.Storage.S3Secret = os.Getenv("S3_SECRET")
-	cfg.Storage.S3Region = os.Getenv("S3_REGION")
-	cfg.Storage.S3Endpoint = os.Getenv("S3_ENDPOINT")
-	cfg.Storage.S3Bucket = os.Getenv("S3_BUCKET")
+	cfg.Storage.S3Key = s.get("S3_KEY")
+	cfg.Storage.S3Secret = s.get("S3_SECRET")
+	cfg.Storage.S3Region = s.get("S3_REGION")
+	cfg.Storage.S3Endpoint = s.get("S3_ENDPOINT")
+	cfg.Storage.S3Bucket = s.get("S3_BUCKET")
 
 	// Storage config - MinIO
-	cfg.Storage.MinIOEndpoint = os.Getenv("MINIO_ENDPOINT")
-	cfg.Storage.MinIOAccessKey = os.Getenv("MINIO_ACCESS_KEY")
-	cfg.Storage.MinIOSecret = os.Getenv("MINIO_SECRET")
-	cfg.Storage.MinIORegion = os.Getenv("MINIO_REGION")
-	cfg.Storage.MinIOBucket = os.Getenv("MINIO_BUCKET")
-	cfg.Storage.MinIOUseSSL = envBool("MINIO_USE_SSL", false)
+	cfg.Storage.MinIOEndpoint = s.get("MINIO_ENDPOINT")
+	cfg.Storage.MinIOAccessKey = s.get("MINIO_ACCESS_KEY")
+	cfg.Storage.MinIOSecret = s.get("MINIO_SECRET")
+	cfg.Storage.MinIORegion = s.get("MINIO_REGION")
+	cfg.Storage.MinIOBucket = s.get("MINIO_BUCKET")
+	cfg.Storage.MinIOUseSSL = s.bool("MINIO_USE_SSL", false)
 
 	// Logging config
-	cfg.Logging.Level = envDefault("LOG_LEVEL", "info")
-	cfg.Logging.Format = envDefault("LOG_FORMAT", "json")
+	cfg.Logging.Level = s.def("LOG_LEVEL", "info")
+	cfg.Logging.Format = s.def("LOG_FORMAT", "json")
 
 	// Jobs config
-	cfg.Jobs.Workers = envInt("JOB_WORKERS", 5)
-	cfg.Jobs.EnablePersistence = envBool("JOB_ENABLE_PERSISTENCE", false)
+	cfg.Jobs.Workers = s.int("JOB_WORKERS", 5)
+	cfg.Jobs.EnablePersistence = s.bool("JOB_ENABLE_PERSISTENCE", false)
 
 	// OTel config
-	cfg.OTel.Enabled = envBool("OTEL_ENABLED", false)
-	cfg.OTel.ServiceName = os.Getenv("OTEL_SERVICE_NAME")
-	cfg.OTel.ServiceVersion = os.Getenv("OTEL_SERVICE_VERSION")
-	cfg.OTel.Environment = os.Getenv("OTEL_ENVIRONMENT")
-	cfg.OTel.Exporter = envDefault("OTEL_EXPORTER", "otlp")
-	cfg.OTel.Endpoint = os.Getenv("OTEL_ENDPOINT")
-	cfg.OTel.Insecure = envBool("OTEL_INSECURE", false)
-	cfg.OTel.Sampler = envDefault("OTEL_SAMPLER", "always")
-	cfg.OTel.SampleRatio = envFloat("OTEL_SAMPLE_RATIO", 1.0)
+	cfg.OTel.Enabled = s.bool("OTEL_ENABLED", false)
+	cfg.OTel.ServiceName = s.get("OTEL_SERVICE_NAME")
+	cfg.OTel.ServiceVersion = s.get("OTEL_SERVICE_VERSION")
+	cfg.OTel.Environment = s.get("OTEL_ENVIRONMENT")
+	cfg.OTel.Exporter = s.def("OTEL_EXPORTER", "otlp")
+	cfg.OTel.Endpoint = s.get("OTEL_ENDPOINT")
+	cfg.OTel.Insecure = s.bool("OTEL_INSECURE", false)
+	cfg.OTel.Sampler = s.def("OTEL_SAMPLER", "always")
+	cfg.OTel.SampleRatio = s.float("OTEL_SAMPLE_RATIO", 1.0)
 	// OTEL_METRICS_ENABLED is the otel module's old spelling, which its docs
 	// taught. The module now takes .env settings from here, so both count.
-	cfg.OTel.EnableMetrics = envBool("OTEL_ENABLE_METRICS", false) || envBool("OTEL_METRICS_ENABLED", false)
+	cfg.OTel.EnableMetrics = s.bool("OTEL_ENABLE_METRICS", false) || s.bool("OTEL_METRICS_ENABLED", false)
+
+	cfg.parseErrors = s.errs
 
 	// Validate
 	if err := cfg.Validate(); err != nil {
@@ -253,7 +265,7 @@ func (c *Config) Validate() error {
 
 	// Malformed values seen while reading the environment. Reported here so a
 	// typo fails startup instead of silently becoming the default.
-	errs = append(errs, envParseErrors...)
+	errs = append(errs, c.parseErrors...)
 
 	// Server validation
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
@@ -376,64 +388,73 @@ func (c *Config) RequireEncryptionKey() error {
 
 // Helper functions
 
-func envDefault(key, defaultVal string) string {
-	if val := os.Getenv(key); val != "" {
+// source reads configuration variables and collects malformed values so
+// Validate can report them. A default is the right answer for an *unset*
+// variable, not for an invalid one: PORT=80O0 used to bind 4000 in silence,
+// and Validate never saw the typo because the bad value had already been
+// replaced by a good one.
+type source struct {
+	lookup func(string) (string, bool)
+	errs   []string
+}
+
+func (s *source) get(key string) string {
+	v, _ := s.lookup(key)
+	return v
+}
+
+func (s *source) def(key, defaultVal string) string {
+	if val := s.get(key); val != "" {
 		return val
 	}
 	return defaultVal
 }
 
-// envParseErrors collects malformed values seen during Load so Validate can
-// report them. A default is the right answer for an *unset* variable, not for
-// an invalid one: PORT=80O0 used to bind 4000 in silence, and Validate never
-// saw the typo because the bad value had already been replaced by a good one.
-var envParseErrors []string
-
-func noteEnvParseError(key, val, want string) {
-	envParseErrors = append(envParseErrors, fmt.Sprintf("%s=%q is not a valid %s", key, val, want))
+func (s *source) bad(key, val, want string) {
+	s.errs = append(s.errs, fmt.Sprintf("%s=%q is not a valid %s", key, val, want))
 }
 
-func envBool(key string, defaultVal bool) bool {
-	val := os.Getenv(key)
+func (s *source) bool(key string, defaultVal bool) bool {
+	val := s.get(key)
 	if val == "" {
 		return defaultVal
 	}
 	b, err := strconv.ParseBool(val)
 	if err != nil {
-		noteEnvParseError(key, val, "boolean")
+		s.bad(key, val, "boolean")
 		return defaultVal
 	}
 	return b
 }
 
-func envInt(key string, defaultVal int) int {
-	val := os.Getenv(key)
+func (s *source) int(key string, defaultVal int) int {
+	val := s.get(key)
 	if val == "" {
 		return defaultVal
 	}
 	i, err := strconv.Atoi(val)
 	if err != nil {
-		noteEnvParseError(key, val, "integer")
+		s.bad(key, val, "integer")
 		return defaultVal
 	}
 	return i
 }
 
-func envFloat(key string, defaultVal float64) float64 {
-	val := os.Getenv(key)
+func (s *source) float(key string, defaultVal float64) float64 {
+	val := s.get(key)
 	if val == "" {
 		return defaultVal
 	}
 	f, err := strconv.ParseFloat(val, 64)
 	if err != nil {
-		noteEnvParseError(key, val, "number")
+		s.bad(key, val, "number")
 		return defaultVal
 	}
 	return f
 }
 
-func envStringSlice(key string) []string {
-	val := os.Getenv(key)
+func (s *source) slice(key string) []string {
+	val := s.get(key)
 	if val == "" {
 		return nil
 	}

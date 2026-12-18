@@ -3,7 +3,6 @@ package tjo
 import (
 	"errors"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 
@@ -119,13 +118,13 @@ func (g *Tjo) securityMiddleware(next http.Handler) http.Handler {
 // relaxed CSP and no HSTS in debug, and the trusted origins from
 // CORS_ALLOWED_ORIGINS. CrossOriginProtection trusts the same list. An empty
 // list blocks every cross-origin request, which is the intended default.
-func defaultSecurityConfig(debug bool) security.SecurityConfig {
+func defaultSecurityConfig(debug bool, allowedOrigins string) security.SecurityConfig {
 	config := security.ProductionSecurityConfig()
 	if debug {
 		config = security.DevelopmentSecurityConfig()
 	}
 
-	for _, origin := range strings.Split(os.Getenv("CORS_ALLOWED_ORIGINS"), ",") {
+	for _, origin := range strings.Split(allowedOrigins, ",") {
 		if origin = strings.TrimSpace(origin); origin != "" {
 			config.AllowedOrigins = append(config.AllowedOrigins, origin)
 		}
