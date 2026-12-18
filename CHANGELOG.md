@@ -18,6 +18,16 @@ major version is 0, breaking changes may land in a minor release.
   an update does not collide with its own row; it is a pre-check for a
   friendly message, so keep the column's UNIQUE constraint. A database that
   cannot answer is returned as an error, never as "already taken".
+- **Bind and validate a request (`#147`)**: `validate.Bind[T](app.Validate, r)`
+  decodes JSON, forms or multipart forms (files into `*multipart.FileHeader`)
+  and validates. A value that does not convert (an age of "abc") is a field
+  error, not a 400; a field sent empty leaves a pointer nil. `api.Invalid`
+  answers 422 with each field's message in the existing error envelope
+  (`api.ValidationErrors` still answers 400). `app.RedirectWithErrors` sends a
+  form back with 303, and the next render has `.Errors` and `.Old` on
+  `TemplateData`; passwords, the CSRF token, files and values over 1 KB are
+  never flashed back. Form strings are bound as sent (not trimmed), like JSON;
+  `required` trims only to decide whether a field is blank.
 
 ## [0.17.1] - 2026-12-18
 

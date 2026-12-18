@@ -5,10 +5,12 @@
 package jsonstrict
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 )
 
@@ -97,4 +99,25 @@ func RejectDuplicateKeys(body []byte) error {
 		// A scalar value, either an object member's value or an array element.
 		valueConsumed()
 	}
+}
+
+// DecodeRequest reads at most limit bytes of r's body as exactly one JSON
+// value into dst, refusing duplicate keys. Unknown fields are allowed, so a
+// client that sends more than a server reads keeps working.
+func DecodeRequest(r *http.Request, dst any, limit int64) error {
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, limit))
+	if err != nil {
+		return err
+	}
+	if err := RejectDuplicateKeys(body); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("request body must only contain a single JSON object")
+	}
+	return nil
 }

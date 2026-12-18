@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
+	"sort"
 	"time"
+
+	"github.com/jimmitjoo/tjo/validate"
 )
 
 // Response represents a standard API response
@@ -204,4 +207,20 @@ func RawJSON(w http.ResponseWriter, status int, data interface{}) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	return json.NewEncoder(w).Encode(data)
+}
+// Invalid answers 422 with each field's message, for input that was readable
+// but broke validation rules. It uses the same envelope as ValidationErrors,
+// which answers 400 for applications written before 422 was used.
+func Invalid(w http.ResponseWriter, errs validate.Errors, opts ...ResponseOption) error {
+	fields := make([]string, 0, len(errs))
+	for f := range errs {
+		fields = append(fields, f)
+	}
+	sort.Strings(fields)
+	list := make([]ValidationError, len(fields))
+	for i, f := range fields {
+		list[i] = ValidationError{Field: f, Message: errs[f]}
+	}
+	return Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Validation failed",
+		map[string]interface{}{"validation_errors": list}, opts...)
 }

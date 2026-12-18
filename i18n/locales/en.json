@@ -125,6 +125,7 @@
   "validation.accepted": "This must be accepted",
   "validation.alphanumeric": "This field must contain only letters and numbers",
   "validation.blank": "This field cannot be blank",
+  "validation.boolean": "This field must be true or false",
   "validation.date": "This field must be a date in the form of YYYY-MM-DD",
   "validation.email_invalid": "Invalid email address",
   "validation.email_too_long": "Email address too long",
