@@ -55,11 +55,7 @@ func (s *S3) client() *s3.Client {
 	})
 }
 
-func (s *S3) Put(fileName, folder string) error {
-	return s.PutContext(context.Background(), fileName, folder)
-}
-
-func (s *S3) PutContext(ctx context.Context, fileName, folder string) error {
+func (s *S3) Put(ctx context.Context, fileName, folder string) error {
 	file, err := os.Open(fileName)
 	if err != nil {
 		return err
@@ -77,11 +73,7 @@ func (s *S3) PutContext(ctx context.Context, fileName, folder string) error {
 	return err
 }
 
-func (s *S3) List(prefix string) ([]filesystems.Listing, error) {
-	return s.ListContext(context.Background(), prefix)
-}
-
-func (s *S3) ListContext(ctx context.Context, prefix string) ([]filesystems.Listing, error) {
+func (s *S3) List(ctx context.Context, prefix string) ([]filesystems.Listing, error) {
 	var listing []filesystems.Listing
 
 	paginator := s3.NewListObjectsV2Paginator(s.client(), &s3.ListObjectsV2Input{
@@ -123,19 +115,11 @@ func (s *S3) ListContext(ctx context.Context, prefix string) ([]filesystems.List
 	return listing, nil
 }
 
-// Delete removes the named objects and nothing else.
-//
-// It used to ignore items and empty the whole bucket, a behaviour carried over
-// from the v1 SDK, while the MinIO implementation of the same interface removed
-// only the named keys. Code written against one lost every object on the other.
-func (s *S3) Delete(items []string) bool {
-	return s.DeleteContext(context.Background(), items) == nil
-}
-
-// DeleteContext removes the named objects, in batches of the API's limit. No
-// items means nothing is deleted: an empty list built by a caller is far more
-// likely than a wish to empty the bucket, and that used to be what it did.
-func (s *S3) DeleteContext(ctx context.Context, items []string) error {
+// Delete removes the named objects, in batches of the API's limit, and nothing
+// else. No items means nothing is deleted: an empty list built by a caller is
+// far more likely than a wish to empty the bucket, and that used to be what
+// the v1-derived implementation did.
+func (s *S3) Delete(ctx context.Context, items []string) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -177,11 +161,7 @@ func (s *S3) deleteBatch(ctx context.Context, client *s3.Client, batch []types.O
 	return nil
 }
 
-func (s *S3) Get(destination string, items ...string) error {
-	return s.GetContext(context.Background(), destination, items...)
-}
-
-func (s *S3) GetContext(ctx context.Context, destination string, items ...string) error {
+func (s *S3) Get(ctx context.Context, destination string, items ...string) error {
 	downloader := manager.NewDownloader(s.client())
 
 	for _, file := range items {
@@ -228,3 +208,5 @@ func (s *S3) download(ctx context.Context, downloader *manager.Downloader, desti
 func destinationPath(destination, key string) string {
 	return filepath.Join(destination, path.Base(key))
 }
+
+var _ filesystems.FS = (*S3)(nil)

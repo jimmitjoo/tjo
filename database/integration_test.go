@@ -3,12 +3,11 @@ package database
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/jimmitjoo/tjo/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -42,32 +41,6 @@ func (g *MockTjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-// BuildDSN mirrors the BuildDSN function from tjo.go for testing SQLite support
-func (g *MockTjo) BuildDSN() string {
-	var dsn string
-	dbType := os.Getenv("DATABASE_TYPE")
-
-	switch dbType {
-	case "sqlite", "sqlite3":
-		dbPath := os.Getenv("DATABASE_NAME")
-		if dbPath == "" {
-			dbPath = "test.db"
-		}
-
-		if !strings.HasPrefix(dbPath, "/") && !strings.Contains(dbPath, ":") {
-			// Relative path - put it in the data directory
-			dsn = fmt.Sprintf("%s/data/%s", g.RootPath, dbPath)
-		} else {
-			// Absolute path or special SQLite DSN (like :memory:)
-			dsn = dbPath
-		}
-	default:
-		// For this test, we only care about SQLite
-	}
-
-	return dsn
-}
-
 func TestTjoSQLiteIntegration(t *testing.T) {
 	// Create a temporary directory structure
 	tempDir := "/tmp/tjo_test"
@@ -87,16 +60,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 	}
 
 	t.Run("SQLite file database integration", func(t *testing.T) {
-		// Set environment variables
-		os.Setenv("DATABASE_TYPE", "sqlite3")
-		os.Setenv("DATABASE_NAME", "integration_test.db")
-		defer func() {
-			os.Unsetenv("DATABASE_TYPE")
-			os.Unsetenv("DATABASE_NAME")
-		}()
-
-		// Test DSN building
-		dsn := tjo.BuildDSN()
+		dsn := (&config.DatabaseConfig{Type: "sqlite3", Name: "integration_test.db"}).DSN(tempDir)
 		expectedDSN := tempDir + "/data/integration_test.db"
 		assert.Equal(t, expectedDSN, dsn)
 
@@ -182,16 +146,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 	})
 
 	t.Run("SQLite memory database integration", func(t *testing.T) {
-		// Set environment for in-memory database
-		os.Setenv("DATABASE_TYPE", "sqlite")
-		os.Setenv("DATABASE_NAME", ":memory:")
-		defer func() {
-			os.Unsetenv("DATABASE_TYPE")
-			os.Unsetenv("DATABASE_NAME")
-		}()
-
-		// Test DSN building for in-memory database
-		dsn := tjo.BuildDSN()
+		dsn := (&config.DatabaseConfig{Type: "sqlite", Name: ":memory:"}).DSN(tempDir)
 		assert.Equal(t, ":memory:", dsn)
 
 		// Test database connection
@@ -218,16 +173,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 		absolutePath := "/tmp/absolute_test.db"
 		defer os.Remove(absolutePath)
 
-		// Set environment for absolute path database
-		os.Setenv("DATABASE_TYPE", "sqlite3")
-		os.Setenv("DATABASE_NAME", absolutePath)
-		defer func() {
-			os.Unsetenv("DATABASE_TYPE")
-			os.Unsetenv("DATABASE_NAME")
-		}()
-
-		// Test DSN building for absolute path
-		dsn := tjo.BuildDSN()
+		dsn := (&config.DatabaseConfig{Type: "sqlite3", Name: absolutePath}).DSN(tempDir)
 		assert.Equal(t, absolutePath, dsn)
 
 		// Test database connection

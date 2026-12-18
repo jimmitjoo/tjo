@@ -7,6 +7,24 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Single context-aware `filesystems.FS` interface (`#109`)**: `ContextFS`
+  and the context-less `FS` shims (`PutContext`, `GetContext`, `ListContext`,
+  `DeleteContext` and the old bool-returning `Delete`) have been removed.
+  `filesystems.FS` is now the single interface whose `Put`, `Get`, `List` and
+  `Delete` methods all take `context.Context` as their first argument, and
+  `Delete` returns `error` and removes only the requested keys. `admin.FileStore`
+  now forwards the request context to `FS.Put`.
+- **Removed deprecated 2023 compatibility shims (`#109`)**: removed
+  `(*Tjo).NoSurf` (use `(*Tjo).CSRF`), `(*Tjo).BuildDSN` (use
+  `app.Config.Database.DSN(app.RootPath)`), and the duplicate value-receiver
+  helpers `Tjo.RandomString`, `Tjo.CreateDirIfNotExists` and
+  `Tjo.CreateFileIfNotExists` (use `core.RandomString`,
+  `core.CreateDirIfNotExists` / `os.MkdirAll`, and
+  `core.CreateFileIfNotExists`). `Encryption` remains in package `tjo` in
+  `encryption.go`.
+
 ### Changed
 
 - **SQL job queue claims in index order without sorting (`#123`)**: `SQLQueue`

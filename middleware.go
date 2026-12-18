@@ -13,7 +13,7 @@ func (g *Tjo) SessionLoad(next http.Handler) http.Handler {
 // CrossOriginProtection rejects non-safe cross-origin browser requests using
 // Sec-Fetch-Site, falling back to comparing Origin against Host.
 //
-// This sits in front of NoSurf rather than replacing it, and the distinction
+// This sits in front of CSRF rather than replacing it, and the distinction
 // matters. Token CSRF only protects a form the application remembered to put a
 // token in; this protects every state-changing request whether the template
 // author got it right or not. Conversely this deliberately allows requests
@@ -69,12 +69,4 @@ func (g *Tjo) crossOriginProtection(next http.Handler) http.Handler {
 	}))
 
 	return protection.Handler(next)
-}
-
-// NoSurf is retained as an alias for CSRF so applications that mounted it
-// directly keep working. It no longer uses nosurf; see csrf.go.
-//
-// Deprecated: use CSRF.
-func (g *Tjo) NoSurf(next http.Handler) http.Handler {
-	return g.CSRF(next)
 }

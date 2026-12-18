@@ -2,12 +2,15 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/jimmitjoo/tjo/filesystems"
 )
 
 // A multipart filename is whatever the client felt like sending, and a store
@@ -142,5 +145,53 @@ func TestFileStoreRejectsWhatItWasNotAskedToAccept(t *testing.T) {
 
 	if _, err := store.Upload(Context{}, "cover", nil, &multipart.FileHeader{Filename: "x.png"}); err == nil {
 		t.Error("uploading with no filesystem configured did not fail")
+	}
+}
+
+type recordingFS struct {
+	gotCtx    context.Context
+	gotFolder string
+}
+
+func (f *recordingFS) Put(ctx context.Context, fileName, folder string) error {
+	f.gotCtx = ctx
+	f.gotFolder = folder
+	return nil
+}
+
+func (f *recordingFS) Get(context.Context, string, ...string) error { return nil }
+func (f *recordingFS) List(context.Context, string) ([]filesystems.Listing, error) {
+	return nil, nil
+}
+func (f *recordingFS) Delete(context.Context, []string) error { return nil }
+
+type nopCloserReader struct{ *bytes.Reader }
+
+func (nopCloserReader) Close() error { return nil }
+
+func TestFileStorePropagatesContextToFS(t *testing.T) {
+	type ctxKey struct{}
+	reqCtx := context.WithValue(context.Background(), ctxKey{}, "req-1")
+	fs := &recordingFS{}
+	store := FileStore{FS: fs, Folder: "covers", AllowedExtensions: []string{".png"}}
+
+	payload := []byte("png-bytes")
+	stored, err := store.Upload(
+		Context{Context: reqCtx},
+		"cover",
+		nopCloserReader{bytes.NewReader(payload)},
+		&multipart.FileHeader{Filename: "cover.png", Size: int64(len(payload))},
+	)
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if stored != "covers/cover.png" {
+		t.Errorf("stored path = %q, want covers/cover.png", stored)
+	}
+	if fs.gotCtx != reqCtx {
+		t.Error("FileStore.Upload did not forward request context to filesystems.FS.Put")
+	}
+	if fs.gotFolder != "covers" {
+		t.Errorf("folder = %q, want covers", fs.gotFolder)
 	}
 }

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -106,7 +107,11 @@ func (s FileStore) Upload(ctx Context, field string, file multipart.File, header
 	}
 	defer os.Remove(final)
 
-	if err := s.FS.Put(final, s.Folder); err != nil {
+	uploadCtx := ctx.Context
+	if uploadCtx == nil {
+		uploadCtx = context.Background()
+	}
+	if err := s.FS.Put(uploadCtx, final, s.Folder); err != nil {
 		return "", err
 	}
 

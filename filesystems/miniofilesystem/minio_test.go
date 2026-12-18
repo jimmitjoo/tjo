@@ -20,7 +20,9 @@ func getEnvOrDefault(key, defaultValue string) string {
 }
 
 // MockMinioClient is a mock implementation of the MinioClientInterface
-type MockMinioClient struct{}
+type MockMinioClient struct {
+	lastCtx context.Context
+}
 
 var mockMinio = &Minio{
 	Endpoint:  getEnvOrDefault("MINIO_ENDPOINT", "localhost:9000"),
@@ -33,6 +35,7 @@ var mockMinio = &Minio{
 }
 
 func (m *MockMinioClient) FPutObject(ctx context.Context, bucketName, objectName, filePath string, opts minio.PutObjectOptions) (info minio.UploadInfo, err error) {
+	m.lastCtx = ctx
 	// Mock implementation here
 	return minio.UploadInfo{
 		Bucket: bucketName,
@@ -43,6 +46,7 @@ func (m *MockMinioClient) FPutObject(ctx context.Context, bucketName, objectName
 }
 
 func (m *MockMinioClient) ListObjects(ctx context.Context, bucketName string, opts minio.ListObjectsOptions) <-chan minio.ObjectInfo {
+	m.lastCtx = ctx
 	objectInfoChan := make(chan minio.ObjectInfo)
 
 	go func() {
@@ -62,11 +66,13 @@ func (m *MockMinioClient) ListObjects(ctx context.Context, bucketName string, op
 }
 
 func (m *MockMinioClient) RemoveObject(ctx context.Context, bucketName, objectName string, opts minio.RemoveObjectOptions) error {
+	m.lastCtx = ctx
 	// Mock implementation here
 	return nil
 }
 
 func (m *MockMinioClient) FGetObject(ctx context.Context, bucketName, objectName, filePath string, opts minio.GetObjectOptions) error {
+	m.lastCtx = ctx
 	// Return an error if the objectName is empty or non-existent
 	if objectName == "" || objectName == "nonExistentItem" {
 		return errors.New("object does not exist")
@@ -79,7 +85,7 @@ func (m *MockMinioClient) FGetObject(ctx context.Context, bucketName, objectName
 func TestMinio_Put(t *testing.T) {
 	m := mockMinio
 
-	err := m.Put("testdata/filetoupload.txt", "testfolder")
+	err := m.Put(context.Background(), "testdata/filetoupload.txt", "testfolder")
 	if err != nil {
 		t.Errorf("Expected nil, got %v", err)
 	}
@@ -96,7 +102,7 @@ func TestMinio_List(t *testing.T) {
 		Client:    &MockMinioClient{},
 	}
 
-	listings, err := m.List("testfolder")
+	listings, err := m.List(context.Background(), "testfolder")
 	if err != nil {
 		t.Errorf("Expected nil, got %v", err)
 	}
@@ -119,16 +125,15 @@ func TestMinio_Delete(t *testing.T) {
 	m := mockMinio
 
 	items := []string{"testfolder/testfile"}
-	result := m.Delete(items)
-	if !result {
-		t.Errorf("Expected true, got %v", result)
+	if err := m.Delete(context.Background(), items); err != nil {
+		t.Errorf("Expected nil, got %v", err)
 	}
 }
 
 func TestMinio_Get_EmptyItems(t *testing.T) {
 	m := mockMinio
 
-	err := m.Get("destinationFolder")
+	err := m.Get(context.Background(), "destinationFolder")
 	if err != nil {
 		t.Errorf("Expected nil, got error")
 	}
@@ -138,7 +143,7 @@ func TestMinio_Get_NonExistentItem(t *testing.T) {
 	m := mockMinio
 
 	items := []string{"nonExistentItem"}
-	err := m.Get("destinationFolder", items...)
+	err := m.Get(context.Background(), "destinationFolder", items...)
 	if err == nil {
 		t.Errorf("Expected error, got nil")
 	}
@@ -148,8 +153,28 @@ func TestMinio_Get_MultipleItems(t *testing.T) {
 	m := mockMinio
 
 	items := []string{"item1", "item2", "item3"}
-	err := m.Get("destinationFolder", items...)
+	err := m.Get(context.Background(), "destinationFolder", items...)
 	if err != nil {
 		t.Errorf("Expected nil, got %v", err)
+	}
+}
+
+func TestMinio_PropagatesContext(t *testing.T) {
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "trace-123")
+	client := &MockMinioClient{}
+	m := &Minio{Bucket: "testbucket", Client: client}
+
+	if err := m.Put(ctx, "testdata/filetoupload.txt", "folder"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if client.lastCtx != ctx {
+		t.Error("Put did not forward caller context to Minio client")
+	}
+	if err := m.Delete(ctx, []string{"folder/file"}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if client.lastCtx != ctx {
+		t.Error("Delete did not forward caller context to Minio client")
 	}
 }

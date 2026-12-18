@@ -244,7 +244,7 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	g.HTTP.Security = defaultSecurityConfig(g.Debug)
 
 	// Setup HTTP router. Must come after InitSession: routes() gates
-	// SessionLoad and NoSurf behind a non-nil g.HTTP.Session, so building the
+	// SessionLoad and CSRF behind a non-nil g.HTTP.Session, so building the
 	// router first silently ships every app without session or CSRF middleware.
 	g.HTTP.Router, err = g.routes()
 	if err != nil {
@@ -296,11 +296,8 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 
 func (g *Tjo) Init(p initPaths) error {
 	root := p.rootPath
-	for _, path := range p.folderNames {
-		// create folder if it doesnt exist
-		err := g.CreateDirIfNotExists(root + "/" + path)
-
-		if err != nil {
+	for _, dir := range p.folderNames {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
 			return err
 		}
 	}
@@ -592,12 +589,6 @@ func (g *Tjo) createRedisPool() *redis.Pool {
 			return err
 		},
 	}
-}
-
-// BuildDSN returns the database connection string.
-// Deprecated: Use g.Config.Database.DSN(g.RootPath) instead.
-func (g *Tjo) BuildDSN() string {
-	return g.Config.Database.DSN(g.RootPath)
 }
 
 // Shutdown gracefully shuts down the application and all its components.

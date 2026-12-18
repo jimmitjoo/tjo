@@ -69,6 +69,8 @@ Implement the `filesystems.FS` interface for custom file storage.
 package mystorage
 
 import (
+    "context"
+
     "github.com/jimmitjoo/tjo/filesystems"
 )
 
@@ -76,20 +78,20 @@ type MyStorage struct {
     // Your storage connection
 }
 
-func (s *MyStorage) Put(fileName, folder string) error {
+func (s *MyStorage) Put(ctx context.Context, fileName, folder string) error {
     // Upload file to storage
 }
 
-func (s *MyStorage) Get(destination string, items ...string) error {
+func (s *MyStorage) Get(ctx context.Context, destination string, items ...string) error {
     // Download files to destination
 }
 
-func (s *MyStorage) List(prefix string) ([]filesystems.Listing, error) {
+func (s *MyStorage) List(ctx context.Context, prefix string) ([]filesystems.Listing, error) {
     // List files with given prefix
 }
 
-func (s *MyStorage) Delete(items []string) bool {
-    // Delete files, return success
+func (s *MyStorage) Delete(ctx context.Context, items []string) error {
+    // Delete only the requested keys
 }
 ```
 

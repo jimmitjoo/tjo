@@ -16,7 +16,7 @@ import (
 )
 
 // newRoutableApp returns a Tjo with just enough wired up for routes() to
-// succeed: a session manager, which is what SessionLoad and NoSurf need.
+// succeed: a session manager, which is what SessionLoad and CSRF need.
 func newRoutableApp(debug bool) *Tjo {
 	return &Tjo{
 		HTTP: &HTTPService{
@@ -28,7 +28,7 @@ func newRoutableApp(debug bool) *Tjo {
 }
 
 // TestRoutesRequiresASessionManager pins the contract that replaced a silent
-// degradation. routes() used to skip SessionLoad and NoSurf when the session
+// degradation. routes() used to skip SessionLoad and CSRF when the session
 // manager was missing and return a router anyway, which is how every
 // application ended up serving requests with no CSRF protection at all --
 // GHSA-9m5v-pvgv-cv8j. It refuses now.
@@ -43,7 +43,7 @@ func TestRoutesRequiresASessionManager(t *testing.T) {
 	t.Run("no session manager", func(t *testing.T) {
 		g := &Tjo{HTTP: &HTTPService{Router: chi.NewRouter()}}
 		if _, err := g.routes(); err == nil {
-			t.Error("expected an error rather than a router missing SessionLoad and NoSurf")
+			t.Error("expected an error rather than a router missing SessionLoad and CSRF")
 		}
 	})
 

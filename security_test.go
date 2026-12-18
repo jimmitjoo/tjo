@@ -10,43 +10,6 @@ import (
 	"github.com/jimmitjoo/tjo/config"
 )
 
-// TestRandomStringCryptographicallySecure verifies that RandomString uses secure randomness
-func TestRandomStringCryptographicallySecure(t *testing.T) {
-	g := Tjo{}
-
-	// Generate multiple strings and ensure they're unique
-	generated := make(map[string]bool)
-	iterations := 100
-	length := 32
-
-	for i := 0; i < iterations; i++ {
-		str := g.RandomString(length)
-
-		// Check length
-		if len(str) != length {
-			t.Errorf("Expected length %d, got %d", length, len(str))
-		}
-
-		// Check for duplicates (should be extremely unlikely with secure random)
-		if generated[str] {
-			t.Errorf("Duplicate string generated: %s", str)
-		}
-		generated[str] = true
-
-		// Verify characters are from allowed set
-		for _, char := range str {
-			if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+", char) {
-				t.Errorf("Invalid character in random string: %c", char)
-			}
-		}
-	}
-
-	// Statistical test: ensure reasonable distribution (basic check)
-	if len(generated) < iterations {
-		t.Errorf("Not enough unique strings generated: %d/%d", len(generated), iterations)
-	}
-}
-
 // TestDownloadFilePathTraversal tests protection against path traversal attacks
 func TestDownloadFilePathTraversal(t *testing.T) {
 
@@ -267,30 +230,10 @@ func TestCSRFProtection(t *testing.T) {
 		},
 	}
 
-	// The NoSurf middleware should be configured with secure settings
-	// This is a basic test to ensure the function doesn't panic
-	handler := g.NoSurf(nil)
+	// The CSRF middleware should return a non-nil handler.
+	handler := g.CSRF(nil)
 	if handler == nil {
-		t.Error("NoSurf middleware returned nil")
-	}
-}
-
-// TestFilePermissions verifies secure file permissions
-func TestFilePermissions(t *testing.T) {
-	g := Tjo{}
-
-	// Test CreateDirIfNotExists uses secure permissions
-	// The function uses 0755 which is appropriate for directories
-	// This test ensures the constant hasn't been changed to something insecure
-
-	// We can't easily test the actual permissions without creating files,
-	// but we can verify the function doesn't panic
-	err := g.CreateDirIfNotExists("/tmp/test_" + g.RandomString(10))
-	if err != nil && !strings.Contains(err.Error(), "permission denied") {
-		// Error is expected if we don't have permissions, but shouldn't be other types
-		if !strings.Contains(err.Error(), "no such file") {
-			t.Errorf("Unexpected error type: %v", err)
-		}
+		t.Error("CSRF middleware returned nil")
 	}
 }
 
