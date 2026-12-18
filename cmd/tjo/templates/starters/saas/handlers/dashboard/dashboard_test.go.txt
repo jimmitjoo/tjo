@@ -1,0 +1,236 @@
+package dashboard_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"${APP_NAME}/data"
+	"${APP_NAME}/handlers/dashboard"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+func requireSQLiteStarter(t *testing.T) {
+	t.Helper()
+	if env, _ := godotenv.Read("../../.env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the dashboard test runs on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+}
+
+func setupDashboardApp(t *testing.T) (*tjotest.App, data.Models, *data.Team, *data.Team) {
+	t.Helper()
+	requireSQLiteStarter(t)
+
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Migrations = os.DirFS("../../migrations")
+	})
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := &dashboard.Handlers{
+		App:    app.Tjo,
+		Models: models,
+	}
+
+	r := app.Router()
+	r.Post("/__test/login/{id}", func(w http.ResponseWriter, req *http.Request) {
+		id, _ := strconv.Atoi(req.PathValue("id"))
+		app.HTTP.Session.Put(req.Context(), "userID", id)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	r.Get("/dashboard", h.Index)
+	r.Route("/team/{team}", func(tr chi.Router) {
+		tr.Get("/", h.TeamDashboard)
+		tr.Get("/settings", h.Settings)
+		tr.Post("/settings", h.UpdateSettings)
+	})
+
+	ctx := context.Background()
+	if _, err := models.Teams.Insert(ctx, data.Team{Name: "Acme Inc", Slug: "acme", OwnerID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := models.Teams.Insert(ctx, data.Team{Name: "Other Co", Slug: "other", OwnerID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	acme, err := models.Teams.GetBySlug(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := models.Teams.GetBySlug(ctx, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app, models, acme, other
+}
+
+func loginAs(t *testing.T, app *tjotest.App, userID int) {
+	t.Helper()
+	res := app.Post(fmt.Sprintf("/__test/login/%d", userID), url.Values{})
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("loginAs(%d) = %d, want 204", userID, res.Code)
+	}
+}
+
+func getJSON(app *tjotest.App, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Accept", "application/json")
+	return app.Do(req)
+}
+
+// Regression (#235): dashboard team routes must require an authenticated session
+// and team membership through the real router.
+func TestDashboardTeamRoutesRequireAuthAndMembership(t *testing.T) {
+	app, models, acme, _ := setupDashboardApp(t)
+	ctx := context.Background()
+
+	// 1. Unauthenticated requests must be redirected to /auth/login (HTML) or
+	// rejected with 401 (JSON) before looking up the team slug.
+	for _, path := range []string{"/dashboard", "/team/acme", "/team/acme/", "/team/acme/settings", "/team/nonexistent"} {
+		res := app.Get(path)
+		if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/auth/login" {
+			t.Fatalf("unauthenticated HTML GET %s = %d (Location=%q), want 303 -> /auth/login", path, res.Code, res.Header().Get("Location"))
+		}
+		jres := getJSON(app, path)
+		if jres.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated JSON GET %s = %d, want 401", path, jres.Code)
+		}
+	}
+
+	// 2. Authenticated non-member (user 2, owner of "other") must receive 403
+	// on Acme's dashboard and settings routes and never see Acme's data.
+	loginAs(t, app, 2)
+	for _, path := range []string{"/team/acme", "/team/acme/", "/team/acme/settings"} {
+		res := app.Get(path)
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("non-member HTML GET %s = %d, want 403 (body=%q)", path, res.Code, res.Body.String())
+		}
+		if strings.Contains(res.Body.String(), "Acme Inc") {
+			t.Fatalf("non-member GET %s leaked team name in response body", path)
+		}
+		jres := getJSON(app, path)
+		if jres.Code != http.StatusForbidden {
+			t.Fatalf("non-member JSON GET %s = %d, want 403", path, jres.Code)
+		}
+	}
+
+	// 3. Unknown team slug for an authenticated user must not return 200.
+	if res := app.Get("/team/does-not-exist"); res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/dashboard" {
+		t.Fatalf("unknown team HTML GET = %d (Location=%q), want 303 -> /dashboard", res.Code, res.Header().Get("Location"))
+	}
+	if jres := getJSON(app, "/team/does-not-exist"); jres.Code != http.StatusNotFound {
+		t.Fatalf("unknown team JSON GET = %d, want 404", jres.Code)
+	}
+
+	// 4. Plain team member (user 3) can view Acme's dashboard and settings,
+	// but is still refused (403) on Other Co.
+	if err := models.Teams.AddMember(ctx, acme.ID, 3, "member"); err != nil {
+		t.Fatal(err)
+	}
+	loginAs(t, app, 3)
+	for _, path := range []string{"/dashboard", "/team/acme", "/team/acme/settings"} {
+		res := app.Get(path)
+		if res.Code != http.StatusOK {
+			t.Fatalf("member GET %s = %d, want 200 (body=%q)", path, res.Code, res.Body.String())
+		}
+		if !strings.Contains(res.Body.String(), "Acme Inc") {
+			t.Fatalf("member GET %s missing team name Acme Inc in body", path)
+		}
+	}
+	for _, path := range []string{"/team/other", "/team/other/settings"} {
+		if res := app.Get(path); res.Code != http.StatusForbidden {
+			t.Fatalf("cross-team member GET %s = %d, want 403", path, res.Code)
+		}
+	}
+
+	// 5. Team owner (user 1) can view Acme's dashboard and settings.
+	loginAs(t, app, 1)
+	for _, path := range []string{"/team/acme", "/team/acme/settings"} {
+		res := app.Get(path)
+		if res.Code != http.StatusOK {
+			t.Fatalf("owner GET %s = %d, want 200", path, res.Code)
+		}
+	}
+}
+
+// Regression (#235): mutating team settings requires CSRF and owner/admin role.
+func TestDashboardUpdateSettingsRequiresAdminAndCSRF(t *testing.T) {
+	app, models, acme, _ := setupDashboardApp(t)
+	ctx := context.Background()
+
+	if err := models.Teams.AddMember(ctx, acme.ID, 3, "member"); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, acme.ID, 4, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	postJSON := func(name string, withCSRF bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/team/acme/settings", strings.NewReader(fmt.Sprintf(`{"name":%q}`, name)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if withCSRF {
+			req.Header.Set("X-CSRF-Token", app.CSRFToken())
+		}
+		return app.Do(req)
+	}
+
+	// Unauthenticated POST is rejected with 401 (with CSRF) and 403 (without CSRF).
+	if res := postJSON("Hacked", false); res.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated POST without CSRF = %d, want 403", res.Code)
+	}
+	if res := postJSON("Hacked", true); res.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST with CSRF = %d, want 401", res.Code)
+	}
+
+	// Non-member (user 2) is rejected with 403.
+	loginAs(t, app, 2)
+	if res := postJSON("Hacked", true); res.Code != http.StatusForbidden {
+		t.Fatalf("non-member POST settings = %d, want 403", res.Code)
+	}
+
+	// Plain member (user 3) is rejected with 403.
+	loginAs(t, app, 3)
+	if res := postJSON("MemberRename", true); res.Code != http.StatusForbidden {
+		t.Fatalf("plain member POST settings = %d, want 403", res.Code)
+	}
+	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Inc" {
+		t.Fatalf("unauthorized rename mutated team name to %q", got.Name)
+	}
+
+	// Admin (user 4) without CSRF is rejected with 403; with CSRF succeeds.
+	loginAs(t, app, 4)
+	if res := postJSON("AdminNoCSRF", false); res.Code != http.StatusForbidden {
+		t.Fatalf("admin POST without CSRF = %d, want 403", res.Code)
+	}
+	if res := postJSON("Acme Renamed", true); res.Code != http.StatusOK {
+		t.Fatalf("admin POST settings = %d (%s), want 200", res.Code, res.Body.String())
+	}
+	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Renamed" {
+		t.Fatalf("team name after admin rename = %q, want Acme Renamed", got.Name)
+	}
+
+	// Owner (user 1) gets 400 on blank name and 303 on valid HTML form update.
+	loginAs(t, app, 1)
+	if res := postJSON("   ", true); res.Code != http.StatusBadRequest {
+		t.Fatalf("blank team name = %d, want 400", res.Code)
+	}
+	res := app.Post("/team/acme/settings", url.Values{"name": {"Acme Final"}})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/team/acme/settings" {
+		t.Fatalf("owner HTML POST settings = %d (Location=%q), want 303 -> /team/acme/settings", res.Code, res.Header().Get("Location"))
+	}
+	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Final" {
+		t.Fatalf("team name after owner HTML rename = %q, want Acme Final", got.Name)
+	}
+}
