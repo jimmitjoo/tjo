@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jimmitjoo/tjo/render"
 )
 
 // $CONTROLLERNAME$Index displays the $CONTROLLERNAME_LOWER$ listing page
@@ -20,11 +19,13 @@ func (h *Handlers) $CONTROLLERNAME$Index(w http.ResponseWriter, r *http.Request)
 	//     return
 	// }
 
-	data := make(map[string]interface{})
-	data["title"] = "$CONTROLLERNAME$s"
-	// data["$CONTROLLERNAME_LOWER$s"] = $CONTROLLERNAME_LOWER$s
+	data := struct {
+		Title string
+	}{
+		Title: "$CONTROLLERNAME$s",
+	}
 
-	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/index", nil, &render.TemplateData{Data: data})
+	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/index", data)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
@@ -50,12 +51,15 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 	//     return
 	// }
 
-	data := make(map[string]interface{})
-	data["title"] = fmt.Sprintf("$CONTROLLERNAME$ #%d", id)
-	data["id"] = id
-	// data["$CONTROLLERNAME_LOWER$"] = $CONTROLLERNAME_LOWER$
+	data := struct {
+		Title string
+		ID    int
+	}{
+		Title: fmt.Sprintf("$CONTROLLERNAME$ #%d", id),
+		ID:    id,
+	}
 
-	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/show", nil, &render.TemplateData{Data: data})
+	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/show", data)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
@@ -64,10 +68,13 @@ func (h *Handlers) $CONTROLLERNAME$Show(w http.ResponseWriter, r *http.Request) 
 
 // $CONTROLLERNAME$Create displays the create $CONTROLLERNAME_LOWER$ form
 func (h *Handlers) $CONTROLLERNAME$Create(w http.ResponseWriter, r *http.Request) {
-	data := make(map[string]interface{})
-	data["title"] = "Create $CONTROLLERNAME$"
+	data := struct {
+		Title string
+	}{
+		Title: "Create $CONTROLLERNAME$",
+	}
 
-	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/create", nil, &render.TemplateData{Data: data})
+	err := h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/create", data)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
@@ -121,12 +128,15 @@ func (h *Handlers) $CONTROLLERNAME$Edit(w http.ResponseWriter, r *http.Request) 
 	//     return
 	// }
 
-	data := make(map[string]interface{})
-	data["title"] = fmt.Sprintf("Edit $CONTROLLERNAME$ #%d", id)
-	data["id"] = id
-	// data["$CONTROLLERNAME_LOWER$"] = $CONTROLLERNAME_LOWER$
+	data := struct {
+		Title string
+		ID    int
+	}{
+		Title: fmt.Sprintf("Edit $CONTROLLERNAME$ #%d", id),
+		ID:    id,
+	}
 
-	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/edit", nil, &render.TemplateData{Data: data})
+	err = h.App.HTTP.Render.Page(w, r, "$CONTROLLERNAME_LOWER$s/edit", data)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)

@@ -65,8 +65,8 @@ func TestExtractSkeleton(t *testing.T) {
 		"public/css/styles.css",
 		"public/images/tjo-logo.webp",
 		"routes.go",
-		"views/home.jet",
-		"views/layouts/base.jet",
+		"views/home.html",
+		"views/layouts/base.html",
 	}
 
 	for _, rel := range wantFiles {

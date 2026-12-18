@@ -5,7 +5,6 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/CloudyKit/jet/v6 v6.3.1
 	github.com/alexedwards/scs/mysqlstore v0.0.0-20230305114126-a07530f96ced
 	github.com/alexedwards/scs/postgresstore v0.0.0-20230305114126-a07530f96ced
 	github.com/alexedwards/scs/redisstore v0.0.0-20230305114126-a07530f96ced
@@ -46,7 +45,6 @@ require (
 	dario.cat/mergo v1.0.2 // indirect
 	filippo.io/edwards25519 v1.1.0 // indirect
 	github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c // indirect
-	github.com/CloudyKit/fastprinter v0.0.0-20200109182630-33d98a066a53 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/Nvveen/Gotty v0.0.0-20120604004816-cd527374f1e5 // indirect
 	github.com/PuerkitoBio/goquery v1.5.1 // indirect

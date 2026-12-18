@@ -162,42 +162,42 @@ func doAuth() error {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/login.jet", rootPath+"/views/login.jet")
+	err = copyFileFromTemplate("templates/views/login.html", rootPath+"/views/login.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/2fa-recovery-codes.jet", rootPath+"/views/2fa-recovery-codes.jet")
+	err = copyFileFromTemplate("templates/views/2fa-recovery-codes.html", rootPath+"/views/2fa-recovery-codes.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/register.jet", rootPath+"/views/register.jet")
+	err = copyFileFromTemplate("templates/views/register.html", rootPath+"/views/register.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/forgot.jet", rootPath+"/views/forgot.jet")
+	err = copyFileFromTemplate("templates/views/forgot.html", rootPath+"/views/forgot.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/reset-password.jet", rootPath+"/views/reset-password.jet")
+	err = copyFileFromTemplate("templates/views/reset-password.html", rootPath+"/views/reset-password.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/2fa-setup.jet", rootPath+"/views/2fa-setup.jet")
+	err = copyFileFromTemplate("templates/views/2fa-setup.html", rootPath+"/views/2fa-setup.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/2fa-challenge.jet", rootPath+"/views/2fa-challenge.jet")
+	err = copyFileFromTemplate("templates/views/2fa-challenge.html", rootPath+"/views/2fa-challenge.html")
 	if err != nil {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/views/2fa-disable.jet", rootPath+"/views/2fa-disable.jet")
+	err = copyFileFromTemplate("templates/views/2fa-disable.html", rootPath+"/views/2fa-disable.html")
 	if err != nil {
 		return err
 	}

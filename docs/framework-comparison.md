@@ -231,7 +231,7 @@ point of re-checking.
 
 | Feature | Tjo | Gin | Echo | Fiber | Buffalo | Beego | Revel | Iris | GoFr | GoFrame | Encore |
 |---------|----------|-----|------|-------|---------|-------|-------|------|-----|---------|--------|
-| Template Engine | Jet | html/template | html/template | Multi-engine | Plush | Built-in | Built-in | Django/Pug/etc | html/template | gview | None |
+| Template Engine | html/template | html/template | html/template | Multi-engine | Plush | Built-in | Built-in | Django/Pug/etc | html/template | gview | None |
 | Asset Pipeline | Tailwind, in the scaffold | No | No | No | Webpack | No | No | No | No | No | No |
 | Hot Reload | `tjo run --watch` (air) | No | No | No | Yes | Bee | Yes | No | No | gf run | encore run |
 

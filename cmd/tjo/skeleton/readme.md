@@ -104,7 +104,7 @@ go work init . ../tjo ../tjo/email ../tjo/otel ../tjo/sms ../tjo/websocket
 ## Documentation
 
 - [Tjo Framework](https://github.com/jimmitjoo/tjo)
-- [Jet Templates](https://github.com/CloudyKit/jet)
+- [Go html/template](https://pkg.go.dev/html/template)
 - [Chi Router](https://github.com/go-chi/chi)
 
 ## License

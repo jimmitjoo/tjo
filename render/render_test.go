@@ -1,110 +1,98 @@
 package render
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 
+	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/text/language"
 )
 
-var pageData = []struct {
-	name          string
-	renderer      string
-	template      string
-	errorExpected bool
-	errorMessage  string
-}{
-	{"go_page", "go", "home", false, "error rendering go template"},
-	{"go_page_no_template", "go", "no-file", true, "no error while rendering non-existent template, when one is expected"},
-	{"jet_page", "jet", "home", false, "error rendering jet template"},
-	{"jet_page_no_template", "jet", "no-file", true, "no error while rendering non-existent template, when one is expected"},
-	{"invalid_renderer_engine", "foo", "homr", true, "no error rendering with non-existent template engine"},
+type homeData struct {
+	Title string
 }
 
 func TestRender_Page(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/some-url", nil)
 
-	for _, e := range pageData {
-		r, err := http.NewRequest("GET", "/some-url", nil)
+	t.Run("renders existing view", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		renderer := &Render{RootPath: "./testdata"}
 
-		if err != nil {
-			t.Error(err)
+		err := renderer.Page(w, r, "home", homeData{Title: "Tjo"})
+		require.NoError(t, err)
+		assert.Contains(t, w.Body.String(), "<h1>Welcome to Tjo</h1>")
+		assert.Contains(t, w.Body.String(), "<title>Home Page</title>")
+		assert.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"))
+	})
+
+	t.Run("missing view returns error", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		renderer := &Render{RootPath: "./testdata"}
+
+		err := renderer.Page(w, r, "no-file", nil)
+		assert.Error(t, err)
+	})
+}
+
+// TestRender_MissingViewErrorNamesTheView verifies that rendering a view absent
+// from fs.FS returns an error wrapping fs.ErrNotExist and naming the view, and
+// that a leftover .jet file from before v0.17.0 is explicitly named so an
+// upgrading project sees which file still needs converting.
+func TestRender_MissingViewErrorNamesTheView(t *testing.T) {
+	t.Run("missing view from fs.FS names the view", func(t *testing.T) {
+		renderer := &Render{
+			Views: fstest.MapFS{
+				"home.html": {Data: []byte(`<p>ok</p>`)},
+			},
 		}
 
 		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
+		err := renderer.Page(w, r, "orders/show", nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+		assert.Contains(t, err.Error(), "orders/show")
+	})
 
-		testRenderer.Renderer = e.renderer
-		testRenderer.RootPath = "./testdata"
-
-		err = testRenderer.Page(w, r, e.template, nil, nil)
-
-		if e.errorExpected {
-			if err == nil {
-				t.Errorf("%s: %s", e.name, e.errorMessage)
-			}
-		} else {
-			if err != nil {
-				t.Errorf("%s: %s: %s", e.name, e.errorMessage, err.Error())
-			}
+	t.Run("leftover .jet view is explicitly named", func(t *testing.T) {
+		renderer := &Render{
+			Views: fstest.MapFS{
+				"orders/show.jet": {Data: []byte(`<h1>legacy</h1>`)},
+			},
 		}
-	}
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
+		err := renderer.Page(w, r, "orders/show", nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+		assert.Contains(t, err.Error(), "orders/show.jet")
+		assert.Contains(t, err.Error(), "orders/show.html")
+	})
 }
 
-func TestRender_GoPage(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, err := http.NewRequest("GET", "/url", nil)
-
-	if err != nil {
-		t.Error(err)
-	}
-
-	testRenderer.Renderer = "go"
-	testRenderer.RootPath = "./testdata"
-
-	err = testRenderer.Page(w, r, "home", nil, nil)
-
-	if err != nil {
-		t.Error("Error rendering page", err)
-	}
-}
-
-func TestRender_JetPage(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, err := http.NewRequest("GET", "/url", nil)
-
-	if err != nil {
-		t.Error(err)
-	}
-
-	testRenderer.Renderer = "jet"
-	testRenderer.RootPath = "./testdata"
-
-	err = testRenderer.Page(w, r, "home", nil, nil)
-
-	if err != nil {
-		t.Error("Error rendering page", err)
-	}
-}
-
-// TestRender_GoPageEscapesOutput guards against a regression to text/template,
+// TestRender_EscapesOutput guards against a regression to text/template,
 // which performs no contextual escaping and made every interpolated value an
 // XSS sink. See GHSA-2w6x-c7q3-qcgr.
-func TestRender_GoPageEscapesOutput(t *testing.T) {
+func TestRender_EscapesOutput(t *testing.T) {
 	const payload = `<script>alert(1)</script>`
 
-	r, err := http.NewRequest("GET", "/some-url", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := httptest.NewRequest(http.MethodGet, "/some-url", nil)
 	w := httptest.NewRecorder()
 
-	testRenderer.Renderer = "go"
-	testRenderer.RootPath = "./testdata"
-
-	td := &TemplateData{StringMap: map[string]string{"title": payload}}
-	if err := testRenderer.Page(w, r, "home", nil, td); err != nil {
+	renderer := &Render{RootPath: "./testdata"}
+	if err := renderer.Page(w, r, "home", homeData{Title: payload}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -117,137 +105,221 @@ func TestRender_GoPageEscapesOutput(t *testing.T) {
 	}
 }
 
-// TestRender_RejectsWrongDataType covers issue #15. Both renderers did an
-// unchecked type assertion on data, so passing anything other than
-// *TemplateData panicked the request instead of returning an error.
-func TestRender_RejectsWrongDataType(t *testing.T) {
-	for _, renderer := range []string{"go", "jet"} {
-		t.Run(renderer, func(t *testing.T) {
-			r, err := http.NewRequest("GET", "/some-url", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w := httptest.NewRecorder()
-
-			testRenderer.Renderer = renderer
-			testRenderer.RootPath = "./testdata"
-
-			assert.NotPanics(t, func() {
-				err = testRenderer.Page(w, r, "home", nil, map[string]string{"nope": "x"})
-			})
-			assert.Error(t, err, "wrong data type should be an error, not a panic")
-		})
-	}
-}
-
-// TestRender_GoPagePopulatesDefaultData covers the other half of #15: GoPage
-// never called defaultData, so .CSRFToken was empty in every Go template and
-// the documented hidden form input rendered blank.
-func TestRender_GoPagePopulatesDefaultData(t *testing.T) {
-	r, err := http.NewRequest("GET", "/some-url", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+// TestRender_PopulatesDefaultData verifies that request-derived defaults
+// populate both when passing *TemplateData and when passing a typed struct.
+func TestRender_PopulatesDefaultData(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/some-url", nil)
 	w := httptest.NewRecorder()
 
-	testRenderer.Renderer = "go"
-	testRenderer.RootPath = "./testdata"
-	testRenderer.ServerName = "probe-server"
+	renderer := &Render{
+		RootPath:   "./testdata",
+		ServerName: "probe-server",
+	}
 
-	td := &TemplateData{}
-	if err := testRenderer.Page(w, r, "home", nil, td); err != nil {
+	td := &TemplateData{Data: homeData{Title: "Direct"}}
+	if err := renderer.Page(w, r, "home", td); err != nil {
 		t.Fatal(err)
 	}
 
-	assert.Equal(t, "probe-server", td.ServerName,
-		"GoPage did not run defaultData over the template data")
+	assert.Equal(t, "probe-server", td.ServerName, "Page did not run defaultData over TemplateData")
+	assert.Contains(t, w.Body.String(), "Welcome to Direct")
 }
 
-// TestRender_GoPageAcceptsARootedViewName: GoPage used to build the path with
-// Sprintf("%s/views/%s.page.tmpl"), so "/home" and "./home" named the same
-// file as "home". Reading through fs.FS (issue #95) made both an invalid
-// path, and a handler written against the old behaviour answered "pattern
-// matches no files" after an upgrade.
-func TestRender_GoPageAcceptsARootedViewName(t *testing.T) {
-	sources := map[string]Render{
-		"disk":  {Renderer: "go", RootPath: "./testdata"},
-		"fs.FS": {Renderer: "go", Views: os.DirFS("./testdata/views")},
+// TestRender_AcceptsRootedViewName ensures "/home" and "./home" resolve to
+// the same fs.FS path as "home".
+func TestRender_AcceptsRootedViewName(t *testing.T) {
+	sources := map[string]func() *Render{
+		"disk":  func() *Render { return &Render{RootPath: "./testdata"} },
+		"fs.FS": func() *Render { return &Render{Views: os.DirFS("./testdata/views")} },
 	}
 
-	for source, renderer := range sources {
+	for source, makeRenderer := range sources {
+		renderer := makeRenderer()
 		for _, view := range []string{"home", "/home", "./home"} {
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest("GET", "/url", nil)
+			r := httptest.NewRequest(http.MethodGet, "/url", nil)
 
-			if err := renderer.GoPage(w, r, view, nil); err != nil {
-				t.Errorf("%s: GoPage(%q): %v", source, view, err)
+			if err := renderer.Page(w, r, view, nil); err != nil {
+				t.Errorf("%s: Page(%q): %v", source, view, err)
 				continue
 			}
 			if w.Body.Len() == 0 {
-				t.Errorf("%s: GoPage(%q) rendered nothing", source, view)
+				t.Errorf("%s: Page(%q) rendered nothing", source, view)
 			}
 		}
 	}
 }
 
-// TestRender_OnErrorHearsEveryFailure: the generated handlers log a rendering
-// error and return, so the response is a 200 with nothing in it. OnError is
-// how a test, or an application, hears about it anyway. It must be told once
-// per failure whichever of the three entry points the handler used, and not
-// at all when the view rendered.
+// countingFS counts Open calls per file path so tests can observe template caching.
+type countingFS struct {
+	mu    sync.RWMutex
+	inner fstest.MapFS
+	opens map[string]*atomic.Int64
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	c.mu.RLock()
+	if ctr, ok := c.opens[name]; ok {
+		ctr.Add(1)
+	}
+	f, err := c.inner.Open(name)
+	c.mu.RUnlock()
+	return f, err
+}
+
+func (c *countingFS) Stat(name string) (fs.FileInfo, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return fs.Stat(c.inner, name)
+}
+
+func (c *countingFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return fs.ReadDir(c.inner, name)
+}
+
+func (c *countingFS) set(name, content string) {
+	c.mu.Lock()
+	c.inner[name] = &fstest.MapFile{Data: []byte(content)}
+	c.mu.Unlock()
+}
+
+// TestRender_CachesInProductionAndReloadsInDebug verifies that fs.FS templates
+// are parsed once when Debug is false and re-parsed on every request when Debug is true.
+func TestRender_CachesInProductionAndReloadsInDebug(t *testing.T) {
+	t.Run("non-debug caches parsed templates", func(t *testing.T) {
+		opens := &atomic.Int64{}
+		cfs := &countingFS{
+			inner: fstest.MapFS{
+				"layouts/base.html": {Data: []byte(`{{define "base"}}<main>{{block "pageContent" .}}{{end}}</main>{{end}}`)},
+				"home.html":         {Data: []byte(`{{define "pageContent"}}v1:{{.Data.Title}}{{end}}`)},
+			},
+			opens: map[string]*atomic.Int64{"home.html": opens},
+		}
+
+		renderer := &Render{Views: cfs, Debug: false}
+
+		for i := 0; i < 5; i++ {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			require.NoError(t, renderer.Page(w, r, "home", homeData{Title: "ok"}))
+			assert.Equal(t, "<main>v1:ok</main>", w.Body.String())
+		}
+
+		assert.Equal(t, int64(1), opens.Load(), "home.html should be parsed once when Debug is false")
+	})
+
+	t.Run("debug reloads modified templates", func(t *testing.T) {
+		cfs := &countingFS{
+			inner: fstest.MapFS{
+				"home.html": {Data: []byte(`<p>version-1</p>`)},
+			},
+			opens: map[string]*atomic.Int64{},
+		}
+
+		renderer := &Render{Views: cfs, Debug: true}
+
+		w1 := httptest.NewRecorder()
+		require.NoError(t, renderer.Page(w1, httptest.NewRequest(http.MethodGet, "/", nil), "home", nil))
+		assert.Equal(t, "<p>version-1</p>", w1.Body.String())
+
+		cfs.set("home.html", `<p>version-2</p>`)
+
+		w2 := httptest.NewRecorder()
+		require.NoError(t, renderer.Page(w2, httptest.NewRequest(http.MethodGet, "/", nil), "home", nil))
+		assert.Equal(t, "<p>version-2</p>", w2.Body.String())
+	})
+}
+
+// TestRender_ConcurrentPerRequestI18n verifies that cached templates stay
+// race-free and isolate per-request translation functions across goroutines.
+func TestRender_ConcurrentPerRequestI18n(t *testing.T) {
+	cat := i18n.New(language.English)
+	require.NoError(t, cat.Load(fstest.MapFS{
+		"en.json": {Data: []byte(`{"greeting": "Hello"}`)},
+		"sv.json": {Data: []byte(`{"greeting": "Hej"}`)},
+	}, "*.json"))
+
+	renderer := &Render{
+		Debug: false,
+		Views: fstest.MapFS{
+			"hello.html": {Data: []byte(`<span lang="{{.Lang}}">{{ t "greeting" }} {{.Data.Name}}</span>`)},
+		},
+	}
+
+	type page struct{ Name string }
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			lang := "en"
+			wantGreeting := "Hello"
+			if idx%2 == 1 {
+				lang = "sv"
+				wantGreeting = "Hej"
+			}
+
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("Accept-Language", lang)
+
+			w := httptest.NewRecorder()
+			cat.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				err := renderer.Page(w, r, "hello", page{Name: "World"})
+				assert.NoError(t, err)
+			})).ServeHTTP(w, r)
+
+			assert.Contains(t, w.Body.String(), wantGreeting+" World")
+		}(i)
+	}
+	wg.Wait()
+}
+
+// TestRender_OnErrorHearsEveryFailure ensures OnError is notified once per
+// rendering failure and never on a successful render.
 func TestRender_OnErrorHearsEveryFailure(t *testing.T) {
 	var heard []string
-	renderer := Render{
+	renderer := &Render{
 		RootPath: "./testdata",
-		JetViews: views,
 		OnError:  func(view string, err error) { heard = append(heard, view+": "+err.Error()) },
 	}
-	request := func() (*httptest.ResponseRecorder, *http.Request) {
-		return httptest.NewRecorder(), httptest.NewRequest("GET", "/url", nil)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/url", nil)
+	err := renderer.Page(w, r, "no-such-view", nil)
+	if err == nil {
+		t.Fatal("a view that does not exist rendered")
+	}
+	if len(heard) != 1 || !strings.HasPrefix(heard[0], "no-such-view: ") {
+		t.Errorf("OnError heard %q, want one failure naming the view", heard)
 	}
 
-	calls := map[string]func(view string) error{
-		"Page, jet": func(view string) error {
-			renderer.Renderer = "jet"
-			w, r := request()
-			return renderer.Page(w, r, view, nil, nil)
-		},
-		"Page, go": func(view string) error {
-			renderer.Renderer = "go"
-			w, r := request()
-			return renderer.Page(w, r, view, nil, nil)
-		},
-		"Page, no engine": func(view string) error {
-			renderer.Renderer = ""
-			w, r := request()
-			return renderer.Page(w, r, view, nil, nil)
-		},
-		"JetPage": func(view string) error {
-			w, r := request()
-			return renderer.JetPage(w, r, view, nil, nil)
-		},
-		"GoPage": func(view string) error {
-			w, r := request()
-			return renderer.GoPage(w, r, view, nil)
-		},
+	heard = nil
+	w = httptest.NewRecorder()
+	if err := renderer.Page(w, r, "home", nil); err != nil || len(heard) != 0 {
+		t.Errorf("successful render: err=%v, OnError heard %q", err, heard)
 	}
+}
 
-	for name, call := range calls {
-		heard = nil
-		err := call("no-such-view")
-		if err == nil {
-			t.Errorf("%s: a view that does not exist rendered", name)
+// TestTemplateDataHasNoLegacyMaps guards issue #111: TemplateData must drop
+// IntMap, StringMap, and FloatMap and allow typed Go structs in Data (any).
+func TestTemplateDataHasNoLegacyMaps(t *testing.T) {
+	rt := reflect.TypeOf(TemplateData{})
+	for _, legacy := range []string{"IntMap", "StringMap", "FloatMap"} {
+		if _, ok := rt.FieldByName(legacy); ok {
+			t.Errorf("TemplateData still has legacy %s field", legacy)
 		}
-		if len(heard) != 1 || !strings.HasPrefix(heard[0], "no-such-view: ") {
-			t.Errorf("%s: OnError heard %q, want the one failure, naming the view", name, heard)
-		}
-
-		if name == "Page, no engine" {
-			continue
-		}
-		heard = nil
-		if err := call("home"); err != nil || len(heard) != 0 {
-			t.Errorf("%s: a view that rendered: err=%v, OnError heard %q", name, err, heard)
-		}
+	}
+	dataField, ok := rt.FieldByName("Data")
+	if !ok {
+		t.Fatal("TemplateData is missing Data field")
+	}
+	if dataField.Type != reflect.TypeOf((*any)(nil)).Elem() {
+		t.Errorf("TemplateData.Data has type %v, want any", dataField.Type)
+	}
+	if _, ok := reflect.TypeOf(Render{}).FieldByName("JetViews"); ok {
+		t.Error("Render still exposes JetViews")
 	}
 }

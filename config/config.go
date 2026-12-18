@@ -152,7 +152,7 @@ func Load() (*Config, error) {
 	cfg.App.Name = os.Getenv("APP_NAME")
 	cfg.App.Debug = envBool("DEBUG", false)
 	cfg.App.EncryptionKey = os.Getenv("KEY")
-	cfg.App.Renderer = envDefault("RENDERER", "jet")
+	cfg.App.Renderer = envDefault("RENDERER", "go")
 	cfg.App.Cache = os.Getenv("CACHE")
 	cfg.App.SMSProvider = os.Getenv("SMS_PROVIDER")
 

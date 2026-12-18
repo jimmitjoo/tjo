@@ -80,7 +80,7 @@ var tjoClaims = map[string]claim{
 	"LLM chat / tools / embeddings":  {find: fileExists("llm/llm.go")},
 	"Vector search in query builder": {find: sourceContains("database/vector.go", "func (qb *QueryBuilder) Nearest(")},
 	"MCP server":                     {find: fileExists("cmd/tjo/mcp.go"), count: countMCPTools},
-	"Template Engine":                {find: required("github.com/CloudyKit/jet/v6")},
+	"Template Engine":                {find: sourceContains("render/render.go", `"html/template"`)},
 	"Hot Reload":                     {find: sourceContains("cmd/tjo/main.go", `arg2 == "--watch"`)},
 	"WebDAV":                         {find: never},
 	"OpenTelemetry":                  {find: fileExists("otel/module.go")},

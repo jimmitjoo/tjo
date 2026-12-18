@@ -2,41 +2,55 @@ package render
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"text/template/parse"
 
-	"github.com/CloudyKit/jet/v6"
 	"github.com/alexedwards/scs/v2"
 	"github.com/jimmitjoo/tjo/i18n"
 )
 
+// Render renders HTML views using Go's standard html/template package.
+//
+// Templates are read from Views (an fs.FS) or from RootPath/views on disk when
+// Views is nil. When Debug is false, parsed templates are cached in memory per
+// view name; when Debug is true, templates are re-parsed on every request.
 type Render struct {
-	Renderer string
-	RootPath string
-	Secure   bool
-
-	// Views is where GoPage reads templates. Nil means RootPath/views on disk.
-	Views fs.FS
-
+	RootPath   string
+	Secure     bool
+	Debug      bool
 	Port       string
 	ServerName string
-	JetViews   *jet.Set
-	Session    *scs.SessionManager
+
+	// Views is where templates are read from. Nil means RootPath/views on disk.
+	Views fs.FS
+
+	// Funcs registers application-defined template functions. Built-in i18n
+	// functions ("t" and "n") are always available per request.
+	Funcs template.FuncMap
+
+	Session *scs.SessionManager
 
 	// OnError, when set, is told about every view that failed to render,
 	// before the error goes back to the handler. The handlers tjo generates
-	// log that error and return, which leaves a 200 with an empty body:
-	// tjotest sets this to fail the test instead, and an application can set
-	// it to count or report what its handlers let pass.
+	// log that error and return, or answer 500: tjotest sets this to fail the
+	// test instead, and an application can set it to count or report failures.
 	OnError func(view string, err error)
+
+	cacheMu sync.RWMutex
+	cache   map[string]*cachedTemplate
+}
+
+type cachedTemplate struct {
+	tmpl     *template.Template
+	execName string
 }
 
 // failed tells OnError about err, if there is one, and passes it on.
@@ -47,48 +61,35 @@ func (g *Render) failed(view string, err error) error {
 	return err
 }
 
-// TemplateData holds data that is automatically passed to all templates.
-// These variables are available in your Jet or Go templates:
+// TemplateData is the root value passed to every HTML template.
 //
-// Automatically Populated (via defaultData):
-//   - CSRFToken: CSRF protection token for forms. Use in forms like:
-//     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+// Request-derived fields are populated automatically on every render:
+//   - CSRFToken: CSRF protection token for forms (<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">)
 //   - Flash: One-time flash message from session (auto-removed after display)
 //   - Error: One-time error message from session (auto-removed after display)
 //   - IsAuthenticated: True if "userID" exists in session
+//   - Lang: Negotiated BCP 47 tag, for <html lang="{{.Lang}}">
+//   - Dir: "ltr" or "rtl", for <html dir="{{.Dir}}">
 //   - Secure: Whether the connection is HTTPS
 //   - ServerName: The server name from configuration
 //   - Port: The port the server is running on
 //
-// User-Provided Data Maps:
-//   - IntMap: For passing integer values to templates
-//   - StringMap: For passing string values to templates
-//   - FloatMap: For passing float values to templates
-//   - Data: For passing any other data to templates
+// Pass any typed Go struct directly to Page(w, r, view, myStruct); it is
+// wrapped in TemplateData and exposed to the template as .Data:
 //
-// Example usage in handler:
-//
-//	td := &render.TemplateData{
-//	    StringMap: map[string]string{"title": "My Page"},
-//	    Data: map[string]interface{}{"users": users},
+//	type homePage struct {
+//	    Title string
 //	}
-//	h.render(w, r, "users", nil, td)
+//	err := h.App.HTTP.Render.Page(w, r, "home", homePage{Title: "Welcome"})
 //
-// Example usage in template (Jet):
+// In the template:
 //
-//	<h1>{{ .StringMap.title }}</h1>
+//	<h1>{{ .Data.Title }}</h1>
 //	{{ if .Flash }}<div class="alert">{{ .Flash }}</div>{{ end }}
-//	{{ if .Error }}<div class="error">{{ .Error }}</div>{{ end }}
-//	<form>
-//	    <input type="hidden" name="csrf_token" value="{{ .CSRFToken }}">
-//	</form>
+//	<input type="hidden" name="csrf_token" value="{{ .CSRFToken }}">
 type TemplateData struct {
-	IsAuthenticated bool                   // True if user is logged in (userID in session)
-	IntMap          map[string]int         // Integer values to pass to template
-	StringMap       map[string]string      // String values to pass to template
-	FloatMap        map[string]float32     // Float values to pass to template
-	Data            map[string]interface{} // Any other data to pass to template
-	CSRFToken       string                 // CSRF protection token for forms
+	IsAuthenticated bool   // True if user is logged in (userID in session)
+	CSRFToken       string // CSRF protection token for forms
 
 	// Lang is the negotiated BCP 47 tag, for <html lang="...">.
 	Lang string
@@ -100,25 +101,24 @@ type TemplateData struct {
 	Secure     bool   // True if HTTPS
 	Error      string // One-time error message (from session)
 	Flash      string // One-time flash message (from session)
+
+	// Data holds the typed page-specific value passed by the handler.
+	Data any
 }
 
 func (g *Render) defaultData(td *TemplateData, r *http.Request) *TemplateData {
-
 	td.Secure = g.Secure
 	td.ServerName = g.ServerName
 	td.Port = g.Port
+
 	// The token lives in the session, so the renderer reads it from there
 	// rather than from a package-level helper that depends on being inside a
 	// particular middleware. See csrf.go.
 	if g.Session != nil {
 		td.CSRFToken = g.Session.GetString(r.Context(), "_csrf_token")
-	}
-
-	if g.Session != nil {
 		if g.Session.Exists(r.Context(), "userID") {
 			td.IsAuthenticated = true
 		}
-
 		td.Error = g.Session.PopString(r.Context(), "error")
 		td.Flash = g.Session.PopString(r.Context(), "flash")
 	}
@@ -130,120 +130,203 @@ func (g *Render) defaultData(td *TemplateData, r *http.Request) *TemplateData {
 	return td
 }
 
-func (g *Render) Page(w http.ResponseWriter, r *http.Request, view string, variables, data interface{}) error {
-
-	switch strings.ToLower(g.Renderer) {
-	case "go":
-		return g.GoPage(w, r, view, data)
-	case "jet":
-		return g.JetPage(w, r, view, variables, data)
-	default:
-
-	}
-
-	return g.failed(view, errors.New("no rendering engine specified"))
+// Page renders an HTML template view with typed page data.
+//
+// data may be nil, a *TemplateData / TemplateData, or any typed Go struct or
+// value (which is placed into TemplateData.Data alongside the automatic
+// request-derived fields).
+func (g *Render) Page(w http.ResponseWriter, r *http.Request, view string, data any) error {
+	return g.failed(view, g.page(w, r, view, data))
 }
 
-// GoPage renders a standard Go template
-func (g *Render) GoPage(w http.ResponseWriter, r *http.Request, view string, data interface{}) error {
-	return g.failed(view, g.goPage(w, r, view, data))
-}
-
-func (g *Render) goPage(w http.ResponseWriter, r *http.Request, view string, data interface{}) error {
-
+func (g *Render) page(w http.ResponseWriter, r *http.Request, view string, data any) error {
 	views := g.Views
 	if views == nil {
 		views = os.DirFS(filepath.Join(g.RootPath, "views"))
 	}
 
-	// An fs.FS name is unrooted: "/home" and "./home" are invalid there, and
-	// both worked while this built an OS path with Sprintf. Jet's loader
-	// (fsLoader in the root package) normalises the same way.
+	// An fs.FS name is unrooted: "/home" and "./home" are invalid there, so
+	// normalize before stat/parse.
 	name := strings.TrimPrefix(path.Clean("/"+view), "/")
 
-	tmpl, err := template.ParseFS(views, name+".page.tmpl")
-
+	ct, err := g.loadTemplate(views, name)
 	if err != nil {
 		return err
 	}
 
-	td := &TemplateData{}
-	if data != nil {
-		var ok bool
-		td, ok = data.(*TemplateData)
-		if !ok {
-			return fmt.Errorf("render: data must be *TemplateData, got %T", data)
+	var td *TemplateData
+	switch v := data.(type) {
+	case nil:
+		td = &TemplateData{}
+	case *TemplateData:
+		if v == nil {
+			td = &TemplateData{}
+		} else {
+			td = v
 		}
+	case TemplateData:
+		copyVal := v
+		td = &copyVal
+	default:
+		td = &TemplateData{Data: v}
+	}
+	td = g.defaultData(td, r)
+
+	// Clone before binding request-scoped translation helpers so the cached
+	// template is never executed or mutated directly across concurrent requests.
+	execTmpl, err := ct.tmpl.Clone()
+	if err != nil {
+		return err
 	}
 
-	// JetPage has always done this; GoPage did not, so .CSRFToken was the
-	// empty string in every Go template -- including the hidden input this
-	// package's own doc comment tells users to put in their forms.
-	td = g.defaultData(td, r)
+	printer := i18n.From(r.Context())
+	execTmpl.Funcs(template.FuncMap{
+		"t": func(key string, args ...any) string { return printer.T(key, args...) },
+		"n": func(key string, count int, args ...any) string { return printer.N(key, count, args...) },
+	})
 
 	// Execute into a buffer rather than directly to w: a template that fails
 	// halfway would otherwise have already committed HTTP 200 and partial HTML
 	// before the handler can respond with Error500.
 	var buf bytes.Buffer
-	if err = tmpl.Execute(&buf, td); err != nil {
+	if err := execTmpl.ExecuteTemplate(&buf, ct.execName, td); err != nil {
 		return err
 	}
 
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	}
 	_, err = buf.WriteTo(w)
 	return err
 }
 
-// JetPage renders a template using the jet templating language
-func (g *Render) JetPage(w http.ResponseWriter, r *http.Request, templateName string, variables, data interface{}) error {
-	return g.failed(templateName, g.jetPage(w, r, templateName, variables, data))
-}
-
-func (g *Render) jetPage(w http.ResponseWriter, r *http.Request, templateName string, variables, data interface{}) error {
-	var vars jet.VarMap
-
-	if variables == nil {
-		vars = make(jet.VarMap)
-	} else {
-		vars = variables.(jet.VarMap)
-	}
-
-	td := &TemplateData{}
-	if data != nil {
-		var ok bool
-		td, ok = data.(*TemplateData)
-		if !ok {
-			return fmt.Errorf("render: data must be *TemplateData, got %T", data)
+func (g *Render) loadTemplate(views fs.FS, name string) (*cachedTemplate, error) {
+	if !g.Debug {
+		g.cacheMu.RLock()
+		ct := g.cache[name]
+		g.cacheMu.RUnlock()
+		if ct != nil {
+			return ct, nil
 		}
 	}
 
-	td = g.defaultData(td, r)
-
-	// Translation reaches a Jet template as variables rather than as global
-	// functions, because the language is per request and a Jet set's globals
-	// are shared by every request that uses it.
-	//
-	//	{{ t("auth.invalid_credentials") }}
-	//	{{ n("cart.items", count, "count", count) }}
-	printer := i18n.From(r.Context())
-	vars.Set("t", func(key string, args ...interface{}) string { return printer.T(key, args...) })
-	vars.Set("n", func(key string, count int, args ...interface{}) string { return printer.N(key, count, args...) })
-	vars.Set("lang", td.Lang)
-	vars.Set("dir", td.Dir)
-
-	t, err := g.JetViews.GetTemplate(fmt.Sprintf("%s.jet", templateName))
+	ct, err := g.parseView(views, name)
 	if err != nil {
-		log.Println(err)
-		return err
+		return nil, err
 	}
 
-	// Buffer execution before writing to w so a mid-template error does not
-	// commit HTTP 200 with partial HTML before the handler calls Error500.
-	var buf bytes.Buffer
-	if err = t.Execute(&buf, vars, td); err != nil {
-		log.Println(err)
-		return err
+	if !g.Debug {
+		g.cacheMu.Lock()
+		if g.cache == nil {
+			g.cache = make(map[string]*cachedTemplate)
+		}
+		g.cache[name] = ct
+		g.cacheMu.Unlock()
 	}
 
-	_, err = buf.WriteTo(w)
-	return err
+	return ct, nil
+}
+
+func (g *Render) parseView(views fs.FS, name string) (*cachedTemplate, error) {
+	pagePath, err := resolveViewPath(views, name)
+	if err != nil {
+		return nil, err
+	}
+
+	shared := collectSharedTemplates(views, pagePath)
+	files := append(shared, pagePath)
+
+	funcs := template.FuncMap{
+		"t": func(key string, args ...any) string { return key },
+		"n": func(key string, count int, args ...any) string { return key },
+	}
+	for k, v := range g.Funcs {
+		funcs[k] = v
+	}
+
+	pageBase := path.Base(pagePath)
+	tmpl, err := template.New(pageBase).Funcs(funcs).ParseFS(views, files...)
+	if err != nil {
+		return nil, err
+	}
+
+	execName := pageBase
+	if tmpl.Lookup("base") != nil && !templateHasBody(tmpl.Lookup(pageBase)) {
+		execName = "base"
+	}
+
+	return &cachedTemplate{
+		tmpl:     tmpl,
+		execName: execName,
+	}, nil
+}
+
+func resolveViewPath(views fs.FS, name string) (string, error) {
+	var candidates []string
+	switch path.Ext(name) {
+	case ".html", ".gohtml", ".tmpl":
+		candidates = []string{name}
+	default:
+		candidates = []string{name + ".html", name + ".gohtml", name + ".page.tmpl"}
+	}
+
+	for _, candidate := range candidates {
+		info, err := fs.Stat(views, candidate)
+		if err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+
+	if path.Ext(name) == "" {
+		legacy := name + ".jet"
+		if info, err := fs.Stat(views, legacy); err == nil && !info.IsDir() {
+			return "", fmt.Errorf("render: view %q not found as %s.html, found legacy %s (Jet was removed in v0.17.0; convert it to %s.html): %w",
+				name, name, legacy, name, fs.ErrNotExist)
+		}
+	}
+
+	return "", fmt.Errorf("render: view %q not found: %w", name, fs.ErrNotExist)
+}
+
+func collectSharedTemplates(views fs.FS, exclude string) []string {
+	patterns := []string{
+		"layouts/*.html",
+		"layouts/*.gohtml",
+		"layouts/*.tmpl",
+		"partials/*.html",
+		"partials/*.gohtml",
+		"partials/*.tmpl",
+	}
+
+	var files []string
+	seen := map[string]bool{exclude: true}
+	for _, pattern := range patterns {
+		matches, err := fs.Glob(views, pattern)
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			if !seen[m] {
+				seen[m] = true
+				files = append(files, m)
+			}
+		}
+	}
+	return files
+}
+
+// templateHasBody reports whether t has any non-whitespace nodes at top level.
+// A view file consisting purely of {{define "..."}} blocks for a shared base
+// layout has an empty root tree and renders via the "base" template instead.
+func templateHasBody(t *template.Template) bool {
+	if t == nil || t.Tree == nil || t.Tree.Root == nil {
+		return false
+	}
+	for _, node := range t.Tree.Root.Nodes {
+		if txt, ok := node.(*parse.TextNode); ok && len(bytes.TrimSpace(txt.Text)) == 0 {
+			continue
+		}
+		return true
+	}
+	return false
 }

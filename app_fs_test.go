@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-
-	"github.com/jimmitjoo/tjo/render"
 )
 
 // setEnvOnly configures an application through the environment alone, the way
@@ -20,7 +18,7 @@ func setEnvOnly(t *testing.T) {
 	for k, v := range map[string]string{
 		"APP_NAME": "FromEnv", "DEBUG": "false", "PORT": "4000",
 		"SESSION_TYPE": "cookie", "COOKIE_NAME": "tjo", "COOKIE_LIFETIME": "1440",
-		"DATABASE_TYPE": "", "CACHE": "", "RENDERER": "jet",
+		"DATABASE_TYPE": "", "CACHE": "", "RENDERER": "go",
 		"KEY": "12345678901234567890123456789012",
 	} {
 		t.Setenv(k, v)
@@ -55,9 +53,9 @@ func TestNewReadsViewsFromAFileSystem(t *testing.T) {
 	setEnvOnly(t)
 
 	g := &Tjo{Views: fstest.MapFS{
-		"layouts/base.jet": {Data: []byte(`<main>{{ yield body() }}</main>`)},
-		"home.jet":         {Data: []byte(`{{ extends "./layouts/base.jet" }}{{ block body() }}from the binary{{ end }}`)},
-		"home.page.tmpl":   {Data: []byte(`go template from the binary`)},
+		"layouts/base.html": {Data: []byte(`{{define "base"}}<main>{{block "pageContent" .}}{{end}}</main>{{end}}`)},
+		"home.html":         {Data: []byte(`{{define "pageContent"}}from the binary{{end}}`)},
+		"plain.html":        {Data: []byte(`standalone from the binary`)},
 	}}
 	if err := g.New(t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -65,18 +63,18 @@ func TestNewReadsViewsFromAFileSystem(t *testing.T) {
 
 	// Through the router: rendering reads the session, which only the
 	// router's middleware puts in the request.
-	g.HTTP.Router.Get("/jet", func(w http.ResponseWriter, r *http.Request) {
-		if err := g.HTTP.Render.JetPage(w, r, "home", nil, nil); err != nil {
-			t.Errorf("JetPage: %v", err)
+	g.HTTP.Router.Get("/layout", func(w http.ResponseWriter, r *http.Request) {
+		if err := g.HTTP.Render.Page(w, r, "home", nil); err != nil {
+			t.Errorf("Page(home): %v", err)
 		}
 	})
-	g.HTTP.Router.Get("/go", func(w http.ResponseWriter, r *http.Request) {
-		if err := g.HTTP.Render.GoPage(w, r, "home", &render.TemplateData{}); err != nil {
-			t.Errorf("GoPage: %v", err)
+	g.HTTP.Router.Get("/plain", func(w http.ResponseWriter, r *http.Request) {
+		if err := g.HTTP.Render.Page(w, r, "plain", nil); err != nil {
+			t.Errorf("Page(plain): %v", err)
 		}
 	})
 
-	for url, want := range map[string]string{"/jet": "<main>from the binary</main>", "/go": "go template from the binary"} {
+	for url, want := range map[string]string{"/layout": "<main>from the binary</main>", "/plain": "standalone from the binary"} {
 		w := httptest.NewRecorder()
 		g.HTTP.Router.ServeHTTP(w, httptest.NewRequest("GET", url, nil))
 		if got := w.Body.String(); got != want {

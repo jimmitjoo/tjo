@@ -1,7 +1,9 @@
 package tjo
 
 import (
+	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -43,6 +45,7 @@ func TestCoreLinksNoOptInModule(t *testing.T) {
 		"github.com/sendgrid/",
 		"github.com/mailgun/",
 		"github.com/SparkPost/",
+		"github.com/CloudyKit/",
 	}
 
 	deps := strings.Fields(string(out))
@@ -55,4 +58,20 @@ func TestCoreLinksNoOptInModule(t *testing.T) {
 		}
 	}
 	t.Logf("the core links %d packages", len(deps))
+}
+
+// TestNoJetDependencyOrServiceField guards issue #111: Jet is replaced by
+// stdlib html/template, so go.mod must not require CloudyKit/jet and
+// HTTPService must not expose JetViews.
+func TestNoJetDependencyOrServiceField(t *testing.T) {
+	goMod, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(goMod), "github.com/CloudyKit/") {
+		t.Error("go.mod still references github.com/CloudyKit/")
+	}
+	if _, ok := reflect.TypeOf(HTTPService{}).FieldByName("JetViews"); ok {
+		t.Error("HTTPService still exposes JetViews")
+	}
 }

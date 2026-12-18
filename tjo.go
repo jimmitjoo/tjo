@@ -4,20 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/CloudyKit/jet/v6"
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/config"
@@ -251,21 +248,13 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		return err
 	}
 
-	// Setup Jet template engine
+	// Setup view and migration file systems
 	if g.Views == nil {
 		g.Views = os.DirFS(filepath.Join(rootPath, "views"))
 	}
 	if g.Migrations == nil {
 		g.Migrations = os.DirFS(filepath.Join(rootPath, "migrations"))
 	}
-
-	var views *jet.Set
-	if g.Debug {
-		views = jet.NewSet(fsLoader{g.Views}, jet.InDevelopmentMode())
-	} else {
-		views = jet.NewSet(fsLoader{g.Views})
-	}
-	g.HTTP.JetViews = views
 
 	g.createRenderer()
 
@@ -540,12 +529,13 @@ func (g *Tjo) setupStructuredLogging() {
 
 func (g *Tjo) createRenderer() {
 	myRenderer := render.Render{
-		Renderer: g.Config.App.Renderer,
-		RootPath: g.RootPath,
-		Views:    g.Views,
-		Port:     strconv.Itoa(g.Config.Server.Port),
-		JetViews: g.HTTP.JetViews,
-		Session:  g.HTTP.Session,
+		RootPath:   g.RootPath,
+		Views:      g.Views,
+		Debug:      g.Debug,
+		Port:       strconv.Itoa(g.Config.Server.Port),
+		ServerName: g.Config.Server.ServerName,
+		Secure:     g.Config.Server.Secure,
+		Session:    g.HTTP.Session,
 	}
 
 	g.HTTP.Render = &myRenderer
@@ -674,23 +664,6 @@ func (g *Tjo) HasModule(name string) bool {
 		return false
 	}
 	return g.Modules.Has(name)
-}
-
-// fsLoader serves Jet templates from an fs.FS. Jet asks for absolute,
-// slash-separated paths ("/layouts/base.jet"); fs.FS wants them unrooted.
-type fsLoader struct{ fsys fs.FS }
-
-func (l fsLoader) name(template string) string {
-	return strings.TrimPrefix(path.Clean("/"+template), "/")
-}
-
-func (l fsLoader) Exists(template string) bool {
-	info, err := fs.Stat(l.fsys, l.name(template))
-	return err == nil && !info.IsDir()
-}
-
-func (l fsLoader) Open(template string) (io.ReadCloser, error) {
-	return l.fsys.Open(l.name(template))
 }
 
 // setupSQLQueue creates the job and workflow tables and points every queue

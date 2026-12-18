@@ -12,7 +12,6 @@ import (
 	"testing/fstest"
 
 	"github.com/jimmitjoo/tjo"
-	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
 
@@ -186,7 +185,7 @@ func TestAViewThatCannotBeRenderedFailsTheTest(t *testing.T) {
 
 	app.Router().Get("/widgets", func(w http.ResponseWriter, r *http.Request) {
 		// As generated.
-		err := app.HTTP.Render.Page(w, r, "widgets/index", nil, nil)
+		err := app.HTTP.Render.Page(w, r, "widgets/index", nil)
 		if err != nil {
 			app.Logging.Logger.Error(err.Error())
 		}
@@ -209,7 +208,7 @@ func TestViewsComeFromTheModuleUnderTest(t *testing.T) {
 	module := t.TempDir()
 	for name, content := range map[string]string{
 		"go.mod":                 "module myapp\n",
-		"views/home.jet":         `<h1>{{ .Data["title"] }}</h1>`,
+		"views/home.html":        `<h1>{{ .Data.Title }}</h1>`,
 		"handlers/handlers.go":   "package handlers\n",
 		"handlers/deep/.gitkeep": "",
 	} {
@@ -226,8 +225,8 @@ func TestViewsComeFromTheModuleUnderTest(t *testing.T) {
 
 	app := tjotest.New(t)
 	app.Router().Get("/", func(w http.ResponseWriter, r *http.Request) {
-		data := &render.TemplateData{Data: map[string]interface{}{"title": "Home"}}
-		if err := app.HTTP.Render.Page(w, r, "home", nil, data); err != nil {
+		data := struct{ Title string }{Title: "Home"}
+		if err := app.HTTP.Render.Page(w, r, "home", data); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
@@ -238,10 +237,10 @@ func TestViewsComeFromTheModuleUnderTest(t *testing.T) {
 
 	// Views given through an Option are the application's choice, and win.
 	embedded := tjotest.New(t, func(a *tjo.Tjo) {
-		a.Views = fstest.MapFS{"home.jet": {Data: []byte(`from the binary`)}}
+		a.Views = fstest.MapFS{"home.html": {Data: []byte(`from the binary`)}}
 	})
 	embedded.Router().Get("/", func(w http.ResponseWriter, r *http.Request) {
-		if err := embedded.HTTP.Render.Page(w, r, "home", nil, nil); err != nil {
+		if err := embedded.HTTP.Render.Page(w, r, "home", nil); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
