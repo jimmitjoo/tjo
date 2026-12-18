@@ -149,31 +149,49 @@ func (m *Machine[S]) Transition(ctx context.Context, tx *sql.Tx, id string, from
 }
 
 // MigrateHistory creates tjo_state_history, shared by every machine and told
-// apart by entity. created_at is Unix milliseconds.
+// apart by entity, skipping what exists so a role that may only read and
+// write rows still starts. created_at is Unix milliseconds.
 func MigrateHistory(ctx context.Context, db *sql.DB, dialect jobs.Dialect) error {
-	var stmts []string
+	id, key, index := "INTEGER PRIMARY KEY AUTOINCREMENT", "VARCHAR(191)", ""
 	switch dialect {
 	case jobs.DialectPostgres:
-		stmts = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_state_history (id BIGSERIAL PRIMARY KEY, entity VARCHAR(64) NOT NULL,
-				entity_id VARCHAR(191) NOT NULL, from_state VARCHAR(64) NOT NULL, to_state VARCHAR(64) NOT NULL, created_at BIGINT NOT NULL)`,
-			`CREATE INDEX IF NOT EXISTS tjo_state_history_entity ON tjo_state_history (entity, entity_id)`,
-		}
+		id = "BIGSERIAL PRIMARY KEY"
 	case jobs.DialectMySQL:
-		stmts = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_state_history (id BIGINT AUTO_INCREMENT PRIMARY KEY, entity VARCHAR(64) NOT NULL,
-				entity_id VARCHAR(191) NOT NULL, from_state VARCHAR(64) NOT NULL, to_state VARCHAR(64) NOT NULL, created_at BIGINT NOT NULL,
-				INDEX tjo_state_history_entity (entity, entity_id))`,
-		}
-	default:
-		stmts = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_state_history (id INTEGER PRIMARY KEY AUTOINCREMENT, entity VARCHAR(64) NOT NULL,
-				entity_id VARCHAR(191) NOT NULL, from_state VARCHAR(64) NOT NULL, to_state VARCHAR(64) NOT NULL, created_at BIGINT NOT NULL)`,
-			`CREATE INDEX IF NOT EXISTS tjo_state_history_entity ON tjo_state_history (entity, entity_id)`,
-		}
+		id = "BIGINT AUTO_INCREMENT PRIMARY KEY"
+		key = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" // IDs are case-sensitive everywhere
+		index = ", INDEX tjo_state_history_entity (entity, entity_id)"
 	}
-	for _, q := range stmts {
-		if _, err := db.ExecContext(ctx, q); err != nil {
+	objects := []struct{ name, ddl string }{{"tjo_state_history", `CREATE TABLE tjo_state_history (id ` + id + `,
+		entity VARCHAR(64) NOT NULL, entity_id ` + key + ` NOT NULL, from_state VARCHAR(64) NOT NULL,
+		to_state VARCHAR(64) NOT NULL, created_at BIGINT NOT NULL` + index + `)`}}
+	if dialect != jobs.DialectMySQL {
+		objects = append(objects, struct{ name, ddl string }{"tjo_state_history_entity",
+			`CREATE INDEX tjo_state_history_entity ON tjo_state_history (entity, entity_id)`})
+	}
+	exists := func(name string) (bool, error) {
+		q := `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`
+		switch dialect {
+		case jobs.DialectPostgres:
+			q = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`
+		case jobs.DialectMySQL:
+			q = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
+		}
+		var n int
+		err := db.QueryRowContext(ctx, q, name).Scan(&n)
+		return n > 0, err
+	}
+	for _, o := range objects {
+		ok, err := exists(o.name)
+		if err != nil {
+			return fmt.Errorf("statemachine: migrate: %w", err)
+		}
+		if ok {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, o.ddl); err != nil {
+			if again, _ := exists(o.name); again { // created concurrently
+				continue
+			}
 			return fmt.Errorf("statemachine: migrate: %w", err)
 		}
 	}

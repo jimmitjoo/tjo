@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -71,50 +72,70 @@ func New(db *sql.DB, dialect jobs.Dialect) *Store {
 // tjotest.Travel moves reservations toward expiry).
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
-// Migrate creates the tables. Expiry is stored as Unix milliseconds, so it
-// compares the same on every database whatever its time zone handling.
+// Migrate creates the tables, skipping what exists, so an application whose
+// database role may only read and write rows still starts once they are
+// there. Expiry is stored as Unix milliseconds, so it compares the same on
+// every database whatever its time zone handling.
 func (s *Store) Migrate(ctx context.Context) error {
-	var stmts []string
-	switch s.dialect {
-	case jobs.DialectMySQL:
-		stmts = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_inventory (
-				sku VARCHAR(191) NOT NULL PRIMARY KEY,
-				on_hand BIGINT NOT NULL,
-				reserved BIGINT NOT NULL DEFAULT 0,
-				CONSTRAINT tjo_inventory_bounds CHECK (reserved >= 0 AND reserved <= on_hand))`,
-			`CREATE TABLE IF NOT EXISTS tjo_inventory_reservations (
-				reference VARCHAR(191) NOT NULL,
-				sku VARCHAR(191) NOT NULL,
-				quantity BIGINT NOT NULL,
-				state VARCHAR(16) NOT NULL,
-				expires_at BIGINT NOT NULL,
-				PRIMARY KEY (reference, sku),
-				INDEX tjo_inventory_reservations_expiry (state, expires_at))`,
-		}
-	default:
-		stmts = []string{
-			`CREATE TABLE IF NOT EXISTS tjo_inventory (
-				sku VARCHAR(191) NOT NULL PRIMARY KEY,
-				on_hand BIGINT NOT NULL,
-				reserved BIGINT NOT NULL DEFAULT 0,
-				CONSTRAINT tjo_inventory_bounds CHECK (reserved >= 0 AND reserved <= on_hand))`,
-			`CREATE TABLE IF NOT EXISTS tjo_inventory_reservations (
-				reference VARCHAR(191) NOT NULL,
-				sku VARCHAR(191) NOT NULL,
-				quantity BIGINT NOT NULL,
-				state VARCHAR(16) NOT NULL,
-				expires_at BIGINT NOT NULL,
-				PRIMARY KEY (reference, sku))`,
-			`CREATE INDEX IF NOT EXISTS tjo_inventory_reservations_expiry ON tjo_inventory_reservations (state, expires_at)`,
-		}
+	key := "VARCHAR(191)"
+	if s.dialect == jobs.DialectMySQL {
+		// Binary, so SKUs and references are case-sensitive as on the other
+		// databases: "shirt-M" and "shirt-m" are different products.
+		key = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
 	}
-	for _, q := range stmts {
-		if _, err := s.db.ExecContext(ctx, q); err != nil {
+	expiryIndex := ""
+	if s.dialect == jobs.DialectMySQL {
+		expiryIndex = ", INDEX tjo_inventory_reservations_expiry (state, expires_at)"
+	}
+	objects := []struct{ name, ddl string }{
+		{"tjo_inventory", `CREATE TABLE tjo_inventory (
+			sku ` + key + ` NOT NULL PRIMARY KEY,
+			on_hand BIGINT NOT NULL,
+			reserved BIGINT NOT NULL DEFAULT 0,
+			CONSTRAINT tjo_inventory_bounds CHECK (reserved >= 0 AND reserved <= on_hand))`},
+		{"tjo_inventory_reservations", `CREATE TABLE tjo_inventory_reservations (
+			reference ` + key + ` NOT NULL,
+			sku ` + key + ` NOT NULL,
+			quantity BIGINT NOT NULL,
+			state VARCHAR(16) NOT NULL,
+			expires_at BIGINT NOT NULL,
+			PRIMARY KEY (reference, sku)` + expiryIndex + `)`},
+	}
+	if s.dialect != jobs.DialectMySQL {
+		objects = append(objects, struct{ name, ddl string }{"tjo_inventory_reservations_expiry",
+			`CREATE INDEX tjo_inventory_reservations_expiry ON tjo_inventory_reservations (state, expires_at)`})
+	}
+	for _, o := range objects {
+		exists, err := s.exists(ctx, o.name)
+		if err != nil {
+			return fmt.Errorf("inventory: migrate: %w", err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, o.ddl); err != nil {
+			// Another instance may have created it between the check and here.
+			if again, _ := s.exists(ctx, o.name); again {
+				continue
+			}
 			return fmt.Errorf("inventory: migrate: %w", err)
 		}
 	}
 	return nil
+}
+
+// exists reports whether a table or index is in the catalog.
+func (s *Store) exists(ctx context.Context, name string) (bool, error) {
+	q := `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`
+	switch s.dialect {
+	case jobs.DialectPostgres:
+		q = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`
+	case jobs.DialectMySQL:
+		q = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, q, name).Scan(&n)
+	return n > 0, err
 }
 
 // SetStock sets how many of sku are on hand. It cannot go below what is
@@ -291,6 +312,10 @@ func (s *Store) alreadySettled(ctx context.Context, tx *sql.Tx, ref, final strin
 	switch {
 	case len(seen) == 0:
 		return fmt.Errorf("%w for %q", ErrNoReservation, ref)
+	case final == "released" && seen["committed"]:
+		// Partly sold (an earlier cart released, a later one sold): what
+		// was sold must not be reported as put back.
+		return fmt.Errorf("%w: %q", ErrAlreadyCommitted, ref)
 	case seen[final]:
 		return nil // done before: a retry
 	case final == "committed":
@@ -417,7 +442,7 @@ func normalize(items []Item) ([]Item, error) {
 		if err := checkKey("sku", it.SKU); err != nil {
 			return nil, err
 		}
-		if it.Quantity <= 0 {
+		if it.Quantity <= 0 || it.Quantity > math.MaxInt64-sum[it.SKU] {
 			return nil, fmt.Errorf("inventory: quantity %d of %s", it.Quantity, it.SKU)
 		}
 		sum[it.SKU] += it.Quantity

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,6 +280,46 @@ func TestReserveInTheOrdersTransaction(t *testing.T) {
 		tx.Rollback()
 		if got, _ := s.Available(ctx, item); got != 2 {
 			t.Fatalf("available = %d after rollback", got)
+		}
+	})
+}
+
+// Found in review of #225.
+func TestReviewEdgeCases(t *testing.T) {
+	eachDB(t, func(t *testing.T, s *inventory.Store, _ *sql.DB) {
+		ctx := context.Background()
+		a, b := sku(t)+"-a", sku(t)+"-b"
+		s.SetStock(ctx, a, 10)
+		s.SetStock(ctx, b, 10)
+
+		// One SKU listed twice with huge quantities must not wrap into 1.
+		if err := s.Reserve(ctx, "wrap-"+a, []inventory.Item{{SKU: a, Quantity: math.MaxInt64}, {SKU: a, Quantity: math.MaxInt64}, {SKU: a, Quantity: 3}}, time.Minute); err == nil {
+			t.Error("an overflowing quantity was reserved")
+		}
+
+		// A reference whose first cart was released and second sold is sold:
+		// releasing it must not report success.
+		ref := "mixed-" + a
+		s.Reserve(ctx, ref, []inventory.Item{{SKU: a, Quantity: 1}, {SKU: b, Quantity: 1}}, time.Minute)
+		s.Release(ctx, ref)
+		s.Reserve(ctx, ref, []inventory.Item{{SKU: a, Quantity: 1}}, time.Minute)
+		if err := s.Commit(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Release(ctx, ref); !errors.Is(err, inventory.ErrAlreadyCommitted) {
+			t.Errorf("release of a partly sold reference: %v", err)
+		}
+
+		// SKUs and references are case-sensitive on every database.
+		upper := strings.ToUpper(a)
+		if err := s.SetStock(ctx, upper, 4); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.Available(ctx, a); got != 9 {
+			t.Errorf("%s available = %d after stocking %s", a, got, upper)
+		}
+		if err := s.Reserve(ctx, strings.ToUpper(ref), []inventory.Item{{SKU: upper, Quantity: 1}}, time.Minute); err != nil {
+			t.Errorf("a reference differing only in case: %v", err)
 		}
 	})
 }
