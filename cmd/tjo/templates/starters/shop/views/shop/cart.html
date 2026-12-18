@@ -1,0 +1,55 @@
+{{define "browserTitle"}}Your cart{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main">
+    <h1>Your cart</h1>
+    {{with .Data}}
+    {{if .Removed}}<p class="shop-note">{{.Removed}} item(s) in your cart are no longer for sale and were removed.</p>{{end}}
+    {{if .Empty}}
+    <p>Your cart is empty. <a href="/products">Browse the products</a>.</p>
+    {{else}}
+    <table class="shop-cart">
+        <thead>
+            <tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">Quantity</th><th scope="col">Total</th></tr>
+        </thead>
+        <tbody>
+            {{range .Lines}}
+            <tr>
+                <td class="shop-cart-product">
+                    {{if .ImageURL}}<img src="{{.ImageURL}}" alt="" width="64" height="64">{{end}}
+                    <a href="/products/{{.Slug}}">{{.Name}}</a>
+                    <span class="shop-cart-variant">{{.Variant}}</span>
+                    {{if not .InStock}}<span class="shop-warning">{{if gt .Available 0}}Only {{.Available}} left{{else}}Out of stock{{end}}</span>{{end}}
+                </td>
+                <td>{{.UnitPrice}}</td>
+                <td>
+                    <form class="shop-qty" method="post" action="/cart/update">
+                        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                        <input type="hidden" name="variant_id" value="{{.VariantID}}">
+                        <label for="shop-qty-{{.VariantID}}" class="shop-visually-hidden">Quantity of {{.Name}}, {{.Variant}}</label>
+                        <input id="shop-qty-{{.VariantID}}" type="number" name="quantity" value="{{.Quantity}}" min="0" max="{{$.Data.MaxQuantity}}">
+                        <button type="submit">Update</button>
+                    </form>
+                    <form class="shop-remove" method="post" action="/cart/update">
+                        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                        <input type="hidden" name="variant_id" value="{{.VariantID}}">
+                        <input type="hidden" name="quantity" value="0">
+                        <button type="submit">Remove</button>
+                    </form>
+                </td>
+                <td>{{.Total}}</td>
+            </tr>
+            {{end}}
+        </tbody>
+        <tfoot>
+            <tr><th scope="row" colspan="3">Total including VAT</th><td>{{.Gross}}</td></tr>
+            {{range .Rates}}<tr class="shop-vat"><th scope="row" colspan="3">VAT {{.Percent}}</th><td>{{.VAT}}</td></tr>{{end}}
+        </tfoot>
+    </table>
+    {{end}}
+    {{end}}
+</main>
+{{end}}

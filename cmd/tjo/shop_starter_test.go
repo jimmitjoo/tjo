@@ -1,0 +1,338 @@
+package main
+
+import (
+	"database/sql"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// The shop starter is a template name like the others: accepted by tjo new,
+// and named in the message a wrong name gets.
+func TestShopIsAStarterTemplate(t *testing.T) {
+	if !validTemplates["shop"] {
+		t.Fatal(`validTemplates has no "shop"`)
+	}
+	err := doNew("demo", "no-such-template", "")
+	if err == nil || !strings.Contains(err.Error(), "shop") {
+		t.Fatalf("an unknown template's error does not list shop: %v", err)
+	}
+}
+
+// env.inject.txt adds the variables a starter reads to the generated .env.
+// A variable the .env already has keeps its value, and applying the starter
+// twice does not write a variable twice: godotenv takes the last of two, so a
+// duplicate would silently undo an edit made above it.
+func TestStarterEnvInjectAddsMissingVariablesOnce(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("DATABASE_TYPE", "sqlite")
+
+	if err := os.WriteFile(".env", []byte("APP_NAME=demo\nSHOP_CURRENCY=EUR\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if err := applyStarterTemplate("shop", "demo"); err != nil {
+			t.Fatalf("applyStarterTemplate(shop): %v", err)
+		}
+	}
+
+	raw, err := os.ReadFile(".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := string(raw)
+
+	if n := strings.Count(env, "\nSHOP_ADMIN_USER_IDS="); n != 1 {
+		t.Errorf("SHOP_ADMIN_USER_IDS= appears %d times in .env, want 1:\n%s", n, env)
+	}
+	if n := strings.Count(env, "SHOP_CURRENCY="); n != 1 {
+		t.Errorf("SHOP_CURRENCY= appears %d times in .env, want 1 (the existing one):\n%s", n, env)
+	}
+	if !strings.Contains(env, "SHOP_CURRENCY=EUR") {
+		t.Errorf("the existing SHOP_CURRENCY=EUR was changed:\n%s", env)
+	}
+	if _, err := os.Stat("env.inject.txt"); !os.IsNotExist(err) {
+		t.Errorf("env.inject.txt was copied into the project (stat err %v)", err)
+	}
+}
+
+// A shop view must work under the production policy, script-src 'self' and
+// style-src 'self': no inline script, no event handler attributes and no
+// inline styles, or the page silently loses them in production while it
+// works under the relaxed DEBUG policy.
+func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
+	inlineScript := regexp.MustCompile(`(?i)<script(\s[^>]*)?>`)
+	handler := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
+	styleAttr := regexp.MustCompile(`(?i)\sstyle\s*=`)
+
+	checked := 0
+	err := fs.WalkDir(templateFS, "templates/starters/shop/views", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := templateFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		checked++
+		src := string(data)
+		for _, tag := range inlineScript.FindAllString(src, -1) {
+			if !strings.Contains(tag, "src=") {
+				t.Errorf("%s has an inline script: %s", p, tag)
+			}
+		}
+		if m := handler.FindString(src); m != "" {
+			t.Errorf("%s has an event handler attribute: %q", p, m)
+		}
+		if m := styleAttr.FindString(src); m != "" {
+			t.Errorf("%s has an inline style attribute: %q", p, m)
+		}
+		if strings.Contains(strings.ToLower(src), "<style") {
+			t.Errorf("%s has an inline <style> block", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked == 0 {
+		t.Fatal("no shop views found; this test checks nothing")
+	}
+}
+
+// The checkout is the next pull request. Nothing may route to a half-built
+// one in the meantime.
+func TestShopStarterHasNoCheckoutYet(t *testing.T) {
+	err := fs.WalkDir(templateFS, "templates/starters/shop", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasSuffix(p, "_test.go.txt") {
+			return err
+		}
+		data, err := templateFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(data), `"/checkout`) || strings.Contains(string(data), `action="/checkout`) {
+			t.Errorf("%s refers to a /checkout route", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestShopStarterBuildsAndPassesItsTests scaffolds the shop starter against
+// this checkout of the framework, then builds, vets and runs its tests with
+// -race, which go through the application's own routes(). The binary then
+// migrates and seeds twice each: the second run of both has nothing to do
+// and must still succeed, which is what a deploy that runs them every time
+// needs.
+func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go toolchain")
+	}
+
+	work, appDir := scaffoldStarterForTest(t, "shop")
+
+	runGo := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("go", args...)
+		cmd.Dir = appDir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go %s failed: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+
+	bin := filepath.Join(work, "demo-bin")
+	runGo("build", "-o", bin, ".")
+	runGo("vet", "./...")
+	out := runGo("test", "-race", "-count=1", "-v", "./...")
+	if strings.Contains(out, "--- SKIP") {
+		t.Errorf("a generated shop test skipped on SQLite:\n%s", out)
+	}
+	for _, want := range []string{
+		"--- PASS: TestCartAcceptsOnlyBoundedLines",
+		"--- PASS: TestPriceCartTakesPricesAndVATFromTheDatabase",
+		"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
+		"--- PASS: TestAddToCartIgnoresAPostedPrice",
+		"--- PASS: TestMediaServesOnlyGeneratedVariants",
+		"--- PASS: TestAdminRefusesAnonymousOutsidersAndDeletes",
+		"--- PASS: TestAdminUploadsAnImageAndSetsStock",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q is not in the test output", want)
+		}
+	}
+
+	media := filepath.Join(work, "media")
+	for _, sub := range []string{"migrate", "migrate", "seed", "seed"} {
+		cmd := exec.Command(bin, sub)
+		cmd.Dir = appDir
+		cmd.Env = append(os.Environ(), "SHOP_MEDIA_DIR="+media)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("demo %s failed: %v\n%s", sub, err, out)
+		}
+	}
+}
+
+// scaffoldStarterForTest generates template on SQLite into a temporary
+// directory, with a go.mod that points at this checkout. It returns the
+// temporary directory and the application inside it.
+func scaffoldStarterForTest(t *testing.T, template string) (work, appDir string) {
+	t.Helper()
+
+	framework, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootGoSum, err := os.ReadFile(filepath.Join(framework, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootGoMod, err := os.ReadFile(filepath.Join(framework, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goDirective := "go 1.26.0"
+	for _, line := range strings.Split(string(rootGoMod), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "go ") {
+			goDirective = strings.TrimSpace(line)
+			break
+		}
+	}
+
+	work = t.TempDir()
+	appDir = filepath.Join(work, "demo")
+	if err := extractSkeleton(appDir); err != nil {
+		t.Fatalf("extractSkeleton: %v", err)
+	}
+
+	envTpl, err := templateFS.ReadFile("templates/env.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := strings.ReplaceAll(string(envTpl), "${APP_NAME}", "demo")
+	env = strings.ReplaceAll(env, "${KEY}", "0123456789abcdef0123456789abcdef")
+	env = strings.ReplaceAll(env, "DATABASE_TYPE=", "DATABASE_TYPE=sqlite")
+	env = strings.ReplaceAll(env, "DATABASE_NAME=", "DATABASE_NAME=demo")
+	if err := os.WriteFile(filepath.Join(appDir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gomod := "module demo\n\n" + goDirective + "\n\n" +
+		"require (\n" +
+		"\tgithub.com/go-chi/chi/v5 v5.3.1\n" +
+		"\tgithub.com/jimmitjoo/tjo v0.0.0\n" +
+		"\tgithub.com/joho/godotenv v1.5.1\n" +
+		")\n\n" +
+		"replace github.com/jimmitjoo/tjo => " + framework + "\n"
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte(gomod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "go.sum"), rootGoSum, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("DATABASE_TYPE", "sqlite")
+	origAppURL := appUrl
+	appUrl = "demo"
+	t.Cleanup(func() { appUrl = origAppURL })
+
+	t.Chdir(appDir)
+	updateSource()
+	if err := applyStarterTemplate(template, "demo"); err != nil {
+		t.Fatalf("applyStarterTemplate(%s): %v", template, err)
+	}
+	return work, appDir
+}
+
+// TestShopMigrationsApplyOnExternalDBs runs the shop's PostgreSQL and MySQL
+// migrations up, down and up again against real servers when their
+// TJO_TEST_*_DSN variables are set (MariaDB uses the MySQL files), and
+// inserts a product and a variant to prove the defaults the admin panel and
+// the storefront rely on.
+func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
+	cases := []struct {
+		name, envKey, driver, dialect string
+	}{
+		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", "postgres"},
+		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", "mysql"},
+		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql", "mysql"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := strings.TrimSpace(os.Getenv(tc.envKey))
+			if dsn == "" {
+				t.Skipf("%s not set", tc.envKey)
+			}
+			db, err := sql.Open(tc.driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+
+			read := func(dir string) string {
+				t.Helper()
+				b, err := templateFS.ReadFile("templates/starters/shop/migrations/create_shop_tables." + tc.dialect + "." + dir + ".sql")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			run := func(raw string) {
+				t.Helper()
+				for _, stmt := range strings.Split(raw, ";") {
+					if stmt = strings.TrimSpace(stmt); stmt == "" {
+						continue
+					}
+					if _, err := db.Exec(stmt); err != nil {
+						t.Fatalf("exec %q: %v", stmt, err)
+					}
+				}
+			}
+
+			up, down := read("up"), read("down")
+			run(down)
+			t.Cleanup(func() { run(down) })
+			run(up)
+			run(down)
+			run(up)
+
+			ph := func(n int) string {
+				if tc.dialect == "postgres" {
+					return "$" + string(rune('0'+n))
+				}
+				return "?"
+			}
+			if _, err := db.Exec("INSERT INTO products (slug, name, vat_category) VALUES ("+ph(1)+", "+ph(2)+", "+ph(3)+")", "mug", "Mug", "standard"); err != nil {
+				t.Fatalf("insert product: %v", err)
+			}
+			var id int64
+			var imageKey string
+			var published bool
+			if err := db.QueryRow("SELECT id, image_key, published FROM products WHERE slug = "+ph(1), "mug").Scan(&id, &imageKey, &published); err != nil {
+				t.Fatalf("read product: %v", err)
+			}
+			if imageKey != "" || published {
+				t.Errorf("product defaults: image_key %q, published %v; want empty and false", imageKey, published)
+			}
+			if _, err := db.Exec("INSERT INTO product_variants (product_id, sku, name, price_minor) VALUES ("+ph(1)+", "+ph(2)+", "+ph(3)+", "+ph(4)+")", id, "MUG-1", "Standard", 12500); err != nil {
+				t.Fatalf("insert variant: %v", err)
+			}
+			if _, err := db.Exec("INSERT INTO product_variants (product_id, sku, name, price_minor) VALUES ("+ph(1)+", "+ph(2)+", "+ph(3)+", "+ph(4)+")", id, "MUG-1", "Again", 100); err == nil {
+				t.Error("a second variant with the same SKU was accepted")
+			}
+		})
+	}
+}

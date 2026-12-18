@@ -1,0 +1,551 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"${APP_NAME}/handlers"
+	"${APP_NAME}/middleware"
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/security"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+// These tests go through the application's own routes(), so what they prove
+// holds behind every middleware production has, the admin panel's policy
+// and mount included.
+
+const testAdminID = 7
+
+func requireSQLiteProject(t *testing.T) {
+	t.Helper()
+	if env, _ := godotenv.Read(".env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the shop tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+}
+
+// newShopApp builds the application with its routes, in production's
+// security policy, and a test-only route that signs a user in.
+func newShopApp(t *testing.T) (*tjotest.App, *application) {
+	t.Helper()
+	requireSQLiteProject(t)
+	t.Setenv("SHOP_ADMIN_USER_IDS", strconv.Itoa(testAdminID))
+	t.Setenv("SHOP_MEDIA_DIR", t.TempDir())
+
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Migrations = os.DirFS("migrations")
+	})
+	app.HTTP.Security = security.ProductionSecurityConfig()
+
+	a := &application{
+		App:        app.Tjo,
+		Handlers:   &handlers.Handlers{App: app.Tjo},
+		Middleware: &middleware.Middleware{App: app.Tjo},
+	}
+	a.routes()
+	if a.Shop == nil {
+		t.Fatal("routes() built no shop")
+	}
+	t.Cleanup(func() { _ = a.Shop.Close() })
+
+	app.Router().Post("/__test/login/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		app.HTTP.Session.Put(r.Context(), "userID", id)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	app.Router().Get("/__test/cart", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(app.HTTP.Session.GetString(r.Context(), "cart")))
+	})
+	return app, a
+}
+
+func login(t *testing.T, app *tjotest.App, id int) {
+	t.Helper()
+	if res := app.Post(fmt.Sprintf("/__test/login/%d", id), url.Values{}); res.Code != http.StatusNoContent {
+		t.Fatalf("login(%d) = %d", id, res.Code)
+	}
+}
+
+type fixture struct {
+	mug, hidden        int64
+	mugBlue, mugSand   int64
+	retired, hiddenVar int64
+}
+
+func addFixture(t *testing.T, s *shop.Shop) fixture {
+	t.Helper()
+	ctx := context.Background()
+	product := func(slug string, published bool) int64 {
+		id, err := s.Table("products").InsertGetID(ctx, map[string]any{
+			"slug": slug, "name": "Product " + slug, "description": "About " + slug,
+			"vat_category": "standard", "published": published,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	variant := func(productID int64, sku string, price, stock int64, active bool) int64 {
+		id, err := s.Table("product_variants").InsertGetID(ctx, map[string]any{
+			"product_id": productID, "sku": sku, "name": "Variant " + sku, "price_minor": price, "active": active,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Inventory.SetStock(ctx, shop.StockKey(id), stock); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	var f fixture
+	f.mug = product("mug", true)
+	f.hidden = product("hidden", false)
+	f.mugBlue = variant(f.mug, "MUG-BLUE", 12500, 3, true)
+	f.mugSand = variant(f.mug, "MUG-SAND", 13000, 0, true)
+	f.retired = variant(f.mug, "MUG-OLD", 100, 10, false)
+	f.hiddenVar = variant(f.hidden, "HIDDEN", 100, 10, true)
+	if _, err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func cartOf(t *testing.T, app *tjotest.App) shop.Cart {
+	t.Helper()
+	return shop.ParseCart(app.Get("/__test/cart").Body.String())
+}
+
+func TestStorefrontPagesRenderThroughTheRouter(t *testing.T) {
+	app, a := newShopApp(t)
+	addFixture(t, a.Shop)
+
+	for path, want := range map[string]string{
+		"/":                  "Product mug",
+		"/products":          "Product mug",
+		"/products?q=mug":    "Product mug",
+		"/products/mug":      "125,00",
+		"/cart":              "Your cart is empty",
+		"/products?page=999": "No products here",
+	} {
+		res := app.Get(path)
+		if res.Code != http.StatusOK {
+			t.Errorf("GET %s = %d", path, res.Code)
+			continue
+		}
+		body := res.Body.String()
+		if !strings.Contains(body, want) {
+			t.Errorf("GET %s lacks %q", path, want)
+		}
+		if strings.Contains(body, "Product hidden") {
+			t.Errorf("GET %s shows the unpublished product", path)
+		}
+	}
+	if res := app.Get("/products/hidden"); res.Code != http.StatusNotFound {
+		t.Errorf("unpublished product page = %d, want 404", res.Code)
+	}
+	if res := app.Get("/products/nope"); res.Code != http.StatusNotFound {
+		t.Errorf("unknown product page = %d, want 404", res.Code)
+	}
+}
+
+// Checkout is the next pull request; until then nothing answers there.
+func TestCheckoutIsNotRoutedYet(t *testing.T) {
+	app, _ := newShopApp(t)
+	if res := app.Get("/checkout"); res.Code != http.StatusNotFound {
+		t.Errorf("GET /checkout = %d, want 404", res.Code)
+	}
+	if res := app.Post("/checkout", url.Values{}); res.Code != http.StatusNotFound {
+		t.Errorf("POST /checkout = %d, want 404", res.Code)
+	}
+}
+
+// The cart holds ids and quantities only. A price in the form is not read,
+// and the cart page prices from the database.
+func TestAddToCartIgnoresAPostedPrice(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+
+	res := app.Post("/cart/items", url.Values{
+		"variant_id":  {strconv.FormatInt(f.mugBlue, 10)},
+		"quantity":    {"2"},
+		"price":       {"1"},
+		"price_minor": {"1"},
+		"vat_rate":    {"0"},
+	})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/cart" {
+		t.Fatalf("POST /cart/items = %d to %q, want 303 to /cart", res.Code, res.Header().Get("Location"))
+	}
+	if got := cartOf(t, app); len(got) != 1 || got[f.mugBlue] != 2 {
+		t.Fatalf("cart = %v, want 2 of the blue mug", got)
+	}
+
+	page := app.Get("/cart").Body.String()
+	for _, want := range []string{"Product mug", "250,00", "VAT 25 %", "50,00", "Added to your cart."} {
+		if !strings.Contains(page, want) {
+			t.Errorf("cart page lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "0,01") {
+		t.Error("cart page shows the posted price")
+	}
+}
+
+func TestAddToCartRefusesWhatIsNotForSale(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+
+	for name, form := range map[string]url.Values{
+		"unknown variant":     {"variant_id": {"999"}},
+		"inactive variant":    {"variant_id": {strconv.FormatInt(f.retired, 10)}},
+		"unpublished product": {"variant_id": {strconv.FormatInt(f.hiddenVar, 10)}},
+		"out of stock":        {"variant_id": {strconv.FormatInt(f.mugSand, 10)}},
+		"more than in stock":  {"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "quantity": {"4"}},
+		"quantity 0":          {"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "quantity": {"0"}},
+		"quantity 100":        {"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "quantity": {"100"}},
+	} {
+		res := app.Post("/cart/items", form)
+		if res.Code != http.StatusSeeOther {
+			t.Errorf("%s: %d, want 303 back to the cart", name, res.Code)
+		}
+		if got := cartOf(t, app); len(got) != 0 {
+			t.Errorf("%s: cart = %v, want empty", name, got)
+		}
+	}
+	for name, form := range map[string]url.Values{
+		"no variant":            {},
+		"variant not a number":  {"variant_id": {"mug"}},
+		"quantity not a number": {"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "quantity": {"two"}},
+	} {
+		if res := app.Post("/cart/items", form); res.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", name, res.Code)
+		}
+	}
+}
+
+// Every cart write is a POST behind the framework's CSRF check.
+func TestCartWritesNeedTheCSRFToken(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+
+	app.Get("/")
+	for _, path := range []string{"/cart/items", "/cart/update"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("variant_id="+strconv.FormatInt(f.mugBlue, 10)+"&quantity=1"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if res := app.Do(req); res.Code != http.StatusForbidden {
+			t.Errorf("POST %s without a token = %d, want 403", path, res.Code)
+		}
+	}
+	if got := cartOf(t, app); len(got) != 0 {
+		t.Errorf("cart = %v after refused posts", got)
+	}
+}
+
+func TestCartUpdateChangesAndRemovesLines(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	id := strconv.FormatInt(f.mugBlue, 10)
+
+	app.Post("/cart/items", url.Values{"variant_id": {id}})
+	if res := app.Post("/cart/update", url.Values{"variant_id": {id}, "quantity": {"3"}}); res.Code != http.StatusSeeOther {
+		t.Fatalf("update = %d", res.Code)
+	}
+	if got := cartOf(t, app); got[f.mugBlue] != 3 {
+		t.Fatalf("cart = %v, want 3", got)
+	}
+	app.Post("/cart/update", url.Values{"variant_id": {id}, "quantity": {"4"}})
+	if got := cartOf(t, app); got[f.mugBlue] != 3 {
+		t.Errorf("more than in stock was accepted: %v", got)
+	}
+	app.Post("/cart/update", url.Values{"variant_id": {id}, "quantity": {"0"}})
+	if got := cartOf(t, app); len(got) != 0 {
+		t.Errorf("quantity 0 left %v", got)
+	}
+}
+
+func TestCartHoldsAtMostTwentyLines(t *testing.T) {
+	app, a := newShopApp(t)
+	ctx := context.Background()
+	productID, err := a.Shop.Table("products").InsertGetID(ctx, map[string]any{
+		"slug": "many", "name": "Many", "vat_category": "standard", "published": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for i := range shop.MaxCartLines + 1 {
+		id, err := a.Shop.Table("product_variants").InsertGetID(ctx, map[string]any{
+			"product_id": productID, "sku": fmt.Sprintf("MANY-%d", i), "name": "n", "price_minor": 100, "active": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Shop.Inventory.SetStock(ctx, shop.StockKey(id), 5); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		app.Post("/cart/items", url.Values{"variant_id": {strconv.FormatInt(id, 10)}})
+	}
+	got := cartOf(t, app)
+	if len(got) != shop.MaxCartLines {
+		t.Fatalf("cart has %d lines, want %d", len(got), shop.MaxCartLines)
+	}
+	if _, ok := got[ids[len(ids)-1]]; ok {
+		t.Error("the 21st line was added")
+	}
+	if !strings.Contains(app.Get("/cart").Body.String(), "at most 20") {
+		t.Error("the cart page does not say why the line was refused")
+	}
+}
+
+// Production's policy has no inline script or style for the storefront;
+// the admin panel alone gets inline styles, and still no inline script.
+func TestOnlyTheAdminPanelAllowsInlineStyles(t *testing.T) {
+	app, a := newShopApp(t)
+	addFixture(t, a.Shop)
+	login(t, app, testAdminID)
+
+	for _, path := range []string{"/", "/products", "/products/mug", "/cart"} {
+		res := app.Get(path)
+		csp := res.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+			t.Errorf("GET %s CSP = %q, want the strict policy", path, csp)
+		}
+		body := res.Body.String()
+		if strings.Contains(body, "<script") || strings.Contains(body, " style=") || strings.Contains(body, " onclick=") {
+			t.Errorf("GET %s renders inline script or style", path)
+		}
+	}
+
+	res := app.Get("/admin/")
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET /admin/ as admin = %d", res.Code)
+	}
+	csp := res.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "style-src 'self' 'unsafe-inline'") || !strings.Contains(csp, "script-src 'self';") {
+		t.Errorf("admin CSP = %q, want inline styles and no inline script", csp)
+	}
+}
+
+func TestAdminRefusesAnonymousOutsidersAndDeletes(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+
+	if res := app.Get("/admin/r/products"); res.Code != http.StatusNotFound {
+		t.Errorf("anonymous: %d, want 404", res.Code)
+	}
+	login(t, app, testAdminID+1)
+	if res := app.Get("/admin/r/products"); res.Code != http.StatusForbidden {
+		t.Errorf("signed in, not an admin: %d, want 403", res.Code)
+	}
+	if res := app.Post("/admin/p/stock", url.Values{"variant_id": {"1"}, "on_hand": {"50"}}); res.Code != http.StatusForbidden {
+		t.Errorf("not an admin setting stock: %d, want 403", res.Code)
+	}
+
+	login(t, app, testAdminID)
+	if res := app.Get("/admin/r/products"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Product mug") {
+		t.Errorf("admin: %d, want 200 with the products", res.Code)
+	}
+	res := app.Post(fmt.Sprintf("/admin/r/products/%d/delete", f.mug), url.Values{})
+	if res.Code != http.StatusForbidden {
+		t.Errorf("admin deleting a product: %d, want 403", res.Code)
+	}
+	if n, _ := a.Shop.Table("products").Where("id", "=", f.mug).Count(context.Background()); n != 1 {
+		t.Error("the product was deleted")
+	}
+}
+
+func testPNG(t *testing.T, size int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	for y := range size {
+		for x := range size {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x), G: uint8(y), B: 0x80, A: 0xff})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// An admin creates a product with an image through the panel's multipart
+// form, with the CSRF token in the body as a browser sends it, then a
+// variant, then sets its stock on the Stock page; the storefront shows the
+// result.
+func TestAdminUploadsAnImageAndSetsStock(t *testing.T) {
+	app, a := newShopApp(t)
+	login(t, app, testAdminID)
+	ctx := context.Background()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for k, v := range map[string]string{
+		"csrf_token":   app.CSRFToken(),
+		"slug":         "lamp",
+		"name":         "Desk lamp",
+		"description":  "A lamp.",
+		"vat_category": "standard",
+		"published":    "on",
+	} {
+		_ = mw.WriteField(k, v)
+	}
+	part, err := mw.CreateFormFile("image_key", "../Desk Lamp.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write(testPNG(t, 64))
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/admin/r/products", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if res := app.Do(req); res.Code != http.StatusSeeOther {
+		t.Fatalf("create product = %d: %s", res.Code, res.Body.String())
+	}
+
+	lamp, err := a.Shop.ProductBySlug(ctx, "lamp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(lamp.ImageKey, "products/") || !strings.HasSuffix(lamp.ImageKey, "/Desk-Lamp.png") {
+		t.Errorf("image_key = %q, want the sanitised name in a folder of its own under products/", lamp.ImageKey)
+	}
+	queued := false
+	for _, j := range app.Jobs() {
+		queued = queued || strings.HasPrefix(j.Type, "images")
+	}
+	if !queued {
+		t.Errorf("no image job was queued: %v", app.Jobs())
+	}
+	// The job's work, run here rather than by a worker.
+	if _, err := a.Shop.Images.Process(ctx, lamp.ImageKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second upload with the same file name gets a key of its own.
+	var again bytes.Buffer
+	mw = multipart.NewWriter(&again)
+	for k, v := range map[string]string{
+		"csrf_token": app.CSRFToken(), "slug": "lamp-2", "name": "Floor lamp", "vat_category": "standard",
+	} {
+		_ = mw.WriteField(k, v)
+	}
+	part, _ = mw.CreateFormFile("image_key", "Desk Lamp.png")
+	_, _ = part.Write(testPNG(t, 48))
+	_ = mw.Close()
+	req = httptest.NewRequest(http.MethodPost, "/admin/r/products", &again)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if res := app.Do(req); res.Code != http.StatusSeeOther {
+		t.Fatalf("create the second product = %d", res.Code)
+	}
+	var second string
+	if err := a.Shop.DB.QueryRow("SELECT image_key FROM products WHERE slug = 'lamp-2'").Scan(&second); err != nil {
+		t.Fatal(err)
+	}
+	if second == lamp.ImageKey {
+		t.Errorf("two uploads named Desk Lamp.png share the key %q", second)
+	}
+
+	res := app.Post("/admin/r/variants", url.Values{
+		"product_id": {strconv.FormatInt(lamp.ID, 10)}, "sku": {"LAMP-1"}, "name": {"Black"},
+		"price_minor": {"49900"}, "active": {"on"},
+	})
+	if res.Code != http.StatusSeeOther {
+		t.Fatalf("create variant = %d: %s", res.Code, res.Body.String())
+	}
+	variants, err := a.Shop.VariantsOf(ctx, lamp.ID)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("variants: %v, %v", variants, err)
+	}
+
+	res = app.Post("/admin/p/stock", url.Values{"variant_id": {strconv.FormatInt(variants[0].ID, 10)}, "on_hand": {"5"}})
+	if res.Code != http.StatusSeeOther {
+		t.Fatalf("set stock = %d", res.Code)
+	}
+	if n, err := a.Shop.Available(ctx, variants[0].ID); err != nil || n != 5 {
+		t.Errorf("available = %d (%v), want 5", n, err)
+	}
+	if page := app.Get("/admin/p/stock").Body.String(); !strings.Contains(page, "LAMP-1") || !strings.Contains(page, `value="5"`) {
+		t.Error("the stock page does not show the new count")
+	}
+
+	product := app.Get("/products/lamp").Body.String()
+	if !strings.Contains(product, "499,00") || !strings.Contains(product, "5 in stock") {
+		t.Error("the product page does not show the variant's price and stock")
+	}
+	thumb := "/media/_v/" + lamp.ImageKey + "/thumb.webp"
+	if !strings.Contains(product, "/media/_v/"+lamp.ImageKey+"/large.webp") {
+		t.Error("the product page does not link the image variant")
+	}
+	if res := app.Get(thumb); res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/webp" {
+		t.Errorf("GET %s = %d %q, want a webp", thumb, res.Code, res.Header().Get("Content-Type"))
+	}
+}
+
+// /media serves the variants the pipeline generated and nothing else: not
+// the original upload, no listings, nothing outside the media directory.
+func TestMediaServesOnlyGeneratedVariants(t *testing.T) {
+	app, a := newShopApp(t)
+	ctx := context.Background()
+
+	up, err := a.Shop.Images.Upload(ctx, "products", "tile.png", bytes.NewReader(testPNG(t, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Shop.Images.Process(ctx, up.OriginalKey); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := a.Shop.Config.MediaDir
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "_v", "evil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "_v", "evil", "thumb.webp")); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := app.Get("/media/_v/products/tile.png/thumb.webp"); res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("variant = %d %q, want 200 image/webp", res.Code, res.Header().Get("Content-Type"))
+	}
+	for _, path := range []string{
+		"/media/products/tile.png",
+		"/media/_v/products/tile.png",
+		"/media/_v/products/tile.png/",
+		"/media/_v/",
+		"/media/",
+		"/media/_v/products/tile.png/other.webp",
+		"/media/secret.txt",
+		"/media/_v/products/tile.png/../../../secret.txt",
+		"/media/_v/products/%2e%2e/%2e%2e/secret.txt",
+		"/media/_v/evil/thumb.webp",
+	} {
+		res := app.Do(httptest.NewRequest(http.MethodGet, path, nil))
+		if res.Code == http.StatusOK || strings.Contains(res.Body.String(), "secret") || strings.Contains(res.Body.String(), "<a href") {
+			t.Errorf("GET %s = %d, want it refused", path, res.Code)
+		}
+	}
+}

@@ -1,0 +1,334 @@
+package shop_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+// The tests run on SQLite, as tjotest does; the project's migrations are
+// for the database it was generated for.
+func requireSQLite(t *testing.T) {
+	t.Helper()
+	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the shop tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+}
+
+func testConfig(t *testing.T) shop.Config {
+	t.Helper()
+	cfg, err := shop.ConfigFromEnv(func(key string) string {
+		if key == "SHOP_MEDIA_DIR" {
+			return t.TempDir()
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func newShop(t *testing.T) (*tjotest.App, *shop.Shop) {
+	t.Helper()
+	requireSQLite(t)
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Migrations = os.DirFS("../migrations")
+	})
+	s, err := shop.New(app.Data.DB.Pool, app.Config.Database.Type, testConfig(t), nil, app.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return app, s
+}
+
+func addProduct(t *testing.T, s *shop.Shop, slug, category string, published bool) int64 {
+	t.Helper()
+	id, err := s.Table("products").InsertGetID(context.Background(), map[string]any{
+		"slug": slug, "name": strings.ToUpper(slug[:1]) + slug[1:], "description": "About " + slug,
+		"vat_category": category, "published": published,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func addVariant(t *testing.T, s *shop.Shop, productID int64, sku string, price, stock int64, active bool) int64 {
+	t.Helper()
+	ctx := context.Background()
+	id, err := s.Table("product_variants").InsertGetID(ctx, map[string]any{
+		"product_id": productID, "sku": sku, "name": sku, "price_minor": price, "active": active,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Inventory.SetStock(ctx, shop.StockKey(id), stock); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// Stock lives in the inventory under variant-<id>, which checkout will
+// reserve from; a different key would reserve stock nobody counts.
+func TestStockKeyIsVariantDashID(t *testing.T) {
+	if got := shop.StockKey(42); got != "variant-42" {
+		t.Fatalf("StockKey(42) = %q, want variant-42", got)
+	}
+}
+
+// The cart comes from the session, which a cookie session hands to the
+// client, so its bounds are enforced when it is read as well as when it is
+// written.
+func TestCartAcceptsOnlyBoundedLines(t *testing.T) {
+	if got := shop.ParseCart(`not json`); len(got) != 0 {
+		t.Errorf("ParseCart(garbage) = %v, want empty", got)
+	}
+	got := shop.ParseCart(`{"1":2,"2":0,"3":100,"4":-1,"x":3,"0":1,"5":99}`)
+	if len(got) != 2 || got[1] != 2 || got[5] != 99 {
+		t.Errorf("ParseCart kept %v, want only 1:2 and 5:99", got)
+	}
+
+	var many []string
+	for id := 1; id <= shop.MaxCartLines+5; id++ {
+		many = append(many, fmt.Sprintf(`"%d":1`, id))
+	}
+	got = shop.ParseCart("{" + strings.Join(many, ",") + "}")
+	if len(got) != shop.MaxCartLines {
+		t.Fatalf("a stored cart of %d lines parsed to %d, want %d", shop.MaxCartLines+5, len(got), shop.MaxCartLines)
+	}
+	if _, ok := got[shop.MaxCartLines+1]; ok {
+		t.Error("an oversized cart kept a line past the cap")
+	}
+
+	if again := shop.ParseCart(got.Encode()); len(again) != len(got) {
+		t.Errorf("Encode then ParseCart lost lines: %v", again)
+	}
+
+	if err := got.Set(999, 1); !errors.Is(err, shop.ErrCartFull) {
+		t.Errorf("a 21st line: err %v, want ErrCartFull", err)
+	}
+	if err := got.Set(1, 5); err != nil {
+		t.Errorf("changing an existing line of a full cart: %v", err)
+	}
+	for _, qty := range []int64{-1, shop.MaxQuantity + 1} {
+		if err := got.Set(1, qty); !errors.Is(err, shop.ErrQuantity) {
+			t.Errorf("Set quantity %d: err %v, want ErrQuantity", qty, err)
+		}
+	}
+	if err := got.Set(1, 0); err != nil || got[1] != 0 {
+		t.Errorf("Set 0 did not remove the line: %v, %v", err, got)
+	}
+}
+
+// Configuration that could widen who is an admin, or charge in a currency
+// nobody can price, stops the application instead of being guessed at.
+func TestConfigFromEnvFailsClosed(t *testing.T) {
+	env := func(vars map[string]string) func(string) string {
+		return func(k string) string { return vars[k] }
+	}
+
+	cfg, err := shop.ConfigFromEnv(env(map[string]string{"SHOP_ADMIN_USER_IDS": " 3, 7 "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IsAdmin(3) || !cfg.IsAdmin(7) || cfg.IsAdmin(4) || cfg.IsAdmin(0) {
+		t.Errorf("admins = %v", cfg.AdminUserIDs)
+	}
+	if cfg.Currency != "SEK" || cfg.Country != "SE" {
+		t.Errorf("defaults: %s %s, want SEK SE", cfg.Currency, cfg.Country)
+	}
+
+	none, err := shop.ConfigFromEnv(env(nil))
+	if err != nil || len(none.AdminUserIDs) != 0 || none.IsAdmin(1) {
+		t.Errorf("no SHOP_ADMIN_USER_IDS: %v, %v; want nobody", none.AdminUserIDs, err)
+	}
+
+	for _, bad := range []map[string]string{
+		{"SHOP_ADMIN_USER_IDS": "1,admin"},
+		{"SHOP_ADMIN_USER_IDS": "-2"},
+		{"SHOP_CURRENCY": "XYZ"},
+		{"SHOP_COUNTRY": "US"},
+	} {
+		if _, err := shop.ConfigFromEnv(env(bad)); err == nil {
+			t.Errorf("ConfigFromEnv(%v) succeeded, want an error", bad)
+		}
+	}
+}
+
+// Prices and VAT come from the database every time the cart is shown: the
+// cart holds only ids and quantities, so a price can be neither posted nor
+// kept from before a change.
+func TestPriceCartTakesPricesAndVATFromTheDatabase(t *testing.T) {
+	_, s := newShop(t)
+	ctx := context.Background()
+
+	mug := addProduct(t, s, "mug", "standard", true)
+	honey := addProduct(t, s, "honey", "food", true)
+	hidden := addProduct(t, s, "hidden", "standard", false)
+	mugBlue := addVariant(t, s, mug, "MUG-BLUE", 12500, 3, true)
+	honeyJar := addVariant(t, s, honey, "HONEY", 11200, 10, true)
+	retired := addVariant(t, s, mug, "MUG-OLD", 100, 10, false)
+	secret := addVariant(t, s, hidden, "HIDDEN", 100, 10, true)
+
+	cart := shop.Cart{mugBlue: 2, honeyJar: 1, retired: 1, secret: 1}
+	priced, err := s.PriceCart(ctx, cart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(priced.Lines) != 2 {
+		t.Fatalf("priced %d lines, want 2 (inactive and unpublished left out)", len(priced.Lines))
+	}
+	if len(priced.Removed) != 2 {
+		t.Errorf("Removed = %v, want the inactive and the unpublished variant", priced.Removed)
+	}
+	// 2 x 125.00 at 25 % holds 50.00 VAT; 112.00 at 12 % holds 12.00.
+	b := priced.Breakdown
+	if b.Gross.Amount != 36200 || b.VAT.Amount != 6200 || b.Net.Amount != 30000 || b.Gross.Currency != "SEK" {
+		t.Errorf("totals gross %v vat %v net %v, want 362.00, 62.00, 300.00 SEK", b.Gross, b.VAT, b.Net)
+	}
+	if priced.Lines[0].Total.Amount != 25000 || priced.Lines[0].Available != 3 || !priced.Lines[0].InStock() {
+		t.Errorf("mug line = %+v", priced.Lines[0])
+	}
+
+	if _, err := s.Table("product_variants").Where("id", "=", mugBlue).Update(ctx, map[string]any{"price_minor": 9900}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Inventory.SetStock(ctx, shop.StockKey(mugBlue), 1); err != nil {
+		t.Fatal(err)
+	}
+	priced, err = s.PriceCart(ctx, cart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := priced.Lines[0]; got.UnitPrice.Amount != 9900 || got.InStock() {
+		t.Errorf("after a price change and a stock drop: %+v, want 99.00 and not in stock", got)
+	}
+}
+
+// Adding to the cart checks the variant is for sale and in stock, counting
+// what the cart already holds.
+func TestAddToCartChecksSaleAndStock(t *testing.T) {
+	_, s := newShop(t)
+	ctx := context.Background()
+
+	mug := addProduct(t, s, "mug", "standard", true)
+	hidden := addProduct(t, s, "hidden", "standard", false)
+	mugBlue := addVariant(t, s, mug, "MUG-BLUE", 12500, 3, true)
+	retired := addVariant(t, s, mug, "MUG-OLD", 100, 10, false)
+	secret := addVariant(t, s, hidden, "HIDDEN", 100, 10, true)
+
+	cart := shop.Cart{}
+	for _, id := range []int64{999, retired, secret} {
+		if err := s.AddToCart(ctx, cart, id, 1); !errors.Is(err, shop.ErrNotFound) {
+			t.Errorf("AddToCart(%d): %v, want ErrNotFound", id, err)
+		}
+	}
+	if err := s.AddToCart(ctx, cart, mugBlue, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddToCart(ctx, cart, mugBlue, 2); !errors.Is(err, shop.ErrOutOfStock) {
+		t.Errorf("2 more of 3 with 2 in the cart: %v, want ErrOutOfStock", err)
+	}
+	if err := s.AddToCart(ctx, cart, mugBlue, 0); !errors.Is(err, shop.ErrQuantity) {
+		t.Errorf("quantity 0: %v, want ErrQuantity", err)
+	}
+	if cart[mugBlue] != 2 || len(cart) != 1 {
+		t.Errorf("cart = %v, want only 2 mugs", cart)
+	}
+}
+
+// The index can be behind the table; a product unpublished since it was
+// indexed must still not be found.
+func TestSearchShowsOnlyPublishedProducts(t *testing.T) {
+	_, s := newShop(t)
+	ctx := context.Background()
+
+	honey := addProduct(t, s, "honey", "food", true)
+	addProduct(t, s, "draft-honey", "food", false)
+	if n, err := s.Reindex(ctx); err != nil || n != 1 {
+		t.Fatalf("Reindex = %d, %v; want 1 published product", n, err)
+	}
+
+	found, err := s.SearchProducts(ctx, "honey", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0].ID != honey {
+		t.Fatalf("search found %v, want only the published honey", found)
+	}
+
+	if _, err := s.Table("products").Where("id", "=", honey).Update(ctx, map[string]any{"published": false}); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := s.SearchProducts(ctx, "honey", 10); err != nil || len(found) != 0 {
+		t.Errorf("after unpublishing, before a reindex: %v, %v; want nothing", found, err)
+	}
+}
+
+// Seeding is part of setting a project up, so it runs more than once; the
+// second run must create nothing and leave stock alone.
+func TestSeedTwiceCreatesTheCatalogueOnce(t *testing.T) {
+	_, s := newShop(t)
+	ctx := context.Background()
+
+	first, err := s.Seed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Products == 0 || first.Variants < first.Products {
+		t.Fatalf("first seed created %+v", first)
+	}
+
+	socks, err := s.ProductBySlug(ctx, "wool-socks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	variants, err := s.VariantsOf(ctx, socks.ID)
+	if err != nil || len(variants) != 3 {
+		t.Fatalf("wool socks variants: %v, %v", variants, err)
+	}
+	if err := s.Inventory.SetStock(ctx, shop.StockKey(variants[0].ID), 2); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := s.Seed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != (shop.SeedResult{}) {
+		t.Errorf("second seed created %+v, want nothing", second)
+	}
+	if n, err := s.Table("products").Count(ctx); err != nil || int(n) != first.Products {
+		t.Errorf("%d products after two seeds (%v), want %d", n, err, first.Products)
+	}
+	if n, err := s.Available(ctx, variants[0].ID); err != nil || n != 2 {
+		t.Errorf("stock after reseeding = %d (%v), want the 2 set in between", n, err)
+	}
+
+	if socks.ImageKey == "" {
+		t.Fatal("seeded product has no image")
+	}
+	files, err := s.Media.List(ctx, "_v/"+socks.ImageKey+"/")
+	if err != nil || len(files) != len(shop.ImageVariants()) {
+		t.Errorf("variants of %s: %v (%v), want %d", socks.ImageKey, files, err, len(shop.ImageVariants()))
+	}
+
+	found, err := s.SearchProducts(ctx, "honey", 10)
+	if err != nil || len(found) != 1 || found[0].Slug != "forest-honey" {
+		t.Errorf("search after seeding: %v, %v", found, err)
+	}
+}

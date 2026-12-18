@@ -23,6 +23,7 @@ var validTemplates = map[string]bool{
 	"blog":    true,
 	"api":     true,
 	"saas":    true,
+	"shop":    true,
 }
 
 // Available databases
@@ -44,7 +45,7 @@ func doNew(appName string, template string, dbType string) error {
 
 	// Validate template
 	if !validTemplates[template] {
-		return fmt.Errorf("unknown template: %s. Available templates: default, blog, api, saas", template)
+		return fmt.Errorf("unknown template: %s. Available templates: default, blog, api, saas, shop", template)
 	}
 
 	// Validate database if specified
@@ -224,6 +225,9 @@ func applyStarterTemplate(template, appname string) error {
 	if err := injectModels(templateDir); err != nil {
 		color.Yellow("\t  Warning: Could not inject models: %v", err)
 	}
+	if err := injectEnv(templateDir, appname); err != nil {
+		return err
+	}
 
 	return fs.WalkDir(templateFS, templateDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -236,7 +240,7 @@ func applyStarterTemplate(template, appname string) error {
 		}
 
 		// Skip special injection files
-		if strings.HasSuffix(path, "models.inject.txt") {
+		if strings.HasSuffix(path, "models.inject.txt") || strings.HasSuffix(path, "env.inject.txt") {
 			return nil
 		}
 
@@ -317,6 +321,62 @@ func applyStarterTemplate(template, appname string) error {
 		// Write file (overwrite if exists)
 		return os.WriteFile(targetPath, []byte(content), 0644)
 	})
+}
+
+// injectEnv appends the variables in a starter's env.inject.txt to .env,
+// each with the comment lines directly above it, unless .env already sets
+// the variable. A variable is never written twice: godotenv keeps the last
+// of two, so a second copy appended below would silently undo an edit made
+// to the first.
+func injectEnv(templateDir, appname string) error {
+	data, err := templateFS.ReadFile(templateDir + "/env.inject.txt")
+	if err != nil {
+		// No inject file, that's OK
+		return nil
+	}
+	existing, err := os.ReadFile(".env")
+	if err != nil {
+		return fmt.Errorf("the %s starter adds variables to .env, which could not be read: %w", filepath.Base(templateDir), err)
+	}
+
+	has := map[string]bool{}
+	for _, line := range strings.Split(string(existing), "\n") {
+		if key, _, ok := strings.Cut(strings.TrimSpace(line), "="); ok && !strings.HasPrefix(key, "#") {
+			has[strings.TrimSpace(key)] = true
+		}
+	}
+
+	var add, comments []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(data), "${APP_NAME}", appname), "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "":
+			comments = nil
+		case strings.HasPrefix(trimmed, "#"):
+			comments = append(comments, line)
+		default:
+			key, _, _ := strings.Cut(trimmed, "=")
+			if key = strings.TrimSpace(key); !has[key] {
+				if len(add) > 0 && len(comments) > 0 {
+					add = append(add, "")
+				}
+				add = append(add, comments...)
+				add = append(add, line)
+				has[key] = true
+			}
+			comments = nil
+		}
+	}
+	if len(add) == 0 {
+		return nil
+	}
+
+	out := string(existing)
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	out += "\n" + strings.Join(add, "\n") + "\n"
+	return os.WriteFile(".env", []byte(out), 0o600)
 }
 
 // injectModels reads models.inject.txt and adds models to models.go

@@ -94,7 +94,7 @@ func showHelp() {
 	help                     - show this help
 	version                  - show Tjo version
 	new <name>               - create a new Tjo project
-	  -t, --template <name>  - use starter template (default, blog, api, saas)
+	  -t, --template <name>  - use starter template (default, blog, api, saas, shop)
 	  -d, --db <type>        - configure database (postgres, mysql, mariadb, sqlite)
 	run                      - run the application
 	run --watch (-w)         - run with hot-reload (uses air)

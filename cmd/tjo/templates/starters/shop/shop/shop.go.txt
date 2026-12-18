@@ -1,0 +1,223 @@
+// Package shop is the shop's domain: the catalogue, prices with VAT, stock,
+// search and the cart. Everything here takes its dependencies explicitly, so
+// the HTTP handlers, the admin panel, the seed command and the tests all use
+// the same code on every database.
+package shop
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/filesystems/localfs"
+	"github.com/jimmitjoo/tjo/images"
+	"github.com/jimmitjoo/tjo/inventory"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/search"
+	"github.com/jimmitjoo/tjo/tax"
+)
+
+// Config is the shop's configuration, read from the environment by
+// ConfigFromEnv.
+type Config struct {
+	// Currency is the ISO 4217 code every price is in, in minor units.
+	Currency string
+	// Country is where VAT is charged: one rate table, no OSS.
+	Country string
+	// Locale formats amounts for people: "sv-SE" writes "1 234,50 kr".
+	Locale string
+	// Rates are the VAT rates per country and category.
+	Rates tax.Rates
+	// AdminUserIDs may use the admin panel. Empty means nobody may.
+	AdminUserIDs []int
+	// MediaDir holds uploaded product images and their variants.
+	MediaDir string
+}
+
+// DefaultRates are Sweden's VAT rates for the categories products may have.
+// They are data the application owns: change them here, or load them from
+// a table, when the shop sells somewhere else.
+func DefaultRates() tax.Rates {
+	return tax.Rates{
+		{Country: "SE", Category: "standard", Rate: 2500},
+		{Country: "SE", Category: "food", Rate: 1200},
+		{Country: "SE", Category: "books", Rate: 600},
+	}
+}
+
+// ConfigFromEnv reads SHOP_* variables through getenv (os.Getenv in main).
+// A malformed SHOP_ADMIN_USER_IDS is an error rather than an empty list: a
+// typo that quietly locked everyone out would be found, but one that was
+// read as some other id would not be.
+func ConfigFromEnv(getenv func(string) string) (Config, error) {
+	cfg := Config{
+		Currency: strings.ToUpper(strings.TrimSpace(getenv("SHOP_CURRENCY"))),
+		Country:  strings.ToUpper(strings.TrimSpace(getenv("SHOP_COUNTRY"))),
+		Locale:   strings.TrimSpace(getenv("SHOP_LOCALE")),
+		Rates:    DefaultRates(),
+		MediaDir: strings.TrimSpace(getenv("SHOP_MEDIA_DIR")),
+	}
+	if cfg.Currency == "" {
+		cfg.Currency = "SEK"
+	}
+	if cfg.Country == "" {
+		cfg.Country = "SE"
+	}
+	if cfg.Locale == "" {
+		cfg.Locale = "sv-SE"
+	}
+	if cfg.MediaDir == "" {
+		cfg.MediaDir = "storage/media"
+	}
+
+	for _, part := range strings.Split(getenv("SHOP_ADMIN_USER_IDS"), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := strconv.Atoi(part)
+		if err != nil || id <= 0 {
+			return Config{}, fmt.Errorf("shop: SHOP_ADMIN_USER_IDS has %q, which is not a user id", part)
+		}
+		cfg.AdminUserIDs = append(cfg.AdminUserIDs, id)
+	}
+
+	return cfg, cfg.validate()
+}
+
+func (c Config) validate() error {
+	if _, err := money.Parse("0", c.Currency); err != nil {
+		return fmt.Errorf("shop: SHOP_CURRENCY %q: %w", c.Currency, err)
+	}
+	if _, err := c.Rates.Find(c.Country, "standard"); err != nil {
+		return fmt.Errorf("shop: no standard VAT rate for SHOP_COUNTRY %q: %w", c.Country, err)
+	}
+	return nil
+}
+
+// IsAdmin reports whether userID may use the admin panel.
+func (c Config) IsAdmin(userID int) bool {
+	if userID <= 0 {
+		return false
+	}
+	for _, id := range c.AdminUserIDs {
+		if id == userID {
+			return true
+		}
+	}
+	return false
+}
+
+// ImageVariants are the sizes every product image is re-encoded to. The
+// storefront links only these; the uploaded original is never served.
+func ImageVariants() []images.Variant {
+	return []images.Variant{
+		{Name: "thumb", Width: 480, Height: 480, Fit: images.FitCover, Format: images.FormatWebP},
+		{Name: "large", Width: 1200, Height: 1200, Fit: images.FitContain, Format: images.FormatWebP},
+	}
+}
+
+// Shop holds what the domain needs: the database, the stock, the search
+// index and the product images.
+type Shop struct {
+	DB        *sql.DB
+	Inventory *inventory.Store
+	Search    search.Driver
+	Media     *localfs.Disk
+	Images    *images.Pipeline
+	Config    Config
+	// DBType is the DATABASE_TYPE the database was opened as.
+	DBType string
+
+	dialect  database.Dialect
+	searcher *search.SQLDriver
+}
+
+// New builds a Shop on db, whose DATABASE_TYPE is dbType. jm runs the image
+// jobs; nil processes nothing in the background (the seed command, a test).
+// now is the application's clock, or nil for the machine's.
+func New(db *sql.DB, dbType string, cfg Config, jm *jobs.JobManager, now func() time.Time) (*Shop, error) {
+	if db == nil {
+		return nil, errors.New("shop: no database")
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+
+	dialect := search.DialectForType(dbType)
+
+	stock := inventory.New(db, dialect)
+	// Only a real clock: a nil one is stored and panics at the first
+	// reservation, and the application's Clock is nil in production.
+	var searchOpts []search.SQLOption
+	if now != nil {
+		stock.SetClock(now)
+		searchOpts = append(searchOpts, search.WithSQLClock(now))
+	}
+
+	searcher, err := search.NewSQL(db, dialect, searchOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	media, err := localfs.New(cfg.MediaDir)
+	if err != nil {
+		return nil, fmt.Errorf("shop: media directory %q: %w", cfg.MediaDir, err)
+	}
+
+	pipeline, err := images.New(media, jm, images.WithVariants(ImageVariants()...))
+	if err != nil {
+		_ = media.Close()
+		return nil, err
+	}
+
+	return &Shop{
+		DB:        db,
+		Inventory: stock,
+		Search:    searcher,
+		Media:     media,
+		Images:    pipeline,
+		Config:    cfg,
+		DBType:    dbType,
+		dialect:   database.DialectFor(dbType),
+		searcher:  searcher,
+	}, nil
+}
+
+// Prepare creates the inventory and search tables when they are missing.
+// The products tables come from the application's migrations.
+func (s *Shop) Prepare(ctx context.Context) error {
+	if err := s.Inventory.Migrate(ctx); err != nil {
+		return fmt.Errorf("shop: inventory tables: %w", err)
+	}
+	if err := s.searcher.Migrate(ctx); err != nil {
+		return fmt.Errorf("shop: search tables: %w", err)
+	}
+	return nil
+}
+
+// Close releases the media directory.
+func (s *Shop) Close() error {
+	return s.Media.Close()
+}
+
+// Table starts a query on one of the shop's tables.
+func (s *Shop) Table(name string) *database.QueryBuilder {
+	return database.NewQueryBuilder(s.DB).WithDialect(s.dialect).Table(name)
+}
+
+// Money is minor units of the shop's currency.
+func (s *Shop) Money(minor int64) money.Money {
+	return money.New(minor, s.Config.Currency)
+}
+
+// Format writes an amount for the shop's locale.
+func (s *Shop) Format(m money.Money) string {
+	return m.Format(s.Config.Locale)
+}

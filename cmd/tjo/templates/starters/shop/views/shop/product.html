@@ -1,0 +1,42 @@
+{{define "browserTitle"}}{{.Data.Name}}{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main shop-product">
+    {{with .Data}}
+    <div class="shop-product-image">
+        {{if .ImageURL}}<img src="{{.ImageURL}}" srcset="{{.Srcset}}" sizes="(min-width: 48rem) 50vw, 100vw" alt="{{.Name}}">{{end}}
+    </div>
+    <div class="shop-product-info">
+        <h1>{{.Name}}</h1>
+        {{if .Description}}<p>{{.Description}}</p>{{end}}
+
+        {{if .Variants}}
+        <ul class="shop-variants">
+            {{range .Variants}}
+            <li>{{.Name}}: {{.Price}}, {{if .InStock}}{{.Available}} in stock{{else}}out of stock{{end}}</li>
+            {{end}}
+        </ul>
+        {{if .Buyable}}
+        <form class="shop-buy" method="post" action="/cart/items">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <label for="shop-variant">Variant</label>
+            <select id="shop-variant" name="variant_id">
+                {{range .Variants}}<option value="{{.ID}}"{{if not .InStock}} disabled{{end}}>{{.Name}} ({{.Price}})</option>{{end}}
+            </select>
+            <label for="shop-quantity">Quantity</label>
+            <input id="shop-quantity" type="number" name="quantity" value="1" min="1" max="{{.MaxQuantity}}">
+            <button type="submit">Add to cart</button>
+        </form>
+        {{else}}
+        <p>Out of stock.</p>
+        {{end}}
+        {{else}}
+        <p>Not available right now.</p>
+        {{end}}
+    </div>
+    {{end}}
+</main>
+{{end}}

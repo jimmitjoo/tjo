@@ -1,0 +1,68 @@
+/* The shop's own styles. Plain CSS in a file, so the production policy
+   (style-src 'self') allows it and nothing needs a build step. */
+.shop-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 2rem;
+  padding: 1rem 1.5rem;
+  border-bottom: 1px solid #e5e7eb;
+  background: #fff;
+}
+.shop-brand { font-weight: 700; font-size: 1.25rem; color: #111827; text-decoration: none; }
+.shop-nav { display: flex; gap: 1.25rem; }
+.shop-nav a, .shop-more a, .shop-pages a, .shop-cart a { color: #1f4e79; }
+.shop-search { display: flex; gap: .5rem; margin-left: auto; }
+.shop-search-page { margin: 0 0 1.5rem; flex-wrap: wrap; align-items: center; }
+.shop-search input, .shop-buy select, .shop-buy input, .shop-qty input {
+  border: 1px solid #9ca3af;
+  border-radius: .375rem;
+  padding: .4rem .6rem;
+  font: inherit;
+}
+.shop-qty input { width: 4.5rem; }
+.shop-main button {
+  border: 0;
+  border-radius: .375rem;
+  padding: .45rem .9rem;
+  background: #1f4e79;
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+.shop-header button { border: 0; border-radius: .375rem; padding: .4rem .8rem; background: #374151; color: #fff; font: inherit; }
+.shop-main button:focus-visible, .shop-header button:focus-visible, .shop-main a:focus-visible { outline: 3px solid #f59e0b; outline-offset: 2px; }
+.shop-remove button { background: transparent; color: #991b1b; padding: .2rem 0; text-decoration: underline; }
+.shop-main { padding: 1.5rem; max-width: 72rem; margin: 0 auto; }
+.shop-main h1 { font-size: 1.75rem; font-weight: 700; margin: 0 0 1.25rem; color: #111827; }
+.shop-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  gap: 1.5rem;
+  list-style: none;
+  padding: 0;
+}
+.shop-card a { display: flex; flex-direction: column; gap: .35rem; color: #111827; text-decoration: none; }
+.shop-card img, .shop-card-noimage { width: 100%; height: auto; aspect-ratio: 1; border-radius: .5rem; background: #e5e7eb; display: block; }
+.shop-card-name { font-weight: 600; }
+.shop-card-price { color: #374151; }
+.shop-empty, .shop-note { color: #4b5563; }
+.shop-more, .shop-pages { margin-top: 1.5rem; display: flex; gap: 1rem; }
+.shop-product { display: grid; gap: 2rem; }
+@media (min-width: 48rem) { .shop-product { grid-template-columns: 1fr 1fr; } }
+.shop-product-image img { width: 100%; height: auto; border-radius: .5rem; }
+.shop-product-info p { margin: 0 0 1rem; color: #374151; }
+.shop-variants { margin: 0 0 1.25rem; padding-left: 1.25rem; list-style: disc; color: #374151; }
+.shop-buy { display: grid; gap: .5rem; max-width: 20rem; }
+.shop-cart { width: 100%; border-collapse: collapse; }
+.shop-cart th, .shop-cart td { text-align: left; padding: .75rem .5rem; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+.shop-cart tfoot th { text-align: right; font-weight: 600; }
+.shop-cart .shop-vat th, .shop-cart .shop-vat td { color: #4b5563; font-weight: 400; border-bottom: 0; }
+.shop-cart-product img { float: left; margin-right: .75rem; border-radius: .25rem; }
+.shop-cart-variant { display: block; color: #4b5563; }
+.shop-warning { display: block; color: #991b1b; font-weight: 600; }
+.shop-qty { display: flex; gap: .5rem; align-items: center; }
+.shop-visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}

@@ -1,0 +1,171 @@
+package shop
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+
+	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/images"
+)
+
+type demoVariant struct {
+	sku, name string
+	price     int64 // minor units, VAT included
+	stock     int64
+}
+
+type demoProduct struct {
+	slug, name, description, category string
+	colour                            color.NRGBA
+	variants                          []demoVariant
+}
+
+func demoCatalogue() []demoProduct {
+	return []demoProduct{
+		{"stoneware-mug", "Stoneware mug", "A heavy, hand-glazed mug that keeps coffee warm. Dishwasher safe.", "standard",
+			color.NRGBA{R: 0x3b, G: 0x5b, B: 0x7a, A: 0xff},
+			[]demoVariant{{"MUG-BLUE", "Blue", 22900, 25}, {"MUG-SAND", "Sand", 22900, 12}}},
+		{"linen-tea-towel", "Linen tea towel", "Washed linen, 50 x 70 cm. Dries glasses without lint.", "standard",
+			color.NRGBA{R: 0xc9, G: 0xb8, B: 0x9b, A: 0xff},
+			[]demoVariant{{"TOWEL-NATURAL", "Natural", 14900, 40}}},
+		{"wool-socks", "Wool socks", "Merino and nylon, knitted in Sweden. Warm without bulk.", "standard",
+			color.NRGBA{R: 0x8c, G: 0x2f, B: 0x39, A: 0xff},
+			[]demoVariant{{"SOCKS-S", "Size 36-38", 17900, 10}, {"SOCKS-M", "Size 39-42", 17900, 18}, {"SOCKS-L", "Size 43-46", 17900, 0}}},
+		{"coffee-beans", "Coffee beans 500 g", "Medium roast from a small roastery. Notes of chocolate and berries.", "food",
+			color.NRGBA{R: 0x4a, G: 0x32, B: 0x24, A: 0xff},
+			[]demoVariant{{"COFFEE-500", "Whole beans", 15900, 60}}},
+		{"forest-honey", "Forest honey 350 g", "Dark, unheated honey from forest hives.", "food",
+			color.NRGBA{R: 0xd9, G: 0x9a, B: 0x1e, A: 0xff},
+			[]demoVariant{{"HONEY-350", "Jar", 11900, 30}}},
+		{"nordic-baking", "Nordic baking", "A cookbook of breads, buns and cakes for every season.", "books",
+			color.NRGBA{R: 0x2f, G: 0x5d, B: 0x3a, A: 0xff},
+			[]demoVariant{{"BOOK-BAKING", "Hardcover", 34900, 8}}},
+	}
+}
+
+// SeedResult counts what Seed created.
+type SeedResult struct {
+	Products, Variants int
+}
+
+// Seed creates a demo catalogue with images and stock, and rebuilds the
+// search index. It creates only what is missing, matched by slug and SKU,
+// so running it again changes nothing, and stock is set only for a variant
+// it creates: a re-run never resets counts the shop has since changed.
+func (s *Shop) Seed(ctx context.Context) (SeedResult, error) {
+	// Synchronous: the seed command runs no job workers, and a catalogue
+	// whose images appear later is not a demo.
+	pipeline, err := images.New(s.Media, nil, images.WithVariants(ImageVariants()...))
+	if err != nil {
+		return SeedResult{}, err
+	}
+
+	var res SeedResult
+	for _, demo := range demoCatalogue() {
+		productID, created, err := s.seedProduct(ctx, pipeline, demo)
+		if err != nil {
+			return res, err
+		}
+		if created {
+			res.Products++
+		}
+		for _, v := range demo.variants {
+			created, err := s.seedVariant(ctx, productID, v)
+			if err != nil {
+				return res, err
+			}
+			if created {
+				res.Variants++
+			}
+		}
+	}
+
+	if _, err := s.Reindex(ctx); err != nil {
+		return res, fmt.Errorf("shop: reindex after seeding: %w", err)
+	}
+	return res, nil
+}
+
+func (s *Shop) seedProduct(ctx context.Context, pipeline *images.Pipeline, demo demoProduct) (int64, bool, error) {
+	existing, err := database.One[*Product](ctx, s.Table("products").Where("slug", "=", demo.slug))
+	if err == nil {
+		return existing.ID, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, err
+	}
+
+	img, err := demoImage(demo.colour)
+	if err != nil {
+		return 0, false, err
+	}
+	up, err := pipeline.Upload(ctx, "products/"+demo.slug, demo.slug+".png", bytes.NewReader(img))
+	if err != nil {
+		return 0, false, fmt.Errorf("shop: image for %s: %w", demo.slug, err)
+	}
+	if _, err := pipeline.Process(ctx, up.OriginalKey); err != nil {
+		return 0, false, fmt.Errorf("shop: image variants for %s: %w", demo.slug, err)
+	}
+
+	id, err := s.Table("products").InsertGetID(ctx, map[string]any{
+		"slug":         demo.slug,
+		"name":         demo.name,
+		"description":  demo.description,
+		"image_key":    up.OriginalKey,
+		"vat_category": demo.category,
+		"published":    true,
+	})
+	if err != nil {
+		return 0, false, fmt.Errorf("shop: insert %s: %w", demo.slug, err)
+	}
+	return id, true, nil
+}
+
+func (s *Shop) seedVariant(ctx context.Context, productID int64, v demoVariant) (bool, error) {
+	exists, err := s.Table("product_variants").Where("sku", "=", v.sku).Exists(ctx)
+	if err != nil || exists {
+		return false, err
+	}
+	id, err := s.Table("product_variants").InsertGetID(ctx, map[string]any{
+		"product_id":  productID,
+		"sku":         v.sku,
+		"name":        v.name,
+		"price_minor": v.price,
+		"active":      true,
+	})
+	if err != nil {
+		return false, fmt.Errorf("shop: insert %s: %w", v.sku, err)
+	}
+	if err := s.Inventory.SetStock(ctx, StockKey(id), v.stock); err != nil {
+		return false, fmt.Errorf("shop: stock for %s: %w", v.sku, err)
+	}
+	return true, nil
+}
+
+// demoImage draws a square in c with a lighter diagonal band, so the demo
+// has pictures without shipping any.
+func demoImage(c color.NRGBA) ([]byte, error) {
+	const size = 600
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	light := color.NRGBA{R: c.R/2 + 0x7f, G: c.G/2 + 0x7f, B: c.B/2 + 0x7f, A: 0xff}
+	for y := range size {
+		for x := range size {
+			if d := x - y; d > -60 && d < 60 {
+				img.SetNRGBA(x, y, light)
+			} else {
+				img.SetNRGBA(x, y, c)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}

@@ -1,0 +1,76 @@
+package storefront
+
+import (
+	"net/http"
+	"os"
+	"path"
+	"strings"
+
+	"${APP_NAME}/shop"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/images"
+)
+
+// Media serves the generated variants of product images from dir, mounted at
+// MediaPath + "/*", and nothing else:
+//
+//   - not the uploaded originals, which are whatever an admin uploaded, byte
+//     for byte, metadata included; the variants are re-encoded by the image
+//     pipeline, so what is served is always an image this application made;
+//   - not directory listings;
+//   - nothing outside dir: the key is checked for shape first, and the file
+//     is opened through os.Root, which refuses ".." and symlinks that leave
+//     it.
+func Media(dir string) (http.Handler, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	names := map[string]bool{}
+	for _, v := range shop.ImageVariants() {
+		names[path.Base(images.VariantKeyForFormat("x", v.Name, v.Format))] = true
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := chi.URLParam(r, "*")
+		if !variantKey(key, names) {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := root.Open(key)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	}), nil
+}
+
+// variantKey reports whether key names a generated variant: under "_v/",
+// clean, below at least one directory (the source key), and ending in one of
+// the configured variants' file names.
+func variantKey(key string, names map[string]bool) bool {
+	if key == "" || strings.ContainsAny(key, "\\\x00") || path.Clean(key) != key {
+		return false
+	}
+	rest, ok := strings.CutPrefix(key, "_v/")
+	if !ok {
+		return false
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return false
+		}
+	}
+	dir, base := path.Split(rest)
+	return dir != "" && names[base]
+}
