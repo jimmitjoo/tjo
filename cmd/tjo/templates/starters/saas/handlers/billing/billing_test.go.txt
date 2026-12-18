@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,9 +36,11 @@ type fakeStripeServer struct {
 	server       *httptest.Server
 	createCalls  int
 	confirmCalls int
+	cancelCalls  int
 	lastCustomer string
 	lastMethod   string
 	nextIntent   int
+	confirmMode  string // "", "decline", "3ds"
 	intents      map[string]map[string]any
 }
 
@@ -78,6 +81,7 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 			fs.mu.Lock()
 			fs.confirmCalls++
 			fs.lastMethod = r.FormValue("payment_method")
+			mode := fs.confirmMode
 			obj, ok := fs.intents[id]
 			if !ok {
 				fs.mu.Unlock()
@@ -85,24 +89,45 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "no such payment_intent"}})
 				return
 			}
+			if mode == "decline" {
+				fs.mu.Unlock()
+				w.WriteHeader(http.StatusPaymentRequired)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "card_error", "code": "card_declined", "message": "Your card was declined."}})
+				return
+			}
+			if mode == "3ds" {
+				obj["status"] = "requires_action"
+				obj["next_action"] = map[string]any{
+					"type":            "redirect_to_url",
+					"redirect_to_url": map[string]any{"url": "https://hooks.stripe.com/3ds/challenge"},
+				}
+				fs.mu.Unlock()
+				_ = json.NewEncoder(w).Encode(obj)
+				return
+			}
 			obj["status"] = "processing"
 			fs.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(obj)
 
-		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/payment_methods/") && strings.HasSuffix(r.URL.Path, "/attach"):
-			pmID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/payment_methods/"), "/attach")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":       pmID,
-				"object":   "payment_method",
-				"type":     "card",
-				"customer": r.FormValue("customer"),
-				"card": map[string]any{
-					"brand":     "visa",
-					"last4":     "4242",
-					"exp_month": 12,
-					"exp_year":  2030,
-				},
-			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/payment_intents/") && strings.HasSuffix(r.URL.Path, "/cancel"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/payment_intents/"), "/cancel")
+			fs.mu.Lock()
+			fs.cancelCalls++
+			obj, ok := fs.intents[id]
+			if !ok {
+				fs.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if obj["status"] == "processing" || obj["status"] == "succeeded" {
+				fs.mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "payment_intent_unexpected_state", "message": "cannot cancel processing payment_intent"}})
+				return
+			}
+			obj["status"] = "canceled"
+			fs.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(obj)
 
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -113,10 +138,10 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 	return fs
 }
 
-func (fs *fakeStripeServer) counts() (creates, confirms int, lastCustomer, lastMethod string) {
+func (fs *fakeStripeServer) counts() (creates, confirms, cancels int, lastCustomer, lastMethod string) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	return fs.createCalls, fs.confirmCalls, fs.lastCustomer, fs.lastMethod
+	return fs.createCalls, fs.confirmCalls, fs.cancelCalls, fs.lastCustomer, fs.lastMethod
 }
 
 func signStripePayload(ts time.Time, secret string, payload []byte) string {
@@ -226,10 +251,42 @@ func loginAs(t *testing.T, app *tjotest.App, userID int) {
 	}
 }
 
+func subscribeJSON(t *testing.T, app *tjotest.App, plan, idem string) (int, map[string]any) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/team/acme/billing/subscribe/"+plan, nil)
+	r.Header.Set("Accept", "application/json")
+	r.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if idem != "" {
+		r.Header.Set("Idempotency-Key", idem)
+	}
+	res := app.Do(r)
+	out := map[string]any{}
+	_ = json.Unmarshal(res.Body.Bytes(), &out)
+	return res.Code, out
+}
+
+func confirmJSON(t *testing.T, app *tjotest.App, intentID, pm string) int {
+	t.Helper()
+	body := fmt.Sprintf(`{"intent_id":%q,"payment_method_id":%q}`, intentID, pm)
+	r := httptest.NewRequest(http.MethodPost, "/team/acme/billing/confirm", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Accept", "application/json")
+	r.Header.Set("X-CSRF-Token", app.CSRFToken())
+	return app.Do(r).Code
+}
+
+func cancelJSON(t *testing.T, app *tjotest.App) int {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/team/acme/billing/cancel", nil)
+	r.Header.Set("Accept", "application/json")
+	r.Header.Set("X-CSRF-Token", app.CSRFToken())
+	return app.Do(r).Code
+}
+
 func TestFailClosedWithoutStripeCredentials(t *testing.T) {
 	requireSQLiteStarter(t)
 
-	// Missing both credentials must fail closed instead of falling back to FakeDriver.
+	// Missing both credentials must fail closed with ErrNotConfigured instead of FakeDriver.
 	t.Setenv("STRIPE_SECRET_KEY", "")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
 
@@ -241,15 +298,15 @@ func TestFailClosedWithoutStripeCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := billing.NewHandlers(context.Background(), app.Tjo, models); err == nil {
-		t.Fatal("NewHandlers succeeded without Stripe credentials; want fail-closed error")
+	if _, err := billing.NewHandlers(context.Background(), app.Tjo, models); !errors.Is(err, billing.ErrNotConfigured) {
+		t.Fatalf("NewHandlers without credentials err = %v, want ErrNotConfigured", err)
 	}
 
-	// Missing webhook secret alone must also fail closed.
+	// Missing webhook secret alone must also return ErrNotConfigured.
 	t.Setenv("STRIPE_SECRET_KEY", "sk_test_only")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
-	if _, err := billing.NewHandlers(context.Background(), app.Tjo, models); err == nil {
-		t.Fatal("NewHandlers succeeded without STRIPE_WEBHOOK_SECRET; want fail-closed error")
+	if _, err := billing.NewHandlers(context.Background(), app.Tjo, models); !errors.Is(err, billing.ErrNotConfigured) {
+		t.Fatalf("NewHandlers without webhook secret err = %v, want ErrNotConfigured", err)
 	}
 }
 
@@ -271,7 +328,7 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		t.Fatalf("non-member POST subscribe = %d, want 403", res.Code)
 	}
 
-	// 3. Log in as team member user 1.
+	// 3. Log in as team owner user 1.
 	loginAs(t, app, 1)
 
 	// 4. Browser POST without CSRF token is rejected by framework CSRF middleware.
@@ -281,65 +338,38 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		t.Fatalf("POST subscribe without CSRF token = %d, want 403", res.Code)
 	}
 
-	// 5. Forged Stripe webhook without signature is rejected and never grants Pro.
+	// 5. Forged Stripe webhook without valid signature is rejected (400) and never grants Pro.
 	forgedPayload := []byte(`{"id":"evt_forged_1","type":"payment_intent.succeeded","data":{"object":{"id":"pi_stripe_1","status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`)
-	forgedRes := sendStripeWebhook(t, app.Router(), app.Now(), "whsec_wrong_secret", forgedPayload)
-	if forgedRes.Code != http.StatusBadRequest {
+	if forgedRes := sendStripeWebhook(t, app.Router(), app.Now(), "whsec_wrong_secret", forgedPayload); forgedRes.Code != http.StatusBadRequest {
 		t.Fatalf("forged webhook = %d, want 400", forgedRes.Code)
 	}
 
 	// 6. Subscribe with CSRF + Idempotency-Key creates one Stripe intent, stages
 	// pending_plan_id/pending_intent_id without granting Pro, and omits fake customer IDs.
-	subReq := func() *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "/team/acme/billing/subscribe/pro", nil)
-		r.Header.Set("Accept", "application/json")
-		r.Header.Set("X-CSRF-Token", app.CSRFToken())
-		r.Header.Set("Idempotency-Key", "idem-pro-1")
-		return app.Do(r)
+	code1, checkout1 := subscribeJSON(t, app, "pro", "idem-pro-1")
+	if code1 != http.StatusOK || checkout1["intent_id"] == "" || checkout1["client_secret"] == "" {
+		t.Fatalf("POST subscribe/pro = %d: %v", code1, checkout1)
 	}
-	res1 := subReq()
-	if res1.Code != http.StatusOK {
-		t.Fatalf("POST subscribe/pro = %d: %s", res1.Code, res1.Body.String())
-	}
-	var checkout struct {
-		IntentID     string `json:"intent_id"`
-		ClientSecret string `json:"client_secret"`
-		PlanID       string `json:"plan_id"`
-	}
-	if err := json.Unmarshal(res1.Body.Bytes(), &checkout); err != nil {
-		t.Fatalf("decode subscribe response: %v", err)
-	}
-	if checkout.IntentID == "" || checkout.ClientSecret == "" {
-		t.Fatalf("missing intent_id or client_secret: %+v", checkout)
-	}
+	intentID := checkout1["intent_id"].(string)
 
 	// Double-submit with same Idempotency-Key must not create a second Stripe intent.
-	res2 := subReq()
-	if res2.Code != http.StatusOK {
-		t.Fatalf("duplicate POST subscribe/pro = %d: %s", res2.Code, res2.Body.String())
+	code2, checkout2 := subscribeJSON(t, app, "pro", "idem-pro-1")
+	if code2 != http.StatusOK || checkout2["intent_id"] != intentID {
+		t.Fatalf("duplicate subscribe = %d %v, want same intent %q", code2, checkout2, intentID)
 	}
-	var checkout2 struct {
-		IntentID string `json:"intent_id"`
-	}
-	_ = json.Unmarshal(res2.Body.Bytes(), &checkout2)
-	if checkout2.IntentID != checkout.IntentID {
-		t.Fatalf("duplicate subscribe returned different intent %q vs %q", checkout2.IntentID, checkout.IntentID)
-	}
-
-	creates, _, lastCustomer, _ := stripeSrv.counts()
+	creates, _, _, lastCustomer, _ := stripeSrv.counts()
 	if creates != 1 {
 		t.Fatalf("Stripe POST /v1/payment_intents calls = %d, want 1", creates)
 	}
 	if lastCustomer != "" {
-		t.Fatalf("Stripe customer param = %q, want empty (never send fake team:N IDs)", lastCustomer)
+		t.Fatalf("Stripe customer param = %q, want empty", lastCustomer)
 	}
 
-	// Subscription is pending, NOT active Pro yet.
 	sub, err := models.Subscriptions.GetByTeam(ctx, team.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sub.Status != string(data.SubStatusPending) || sub.PlanID != "free" || sub.PendingPlanID != "pro" || sub.PendingIntentID != checkout.IntentID {
+	if sub.Status != string(data.SubStatusPending) || sub.PlanID != "free" || sub.PendingPlanID != "pro" || sub.PendingIntentID != intentID {
 		t.Fatalf("unexpected pending subscription state: %+v", sub)
 	}
 	if sub.IsProAt(app.Now()) || sub.IsActiveAt(app.Now()) {
@@ -347,30 +377,20 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 	}
 
 	// 7. Confirm rejects wrong intent ID and accepts the team's pending intent.
-	wrongConfirm := httptest.NewRequest(http.MethodPost, "/team/acme/billing/confirm", strings.NewReader(`{"intent_id":"wrong","payment_method_id":"pm_card_visa"}`))
-	wrongConfirm.Header.Set("Content-Type", "application/json")
-	wrongConfirm.Header.Set("Accept", "application/json")
-	wrongConfirm.Header.Set("X-CSRF-Token", app.CSRFToken())
-	if res := app.Do(wrongConfirm); res.Code != http.StatusBadRequest {
-		t.Fatalf("confirm wrong intent = %d, want 400", res.Code)
+	if c := confirmJSON(t, app, "wrong", "pm_card_visa"); c != http.StatusBadRequest {
+		t.Fatalf("confirm wrong intent = %d, want 400", c)
 	}
-
-	confirmBody := fmt.Sprintf(`{"intent_id":%q,"payment_method_id":"pm_card_visa"}`, checkout.IntentID)
-	confirmReq := httptest.NewRequest(http.MethodPost, "/team/acme/billing/confirm", strings.NewReader(confirmBody))
-	confirmReq.Header.Set("Content-Type", "application/json")
-	confirmReq.Header.Set("Accept", "application/json")
-	confirmReq.Header.Set("X-CSRF-Token", app.CSRFToken())
-	if res := app.Do(confirmReq); res.Code != http.StatusOK {
-		t.Fatalf("confirm pending intent = %d: %s", res.Code, res.Body.String())
+	if c := confirmJSON(t, app, intentID, "pm_card_visa"); c != http.StatusOK {
+		t.Fatalf("confirm pending intent = %d, want 200", c)
 	}
-	_, confirms, _, lastMethod := stripeSrv.counts()
+	_, confirms, _, _, lastMethod := stripeSrv.counts()
 	if confirms != 1 || lastMethod != "pm_card_visa" {
 		t.Fatalf("Stripe confirm calls=%d method=%q, want 1 / pm_card_visa", confirms, lastMethod)
 	}
 
 	// 8. Validly signed payment_intent.succeeded webhook passes /webhooks/stripe
 	// WITHOUT CSRF token or session cookie and activates Pro via statemachine.
-	intent, err := h.Payments.GetIntent(ctx, checkout.IntentID)
+	intent, err := h.Payments.GetIntent(ctx, intentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,8 +398,7 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		`{"id":"evt_succeeded_1","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`,
 		intent.ProviderID,
 	))
-	whRes := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, succeededPayload)
-	if whRes.Code != http.StatusAccepted {
+	if whRes := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, succeededPayload); whRes.Code != http.StatusAccepted {
 		t.Fatalf("signed Stripe webhook = %d: %s", whRes.Code, whRes.Body.String())
 	}
 
@@ -388,14 +407,11 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		return err == nil && s.Status == string(data.SubStatusActive) && s.PlanID == "pro"
 	})
 
-	sub, err = models.Subscriptions.GetByTeam(ctx, team.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub, _ = models.Subscriptions.GetByTeam(ctx, team.ID)
 	if !sub.IsProAt(app.Now()) || !sub.HasPlan("starter", app.Now()) || !sub.HasPlan("pro", app.Now()) || sub.HasPlan("enterprise", app.Now()) {
 		t.Fatalf("unexpected entitlements after activation: %+v", sub)
 	}
-	if sub.PendingPlanID != "" || sub.PendingIntentID != "" || sub.ActiveIntentID != checkout.IntentID || sub.CurrentPeriodEnd == nil {
+	if sub.PendingPlanID != "" || sub.PendingIntentID != "" || sub.ActiveIntentID != intentID || sub.CurrentPeriodEnd == nil {
 		t.Fatalf("subscription fields not promoted cleanly: %+v", sub)
 	}
 
@@ -408,20 +424,14 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		t.Fatalf("query tjo_state_history: %v", err)
 	}
 	if historyCount < 2 {
-		t.Fatalf("tjo_state_history count = %d, want >= 2 (free->pending->active)", historyCount)
+		t.Fatalf("tjo_state_history count = %d, want >= 2", historyCount)
 	}
 
 	// 9. Cancel transitions active -> canceled via statemachine.
-	cancelReq := httptest.NewRequest(http.MethodPost, "/team/acme/billing/cancel", nil)
-	cancelReq.Header.Set("Accept", "application/json")
-	cancelReq.Header.Set("X-CSRF-Token", app.CSRFToken())
-	if res := app.Do(cancelReq); res.Code != http.StatusOK {
-		t.Fatalf("POST cancel = %d: %s", res.Code, res.Body.String())
+	if c := cancelJSON(t, app); c != http.StatusOK {
+		t.Fatalf("POST cancel = %d, want 200", c)
 	}
-	sub, err = models.Subscriptions.GetByTeam(ctx, team.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub, _ = models.Subscriptions.GetByTeam(ctx, team.ID)
 	if sub.Status != string(data.SubStatusCanceled) || sub.CanceledAt == nil || sub.IsProAt(app.Now()) {
 		t.Fatalf("unexpected state after cancel: %+v", sub)
 	}
@@ -432,18 +442,215 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		intent.ProviderID,
 	))
 	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, refundPayload); res.Code != http.StatusAccepted {
-		t.Fatalf("refund webhook = %d: %s", res.Code, res.Body.String())
+		t.Fatalf("refund webhook = %d", res.Code)
 	}
 	waitUntil(t, "refund webhook processed", func() bool {
-		in, err := h.Payments.GetIntent(ctx, checkout.IntentID)
+		in, err := h.Payments.GetIntent(ctx, intentID)
 		return err == nil && in.RefundedAmount.Amount == 4900
 	})
-	sub, err = models.Subscriptions.GetByTeam(ctx, team.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub, _ = models.Subscriptions.GetByTeam(ctx, team.ID)
 	if sub.Status != string(data.SubStatusCanceled) || sub.IsProAt(app.Now()) {
 		t.Fatalf("refund webhook reactivated canceled subscription: %+v", sub)
+	}
+}
+
+// Regression (Blocker 1): only owner and admin roles may mutate billing.
+// Plain members can view plans/invoices but get 403 on Subscribe, Confirm, Cancel.
+func TestBillingRequiresOwnerOrAdminRole(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+
+	if err := models.Teams.AddMember(ctx, team.ID, 3, "member"); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, team.ID, 4, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner activates Pro.
+	loginAs(t, app, 1)
+	code, out := subscribeJSON(t, app, "pro", "rbac-act")
+	if code != http.StatusOK {
+		t.Fatalf("owner subscribe = %d", code)
+	}
+	in, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+	payload := []byte(fmt.Sprintf(`{"id":"evt_rbac","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, in.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, payload); res.Code != http.StatusAccepted {
+		t.Fatalf("webhook = %d", res.Code)
+	}
+	waitUntil(t, "pro active", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.IsProAt(app.Now())
+	})
+
+	// Plain member is forbidden from Subscribe, Confirm, and Cancel.
+	loginAs(t, app, 3)
+	if c, _ := subscribeJSON(t, app, "starter", "member-try"); c != http.StatusForbidden {
+		t.Fatalf("member subscribe = %d, want 403", c)
+	}
+	if c := confirmJSON(t, app, out["intent_id"].(string), "pm_card_visa"); c != http.StatusForbidden {
+		t.Fatalf("member confirm = %d, want 403", c)
+	}
+	if c := cancelJSON(t, app); c != http.StatusForbidden {
+		t.Fatalf("member cancel = %d, want 403", c)
+	}
+	sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+	if !sub.IsProAt(app.Now()) {
+		t.Fatalf("member mutated active Pro plan: %+v", sub)
+	}
+
+	// Admin IS allowed to cancel.
+	loginAs(t, app, 4)
+	if c := cancelJSON(t, app); c != http.StatusOK {
+		t.Fatalf("admin cancel = %d, want 200", c)
+	}
+}
+
+// Regression (Blocker 2): Cancel and plan switches refuse dropping an in-flight
+// processing payment (returning 409) so the subsequent success webhook still
+// activates the paid plan instead of charging without activation.
+func TestInFlightProcessingPaymentCannotBeDropped(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+	loginAs(t, app, 1)
+
+	// Start starter checkout and Confirm -> intent is now processing at Stripe.
+	code, out := subscribeJSON(t, app, "starter", "inflight-starter")
+	if code != http.StatusOK {
+		t.Fatalf("subscribe starter = %d", code)
+	}
+	starterID := out["intent_id"].(string)
+	if c := confirmJSON(t, app, starterID, "pm_card_visa"); c != http.StatusOK {
+		t.Fatalf("confirm = %d", c)
+	}
+
+	// Cancel during processing must return 409 and keep pending_intent_id intact.
+	if c := cancelJSON(t, app); c != http.StatusConflict {
+		t.Fatalf("cancel while processing = %d, want 409", c)
+	}
+	// Switching to pro or free during processing must also return 409.
+	if c, _ := subscribeJSON(t, app, "pro", "inflight-pro"); c != http.StatusConflict {
+		t.Fatalf("switch to pro while processing = %d, want 409", c)
+	}
+	if c, _ := subscribeJSON(t, app, "free", "inflight-free"); c != http.StatusConflict {
+		t.Fatalf("switch to free while processing = %d, want 409", c)
+	}
+
+	// When the processing payment succeeds, Starter activates cleanly.
+	in, _ := h.Payments.GetIntent(ctx, starterID)
+	payload := []byte(fmt.Sprintf(`{"id":"evt_inflight_ok","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":1900,"amount_received":1900,"currency":"usd"}}}`, in.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, payload); res.Code != http.StatusAccepted {
+		t.Fatalf("webhook = %d", res.Code)
+	}
+	waitUntil(t, "starter activated after in-flight refusal", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.HasPlan("starter", app.Now())
+	})
+}
+
+// Regression (Should-fix 4): a transient DB error during webhook activation
+// heals cleanly via SyncPendingActivations instead of staying stuck pending.
+func TestTransientActivationFailureHealsViaSync(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+	loginAs(t, app, 1)
+
+	_, out := subscribeJSON(t, app, "pro", "heal-1")
+	id := out["intent_id"].(string)
+	in, _ := h.Payments.GetIntent(ctx, id)
+
+	db := app.Data.DB.Pool
+	if _, err := db.Exec(`CREATE TRIGGER test_fail_act BEFORE UPDATE ON subscriptions WHEN NEW.status = 'active' BEGIN SELECT RAISE(ABORT, 'simulated transient error'); END`); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(fmt.Sprintf(`{"id":"evt_heal_1","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, in.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, payload); res.Code != http.StatusAccepted {
+		t.Fatalf("webhook = %d", res.Code)
+	}
+	waitUntil(t, "intent marked succeeded", func() bool {
+		cur, err := h.Payments.GetIntent(ctx, id)
+		return err == nil && cur.Status == payments.StatusSucceeded
+	})
+	if _, err := db.Exec(`DROP TRIGGER test_fail_act`); err != nil {
+		t.Fatal(err)
+	}
+
+	healed, err := h.SyncPendingActivations(ctx)
+	if err != nil || healed != 1 {
+		t.Fatalf("SyncPendingActivations = (%d, %v), want (1, nil)", healed, err)
+	}
+	sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+	if !sub.IsProAt(app.Now()) {
+		t.Fatalf("subscription did not heal to active Pro: %+v", sub)
+	}
+}
+
+// Regression (Should-fix 5 & 7): checkout keys rotate after decline or cancel,
+// a free team's first failed payment returns to free (not past_due), and HTML
+// Confirm follows 3DS RedirectURL.
+func TestRetryAfterDeclineResubscribeAfterCancelAnd3DSRedirect(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+	loginAs(t, app, 1)
+
+	// 1. Free team attempts Pro without explicit Idempotency-Key; payment fails.
+	code, out := subscribeJSON(t, app, "pro", "")
+	if code != http.StatusOK {
+		t.Fatalf("subscribe = %d", code)
+	}
+	id1 := out["intent_id"].(string)
+	in1, _ := h.Payments.GetIntent(ctx, id1)
+	failPayload := []byte(fmt.Sprintf(`{"id":"evt_fail_1","type":"payment_intent.payment_failed","data":{"object":{"id":%q,"status":"requires_payment_method","amount":4900,"amount_received":0,"currency":"usd"}}}`, in1.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, failPayload); res.Code != http.StatusAccepted {
+		t.Fatalf("fail webhook = %d", res.Code)
+	}
+	waitUntil(t, "free team returns to free after failed payment", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.Status == string(data.SubStatusFree) && s.PendingIntentID == ""
+	})
+
+	// 2. Retrying Subscribe immediately creates a NEW intent instead of 409 forever.
+	code2, out2 := subscribeJSON(t, app, "pro", "")
+	if code2 != http.StatusOK || out2["intent_id"] == id1 {
+		t.Fatalf("retry subscribe after decline = %d %v, want 200 with new intent", code2, out2)
+	}
+	id2 := out2["intent_id"].(string)
+
+	// 3. HTML Confirm with 3DS next_action follows RedirectURL with 303.
+	stripeSrv.mu.Lock()
+	stripeSrv.confirmMode = "3ds"
+	stripeSrv.mu.Unlock()
+	res3DS := app.Post("/team/acme/billing/confirm", url.Values{
+		"intent_id":         {id2},
+		"payment_method_id": {"pm_card_3ds"},
+	})
+	if res3DS.Code != http.StatusSeeOther || res3DS.Header().Get("Location") != "https://hooks.stripe.com/3ds/challenge" {
+		t.Fatalf("3DS HTML confirm = %d location=%q, want 303 to 3DS challenge", res3DS.Code, res3DS.Header().Get("Location"))
+	}
+	stripeSrv.mu.Lock()
+	stripeSrv.confirmMode = ""
+	stripeSrv.mu.Unlock()
+
+	// 4. Activate Pro, cancel it, then re-subscribe to Pro without explicit key -> must create fresh intent.
+	in2, _ := h.Payments.GetIntent(ctx, id2)
+	okPayload := []byte(fmt.Sprintf(`{"id":"evt_ok_2","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, in2.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, okPayload); res.Code != http.StatusAccepted {
+		t.Fatalf("ok webhook = %d", res.Code)
+	}
+	waitUntil(t, "pro active", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.IsProAt(app.Now())
+	})
+	if c := cancelJSON(t, app); c != http.StatusOK {
+		t.Fatalf("cancel = %d", c)
+	}
+	code3, out3 := subscribeJSON(t, app, "pro", "")
+	if code3 != http.StatusOK || out3["intent_id"] == id2 {
+		t.Fatalf("resubscribe after cancel = %d %v, want 200 with fresh intent", code3, out3)
 	}
 }
 
@@ -453,24 +660,15 @@ func TestFullRefundCancelsActiveSubscription(t *testing.T) {
 	ctx := context.Background()
 
 	loginAs(t, app, 1)
-	r := httptest.NewRequest(http.MethodPost, "/team/acme/billing/subscribe/pro", nil)
-	r.Header.Set("Accept", "application/json")
-	r.Header.Set("X-CSRF-Token", app.CSRFToken())
-	r.Header.Set("Idempotency-Key", "idem-refund-active")
-	res := app.Do(r)
-	if res.Code != http.StatusOK {
-		t.Fatalf("subscribe = %d: %s", res.Code, res.Body.String())
+	code, checkout := subscribeJSON(t, app, "pro", "idem-refund-active")
+	if code != http.StatusOK {
+		t.Fatalf("subscribe = %d: %v", code, checkout)
 	}
-	var checkout struct {
-		IntentID string `json:"intent_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &checkout)
-	intent, err := h.Payments.GetIntent(ctx, checkout.IntentID)
+	intent, err := h.Payments.GetIntent(ctx, checkout["intent_id"].(string))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Activate via webhook.
 	succeeded := []byte(fmt.Sprintf(
 		`{"id":"evt_act_refund","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`,
 		intent.ProviderID,
@@ -483,7 +681,6 @@ func TestFullRefundCancelsActiveSubscription(t *testing.T) {
 		return err == nil && s.IsProAt(app.Now())
 	})
 
-	// Full refund must cancel the active subscription (fail closed).
 	refunded := []byte(fmt.Sprintf(
 		`{"id":"evt_full_refund","type":"charge.refunded","data":{"object":{"id":"ch_2","payment_intent":%q,"amount":4900,"amount_refunded":4900,"currency":"usd"}}}`,
 		intent.ProviderID,
@@ -497,51 +694,24 @@ func TestFullRefundCancelsActiveSubscription(t *testing.T) {
 	})
 }
 
-func TestSubscriptionExpiryAndRenewal(t *testing.T) {
+func TestSubscriptionExpiryTransitionsToPastDueAndResubscribeRestores(t *testing.T) {
 	stripeSrv := newFakeStripeServer(t)
 	app, h, models, team := setupBillingApp(t, stripeSrv)
 	ctx := context.Background()
 
-	// Freeze clock at a deterministic time.
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	app.Freeze(t0)
 
-	// Attach a real Stripe customer ID and saved method for off-session renewal.
-	subID, err := models.Subscriptions.Insert(ctx, data.Subscription{
-		TeamID:           team.ID,
-		PlanID:           "free",
-		Status:           string(data.SubStatusFree),
-		StripeCustomerID: "cus_test_renewal",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.Payments.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{
-		CustomerID:       "cus_test_renewal",
-		ProviderMethodID: "pm_saved_renewal",
-	}); err != nil {
-		t.Fatalf("SaveMethod: %v", err)
-	}
-
 	loginAs(t, app, 1)
-	r := httptest.NewRequest(http.MethodPost, "/team/acme/billing/subscribe/pro", nil)
-	r.Header.Set("Accept", "application/json")
-	r.Header.Set("X-CSRF-Token", app.CSRFToken())
-	r.Header.Set("Idempotency-Key", "idem-renewal-1")
-	res := app.Do(r)
-	if res.Code != http.StatusOK {
-		t.Fatalf("subscribe = %d: %s", res.Code, res.Body.String())
+	code, checkout := subscribeJSON(t, app, "pro", "idem-exp-1")
+	if code != http.StatusOK {
+		t.Fatalf("subscribe = %d: %v", code, checkout)
 	}
-	var checkout struct {
-		IntentID string `json:"intent_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &checkout)
-	intent, err := h.Payments.GetIntent(ctx, checkout.IntentID)
+	intent, err := h.Payments.GetIntent(ctx, checkout["intent_id"].(string))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Activate subscription at t0 (period ends at t0 + 1 month = July 1).
 	succeeded := []byte(fmt.Sprintf(
 		`{"id":"evt_init_pro","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`,
 		intent.ProviderID,
@@ -557,7 +727,7 @@ func TestSubscriptionExpiryAndRenewal(t *testing.T) {
 	// Advance past current_period_end (32 days later).
 	app.Travel(32 * 24 * time.Hour)
 
-	// Entitlement must fail closed immediately on expiry even before ExpireOverdue runs.
+	// Entitlement fails closed immediately on expiry even before ExpireOverdue runs.
 	sub, err := models.Subscriptions.GetByTeam(ctx, team.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -566,27 +736,22 @@ func TestSubscriptionExpiryAndRenewal(t *testing.T) {
 		t.Fatalf("expired subscription still granted entitlement at %v (period_end=%v)", app.Now(), sub.CurrentPeriodEnd)
 	}
 
-	// ExpireOverdue transitions active -> past_due and stages a renewal intent.
+	// ExpireOverdue transitions active -> past_due via statemachine.
 	n, err := h.ExpireOverdue(ctx)
-	if err != nil {
-		t.Fatalf("ExpireOverdue: %v", err)
+	if err != nil || n != 1 {
+		t.Fatalf("ExpireOverdue = (%d, %v), want (1, nil)", n, err)
 	}
-	if n != 1 {
-		t.Fatalf("ExpireOverdue transitioned = %d, want 1", n)
-	}
-	sub, err = models.Subscriptions.GetByTeam(ctx, team.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sub.ID != subID || sub.Status != string(data.SubStatusPastDue) || sub.PendingIntentID == "" {
-		t.Fatalf("unexpected state after ExpireOverdue: %+v", sub)
+	sub, _ = models.Subscriptions.GetByTeam(ctx, team.ID)
+	if sub.Status != string(data.SubStatusPastDue) {
+		t.Fatalf("status after ExpireOverdue = %q, want past_due", sub.Status)
 	}
 
-	// Paying the staged renewal intent restores active status with a fresh period end.
-	renewIntent, err := h.Payments.GetIntent(ctx, sub.PendingIntentID)
-	if err != nil {
-		t.Fatal(err)
+	// Re-subscribing after expiry restores active Pro for a fresh period.
+	code2, out2 := subscribeJSON(t, app, "pro", "idem-exp-2")
+	if code2 != http.StatusOK {
+		t.Fatalf("resubscribe after expiry = %d %v", code2, out2)
 	}
+	renewIntent, _ := h.Payments.GetIntent(ctx, out2["intent_id"].(string))
 	renewSucceeded := []byte(fmt.Sprintf(
 		`{"id":"evt_renew_pro","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`,
 		renewIntent.ProviderID,
@@ -594,7 +759,7 @@ func TestSubscriptionExpiryAndRenewal(t *testing.T) {
 	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, renewSucceeded); res.Code != http.StatusAccepted {
 		t.Fatalf("renewal webhook = %d", res.Code)
 	}
-	waitUntil(t, "subscription restored after renewal", func() bool {
+	waitUntil(t, "subscription restored after re-subscribe", func() bool {
 		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
 		return err == nil && s.Status == string(data.SubStatusActive) && s.IsProAt(app.Now())
 	})

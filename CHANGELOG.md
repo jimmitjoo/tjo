@@ -37,6 +37,22 @@ major version is 0, breaking changes may land in a minor release.
   expired periods (`IsActiveAt`/`IsProAt`) and full refunds, and expires
   overdue subscriptions to `past_due` via `ExpireOverdue`. Replaced the legacy
   broken `001_`/`002_` SQL files with SQLite, PostgreSQL, and MySQL migrations.
+
+  `statemachine`, and `app.Background.Jobs`. `billing.NewHandlers` fails closed
+  with `ErrNotConfigured` when `STRIPE_SECRET_KEY` or `STRIPE_WEBHOOK_SECRET`
+  is missing (never falling back to `FakeDriver`), while `saasRoutes` mounts
+  fail-closed `503` billing handlers with a warning log so `./app migrate` and
+  fresh checkouts boot cleanly before Stripe keys are added (documented in
+  `.env`). Enforces owner/admin roles on billing mutations, exempts only
+  `/webhooks/stripe` from token CSRF, stages upgrades in
+  `pending_plan_id`/`pending_intent_id` (refusing to drop in-flight processing
+  payments with `409 Conflict`), heals missed activations via
+  `SyncPendingActivations`, mounts Stripe.js Payment Element with 3-D Secure
+  redirect handling, fails closed on expired periods (`IsActiveAt`/`IsProAt`)
+  and full refunds, and expires overdue periods to `past_due` via
+  `ExpireOverdue` (canceling revokes access immediately without an automatic
+  refund; off-session renewal is tracked separately). Replaced legacy
+  `001_`/`002_` SQL files with SQLite, PostgreSQL, and MySQL migrations.
 - **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
   provider-neutral intents, server-side confirmation (`Confirm`),
   reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic

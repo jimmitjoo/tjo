@@ -24,6 +24,18 @@ import (
 	"github.com/jimmitjoo/tjo/webhook"
 )
 
+var (
+	// ErrNotConfigured is returned by NewHandlers when STRIPE_SECRET_KEY or
+	// STRIPE_WEBHOOK_SECRET is missing. Callers may check errors.Is(err, ErrNotConfigured)
+	// to mount fail-closed 503 handlers without crashing migrations or local boot.
+	ErrNotConfigured = errors.New("billing: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET are required")
+
+	// ErrPaymentInFlight is returned when a team attempts to cancel or switch
+	// plans while an earlier payment intent is still processing at Stripe and
+	// cannot be canceled safely.
+	ErrPaymentInFlight = errors.New("billing: a payment is currently processing; wait for it to finish before changing or canceling your plan")
+)
+
 // Option configures NewHandlers.
 type Option func(*config)
 
@@ -34,7 +46,7 @@ type config struct {
 
 // WithDriver injects an explicit payments.Driver (for tests). Production
 // callers should leave this unset so NewHandlers reads STRIPE_SECRET_KEY and
-// STRIPE_WEBHOOK_SECRET and fails closed if either is missing.
+// STRIPE_WEBHOOK_SECRET and fails closed with ErrNotConfigured if either is missing.
 func WithDriver(d payments.Driver) Option {
 	return func(c *config) { c.driver = d }
 }
@@ -46,6 +58,16 @@ func WithClock(now func() time.Time) Option {
 
 // Handlers coordinates SaaS team billing, Stripe payments, inbound webhooks,
 // and subscription state transitions.
+//
+// Billing semantics:
+//   - Only team owners and admins may subscribe, confirm, or cancel plans.
+//   - Canceling a subscription revokes paid plan access immediately (no
+//     cancel-at-period-end and no automatic refund).
+//   - Changing to a different paid plan charges the new plan price for a new
+//     monthly billing period.
+//   - ExpireOverdue transitions active paid subscriptions whose
+//     current_period_end has passed to past_due so access fails closed until
+//     the team re-subscribes.
 type Handlers struct {
 	App          *tjo.Tjo
 	Models       data.Models
@@ -61,10 +83,11 @@ type Handlers struct {
 	now            func() time.Time
 }
 
-// NewHandlers initializes Stripe payments, inbound webhooks, background job
-// workers, and the subscription state machine. It fails closed if
-// STRIPE_SECRET_KEY or STRIPE_WEBHOOK_SECRET is missing (never falling back to
-// payments.FakeDriver), and exempts /webhooks/stripe from token CSRF.
+// NewHandlers initializes Stripe payments, inbound webhooks, and the
+// subscription state machine using app.Background.Jobs. It fails closed with
+// ErrNotConfigured if STRIPE_SECRET_KEY or STRIPE_WEBHOOK_SECRET is missing
+// (never falling back to payments.FakeDriver), and exempts /webhooks/stripe
+// from token CSRF.
 func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, opts ...Option) (*Handlers, error) {
 	if app == nil || app.Data.DB.Pool == nil {
 		return nil, errors.New("billing: database connection pool is required")
@@ -102,7 +125,7 @@ func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, opts ...
 		secretKey := strings.TrimSpace(getenv("STRIPE_SECRET_KEY"))
 		webhookSecret := strings.TrimSpace(getenv("STRIPE_WEBHOOK_SECRET"))
 		if secretKey == "" || webhookSecret == "" {
-			return nil, errors.New("billing: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET are required (refusing to start without live payment credentials)")
+			return nil, ErrNotConfigured
 		}
 		var err error
 		driver, err = payments.NewStripeDriver(secretKey, payments.WithStripeWebhookSecrets(webhookSecret))
@@ -166,8 +189,8 @@ func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, opts ...
 	// full CSRF protection on all browser billing forms.
 	app.ExemptCSRF("/webhooks/stripe")
 
-	// Register hourly overdue expiration on the application's scheduler when
-	// present (tjo.ListenAndServe starts both Background.Jobs and Schedule).
+	// Register hourly overdue expiration and pending-activation healing on the
+	// application's scheduler when present.
 	if app.Schedule != nil {
 		_ = app.Schedule.Add("billing:expire-overdue", "@hourly", func(ctx context.Context) error {
 			_, err := h.ExpireOverdue(ctx)
@@ -185,6 +208,12 @@ func (h *Handlers) getenv(key string) string {
 		}
 	}
 	return os.Getenv(key)
+}
+
+func (h *Handlers) logError(msg string, err error) {
+	if h.App != nil && h.App.Logging != nil && h.App.Logging.Logger != nil {
+		h.App.Logging.Logger.Error(msg, map[string]any{"error": err.Error()})
+	}
 }
 
 // Webhook handles verified Stripe webhook deliveries at POST /webhooks/stripe.
@@ -242,7 +271,7 @@ func randomToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*data.Team, bool) {
+func (h *Handlers) resolveTeamAndUser(w http.ResponseWriter, r *http.Request) (*data.Team, int, bool) {
 	userID := h.App.HTTP.Session.GetInt(r.Context(), "userID")
 	if userID == 0 {
 		if wantsJSON(r) {
@@ -250,7 +279,7 @@ func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*d
 		} else {
 			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
 		}
-		return nil, false
+		return nil, 0, false
 	}
 
 	teamSlug := r.PathValue("team")
@@ -260,7 +289,7 @@ func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*d
 		} else {
 			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		}
-		return nil, false
+		return nil, 0, false
 	}
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
@@ -270,9 +299,16 @@ func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*d
 		} else {
 			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		}
+		return nil, 0, false
+	}
+	return team, userID, true
+}
+
+func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*data.Team, bool) {
+	team, userID, ok := h.resolveTeamAndUser(w, r)
+	if !ok {
 		return nil, false
 	}
-
 	member, err := h.Models.Teams.IsMember(r.Context(), team.ID, userID)
 	if err != nil || !member {
 		if wantsJSON(r) {
@@ -285,20 +321,46 @@ func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*d
 	return team, true
 }
 
-func (h *Handlers) checkoutIdempotencyKey(r *http.Request, teamID int, planID string) string {
+// requireTeamAdmin enforces that the authenticated user is the team owner or
+// holds the "owner" or "admin" role before mutating billing state.
+func (h *Handlers) requireTeamAdmin(w http.ResponseWriter, r *http.Request) (*data.Team, bool) {
+	team, userID, ok := h.resolveTeamAndUser(w, r)
+	if !ok {
+		return nil, false
+	}
+	allowed, err := h.Models.Teams.CanManageBilling(r.Context(), team, userID)
+	if err != nil || !allowed {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "owner or admin role required for billing changes"})
+		} else {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+		}
+		return nil, false
+	}
+	return team, true
+}
+
+func (h *Handlers) checkoutIdempotencyKey(r *http.Request, teamID int, planID string) (key string, explicitHeader bool) {
 	if k := strings.TrimSpace(r.Header.Get("Idempotency-Key")); k != "" {
-		return k
+		return k, true
 	}
 	if k := strings.TrimSpace(r.FormValue("idempotency_key")); k != "" {
-		return k
+		return k, false
 	}
 	sessKey := fmt.Sprintf("billing_idem_%d_%s", teamID, planID)
 	if existing := strings.TrimSpace(h.App.HTTP.Session.GetString(r.Context(), sessKey)); existing != "" {
-		return existing
+		return existing, false
 	}
 	tok := randomToken()
 	h.App.HTTP.Session.Put(r.Context(), sessKey, tok)
-	return tok
+	return tok, false
+}
+
+func (h *Handlers) rotateCheckoutKeys(ctx context.Context, teamID int) {
+	h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", teamID), randomToken())
+	for _, p := range data.AvailablePlans() {
+		h.App.HTTP.Session.Remove(ctx, fmt.Sprintf("billing_idem_%d_%s", teamID, p.ID))
+	}
 }
 
 // Plans displays available subscription plans for the team.
@@ -308,7 +370,11 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	currentSub, _ := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
+	currentSub, err := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
+	if err == nil && currentSub != nil && currentSub.PendingIntentID != "" {
+		_, _ = h.syncTeamPendingIntent(r.Context(), currentSub)
+		currentSub, _ = h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
+	}
 
 	idemKey := strings.TrimSpace(h.App.HTTP.Session.GetString(r.Context(), fmt.Sprintf("billing_form_idem_%d", team.ID)))
 	if idemKey == "" {
@@ -316,7 +382,7 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 		h.App.HTTP.Session.Put(r.Context(), fmt.Sprintf("billing_form_idem_%d", team.ID), idemKey)
 	}
 
-	err := h.App.HTTP.Render.Page(w, r, "billing/plans", struct {
+	err = h.App.HTTP.Render.Page(w, r, "billing/plans", struct {
 		Team                *data.Team
 		Plans               []data.Plan
 		CurrentSubscription *data.Subscription
@@ -328,16 +394,16 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey:      idemKey,
 	})
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: render plans", err)
 		h.App.Error500(w, r)
 	}
 }
 
 // Subscribe stages a paid plan upgrade in PendingPlanID / PendingIntentID and
 // creates a Stripe PaymentIntent without granting entitlement until Stripe
-// confirms payment via a verified webhook.
+// confirms payment via a verified webhook. Requires owner or admin role.
 func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
-	team, ok := h.requireTeamMember(w, r)
+	team, ok := h.requireTeamAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -357,7 +423,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	sub, err := h.ensureSubscription(ctx, team.ID)
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: load subscription", err)
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load subscription"})
 			return
@@ -365,6 +431,14 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		h.App.HTTP.Session.Put(ctx, "error", "Failed to load subscription")
 		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 		return
+	}
+
+	// Heal any pending intent that already succeeded or failed before making changes.
+	if sub.PendingIntentID != "" {
+		_, _ = h.syncTeamPendingIntent(ctx, sub)
+		if refreshed, getErr := h.Models.Subscriptions.GetByTeam(ctx, team.ID); getErr == nil {
+			sub = refreshed
+		}
 	}
 
 	// Refuse charging again if the team already holds an active, unexpired
@@ -379,10 +453,29 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Free plan needs no payment.
+	// Free plan needs no payment, but refuse dropping an in-flight processing payment.
 	if plan.PriceMonth == 0 {
+		if err := h.cancelPendingIntentBeforeChange(ctx, sub); err != nil {
+			if errors.Is(err, ErrPaymentInFlight) {
+				if wantsJSON(r) {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+					return
+				}
+				h.App.HTTP.Session.Put(ctx, "error", err.Error())
+				http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+				return
+			}
+			h.logError("billing: cancel pending before free switch", err)
+			if wantsJSON(r) {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to cancel pending payment"})
+				return
+			}
+			h.App.HTTP.Session.Put(ctx, "error", "Failed to cancel pending payment")
+			http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+			return
+		}
 		if err := h.switchToFree(ctx, sub); err != nil {
-			h.App.Logging.Logger.Error(err.Error())
+			h.logError("billing: switch to free", err)
 			if wantsJSON(r) {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update subscription"})
 				return
@@ -391,7 +484,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 			return
 		}
-		h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", team.ID), randomToken())
+		h.rotateCheckoutKeys(ctx, team.ID)
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusOK, map[string]any{"plan_id": "free", "status": string(data.SubStatusFree)})
 			return
@@ -401,27 +494,55 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idemKey := h.checkoutIdempotencyKey(r, team.ID, plan.ID)
-	req := payments.CreateIntentRequest{
-		Amount:         money.New(int64(plan.PriceMonth), "USD"),
-		Reference:      fmt.Sprintf("team:%d:plan:%s", team.ID, plan.ID),
-		Description:    fmt.Sprintf("%s plan for %s", plan.Name, team.Name),
-		IdempotencyKey: fmt.Sprintf("sub:%d:%s:%s", team.ID, plan.ID, idemKey),
-		Metadata: map[string]string{
-			"team_id":   strconv.Itoa(team.ID),
-			"team_slug": team.Slug,
-			"plan_id":   plan.ID,
-		},
-	}
-	// Only pass CustomerID when we hold a real Stripe customer ID (cus_...);
-	// Stripe rejects arbitrary application strings such as "team:1".
-	if strings.HasPrefix(sub.StripeCustomerID, "cus_") {
-		req.CustomerID = sub.StripeCustomerID
+	// If switching to a DIFFERENT plan while a previous pending intent exists,
+	// ensure the previous intent is actually canceled at Stripe first so a
+	// processing payment is never orphaned and charged without activation.
+	if sub.PendingIntentID != "" && sub.PendingPlanID != "" && sub.PendingPlanID != plan.ID {
+		if err := h.cancelPendingIntentBeforeChange(ctx, sub); err != nil {
+			if errors.Is(err, ErrPaymentInFlight) {
+				if wantsJSON(r) {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+					return
+				}
+				h.App.HTTP.Session.Put(ctx, "error", err.Error())
+				http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+				return
+			}
+			h.logError("billing: cancel previous pending intent", err)
+			if wantsJSON(r) {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to cancel previous checkout"})
+				return
+			}
+			h.App.HTTP.Session.Put(ctx, "error", "Failed to cancel previous checkout")
+			http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+			return
+		}
 	}
 
-	intent, err := h.Payments.CreateIntent(ctx, h.driverName, req)
+	buildReq := func(idemKey string) payments.CreateIntentRequest {
+		req := payments.CreateIntentRequest{
+			Amount:         money.New(int64(plan.PriceMonth), "USD"),
+			Reference:      fmt.Sprintf("team:%d:plan:%s", team.ID, plan.ID),
+			Description:    fmt.Sprintf("%s plan for %s", plan.Name, team.Name),
+			IdempotencyKey: fmt.Sprintf("sub:%d:%s:%s", team.ID, plan.ID, idemKey),
+			Metadata: map[string]string{
+				"team_id":   strconv.Itoa(team.ID),
+				"team_slug": team.Slug,
+				"plan_id":   plan.ID,
+			},
+		}
+		// Only pass CustomerID when we hold a real Stripe customer ID (cus_...);
+		// Stripe rejects arbitrary application strings such as "team:1".
+		if strings.HasPrefix(sub.StripeCustomerID, "cus_") {
+			req.CustomerID = sub.StripeCustomerID
+		}
+		return req
+	}
+
+	idemKey, explicitHeader := h.checkoutIdempotencyKey(r, team.ID, plan.ID)
+	intent, err := h.Payments.CreateIntent(ctx, h.driverName, buildReq(idemKey))
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: create payment intent", err)
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to create payment intent"})
 			return
@@ -431,8 +552,29 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Never re-stage an intent returned from the idempotency cache that is
-	// already terminal.
+	// If a session/form key resolved to an already-ended intent (for example
+	// after a card decline or after canceling and re-subscribing to the same
+	// plan), rotate the session key and create a fresh PaymentIntent so the
+	// user is never permanently stuck on 409 or an old intent.
+	if !explicitHeader && (intent.Status == payments.StatusFailed || intent.Status == payments.StatusCanceled || intent.Status == payments.StatusSucceeded) {
+		freshKey := randomToken()
+		h.rotateCheckoutKeys(ctx, team.ID)
+		h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_idem_%d_%s", team.ID, plan.ID), freshKey)
+		intent, err = h.Payments.CreateIntent(ctx, h.driverName, buildReq(freshKey))
+		if err != nil {
+			h.logError("billing: create payment intent after key rotation", err)
+			if wantsJSON(r) {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to create payment intent"})
+				return
+			}
+			h.App.HTTP.Session.Put(ctx, "error", "Failed to start payment checkout")
+			http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+			return
+		}
+	}
+
+	// Never re-stage an intent returned from an explicit caller idempotency key
+	// that is already terminal.
 	switch intent.Status {
 	case payments.StatusSucceeded:
 		if wantsJSON(r) {
@@ -455,15 +597,35 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Best-effort cancel any superseded open pending intent for this team.
+	// If replacing a different pending intent for the same plan (e.g. caller
+	// passed a new Idempotency-Key while a previous intent was processing),
+	// refuse dropping the in-flight intent without a confirmed Stripe cancel.
 	if sub.PendingIntentID != "" && sub.PendingIntentID != intent.ID {
-		_, _ = h.Payments.Cancel(ctx, sub.PendingIntentID)
+		if err := h.cancelPendingIntentBeforeChange(ctx, sub); err != nil {
+			if errors.Is(err, ErrPaymentInFlight) {
+				if wantsJSON(r) {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+					return
+				}
+				h.App.HTTP.Session.Put(ctx, "error", err.Error())
+				http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+				return
+			}
+			h.logError("billing: cancel superseded pending intent", err)
+			if wantsJSON(r) {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to cancel previous checkout"})
+				return
+			}
+			h.App.HTTP.Session.Put(ctx, "error", "Failed to cancel previous checkout")
+			http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+			return
+		}
 	}
 
 	// Stage the upgrade in pending_plan_id / pending_intent_id without changing
 	// plan_id or granting active entitlement until Stripe confirms payment.
 	if err := h.stagePendingUpgrade(ctx, sub, plan.ID, intent.ID); err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: stage pending upgrade", err)
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to stage subscription upgrade"})
 			return
@@ -497,15 +659,16 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		PublishableKey: h.getenv("STRIPE_PUBLISHABLE_KEY"),
 	})
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: render checkout", err)
 		h.App.Error500(w, r)
 	}
 }
 
 // Confirm confirms a pending payment intent server-side with a payment method
-// token (for example a Stripe pm_... returned by Stripe Elements).
+// token (for example a Stripe pm_... returned by Stripe Elements). Requires
+// owner or admin role.
 func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
-	team, ok := h.requireTeamMember(w, r)
+	team, ok := h.requireTeamAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -556,8 +719,11 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 		MethodID:  methodID,
 		ReturnURL: returnURL,
 	})
+	// Rotate checkout keys on both success and failure (such as a 402 card
+	// decline) so a subsequent Subscribe starts cleanly.
+	h.rotateCheckoutKeys(ctx, team.ID)
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: confirm payment intent", err)
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "payment confirmation failed"})
 			return
@@ -567,9 +733,6 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rotate the form checkout idempotency token so a future upgrade gets a fresh key.
-	h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", team.ID), randomToken())
-
 	if wantsJSON(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"intent_id":    updated.ID,
@@ -578,13 +741,21 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// Follow 3-D Secure / next-action redirect when Stripe requires buyer action.
+	if updated.RedirectURL != "" {
+		http.Redirect(w, r, updated.RedirectURL, http.StatusSeeOther)
+		return
+	}
 	h.App.HTTP.Session.Put(ctx, "flash", "Payment submitted; your plan will activate as soon as Stripe confirms it.")
 	http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 }
 
-// Cancel transitions the team's subscription to canceled through the state machine.
+// Cancel transitions the team's subscription to canceled through the state
+// machine, revoking paid plan access immediately without an automatic refund.
+// Refuses with 409 Conflict if a payment is currently processing at Stripe.
+// Requires owner or admin role.
 func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
-	team, ok := h.requireTeamMember(w, r)
+	team, ok := h.requireTeamAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -602,14 +773,19 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.cancelSubscription(ctx, sub); err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: cancel subscription", err)
+		status := http.StatusConflict
+		msg := "failed to cancel subscription"
+		if errors.Is(err, ErrPaymentInFlight) {
+			msg = err.Error()
+		}
 		if wantsJSON(r) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "failed to cancel subscription"})
+			writeJSON(w, status, map[string]string{"error": msg})
 			return
 		}
-		h.App.HTTP.Session.Put(ctx, "error", "Failed to cancel subscription")
+		h.App.HTTP.Session.Put(ctx, "error", msg)
 	} else {
-		h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", team.ID), randomToken())
+		h.rotateCheckoutKeys(ctx, team.ID)
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusOK, map[string]string{"status": string(data.SubStatusCanceled)})
 			return
@@ -646,16 +822,64 @@ func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 		Invoices: intents,
 	})
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
+		h.logError("billing: render invoices", err)
 		h.App.Error500(w, r)
 	}
 }
 
-// ExpireOverdue transitions active paid subscriptions whose current_period_end
-// has passed to past_due via statemachine. When a Stripe customer ID and saved
-// payment method exist, it also stages an idempotent renewal intent so payment
-// automatically restores the subscription to active.
+// SyncPendingActivations sweeps subscriptions that still hold a staged
+// pending_intent_id and applies any terminal payment outcome (succeeded or
+// failed) whose earlier OnEvent callback failed due to a transient DB error.
+func (h *Handlers) SyncPendingActivations(ctx context.Context) (int, error) {
+	pending, err := h.Models.Subscriptions.ListPendingIntents(ctx)
+	if err != nil {
+		return 0, err
+	}
+	healed := 0
+	for _, sub := range pending {
+		ok, err := h.syncTeamPendingIntent(ctx, sub)
+		if err != nil {
+			return healed, err
+		}
+		if ok {
+			healed++
+		}
+	}
+	return healed, nil
+}
+
+func (h *Handlers) syncTeamPendingIntent(ctx context.Context, sub *data.Subscription) (bool, error) {
+	if sub == nil || sub.PendingIntentID == "" {
+		return false, nil
+	}
+	intent, err := h.Payments.GetIntent(ctx, sub.PendingIntentID)
+	if err != nil {
+		return false, err
+	}
+	switch intent.Status {
+	case payments.StatusSucceeded:
+		if err := h.activatePendingIntent(ctx, intent); err != nil {
+			return false, err
+		}
+		return true, nil
+	case payments.StatusFailed:
+		if err := h.failPendingIntent(ctx, intent); err != nil {
+			return false, err
+		}
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// ExpireOverdue first heals any pending activations and then transitions
+// active paid subscriptions whose current_period_end has passed to past_due
+// via statemachine so entitlement fails closed until the team re-subscribes.
 func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
+	if _, err := h.SyncPendingActivations(ctx); err != nil {
+		h.logError("billing: sync pending activations during expire sweep", err)
+	}
+
 	now := h.now()
 	overdue, err := h.Models.Subscriptions.ListOverdue(ctx, now)
 	if err != nil {
@@ -682,42 +906,19 @@ func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
 			return transitioned, err
 		}
 		transitioned++
-
-		// Attempt off-session renewal when a real Stripe customer ID and saved method exist.
-		if strings.HasPrefix(sub.StripeCustomerID, "cus_") && sub.CurrentPeriodEnd != nil {
-			if plan, ok := data.PlanByID(sub.PlanID); ok && plan.PriceMonth > 0 {
-				methods, err := h.Payments.ListMethods(ctx, sub.StripeCustomerID)
-				if err == nil && len(methods) > 0 {
-					intent, err := h.Payments.CreateIntent(ctx, h.driverName, payments.CreateIntentRequest{
-						Amount:         money.New(int64(plan.PriceMonth), "USD"),
-						CustomerID:     sub.StripeCustomerID,
-						MethodID:       methods[0].ID,
-						Reference:      fmt.Sprintf("team:%d:plan:%s", sub.TeamID, plan.ID),
-						Description:    fmt.Sprintf("Renewal: %s plan", plan.Name),
-						IdempotencyKey: fmt.Sprintf("renew:%d:%d", sub.ID, sub.CurrentPeriodEnd.Unix()),
-					})
-					if err == nil {
-						_, _ = h.db.ExecContext(ctx, h.rebind(`
-							UPDATE subscriptions
-							SET pending_plan_id = ?, pending_intent_id = ?, updated_at = ?
-							WHERE id = ? AND status = ?`),
-							plan.ID, intent.ID, now, sub.ID, string(data.SubStatusPastDue),
-						)
-					}
-				}
-			}
-		}
 	}
 	return transitioned, nil
 }
 
 // handlePaymentEvent reacts strictly to verified state transitions from
 // payments.Manager:
-//   - Only activates a subscription when an intent transitions INTO succeeded
-//     AND matches subscriptions.pending_intent_id.
-//   - Never activates on refunds, duplicate succeeded events, or unrelated intents.
-//   - Transitions pending/active subscriptions to past_due on intent failure,
-//     and cancels active subscriptions on full refund.
+//   - Activates a subscription when an intent is StatusSucceeded AND matches
+//     subscriptions.pending_intent_id (idempotent via WHERE pending_intent_id = ?
+//     so redeliveries or SyncPendingActivations heal transient DB failures).
+//   - Never activates on refunds or unrelated intents.
+//   - Handles failed pending checkouts (returning free teams to free, paid
+//     overdue/trialing teams to past_due) and cancels active subscriptions on
+//     full refund of their active_intent_id.
 func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
 	if ev.Intent == nil {
 		return
@@ -725,44 +926,53 @@ func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
 
 	switch ev.Type {
 	case "intent.updated":
-		// Activate ONLY on the transition into StatusSucceeded for the stored pending_intent_id.
-		if ev.Intent.Status == payments.StatusSucceeded && ev.PreviousStatus != payments.StatusSucceeded {
-			h.activatePendingIntent(ctx, ev.Intent)
+		if ev.Intent.Status == payments.StatusSucceeded {
+			if err := h.activatePendingIntent(ctx, ev.Intent); err != nil {
+				h.logError("billing: activate pending intent", err)
+			}
 			return
 		}
-		// Mark past_due on transition into StatusFailed for the stored pending_intent_id.
 		if ev.Intent.Status == payments.StatusFailed && ev.PreviousStatus != payments.StatusFailed {
-			h.failPendingIntent(ctx, ev.Intent)
+			if err := h.failPendingIntent(ctx, ev.Intent); err != nil {
+				h.logError("billing: fail pending intent", err)
+			}
 			return
 		}
 
 	case "refund.created", "refund.updated":
-		// A refund must NEVER reactivate a canceled subscription. If a paid
-		// subscription's payment is fully refunded, fail closed by canceling it.
+		// A refund must NEVER reactivate a canceled subscription. If an active
+		// subscription's current paid intent is fully refunded, fail closed by
+		// canceling it.
 		if ev.Intent.CapturedAmount.Amount > 0 && ev.Intent.RefundedAmount.Amount >= ev.Intent.CapturedAmount.Amount {
 			h.cancelOnFullRefund(ctx, ev.Intent)
 		}
 	}
 }
 
-func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.Intent) {
+func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.Intent) error {
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
-	if err != nil || sub.PendingPlanID == "" {
-		return
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if sub.PendingPlanID == "" {
+		return nil
 	}
 	now := h.now()
 	periodEnd := now.AddDate(0, 1, 0)
 
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		return err
 	}
 	defer tx.Rollback()
 
 	curStatus := data.SubscriptionStatus(sub.Status)
 	if curStatus != data.SubStatusActive {
 		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusActive); err != nil {
-			return
+			return err
 		}
 	}
 	res, err := tx.ExecContext(ctx, h.rebind(`
@@ -773,44 +983,52 @@ func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.I
 		sub.PendingPlanID, intent.ID, periodEnd, now, sub.ID, intent.ID,
 	)
 	if err != nil {
-		return
+		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return
+		return nil
 	}
-	_ = tx.Commit()
+	return tx.Commit()
 }
 
-func (h *Handlers) failPendingIntent(ctx context.Context, intent *payments.Intent) {
+func (h *Handlers) failPendingIntent(ctx context.Context, intent *payments.Intent) error {
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
 	if err != nil {
-		return
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
 	}
 	now := h.now()
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		return err
 	}
 	defer tx.Rollback()
 
 	curStatus := data.SubscriptionStatus(sub.Status)
-	shouldMarkPastDue := curStatus == data.SubStatusPending || curStatus == data.SubStatusTrialing ||
-		(curStatus == data.SubStatusActive && (sub.CurrentPeriodEnd == nil || !now.Before(sub.CurrentPeriodEnd.UTC())))
-	if shouldMarkPastDue {
+	switch {
+	case curStatus == data.SubStatusPending && sub.PlanID == "free":
+		// A free team whose first upgrade payment failed returns to free,
+		// not past_due.
+		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusFree); err != nil {
+			return err
+		}
+	case curStatus == data.SubStatusPending || curStatus == data.SubStatusTrialing ||
+		(curStatus == data.SubStatusActive && (sub.CurrentPeriodEnd == nil || !now.Before(sub.CurrentPeriodEnd.UTC()))):
 		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusPastDue); err != nil {
-			return
+			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, h.rebind(`
+	if _, err := tx.ExecContext(ctx, h.rebind(`
 		UPDATE subscriptions
 		SET pending_plan_id = '', pending_intent_id = '', updated_at = ?
 		WHERE id = ? AND pending_intent_id = ?`),
 		now, sub.ID, intent.ID,
-	)
-	if err != nil {
-		return
+	); err != nil {
+		return err
 	}
-	_ = tx.Commit()
+	return tx.Commit()
 }
 
 func (h *Handlers) cancelOnFullRefund(ctx context.Context, intent *payments.Intent) {
@@ -828,7 +1046,9 @@ func (h *Handlers) cancelOnFullRefund(ctx context.Context, intent *payments.Inte
 	if sub.ActiveIntentID != intent.ID {
 		return
 	}
-	_ = h.cancelSubscription(ctx, sub)
+	if err := h.cancelSubscription(ctx, sub); err != nil {
+		h.logError("billing: cancel subscription on full refund", err)
+	}
 }
 
 func parseTeamIDFromReference(ref string) int {
@@ -867,6 +1087,36 @@ func (h *Handlers) ensureSubscription(ctx context.Context, teamID int) (*data.Su
 		return &data.Subscription{ID: id, TeamID: teamID, PlanID: "free", Status: string(data.SubStatusFree)}, nil
 	}
 	return sub, nil
+}
+
+// cancelPendingIntentBeforeChange ensures any staged pending_intent_id is
+// cleanly canceled at Stripe before clearing it locally. If the payment is
+// already processing or Stripe refuses cancellation, it returns
+// ErrPaymentInFlight so the customer is never charged without plan activation.
+func (h *Handlers) cancelPendingIntentBeforeChange(ctx context.Context, sub *data.Subscription) error {
+	if sub == nil || sub.PendingIntentID == "" {
+		return nil
+	}
+	oldIntent, err := h.Payments.GetIntent(ctx, sub.PendingIntentID)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+	}
+	switch oldIntent.Status {
+	case payments.StatusCanceled, payments.StatusFailed:
+		return nil
+	case payments.StatusSucceeded:
+		_ = h.activatePendingIntent(ctx, oldIntent)
+		return ErrPaymentInFlight
+	case payments.StatusPending:
+		// Stripe maps "processing" PaymentIntents to StatusPending and refuses
+		// cancellation; keep pending_intent_id intact until it settles.
+		return ErrPaymentInFlight
+	default:
+		if _, err := h.Payments.Cancel(ctx, sub.PendingIntentID); err != nil {
+			return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+		}
+		return nil
+	}
 }
 
 func (h *Handlers) stagePendingUpgrade(ctx context.Context, sub *data.Subscription, planID, intentID string) error {
@@ -925,6 +1175,10 @@ func (h *Handlers) cancelSubscription(ctx context.Context, sub *data.Subscriptio
 	if curStatus == data.SubStatusCanceled {
 		return nil
 	}
+	if err := h.cancelPendingIntentBeforeChange(ctx, sub); err != nil {
+		return err
+	}
+
 	now := h.now()
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -19,10 +19,13 @@ func (a *application) routes() *chi.Mux {
 	// Public routes
 	a.App.HTTP.Router.Get("/", a.Handlers.Home)
 
-	// SaaS dashboard, billing, and verified Stripe webhooks (fail closed if
-	// the database or STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET are missing).
-	if _, err := saasRoutes(a.App, a.App.HTTP.Router, a.Handlers.Models); err != nil {
-		log.Fatalf("saas routes: %v", err)
+	// SaaS dashboard, billing, and verified Stripe webhooks. Billing endpoints
+	// fail closed with 503 when Stripe keys are unset so migrations and fresh
+	// checkouts still boot cleanly.
+	if a.App.Data.DB.Pool != nil {
+		if _, err := saasRoutes(a.App, a.App.HTTP.Router, a.Handlers.Models); err != nil {
+			log.Fatalf("saas routes: %v", err)
+		}
 	}
 
 	// Static files

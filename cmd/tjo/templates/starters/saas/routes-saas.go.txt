@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 
 	"${APP_NAME}/data"
 	"${APP_NAME}/handlers/billing"
@@ -13,23 +15,44 @@ import (
 )
 
 // saasRoutes wires SaaS dashboard, team billing, and verified Stripe webhook
-// routes onto mux. It fails closed at startup if billing credentials are missing.
+// routes onto mux. When STRIPE_SECRET_KEY or STRIPE_WEBHOOK_SECRET is unset,
+// billing routes fail closed with 503 Service Unavailable and log a warning so
+// migrations and local startup still succeed without falling back to FakeDriver.
 func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.Option) (*billing.Handlers, error) {
 	dashboardHandlers := &dashboard.Handlers{
 		App:    app,
 		Models: models,
 	}
 
+	// Dashboard routes
+	mux.Get("/dashboard", dashboardHandlers.Index)
+
 	billingHandlers, err := billing.NewHandlers(context.Background(), app, models, opts...)
 	if err != nil {
+		if errors.Is(err, billing.ErrNotConfigured) {
+			app.Logging.Logger.Warn("SaaS billing disabled: set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET to enable billing", map[string]any{
+				"error": err.Error(),
+			})
+			disabled := func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "Billing is not configured: set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET", http.StatusServiceUnavailable)
+			}
+			mux.Post("/webhooks/stripe", disabled)
+			mux.Route("/team/{team}", func(r chi.Router) {
+				r.Get("/", dashboardHandlers.TeamDashboard)
+				r.Get("/settings", dashboardHandlers.Settings)
+				r.Get("/billing", disabled)
+				r.Post("/billing/subscribe/{plan}", disabled)
+				r.Post("/billing/confirm", disabled)
+				r.Post("/billing/cancel", disabled)
+				r.Get("/billing/invoices", disabled)
+			})
+			return nil, nil
+		}
 		return nil, fmt.Errorf("saas billing setup: %w", err)
 	}
 
 	// Signed Stripe webhook endpoint (exempt from token CSRF in billing.NewHandlers).
 	mux.Post("/webhooks/stripe", billingHandlers.Webhook)
-
-	// Dashboard routes
-	mux.Get("/dashboard", dashboardHandlers.Index)
 
 	// Team routes
 	mux.Route("/team/{team}", func(r chi.Router) {

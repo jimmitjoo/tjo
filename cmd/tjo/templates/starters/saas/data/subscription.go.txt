@@ -144,6 +144,12 @@ func (m SubscriptionModel) GetByPendingIntent(ctx context.Context, intentID stri
 	return database.One[*Subscription](ctx, m.table().Where("pending_intent_id", "=", intentID))
 }
 
+// ListPendingIntents returns all subscriptions that currently hold a staged
+// pending_intent_id, used to heal activations after transient faults.
+func (m SubscriptionModel) ListPendingIntents(ctx context.Context) ([]*Subscription, error) {
+	return database.All[*Subscription](ctx, m.table().Where("pending_intent_id", "!=", ""))
+}
+
 // ListOverdue returns active paid subscriptions whose current billing period
 // has ended at or before now.
 func (m SubscriptionModel) ListOverdue(ctx context.Context, now time.Time) ([]*Subscription, error) {

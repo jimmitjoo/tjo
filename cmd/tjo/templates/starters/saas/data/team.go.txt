@@ -136,12 +136,41 @@ func (m TeamModel) GetMembers(ctx context.Context, teamID int) ([]TeamMember, er
 
 // IsMember reports whether userID is a member of teamID.
 func (m TeamModel) IsMember(ctx context.Context, teamID, userID int) (bool, error) {
-	if userID == 0 {
-		return false, nil
-	}
-	members, err := database.All[TeamMember](ctx, m.members().Where("team_id", "=", teamID).Where("user_id", "=", userID))
+	role, err := m.MemberRole(ctx, teamID, userID)
 	if err != nil {
 		return false, err
 	}
-	return len(members) > 0, nil
+	return role != "", nil
+}
+
+// MemberRole returns userID's role in teamID ("owner", "admin", "member"), or
+// empty string if userID is not a member.
+func (m TeamModel) MemberRole(ctx context.Context, teamID, userID int) (string, error) {
+	if userID == 0 {
+		return "", nil
+	}
+	members, err := database.All[TeamMember](ctx, m.members().Where("team_id", "=", teamID).Where("user_id", "=", userID))
+	if err != nil {
+		return "", err
+	}
+	if len(members) == 0 {
+		return "", nil
+	}
+	return members[0].Role, nil
+}
+
+// CanManageBilling reports whether userID is the team owner or holds the
+// "owner" or "admin" role on the team.
+func (m TeamModel) CanManageBilling(ctx context.Context, team *Team, userID int) (bool, error) {
+	if team == nil || userID == 0 {
+		return false, nil
+	}
+	if team.OwnerID == userID {
+		return true, nil
+	}
+	role, err := m.MemberRole(ctx, team.ID, userID)
+	if err != nil {
+		return false, err
+	}
+	return role == "owner" || role == "admin", nil
 }

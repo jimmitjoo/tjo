@@ -9,19 +9,57 @@
     <div class="bg-white shadow-md rounded-lg p-6">
         <form id="billing-confirm-form" action="/team/{{.Data.Team.Slug}}/billing/confirm" method="POST"
               data-client-secret="{{.Data.ClientSecret}}"
-              data-publishable-key="{{.Data.PublishableKey}}">
+              data-publishable-key="{{.Data.PublishableKey}}"
+              data-return-url="/team/{{.Data.Team.Slug}}/billing">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
             <input type="hidden" name="intent_id" value="{{.Data.IntentID}}">
-            <label for="payment_method_id" class="block text-sm font-medium text-gray-700 mb-2">
-                Stripe Payment Method ID
-            </label>
-            <input id="payment_method_id" name="payment_method_id" type="text" required
-                   placeholder="pm_card_visa"
-                   class="w-full border rounded px-3 py-2 mb-4">
-            <button type="submit" class="w-full bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">
-                Confirm payment
+            <div id="payment-element" class="mb-4"></div>
+            <div id="payment-error" role="alert" class="text-red-600 text-sm mb-4 hidden"></div>
+            <button id="payment-submit" type="submit" class="w-full bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">
+                Pay ${{.Data.Plan.MonthlyDollars}}
             </button>
         </form>
     </div>
 </div>
+{{if .Data.PublishableKey}}
+<script src="https://js.stripe.com/v3/"></script>
+<script>
+(function () {
+    var form = document.getElementById("billing-confirm-form");
+    if (!form || typeof Stripe === "undefined") {
+        return;
+    }
+    var pk = form.dataset.publishableKey;
+    var clientSecret = form.dataset.clientSecret;
+    if (!pk || !clientSecret) {
+        return;
+    }
+    var stripe = Stripe(pk);
+    var elements = stripe.elements({ clientSecret: clientSecret });
+    var paymentElement = elements.create("payment");
+    paymentElement.mount("#payment-element");
+
+    form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        var submitBtn = document.getElementById("payment-submit");
+        var errEl = document.getElementById("payment-error");
+        submitBtn.disabled = true;
+        errEl.classList.add("hidden");
+        errEl.textContent = "";
+
+        var returnURL = new URL(form.dataset.returnUrl, window.location.origin).toString();
+        stripe.confirmPayment({
+            elements: elements,
+            confirmParams: { return_url: returnURL }
+        }).then(function (result) {
+            if (result.error) {
+                errEl.textContent = result.error.message || "Payment failed.";
+                errEl.classList.remove("hidden");
+                submitBtn.disabled = false;
+            }
+        });
+    });
+})();
+</script>
+{{end}}
 {{end}}

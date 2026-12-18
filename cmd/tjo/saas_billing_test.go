@@ -117,9 +117,25 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 		}
 	}
 
+	runGo("build", "-o", filepath.Join(work, "demo-bin"), ".")
 	runGo("build", "./...")
 	runGo("vet", "./...")
 	runGo("test", "-race", "-count=1", "-v", "./...")
+
+	// Regression (Blocker 3): a freshly scaffolded SaaS binary must run
+	// `./demo migrate` cleanly (twice!) without STRIPE_* env vars set, and
+	// .env must document STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET.
+	if !strings.Contains(envContent, "STRIPE_SECRET_KEY=") || !strings.Contains(envContent, "STRIPE_WEBHOOK_SECRET=") {
+		t.Fatal("generated .env is missing STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET entries")
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		migCmd := exec.Command(filepath.Join(work, "demo-bin"), "migrate")
+		migCmd.Dir = appDir
+		migCmd.Env = append(os.Environ(), "STRIPE_SECRET_KEY=", "STRIPE_WEBHOOK_SECRET=")
+		if out, err := migCmd.CombinedOutput(); err != nil {
+			t.Fatalf("demo-bin migrate (run %d) without Stripe keys failed: %v\n%s", attempt, err, out)
+		}
+	}
 }
 
 // TestSaaSMigrationsApplyOnExternalDBs runs the embedded postgres and mysql
