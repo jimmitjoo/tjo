@@ -234,43 +234,70 @@ func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func
 		return func() {}
 	}
 
-	quit := make(chan struct{})
+	// Stop the handler with a safety margin before the lease expires so another
+	// worker cannot claim the job while this handler is still running.
+	margin := min(lease/6, 5*time.Second)
+	retryDelay := max(every/4, 10*time.Millisecond)
+
+	// Not w.ctx: a worker that has been told to stop still holds the job it is
+	// finishing. extendBase ends only when stop() is called after the handler
+	// returns, so an in-flight Extend never blocks settling Complete.
+	extendBase, cancelExtend := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
 
 	go func() {
 		defer close(stopped)
 
-		t := time.NewTicker(every)
-		defer t.Stop()
-
-		// When the claim was last known to be ours.
+		// When the claim was last known to be ours (conservatively recorded at
+		// the start of each successful Extend, matching locked_at in the DB).
 		confirmed := time.Now()
+		wait := every
 
 		for {
+			timer := time.NewTimer(wait)
 			select {
-			case <-quit:
+			case <-extendBase.Done():
+				timer.Stop()
 				return
-			case <-t.C:
+			case <-timer.C:
 			}
 
-			// Not w.ctx: a worker that has been told to stop still holds the
-			// job it is finishing.
-			ctx, done := context.WithTimeout(context.Background(), every)
+			// Give Extend the remaining safe window up to lease-margin rather
+			// than cutting it off at every (= lease/3). With timeout == every,
+			// a single slow extension arrived at since_confirmed >= 2*every ==
+			// lease-every and cancelled the handler with no retry even though a
+			// third of the lease still remained (#190).
+			giveUpAt := confirmed.Add(lease - margin)
+			remaining := time.Until(giveUpAt)
+			if remaining <= 0 {
+				slog.Error("jobs: could not extend the claim on a running job; cancelling the handler",
+					"worker", w.id, "job", held.ID, "since_confirmed", time.Since(confirmed).Round(time.Millisecond).String(), "error", context.DeadlineExceeded)
+				cancel(fmt.Errorf("%w: it could not be extended: %v", ErrLeaseLost, context.DeadlineExceeded))
+				return
+			}
+
+			attemptStart := time.Now()
+			ctx, done := context.WithTimeout(extendBase, remaining)
 			err := leaser.Extend(ctx, held)
 			done()
 
+			if extendBase.Err() != nil {
+				return
+			}
+
 			switch {
 			case err == nil:
-				confirmed = time.Now()
+				confirmed = attemptStart
+				wait = max(0, time.Until(confirmed.Add(every)))
 
 			case errors.Is(err, ErrLeaseLost):
 				slog.Warn("jobs: lost the claim on a running job; cancelling the handler", "worker", w.id, "job", held.ID)
 				cancel(ErrLeaseLost)
 				return
 
-			case time.Since(confirmed) >= lease-every:
+			case !time.Now().Before(giveUpAt):
 				// Not known to be lost, but not known to be held either, and
-				// by the next try it may have expired. A handler that cannot
+				// the safety margin before expiry is gone. A handler that cannot
 				// show it holds its job has to stop: carrying on is how the
 				// job comes to be running twice.
 				slog.Error("jobs: could not extend the claim on a running job; cancelling the handler",
@@ -280,12 +307,13 @@ func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func
 
 			default:
 				slog.Warn("jobs: could not extend the claim on a running job, will try again", "worker", w.id, "job", held.ID, "error", err)
+				wait = max(0, min(retryDelay, time.Until(giveUpAt)))
 			}
 		}
 	}()
 
 	return func() {
-		close(quit)
+		cancelExtend()
 		<-stopped
 	}
 }

@@ -51,11 +51,22 @@ func TestAJobLongerThanItsLeaseRunsOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		for i := 0; i < 4; i++ {
+		workers := make([]*Worker, 4)
+		for i := range workers {
 			w := NewWorker("lease-test", q, proc)
 			w.Start()
-			defer w.Stop()
+			workers[i] = w
 		}
+		defer func() {
+			for _, w := range workers {
+				w.Stop()
+			}
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for _, w := range workers {
+				_ = w.Wait(stopCtx)
+			}
+		}()
 
 		waitFor(t, "the job to complete", func() bool {
 			return q.CountByStatus(JobStatusCompleted) == 1
@@ -380,4 +391,229 @@ func TestAnAbandonedJobWithNoAttemptsLeftFailsAndIsNotRunAgain(t *testing.T) {
 			t.Errorf("a retried job was not claimable: %v", err)
 		}
 	})
+}
+
+// An idle poll on SQLite must not acquire the database's write lock when there
+// are no pending jobs, no expired claims and no legacy statuses to fold.
+//
+// Previously sweep ran two unconditional UPDATEs and claimSQLite ran an UPDATE
+// even on an empty queue, so idle workers contended with a running worker's
+// Extend on SQLite's single writer (#190).
+func TestIdlePollDoesNotTakeSQLiteWriteLock(t *testing.T) {
+	q := sqliteQueue(t)
+	ctx := context.Background()
+
+	if err := q.Push(NewJob("work", "default", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.TryPop(ctx, "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold SQLite's RESERVED write lock on a second connection. Readers
+	// (SELECT) still succeed while any write (UPDATE) fails immediately with
+	// SQLITE_BUSY because q's connection has no busy_timeout.
+	var seq int
+	var name, file string
+	if err := q.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &file); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+
+	conn, err := writer.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`) }()
+
+	// Reset swept so TryPop exercises both sweep and claimSQLite.
+	q.sweepMu.Lock()
+	q.swept = time.Time{}
+	q.sweepMu.Unlock()
+
+	if _, err := q.TryPop(ctx, "idle-worker"); !errors.Is(err, ErrNoJob) {
+		t.Fatalf("idle TryPop under write lock = %v, want ErrNoJob", err)
+	}
+}
+
+type slowExtendQueue struct {
+	Queue
+	lease  time.Duration
+	extend func(ctx context.Context, job *Job) error
+}
+
+func (q *slowExtendQueue) Lease() time.Duration { return q.lease }
+func (q *slowExtendQueue) Extend(ctx context.Context, job *Job) error {
+	return q.extend(ctx, job)
+}
+func (q *slowExtendQueue) Release(context.Context, *Job) error { return nil }
+
+// A single slow Extend that finishes before the lease expires must not cancel
+// the handler.
+//
+// keepLease previously gave Extend a context timeout equal to every (= lease/3).
+// When one call hit that deadline, since_confirmed was already >= 2*every ==
+// lease-every, so the handler was cancelled on the first timeout with no retry
+// even though a third of the lease still remained (#190).
+func TestKeepLeaseSurvivesSingleSlowExtend(t *testing.T) {
+	mem := NewMemoryQueue("slow-extend")
+	var calls atomic.Int32
+	q := &slowExtendQueue{
+		Queue: mem,
+		lease: 300 * time.Millisecond,
+		extend: func(ctx context.Context, _ *Job) error {
+			if calls.Add(1) == 1 {
+				// Slower than lease/3 (100ms), well within the safe window.
+				select {
+				case <-time.After(140 * time.Millisecond):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	}
+
+	done := make(chan error, 1)
+	proc := NewJobProcessor(DefaultRetryConfig())
+	proc.RegisterHandlerFunc("slow", func(ctx context.Context, _ *Job) error {
+		select {
+		case <-time.After(450 * time.Millisecond):
+			done <- nil
+			return nil
+		case <-ctx.Done():
+			done <- context.Cause(ctx)
+			return ctx.Err()
+		}
+	})
+
+	if err := mem.Push(NewJob("slow", "slow-extend", nil)); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorker("slow-extend-worker", q, proc)
+	w.Start()
+	defer func() {
+		w.Stop()
+		_ = w.Wait(context.Background())
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("handler was cancelled during a recoverable slow Extend: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for handler")
+	}
+}
+
+func TestKeepLeaseRetriesFastTransientErrorBeforeExpiry(t *testing.T) {
+	mem := NewMemoryQueue("retry-extend")
+	var calls atomic.Int32
+	q := &slowExtendQueue{
+		Queue: mem,
+		lease: 300 * time.Millisecond,
+		extend: func(context.Context, *Job) error {
+			if calls.Add(1) <= 2 {
+				return errors.New("transient lock contention")
+			}
+			return nil
+		},
+	}
+
+	done := make(chan error, 1)
+	proc := NewJobProcessor(DefaultRetryConfig())
+	proc.RegisterHandlerFunc("work", func(ctx context.Context, _ *Job) error {
+		select {
+		case <-time.After(450 * time.Millisecond):
+			done <- nil
+			return nil
+		case <-ctx.Done():
+			done <- context.Cause(ctx)
+			return ctx.Err()
+		}
+	})
+
+	if err := mem.Push(NewJob("work", "retry-extend", nil)); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorker("retry-extend-worker", q, proc)
+	w.Start()
+	defer func() {
+		w.Stop()
+		_ = w.Wait(context.Background())
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("handler was cancelled despite recoverable transient Extend errors: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for handler")
+	}
+	if got := calls.Load(); got < 3 {
+		t.Fatalf("Extend called %d times, want at least 3", got)
+	}
+}
+
+func TestKeepLeaseCancelsBeforeLeaseExpiresWhenDatabaseIsDown(t *testing.T) {
+	mem := NewMemoryQueue("down-extend")
+	const lease = 300 * time.Millisecond
+	q := &slowExtendQueue{
+		Queue: mem,
+		lease: lease,
+		extend: func(ctx context.Context, _ *Job) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+
+	started := make(chan time.Time, 1)
+	cancelled := make(chan error, 1)
+	proc := NewJobProcessor(DefaultRetryConfig())
+	proc.RegisterHandlerFunc("work", func(ctx context.Context, _ *Job) error {
+		started <- time.Now()
+		select {
+		case <-ctx.Done():
+			cancelled <- context.Cause(ctx)
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			cancelled <- nil
+			return nil
+		}
+	})
+
+	if err := mem.Push(NewJob("work", "down-extend", nil)); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorker("down-extend-worker", q, proc)
+	w.Start()
+	defer func() {
+		w.Stop()
+		_ = w.Wait(context.Background())
+	}()
+
+	t0 := <-started
+	select {
+	case err := <-cancelled:
+		elapsed := time.Since(t0)
+		if !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("handler cancelled with %v, want ErrLeaseLost", err)
+		}
+		if elapsed >= lease+50*time.Millisecond {
+			t.Fatalf("handler cancelled after %s, expected before lease %s", elapsed, lease)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for handler cancellation")
+	}
 }

@@ -63,6 +63,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Job lease extension under SQLite load (`#190`)**: idle polls and sweeps on
+  SQLite now check with indexed reads before issuing `UPDATE`, so empty polls
+  do not contend on SQLite's single write lock with a running worker's
+  `Extend`. `Worker.keepLease` now gives `Extend` the remaining safe window up
+  to `lease - min(lease/6, 5s)` instead of cutting it off at `lease/3` (which
+  triggered immediate handler cancellation on a single slow write with no
+  retry), retries transient errors promptly before the safety margin, and
+  records `confirmed` conservatively at the start of each extension.
 - **A failed registration came back without saying why (`#147`)**: the
   generated register handler stored its errors under a session key nothing
   read, and wrote database errors into the response body. It now binds a
