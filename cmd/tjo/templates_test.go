@@ -607,6 +607,10 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 	addFromTemplates("templates/starters/saas/views/billing/checkout.html", "billing/checkout.html")
 	addFromTemplates("templates/starters/saas/views/billing/invoices.html", "billing/invoices.html")
 	addFromTemplates("templates/starters/saas/views/dashboard/index.html", "dashboard/index.html")
+	addFromTemplates("templates/starters/shop/views/partials/shop.html", "partials/shop.html")
+	for _, name := range []string{"index.html", "products.html", "product.html", "cart.html"} {
+		addFromTemplates("templates/starters/shop/views/shop/"+name, "shop/"+name)
+	}
 
 	renderer := &render.Render{Views: fsys}
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
@@ -705,6 +709,8 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		"2fa-disable":    true,
 	}
 
+	cases = append(cases, shopViewCases()...)
+
 	for _, tc := range cases {
 		t.Run(tc.view, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -728,9 +734,15 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			}
 			for _, m := range rePublicAsset.FindAllStringSubmatch(body, -1) {
 				rel := m[1]
+				// A starter's views ship with that starter's public assets:
+				// shop/* views with the shop starter, the rest with saas.
+				starter := "saas"
+				if strings.HasPrefix(tc.view, "shop/") {
+					starter = "shop"
+				}
 				if _, err := fs.Stat(skeletonFS, "skeleton/public/"+rel); err != nil {
-					if _, err2 := fs.Stat(templateFS, "templates/starters/saas/public/"+rel); err2 != nil {
-						t.Errorf("Page(%q) references /public/%s which does not exist in skeleton/public or starter public assets", tc.view, rel)
+					if _, err2 := fs.Stat(templateFS, "templates/starters/"+starter+"/public/"+rel); err2 != nil {
+						t.Errorf("Page(%q) references /public/%s which does not exist in skeleton/public or the %s starter's public assets", tc.view, rel, starter)
 					}
 				}
 			}
@@ -959,6 +971,72 @@ func TestAllEmbeddedHTMLTemplatesWalkCSP(t *testing.T) {
 	}
 	walk(templateFS, "templates")
 	walk(skeletonFS, "skeleton/views")
+}
+
+// shopViewCases are the shop starter's views with data shaped like the
+// storefront handlers' view models.
+func shopViewCases() []struct {
+	view        string
+	data        any
+	wantContain string
+} {
+	type card struct{ Slug, Name, ImageURL, FromPrice string }
+	type list struct {
+		Products           []card
+		Query              string
+		NextPage, PrevPage int
+	}
+	type option struct {
+		ID        int64
+		Name      string
+		Price     string
+		Available int64
+		InStock   bool
+	}
+	type product struct {
+		Name, Description, ImageURL, Srcset string
+		Variants                            []option
+		MaxQuantity                         int
+		Buyable                             bool
+	}
+	type line struct {
+		VariantID                                       int64
+		Slug, Name, Variant, ImageURL, UnitPrice, Total string
+		Quantity, Available                             int64
+		InStock                                         bool
+	}
+	type rate struct{ Percent, VAT string }
+	type cart struct {
+		Lines       []line
+		VAT, Gross  string
+		Rates       []rate
+		Removed     int
+		MaxQuantity int
+		Empty       bool
+	}
+
+	mug := card{Slug: "mug", Name: "Stoneware mug", ImageURL: "/media/_v/products/mug.png/thumb.webp", FromPrice: "229,00 kr"}
+	return []struct {
+		view        string
+		data        any
+		wantContain string
+	}{
+		{"shop/index", list{Products: []card{mug}}, `href="/products/mug"`},
+		{"shop/products", list{Products: []card{mug}, Query: "mug", PrevPage: 1, NextPage: 3}, `href="/products?page=3"`},
+		{"shop/products", list{}, "No products here"},
+		{"shop/product", product{
+			Name: "Stoneware mug", ImageURL: "/media/_v/products/mug.png/large.webp",
+			Srcset:      "/media/_v/products/mug.png/thumb.webp 480w, /media/_v/products/mug.png/large.webp 1200w",
+			Variants:    []option{{ID: 1, Name: "Blue", Price: "229,00 kr", Available: 3, InStock: true}, {ID: 2, Name: "Sand", Price: "229,00 kr"}},
+			MaxQuantity: 99, Buyable: true,
+		}, `<option value="2" disabled>`},
+		{"shop/product", product{Name: "Sold out", Variants: []option{{ID: 3, Name: "Only", Price: "1,00 kr"}}}, "Out of stock."},
+		{"shop/cart", cart{
+			Lines: []line{{VariantID: 1, Slug: "mug", Name: "Stoneware mug", Variant: "Blue", UnitPrice: "229,00 kr", Total: "458,00 kr", Quantity: 2, Available: 1}},
+			Gross: "458,00 kr", VAT: "91,60 kr", Rates: []rate{{Percent: "25 %", VAT: "91,60 kr"}}, MaxQuantity: 99,
+		}, "Only 1 left"},
+		{"shop/cart", cart{Empty: true}, "Your cart is empty"},
+	}
 }
 
 // skeletonDataDB mirrors data/db.go in jimmitjoo/tjo-bare: the handle every

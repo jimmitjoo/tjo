@@ -1,0 +1,34 @@
+{{define "shop-css"}}<link href="/public/css/shop.css" rel="stylesheet">{{end}}
+
+{{define "shop-header"}}
+<header class="shop-header">
+    <a class="shop-brand" href="/">Shop</a>
+    <nav class="shop-nav" aria-label="Shop">
+        <a href="/products">Products</a>
+        <a href="/cart">Cart</a>
+    </nav>
+    <form class="shop-search" method="get" action="/products" role="search">
+        <label for="shop-header-q" class="shop-visually-hidden">Search products</label>
+        <input id="shop-header-q" type="search" name="q" placeholder="Search products" maxlength="100">
+        <button type="submit">Search</button>
+    </form>
+</header>
+{{end}}
+
+{{define "shop-grid"}}
+{{if .}}
+<ul class="shop-grid">
+    {{range .}}
+    <li class="shop-card">
+        <a href="/products/{{.Slug}}">
+            {{if .ImageURL}}<img src="{{.ImageURL}}" alt="" width="480" height="480" loading="lazy">{{else}}<span class="shop-card-noimage"></span>{{end}}
+            <span class="shop-card-name">{{.Name}}</span>
+            {{if .FromPrice}}<span class="shop-card-price">From {{.FromPrice}}</span>{{end}}
+        </a>
+    </li>
+    {{end}}
+</ul>
+{{else}}
+<p class="shop-empty">No products here.</p>
+{{end}}
+{{end}}

@@ -1,0 +1,220 @@
+package shop
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/tax"
+)
+
+// The cart's bounds. They are checked every time the cart is read from the
+// session, not only when it is written: the session store (memory, Redis or
+// the database, see SESSION_TYPE) is the server's, but a cart written by an
+// older version of the code, or by hand, is still read back.
+const (
+	MaxCartLines = 20
+	MaxQuantity  = 99
+)
+
+var (
+	// ErrQuantity is a quantity outside 1 to MaxQuantity.
+	ErrQuantity = fmt.Errorf("shop: quantity must be between 1 and %d", MaxQuantity)
+	// ErrCartFull is a new line in a cart that has MaxCartLines.
+	ErrCartFull = fmt.Errorf("shop: a cart holds at most %d different items", MaxCartLines)
+	// ErrLineFull is adding to a line that already holds MaxQuantity.
+	ErrLineFull = fmt.Errorf("shop: a cart holds at most %d of one item", MaxQuantity)
+	// ErrOutOfStock is more than is available.
+	ErrOutOfStock = errors.New("shop: not enough in stock")
+)
+
+// Cart is variant id to quantity. It holds no prices: those are looked up
+// every time the cart is shown, so a price the client sent, or one that has
+// changed since, is never charged.
+type Cart map[int64]int64
+
+// ParseCart reads the session's cart. Anything malformed or out of bounds
+// is dropped rather than trusted, and a cart with more than MaxCartLines
+// keeps the lowest variant ids.
+func ParseCart(raw string) Cart {
+	cart := Cart{}
+	if raw == "" {
+		return cart
+	}
+	var stored map[string]int64
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return cart
+	}
+	ids := make([]int64, 0, len(stored))
+	for key, qty := range stored {
+		id, err := strconv.ParseInt(key, 10, 64)
+		if err != nil || id <= 0 || qty < 1 || qty > MaxQuantity {
+			continue
+		}
+		ids = append(ids, id)
+		cart[id] = qty
+	}
+	if len(ids) > MaxCartLines {
+		slices.Sort(ids)
+		for _, id := range ids[MaxCartLines:] {
+			delete(cart, id)
+		}
+	}
+	return cart
+}
+
+// Encode writes the cart for the session.
+func (c Cart) Encode() string {
+	stored := make(map[string]int64, len(c))
+	for id, qty := range c {
+		stored[strconv.FormatInt(id, 10)] = qty
+	}
+	b, _ := json.Marshal(stored)
+	return string(b)
+}
+
+// Set makes variant id's quantity qty; zero removes it.
+func (c Cart) Set(id, qty int64) error {
+	if qty == 0 {
+		delete(c, id)
+		return nil
+	}
+	if qty < 1 || qty > MaxQuantity {
+		return ErrQuantity
+	}
+	if _, ok := c[id]; !ok && len(c) >= MaxCartLines {
+		return ErrCartFull
+	}
+	c[id] = qty
+	return nil
+}
+
+// CartLine is one priced line of a cart.
+type CartLine struct {
+	Offer
+	Quantity  int64
+	UnitPrice money.Money
+	Total     money.Money
+	VATRate   tax.Rate
+	Available int64
+}
+
+// InStock reports whether the line's quantity can be sold now.
+func (l CartLine) InStock() bool { return l.Available >= l.Quantity }
+
+// PricedCart is a cart with prices, VAT and availability from the database.
+type PricedCart struct {
+	Lines     []CartLine
+	Breakdown tax.Breakdown
+	// Removed are variant ids that are no longer for sale.
+	Removed []int64
+}
+
+// Empty reports whether nothing in the cart is for sale.
+func (p PricedCart) Empty() bool { return len(p.Lines) == 0 }
+
+// PriceCart prices cart from the database: each variant's price including
+// VAT, the rate of its product's category, and its stock now. Lines whose
+// variant is no longer for sale are left out and listed in Removed.
+func (s *Shop) PriceCart(ctx context.Context, cart Cart) (PricedCart, error) {
+	ids := make([]int64, 0, len(cart))
+	for id := range cart {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	offers, err := s.Offers(ctx, ids)
+	if err != nil {
+		return PricedCart{}, err
+	}
+
+	var out PricedCart
+	var lines []tax.Line
+	for _, id := range ids {
+		offer, ok := offers[id]
+		if !ok {
+			out.Removed = append(out.Removed, id)
+			continue
+		}
+		rate, err := s.Config.Rates.Find(s.Config.Country, offer.Product.VATCategory)
+		if err != nil {
+			return PricedCart{}, fmt.Errorf("shop: %s: %w", offer.Product.Slug, err)
+		}
+		available, err := s.Available(ctx, id)
+		if err != nil {
+			return PricedCart{}, err
+		}
+		unit := s.Money(offer.Variant.PriceMinor)
+		out.Lines = append(out.Lines, CartLine{
+			Offer:     offer,
+			Quantity:  cart[id],
+			UnitPrice: unit,
+			VATRate:   rate,
+			Available: available,
+		})
+		lines = append(lines, tax.Line{Price: unit, Quantity: cart[id], Rate: rate})
+	}
+	if len(lines) == 0 {
+		zero := s.Money(0)
+		out.Breakdown.Amounts = tax.Amounts{Net: zero, VAT: zero, Gross: zero}
+		return out, nil
+	}
+
+	out.Breakdown, err = tax.Calculate(lines, tax.Options{Inclusive: true})
+	if err != nil {
+		return PricedCart{}, err
+	}
+	for i := range out.Lines {
+		out.Lines[i].Total = out.Breakdown.Lines[i].Gross
+	}
+	return out, nil
+}
+
+// AddToCart adds qty of variant id to cart, if it is for sale and in stock
+// counting what the cart already holds, and returns how many it added. A
+// line holds at most MaxQuantity: what does not fit is not added, so the
+// result can be less than qty, and a line that is already full is
+// ErrLineFull.
+func (s *Shop) AddToCart(ctx context.Context, cart Cart, id, qty int64) (int64, error) {
+	if qty < 1 || qty > MaxQuantity {
+		return 0, ErrQuantity
+	}
+	added := min(qty, MaxQuantity-cart[id])
+	if added <= 0 {
+		return 0, ErrLineFull
+	}
+	if err := s.SetInCart(ctx, cart, id, cart[id]+added); err != nil {
+		return 0, err
+	}
+	return added, nil
+}
+
+// SetInCart sets variant id's quantity in cart, checking it is for sale and
+// in stock. Zero removes the line, whatever the variant's state.
+func (s *Shop) SetInCart(ctx context.Context, cart Cart, id, qty int64) error {
+	if qty == 0 {
+		return cart.Set(id, 0)
+	}
+	if qty < 1 || qty > MaxQuantity {
+		return ErrQuantity
+	}
+	offers, err := s.Offers(ctx, []int64{id})
+	if err != nil {
+		return err
+	}
+	if _, ok := offers[id]; !ok {
+		return ErrNotFound
+	}
+	available, err := s.Available(ctx, id)
+	if err != nil {
+		return err
+	}
+	if qty > available {
+		return ErrOutOfStock
+	}
+	return cart.Set(id, qty)
+}

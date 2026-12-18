@@ -1,0 +1,24 @@
+{{define "browserTitle"}}{{if .Data.Query}}Search: {{.Data.Query}}{{else}}Products{{end}}{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main">
+    {{with .Data}}
+    <h1>{{if .Query}}Results for “{{.Query}}”{{else}}Products{{end}}</h1>
+    <form class="shop-search shop-search-page" method="get" action="/products" role="search">
+        <label for="shop-page-q">Search products</label>
+        <input id="shop-page-q" type="search" name="q" value="{{.Query}}" maxlength="100">
+        <button type="submit">Search</button>
+    </form>
+    {{template "shop-grid" .Products}}
+    {{if or .PrevPage .NextPage}}
+    <nav class="shop-pages" aria-label="Pages">
+        {{if .PrevPage}}<a href="/products?page={{.PrevPage}}" rel="prev">Previous</a>{{end}}
+        {{if .NextPage}}<a href="/products?page={{.NextPage}}" rel="next">Next</a>{{end}}
+    </nav>
+    {{end}}
+    {{end}}
+</main>
+{{end}}

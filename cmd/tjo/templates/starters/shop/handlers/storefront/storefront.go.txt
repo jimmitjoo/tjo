@@ -1,0 +1,380 @@
+// Package storefront is the shop's public side: the catalogue, search,
+// product pages, the cart and the product images.
+package storefront
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"${APP_NAME}/shop"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/images"
+)
+
+// cartKey is the session key the cart is stored under, as shop.Cart.Encode
+// writes it.
+const cartKey = "cart"
+
+// perPage is a page of the product list.
+const perPage = 24
+
+// MediaPath is where product images are served.
+const MediaPath = "/media"
+
+// Handlers serves the storefront.
+type Handlers struct {
+	App  *tjo.Tjo
+	Shop *shop.Shop
+}
+
+type productCard struct {
+	Slug, Name, ImageURL, FromPrice string
+}
+
+type variantOption struct {
+	ID        int64
+	Name      string
+	Price     string
+	Available int64
+	InStock   bool
+}
+
+type productPage struct {
+	Name, Description, ImageURL, Srcset string
+	Variants                            []variantOption
+	MaxQuantity                         int
+	// Buyable is whether any variant is in stock, so the form is not shown
+	// with nothing to choose.
+	Buyable bool
+}
+
+type listPage struct {
+	Products []productCard
+	Query    string
+	NextPage int
+	PrevPage int
+}
+
+type cartLine struct {
+	VariantID                                       int64
+	Slug, Name, Variant, ImageURL, UnitPrice, Total string
+	Quantity, Available                             int64
+	InStock                                         bool
+}
+
+type rateLine struct {
+	Percent, VAT string
+}
+
+type cartPage struct {
+	Lines       []cartLine
+	VAT, Gross  string
+	Rates       []rateLine
+	Removed     int
+	MaxQuantity int
+	Empty       bool
+}
+
+// Home lists the newest products.
+func (h *Handlers) Home(w http.ResponseWriter, r *http.Request) {
+	products, err := h.Shop.Published(r.Context(), 8, 0)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	cards, err := h.cards(r, products)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if err := h.App.HTTP.Render.Page(w, r, "shop/index", listPage{Products: cards}); err != nil {
+		h.App.Logging.Logger.Error("render shop/index", map[string]any{"error": err.Error()})
+		h.App.Error500(w, r)
+	}
+}
+
+// Products lists the catalogue a page at a time, or the products matching
+// ?q= when there is one.
+func (h *Handlers) Products(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page < 1 || page > 1000 {
+		page = 1
+	}
+
+	var (
+		products []*shop.Product
+		err      error
+		data     = listPage{Query: q}
+	)
+	if q != "" {
+		products, err = h.Shop.SearchProducts(r.Context(), q, 50)
+	} else {
+		// One more than a page, to know whether there is a next one.
+		products, err = h.Shop.Published(r.Context(), perPage+1, (page-1)*perPage)
+		if len(products) > perPage {
+			products = products[:perPage]
+			data.NextPage = page + 1
+		}
+		if page > 1 {
+			data.PrevPage = page - 1
+		}
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if data.Products, err = h.cards(r, products); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if err := h.App.HTTP.Render.Page(w, r, "shop/products", data); err != nil {
+		h.App.Logging.Logger.Error("render shop/products", map[string]any{"error": err.Error()})
+		h.App.Error500(w, r)
+	}
+}
+
+// Product shows one published product with its variants, prices and stock.
+func (h *Handlers) Product(w http.ResponseWriter, r *http.Request) {
+	product, err := h.Shop.ProductBySlug(r.Context(), chi.URLParam(r, "slug"))
+	if errors.Is(err, shop.ErrNotFound) {
+		h.App.Error404(w, r)
+		return
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	variants, err := h.Shop.VariantsOf(r.Context(), product.ID)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+
+	data := productPage{
+		Name:        product.Name,
+		Description: product.Description,
+		ImageURL:    imageURL(product.ImageKey, "large"),
+		Srcset:      srcset(product.ImageKey),
+		MaxQuantity: shop.MaxQuantity,
+	}
+	for _, v := range variants {
+		available, err := h.Shop.Available(r.Context(), v.ID)
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		data.Variants = append(data.Variants, variantOption{
+			ID:        v.ID,
+			Name:      v.Name,
+			Price:     h.Shop.Format(h.Shop.Money(v.PriceMinor)),
+			Available: available,
+			InStock:   available > 0,
+		})
+		data.Buyable = data.Buyable || available > 0
+	}
+
+	if err := h.App.HTTP.Render.Page(w, r, "shop/product", data); err != nil {
+		h.App.Logging.Logger.Error("render shop/product", map[string]any{"error": err.Error()})
+		h.App.Error500(w, r)
+	}
+}
+
+// Cart shows the cart with prices, VAT and stock as they are now.
+func (h *Handlers) Cart(w http.ResponseWriter, r *http.Request) {
+	cart := h.cart(r)
+	priced, err := h.Shop.PriceCart(r.Context(), cart)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	// Variants no longer for sale leave the cart, so the page and the cart
+	// agree on what is in it.
+	if len(priced.Removed) > 0 {
+		for _, id := range priced.Removed {
+			_ = cart.Set(id, 0)
+		}
+		h.saveCart(r, cart)
+	}
+
+	data := cartPage{
+		VAT:         h.Shop.Format(priced.Breakdown.VAT),
+		Gross:       h.Shop.Format(priced.Breakdown.Gross),
+		Removed:     len(priced.Removed),
+		MaxQuantity: shop.MaxQuantity,
+		Empty:       priced.Empty(),
+	}
+	for _, line := range priced.Lines {
+		data.Lines = append(data.Lines, cartLine{
+			VariantID: line.Variant.ID,
+			Slug:      line.Product.Slug,
+			Name:      line.Product.Name,
+			Variant:   line.Variant.Name,
+			ImageURL:  imageURL(line.Product.ImageKey, "thumb"),
+			UnitPrice: h.Shop.Format(line.UnitPrice),
+			Total:     h.Shop.Format(line.Total),
+			Quantity:  line.Quantity,
+			Available: line.Available,
+			InStock:   line.InStock(),
+		})
+	}
+	for _, rate := range priced.Breakdown.Rates {
+		data.Rates = append(data.Rates, rateLine{
+			Percent: strconv.FormatFloat(float64(rate.Rate)/100, 'f', -1, 64) + " %",
+			VAT:     h.Shop.Format(rate.VAT),
+		})
+	}
+
+	if err := h.App.HTTP.Render.Page(w, r, "shop/cart", data); err != nil {
+		h.App.Logging.Logger.Error("render shop/cart", map[string]any{"error": err.Error()})
+		h.App.Error500(w, r)
+	}
+}
+
+// AddToCart adds variant_id in quantity (default 1) to the cart. Only those
+// two fields are read: a price, a VAT rate or anything else in the form is
+// ignored, because the cart holds no prices.
+func (h *Handlers) AddToCart(w http.ResponseWriter, r *http.Request) {
+	id, qty, ok := h.readLine(w, r, 1)
+	if !ok {
+		return
+	}
+	cart := h.cart(r)
+	added, err := h.Shop.AddToCart(r.Context(), cart, id, qty)
+	if err != nil {
+		h.refuse(w, r, id, err)
+		return
+	}
+	h.saveCart(r, cart)
+	msg := "Added to your cart."
+	if added < qty {
+		msg = fmt.Sprintf("Added %d to your cart: %d is the most of one item.", added, shop.MaxQuantity)
+	}
+	h.App.HTTP.Session.Put(r.Context(), "flash", msg)
+	http.Redirect(w, r, "/cart", http.StatusSeeOther)
+}
+
+// UpdateCart sets variant_id's quantity; 0 removes the line.
+func (h *Handlers) UpdateCart(w http.ResponseWriter, r *http.Request) {
+	id, qty, ok := h.readLine(w, r, -1)
+	if !ok {
+		return
+	}
+	cart := h.cart(r)
+	if err := h.Shop.SetInCart(r.Context(), cart, id, qty); err != nil {
+		h.refuse(w, r, id, err)
+		return
+	}
+	h.saveCart(r, cart)
+	http.Redirect(w, r, "/cart", http.StatusSeeOther)
+}
+
+// readLine reads variant_id and quantity. A missing quantity is fallback,
+// or a bad request when fallback is negative.
+func (h *Handlers) readLine(w http.ResponseWriter, r *http.Request, fallback int64) (id, qty int64, ok bool) {
+	id, err := strconv.ParseInt(r.PostFormValue("variant_id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "variant_id must be a variant", http.StatusBadRequest)
+		return 0, 0, false
+	}
+	raw := strings.TrimSpace(r.PostFormValue("quantity"))
+	if raw == "" && fallback >= 0 {
+		return id, fallback, true
+	}
+	qty, err = strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		http.Error(w, "quantity must be a whole number", http.StatusBadRequest)
+		return 0, 0, false
+	}
+	return id, qty, true
+}
+
+// refuse sends the visitor back to the cart with what went wrong.
+func (h *Handlers) refuse(w http.ResponseWriter, r *http.Request, id int64, err error) {
+	var msg string
+	switch {
+	case errors.Is(err, shop.ErrNotFound):
+		msg = "That item is not for sale."
+	case errors.Is(err, shop.ErrQuantity):
+		msg = fmt.Sprintf("Choose a quantity from 1 to %d.", shop.MaxQuantity)
+	case errors.Is(err, shop.ErrCartFull):
+		msg = fmt.Sprintf("Your cart holds at most %d different items.", shop.MaxCartLines)
+	case errors.Is(err, shop.ErrLineFull):
+		msg = fmt.Sprintf("Your cart already holds %d of that item, the most it can.", shop.MaxQuantity)
+	case errors.Is(err, shop.ErrOutOfStock):
+		available, aerr := h.Shop.Available(r.Context(), id)
+		if aerr != nil || available <= 0 {
+			msg = "That item is out of stock."
+		} else {
+			msg = fmt.Sprintf("Only %d left in stock.", available)
+		}
+	default:
+		h.fail(w, r, err)
+		return
+	}
+	h.App.HTTP.Session.Put(r.Context(), "error", msg)
+	http.Redirect(w, r, "/cart", http.StatusSeeOther)
+}
+
+func (h *Handlers) cart(r *http.Request) shop.Cart {
+	return shop.ParseCart(h.App.HTTP.Session.GetString(r.Context(), cartKey))
+}
+
+func (h *Handlers) saveCart(r *http.Request, cart shop.Cart) {
+	h.App.HTTP.Session.Put(r.Context(), cartKey, cart.Encode())
+}
+
+func (h *Handlers) cards(r *http.Request, products []*shop.Product) ([]productCard, error) {
+	ids := make([]int64, len(products))
+	for i, p := range products {
+		ids[i] = p.ID
+	}
+	lowest, err := h.Shop.LowestPrices(r.Context(), ids)
+	if err != nil {
+		return nil, err
+	}
+	cards := make([]productCard, 0, len(products))
+	for _, p := range products {
+		card := productCard{
+			Slug:     p.Slug,
+			Name:     p.Name,
+			ImageURL: imageURL(p.ImageKey, "thumb"),
+		}
+		if price, ok := lowest[p.ID]; ok {
+			card.FromPrice = h.Shop.Format(h.Shop.Money(price))
+		}
+		cards = append(cards, card)
+	}
+	return cards, nil
+}
+
+func (h *Handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
+	h.App.Logging.Logger.Error("storefront", map[string]any{"error": err.Error(), "path": r.URL.Path})
+	h.App.Error500(w, r)
+}
+
+// imageURL is a product image's variant under MediaPath, or "" for a
+// product without one.
+func imageURL(key, variant string) string {
+	if key == "" {
+		return ""
+	}
+	for _, v := range shop.ImageVariants() {
+		if v.Name == variant {
+			return images.VariantURL(MediaPath, key, v)
+		}
+	}
+	return ""
+}
+
+func srcset(key string) string {
+	if key == "" {
+		return ""
+	}
+	return images.Srcset(MediaPath, key, shop.ImageVariants()...)
+}

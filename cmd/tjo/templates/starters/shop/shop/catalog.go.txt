@@ -1,0 +1,240 @@
+package shop
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/search"
+)
+
+// ErrNotFound is a product or variant that does not exist or is not for sale.
+var ErrNotFound = errors.New("shop: not found")
+
+// SearchIndex is the search index products are kept in.
+const SearchIndex = "products"
+
+// Product is a row of products. The admin tags are read by the admin panel.
+type Product struct {
+	ID          int64     `db:"id,omitempty"`
+	Slug        string    `db:"slug" admin:"required"`
+	Name        string    `db:"name" admin:"required"`
+	Description string    `db:"description" admin:"widget=longtext"`
+	ImageKey    string    `db:"image_key" admin:"file,label=Image"`
+	VATCategory string    `db:"vat_category" admin:"choices=standard|food|books,required,label=VAT category"`
+	Published   bool      `db:"published"`
+	CreatedAt   time.Time `db:"created_at"`
+	UpdatedAt   time.Time `db:"updated_at"`
+}
+
+// Variant is a row of product_variants: one size or colour of a product,
+// with its own SKU and price. PriceMinor includes VAT.
+type Variant struct {
+	ID         int64     `db:"id,omitempty"`
+	ProductID  int64     `db:"product_id" admin:"belongsTo=products.id:name,required,label=Product"`
+	SKU        string    `db:"sku" admin:"required,label=SKU"`
+	Name       string    `db:"name" admin:"required"`
+	PriceMinor int64     `db:"price_minor" admin:"required,label=Price in minor units incl VAT"`
+	Active     bool      `db:"active"`
+	CreatedAt  time.Time `db:"created_at"`
+	UpdatedAt  time.Time `db:"updated_at"`
+}
+
+// StockKey is the inventory SKU a variant's stock is kept under. Stock lives
+// only in the inventory tables, so a reservation and the count it reserves
+// from can never disagree.
+func StockKey(variantID int64) string {
+	return "variant-" + strconv.FormatInt(variantID, 10)
+}
+
+// Published returns published products, newest first.
+func (s *Shop) Published(ctx context.Context, limit, offset int) ([]*Product, error) {
+	return database.All[*Product](ctx, s.Table("products").
+		Where("published", "=", true).
+		OrderBy("id", "DESC").
+		Limit(limit).Offset(offset))
+}
+
+// ProductBySlug returns a published product, or ErrNotFound.
+func (s *Shop) ProductBySlug(ctx context.Context, slug string) (*Product, error) {
+	p, err := database.One[*Product](ctx, s.Table("products").
+		Where("slug", "=", slug).
+		Where("published", "=", true))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+// VariantsOf returns a product's active variants, in the order they were
+// created.
+func (s *Shop) VariantsOf(ctx context.Context, productID int64) ([]*Variant, error) {
+	return database.All[*Variant](ctx, s.Table("product_variants").
+		Where("product_id", "=", productID).
+		Where("active", "=", true).
+		OrderBy("id", "ASC"))
+}
+
+// Offer is a variant that is for sale: active, of a published product.
+type Offer struct {
+	Product *Product
+	Variant *Variant
+}
+
+// Offers returns the variants of ids that are for sale, by id. Ids that are
+// unknown, inactive or of an unpublished product are left out.
+func (s *Shop) Offers(ctx context.Context, ids []int64) (map[int64]Offer, error) {
+	out := map[int64]Offer{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	in := make([]any, len(ids))
+	for i, id := range ids {
+		in[i] = id
+	}
+	variants, err := database.All[*Variant](ctx, s.Table("product_variants").
+		WhereIn("id", in).
+		Where("active", "=", true))
+	if err != nil {
+		return nil, err
+	}
+	if len(variants) == 0 {
+		return out, nil
+	}
+
+	productIDs := make([]any, 0, len(variants))
+	for _, v := range variants {
+		productIDs = append(productIDs, v.ProductID)
+	}
+	products, err := database.All[*Product](ctx, s.Table("products").
+		WhereIn("id", productIDs).
+		Where("published", "=", true))
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]*Product, len(products))
+	for _, p := range products {
+		byID[p.ID] = p
+	}
+	for _, v := range variants {
+		if p, ok := byID[v.ProductID]; ok {
+			out[v.ID] = Offer{Product: p, Variant: v}
+		}
+	}
+	return out, nil
+}
+
+// LowestPrices returns the lowest price of each product's active variants,
+// for "from" prices in a list. A product without one is left out.
+func (s *Shop) LowestPrices(ctx context.Context, productIDs []int64) (map[int64]int64, error) {
+	out := map[int64]int64{}
+	if len(productIDs) == 0 {
+		return out, nil
+	}
+	in := make([]any, len(productIDs))
+	for i, id := range productIDs {
+		in[i] = id
+	}
+	variants, err := database.All[*Variant](ctx, s.Table("product_variants").
+		WhereIn("product_id", in).
+		Where("active", "=", true))
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range variants {
+		if low, ok := out[v.ProductID]; !ok || v.PriceMinor < low {
+			out[v.ProductID] = v.PriceMinor
+		}
+	}
+	return out, nil
+}
+
+// Available is how many of a variant can be sold now.
+func (s *Shop) Available(ctx context.Context, variantID int64) (int64, error) {
+	return s.Inventory.Available(ctx, StockKey(variantID))
+}
+
+// MaxQueryLength bounds a search query, so a pasted essay is not a
+// full-text query.
+const MaxQueryLength = 100
+
+// SearchProducts returns the published products matching q, best first.
+// The index can be behind the table (it is rebuilt from the admin panel and
+// by the seed command), so every hit is checked against the table again: a
+// product unpublished since it was indexed is not shown.
+func (s *Shop) SearchProducts(ctx context.Context, q string, limit int) ([]*Product, error) {
+	q = strings.TrimSpace(q)
+	if r := []rune(q); len(r) > MaxQueryLength {
+		q = string(r[:MaxQueryLength])
+	}
+	if q == "" {
+		return nil, nil
+	}
+	res, err := s.Search.Search(ctx, SearchIndex, search.Query{Text: q, Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Hits) == 0 {
+		return nil, nil
+	}
+
+	ids := make([]any, 0, len(res.Hits))
+	for _, h := range res.Hits {
+		if id, err := strconv.ParseInt(h.ID, 10, 64); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	products, err := database.All[*Product](ctx, s.Table("products").
+		WhereIn("id", ids).
+		Where("published", "=", true))
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]*Product, len(products))
+	for _, p := range products {
+		byID[p.ID] = p
+	}
+	out := make([]*Product, 0, len(products))
+	for _, h := range res.Hits {
+		id, _ := strconv.ParseInt(h.ID, 10, 64)
+		if p, ok := byID[id]; ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// Reindex rebuilds the search index from the products table: published
+// products are indexed, the rest removed. It returns how many were indexed.
+func (s *Shop) Reindex(ctx context.Context) (int, error) {
+	products, err := database.All[*Product](ctx, s.Table("products").OrderBy("id", "ASC"))
+	if err != nil {
+		return 0, err
+	}
+	var docs []search.Document
+	var hidden []string
+	for _, p := range products {
+		id := strconv.FormatInt(p.ID, 10)
+		if !p.Published {
+			hidden = append(hidden, id)
+			continue
+		}
+		docs = append(docs, search.Document{ID: id, Title: p.Name, Body: p.Description})
+	}
+	if err := search.Reindex(ctx, s.Search, SearchIndex, docs); err != nil {
+		return 0, err
+	}
+	if len(hidden) > 0 {
+		if err := s.Search.Delete(ctx, SearchIndex, hidden...); err != nil {
+			return 0, err
+		}
+	}
+	return len(docs), nil
+}

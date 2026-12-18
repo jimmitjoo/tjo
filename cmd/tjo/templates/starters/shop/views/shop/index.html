@@ -1,0 +1,12 @@
+{{define "browserTitle"}}Shop{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main">
+    <h1>New in the shop</h1>
+    {{template "shop-grid" .Data.Products}}
+    <p class="shop-more"><a href="/products">See all products</a></p>
+</main>
+{{end}}

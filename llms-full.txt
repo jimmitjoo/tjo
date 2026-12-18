@@ -8,7 +8,7 @@ about" section of llms.txt first: it is short and it is where the mistakes are.
 
 ```bash
 go install github.com/jimmitjoo/tjo/cmd/tjo@latest
-tjo new myapp -t default -d postgres   # templates: default, blog, api, saas
+tjo new myapp -t default -d postgres   # templates: default, blog, api, saas, shop
 cd myapp
 tjo make auth                          # users, tokens, login, 2FA, remember-me
 tjo migrate up

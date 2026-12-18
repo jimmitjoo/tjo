@@ -421,3 +421,35 @@ func TestLargeCartIsCommittedWhole(t *testing.T) {
 		}
 	})
 }
+
+// OnHand is the count an admin edits; Available is what can be sold. A
+// stock form pre-filled with Available and saved unchanged would set on hand
+// to it and lose the reserved quantity (#177).
+func TestOnHandCountsReservedStock(t *testing.T) {
+	eachDB(t, func(t *testing.T, s *inventory.Store, _ *sql.DB) {
+		ctx := context.Background()
+		item := sku(t)
+		if n, err := s.OnHand(ctx, item); err != nil || n != 0 {
+			t.Fatalf("OnHand of an unknown SKU = %d, %v; want 0", n, err)
+		}
+		if err := s.SetStock(ctx, item, 10); err != nil {
+			t.Fatal(err)
+		}
+		ref := "order-" + item
+		if err := s.Reserve(ctx, ref, []inventory.Item{{SKU: item, Quantity: 4}}, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.OnHand(ctx, item); err != nil || n != 10 {
+			t.Errorf("OnHand with 4 reserved = %d, %v; want 10", n, err)
+		}
+		if n, err := s.Available(ctx, item); err != nil || n != 6 {
+			t.Errorf("Available with 4 reserved = %d, %v; want 6", n, err)
+		}
+		if err := s.Commit(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.OnHand(ctx, item); err != nil || n != 6 {
+			t.Errorf("OnHand after selling 4 = %d, %v; want 6", n, err)
+		}
+	})
+}

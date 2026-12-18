@@ -1,0 +1,42 @@
+package main
+
+import (
+	"log"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+func (a *application) routes() *chi.Mux {
+	// Security headers, CORS and a request body cap are applied by the
+	// framework: a strict policy in production, a relaxed CSP and no HSTS when
+	// DEBUG=true, and the origins in CORS_ALLOWED_ORIGINS. Change
+	// a.App.HTTP.Security to adjust them.
+	//
+	// Middleware goes here, above the first route: chi panics on a Use after
+	// one.
+
+	// The shop: catalogue, search, cart, product images and the admin panel
+	// at /admin. It needs a database; without one the skeleton's home page is
+	// served so the application still starts.
+	if a.App.Data.DB.Pool != nil {
+		s, err := shopRoutes(a.App, a.App.HTTP.Router)
+		if err != nil {
+			log.Fatalf("shop routes: %v", err)
+		}
+		a.Shop = s
+	} else {
+		a.App.Logging.Logger.Warn("the shop is disabled: set DATABASE_TYPE in .env")
+		a.App.HTTP.Router.Get("/", a.Handlers.Home)
+	}
+
+	// Static files
+	fileServer := http.FileServer(http.Dir("./public"))
+	a.App.HTTP.Router.Handle("/public/*", http.StripPrefix("/public", fileServer))
+
+	// Mail previews at /_mail, in debug only: register samples with
+	// a.App.MailPreview. Outside debug every path under it is a 404.
+	a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())
+
+	return a.App.HTTP.Router
+}

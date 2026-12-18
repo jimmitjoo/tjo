@@ -1,0 +1,56 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	"${APP_NAME}/handlers"
+	"${APP_NAME}/middleware"
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo"
+)
+
+type application struct {
+	App        *tjo.Tjo
+	Handlers   *handlers.Handlers
+	Middleware *middleware.Middleware
+
+	// Shop is the shop's domain, set by routes() when a database is
+	// configured.
+	Shop *shop.Shop
+}
+
+func main() {
+	app := initApplication()
+
+	// ./myapp migrate applies the migrations compiled into this binary and
+	// exits. It is the deploy step on a server that has the binary and no
+	// migrations folder: run it after copying the release, before starting it.
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := app.App.Migrate(); err != nil {
+			log.Fatalf("migrate: %v", err)
+		}
+		return
+	}
+
+	// ./myapp seed creates a demo catalogue: products, variants, images and
+	// stock. It creates only what is missing, so running it again is safe.
+	if len(os.Args) > 1 && os.Args[1] == "seed" {
+		if app.Shop == nil {
+			log.Fatal("seed: the shop needs a database; set DATABASE_TYPE in .env")
+		}
+		res, err := app.Shop.Seed(context.Background())
+		if err != nil {
+			log.Fatalf("seed: %v", err)
+		}
+		fmt.Printf("seed: %d products and %d variants created\n", res.Products, res.Variants)
+		return
+	}
+
+	if err := app.App.ListenAndServe(); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}

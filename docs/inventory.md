@@ -22,6 +22,11 @@ if err := store.Migrate(ctx); err != nil {  // tjo_inventory, tjo_inventory_rese
 store.SetStock(ctx, "shirt-m", 10)
 ```
 
+`SetStock` sets the count on hand, which `OnHand` returns. `Available` is on
+hand minus what reservations hold: show it to customers, and `OnHand` in a
+form that edits stock, or saving that form unchanged gives away the held
+items.
+
 At checkout, reserve in the same transaction that writes the order, so they
 commit or roll back together:
 

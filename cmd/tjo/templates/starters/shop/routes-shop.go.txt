@@ -1,0 +1,68 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+
+	"${APP_NAME}/handlers/backoffice"
+	"${APP_NAME}/handlers/storefront"
+	"${APP_NAME}/shop"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+)
+
+// shopRoutes builds the shop from SHOP_* in the environment and mounts its
+// routes on mux. Checkout, orders and payments are not here yet.
+func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
+	cfg, err := shop.ConfigFromEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	s, err := shop.New(app.Data.DB.Pool, app.Config.Database.Type, cfg, app.Background.Jobs, app.Clock)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx := context.Background()
+	if err := s.Prepare(ctx); err != nil {
+		return nil, err
+	}
+
+	panel, err := backoffice.New(s, backoffice.Options{
+		UserID: func(ctx context.Context) int {
+			return app.HTTP.Session.GetInt(ctx, "userID")
+		},
+		CSRFToken: func(r *http.Request) string {
+			return tjo.CSRFToken(app.HTTP.Session, r)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := panel.Audit().Migrate(ctx); err != nil {
+		return nil, fmt.Errorf("admin audit table: %w", err)
+	}
+
+	media, err := storefront.Media(cfg.MediaDir)
+	if err != nil {
+		return nil, err
+	}
+
+	h := &storefront.Handlers{App: app, Shop: s}
+	mux.Get("/", h.Home)
+	mux.Get("/products", h.Products)
+	mux.Get("/products/{slug}", h.Product)
+	mux.Get("/cart", h.Cart)
+	mux.Post("/cart/items", h.AddToCart)
+	mux.Post("/cart/update", h.UpdateCart)
+	mux.Get(storefront.MediaPath+"/*", media.ServeHTTP)
+
+	// The panel's own policy allows its inline styles; the rest of the
+	// application keeps the strict one.
+	mux.Mount(backoffice.MountPath, backoffice.Handler(panel))
+
+	return s, nil
+}
