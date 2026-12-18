@@ -15,6 +15,17 @@ major version is 0, breaking changes may land in a minor release.
   data (`tax.Rates.Find(country, category)`), not built in.
   `money.Money.Ratio(num, den, rounding)` divides exactly. See docs/tax.md.
 
+- **Stock reservation and order states (`#169`)**: package `inventory`
+  reserves stock with one conditional update per item (all or nothing,
+  idempotent per reference, SKU-ordered so carts never deadlock), commits on
+  payment, releases on cancellation and expires by a scheduled sweep. The
+  reservation row, not the clock, decides between them. Package
+  `statemachine` moves a row through allowed states in the caller's
+  transaction with a compare-and-set update, guards, hooks for
+  `events.DispatchTx`, and a `tjo_state_history` table. 50 concurrent
+  checkouts for 10 items sell exactly 10 on PostgreSQL, MySQL, MariaDB and
+  SQLite. See docs/inventory.md.
+
 ### Fixed
 
 - **Mail API drivers dropped attachments (`#224`)**: with mailgun, sparkpost
