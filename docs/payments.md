@@ -53,10 +53,12 @@ provider's HMAC signature, not a browser session cookie). Subscribe your Stripe
 webhook endpoint to `payment_intent.succeeded`,
 `payment_intent.amount_capturable_updated`, `payment_intent.requires_action`,
 `payment_intent.processing`, `payment_intent.payment_failed`,
-`payment_intent.canceled`, `charge.refunded`, `refund.created`,
-`refund.updated`, and `refund.failed` (with API version `2024-06-20`,
-`charge.refunded` carries only the cumulative total, so subscribing to
-`refund.*` ensures individual refund statuses and failures are tracked). By
+`payment_intent.canceled`, `charge.refunded`, `charge.refund.updated`,
+`refund.created`, `refund.updated`, and `refund.failed`. Webhook payload
+shapes follow your Stripe webhook endpoint's configured API version (not the
+`Stripe-Version` header sent on outbound API requests): `refund.*` events are
+emitted for card refunds only on endpoints configured at `2024-10-28` or later,
+while earlier endpoints emit `charge.refunded` and `charge.refund.updated`. By
 default, a webhook referencing an intent not found locally returns
 `payments.ErrNotFound` so `webhook.Inbound` retries if the webhook arrived
 before `CreateIntent` committed. If multiple unrelated apps share one Stripe
