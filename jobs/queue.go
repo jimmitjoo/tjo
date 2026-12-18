@@ -110,6 +110,16 @@ func (mq *MemoryQueue) Push(job *Job) error {
 	defer mq.mutex.Unlock()
 
 	job.Queue = mq.name
+	job.Deduplicated = false
+
+	if job.UniqueKey != "" {
+		for _, existing := range mq.jobs {
+			if existing.UniqueKey == job.UniqueKey {
+				job.Deduplicated = true
+				return nil
+			}
+		}
+	}
 
 	queued := job.Clone()
 	mq.jobs = append(mq.jobs, queued)

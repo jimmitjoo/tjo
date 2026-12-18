@@ -14,6 +14,26 @@ major version is 0, breaking changes may land in a minor release.
   `Unread` and `MarkRead`) and a webhook. `Send` delivers now; `Queue` makes
   one job per channel so a failing channel is retried alone. Text is rendered
   in the recipient's locale. See docs/notifications.md.
+- **Unique jobs, job batches and transactional enqueue (`#152`)**:
+  - `JobManager.EnqueueTx(ctx, tx, job)` inserts into `tjo_jobs` inside the
+    caller's SQL transaction (outbox pattern, no separate table), failing
+    closed with `ErrTxNotSupported` on non-transactional queues.
+  - `job.WithUniqueKey(key)` enforces at most one active (`pending` or
+    `running`) job per `(queue, unique_key)` via a partial unique index on
+    PostgreSQL and SQLite (and a unique index cleared on terminal status and
+    during sweep on MySQL/MariaDB), using `ON CONFLICT DO NOTHING` /
+    `ON DUPLICATE KEY UPDATE id = id` so duplicate enqueues never abort a
+    caller's transaction. Keys longer than 191 bytes are SHA-256 hashed so
+    they never truncate on MySQL, and `Retry` restores the original unique key.
+  - `jobs.Batches` (wired onto `app.Background.Batches`) tracks groups of jobs
+    in `tjo_job_batches` with single-transaction atomic progress updates and
+    `Then`, `Catch` and `Finally` callbacks (both in-process functions and
+    durable callback jobs via `ThenJob`, `CatchJob`, `FinallyJob` pushed in
+    the same transaction as the claim), transactional `DispatchTx(ctx, tx)`,
+    and a new batches progress panel in `ops.Config.Batches`.
+  - **Rolling deploy note:** drain older (pre-v0.19) workers before
+    dispatching job batches, because older workers do not update
+    `tjo_job_batches` counters when they settle jobs.
 - **Mail templates in the views (`#155`)**: `app.SendMail(ctx, msg)` renders
   `views/mail/<Template>.html` (with `views/mail/layout.html`) and the optional
   `.txt`, escapes the HTML part, and sends through the configured mailer.

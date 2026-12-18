@@ -715,11 +715,18 @@ func (g *Tjo) setupSQLQueue(cfg *jobs.ManagerConfig) error {
 		return fmt.Errorf("workflow migration: %w", err)
 	}
 
+	batches := jobs.NewBatches(db, dialect, queue)
+	if err := batches.Migrate(ctx); err != nil {
+		return fmt.Errorf("batch migration: %w", err)
+	}
+
 	cfg.NewQueue = func(name string) jobs.Queue {
 		if name == cfg.DefaultQueue {
 			return queue
 		}
-		return jobs.NewSQLQueue(db, name, dialect)
+		q := jobs.NewSQLQueue(db, name, dialect)
+		q.SetBatches(batches)
+		return q
 	}
 
 	// MaxQueueSize protects memory. A table does not need it, and checking it
@@ -728,6 +735,7 @@ func (g *Tjo) setupSQLQueue(cfg *jobs.ManagerConfig) error {
 
 	g.Background.Queue = queue
 	g.Background.Workflows = workflows
+	g.Background.Batches = batches
 	return nil
 }
 

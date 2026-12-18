@@ -47,6 +47,20 @@ type Job struct {
 	Result      interface{}            `json:"result,omitempty"`
 	Metadata    map[string]interface{} `json:"metadata,omitempty"`
 
+	// UniqueKey deduplicates enqueues on the same queue while an earlier job
+	// with this key is still pending or running. Once that job completes or
+	// fails permanently, a new job with the same UniqueKey may be enqueued.
+	UniqueKey string `json:"unique_key,omitempty"`
+
+	// BatchID links this job to a row in tjo_job_batches when dispatched as
+	// part of a batch.
+	BatchID string `json:"batch_id,omitempty"`
+
+	// Deduplicated is set to true by Push / PushTx / Enqueue / EnqueueTx when
+	// UniqueKey matched an already pending or running job and no second row
+	// was inserted.
+	Deduplicated bool `json:"-"`
+
 	// lease names the claim this job was handed out under, on a queue whose
 	// claims expire. It is what lets the queue tell the worker that holds a
 	// job from one that used to. Unexported: a handler has no business with it.
@@ -121,6 +135,15 @@ func (j *Job) WithMetadata(key string, value interface{}) *Job {
 		j.Metadata = make(map[string]interface{})
 	}
 	j.Metadata[key] = value
+	j.UpdatedAt = time.Now()
+	return j
+}
+
+// WithUniqueKey marks the job unique by key on its queue while pending or
+// running. Enqueuing another job with the same key while one is active leaves
+// a single row in the queue and sets Deduplicated = true on the skipped job.
+func (j *Job) WithUniqueKey(key string) *Job {
+	j.UniqueKey = key
 	j.UpdatedAt = time.Now()
 	return j
 }

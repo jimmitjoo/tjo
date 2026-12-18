@@ -12,7 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-var schemaTables = []string{"tjo_jobs", "tjo_workflow_steps", "tjo_workflow_events"}
+var schemaTables = []string{"tjo_jobs", "tjo_job_batches", "tjo_workflow_steps", "tjo_workflow_events"}
 
 func dropSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
@@ -25,7 +25,11 @@ func dropSchema(t *testing.T, db *sql.DB) {
 
 // migrateAll is what tjo.New runs on every start.
 func migrateAll(db *sql.DB, dialect Dialect) error {
-	if err := NewSQLQueue(db, "default", dialect).Migrate(context.Background()); err != nil {
+	q := NewSQLQueue(db, "default", dialect)
+	if err := q.Migrate(context.Background()); err != nil {
+		return err
+	}
+	if err := NewBatches(db, dialect, q).Migrate(context.Background()); err != nil {
 		return err
 	}
 	return NewWorkflows(db, dialect).Migrate(context.Background())
@@ -98,7 +102,7 @@ func asRowsOnlyRole(t *testing.T, q *SQLQueue) *sql.DB {
 		setup = []string{
 			`DROP ROLE IF EXISTS tjo_rows_only`,
 			`CREATE ROLE tjo_rows_only LOGIN PASSWORD 'rows'`,
-			`GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_jobs, tjo_workflow_steps, tjo_workflow_events TO tjo_rows_only`,
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_jobs, tjo_job_batches, tjo_workflow_steps, tjo_workflow_events TO tjo_rows_only`,
 		}
 		t.Cleanup(func() {
 			q.db.Exec(`DROP OWNED BY tjo_rows_only`)

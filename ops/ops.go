@@ -80,6 +80,9 @@ type Config struct {
 	// Workflows shows which step a durable workflow is stuck on.
 	Workflows *jobs.Workflows
 
+	// Batches shows recent job batches and their progress.
+	Batches *jobs.Batches
+
 	// Health is the database health check.
 	Health *database.HealthChecker
 
@@ -194,6 +197,7 @@ type dashboard struct {
 	Requests   []Timing
 	Queries    []Timing
 	Queues     []queuePanel
+	Batches    []jobs.Batch
 	Stuck      []stuckWorkflow
 	Cron       []CronRun
 	Health     *database.HealthStatus
@@ -329,6 +333,13 @@ func render(ctx admin.Context, cfg Config) (admin.Content, error) {
 				LastError: job.LastError,
 				UpdatedAt: job.UpdatedAt,
 			})
+		}
+	}
+
+	// Job batches.
+	if cfg.Batches != nil {
+		if recent, err := cfg.Batches.Recent(ctx, rows); err == nil {
+			data.Batches = recent
 		}
 	}
 
