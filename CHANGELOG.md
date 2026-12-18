@@ -14,6 +14,11 @@ major version is 0, breaking changes may land in a minor release.
   from `go.mod`'s module name (or directory name) when empty, matching
   `tjo new -d`, and reloads `.env` into the CLI config so the subsequent auth
   migration runs against the configured database rather than an empty path.
+- **Stoppable MySQL and PostgreSQL session cleanup goroutines (`#124`)**:
+  database-backed session stores (`mysql`, `mariadb`, `postgres`) now disable
+  scs's internal unstoppable cleanup goroutine and run a context-cancelled
+  sweep stopped synchronously by `session.Stop` during `Tjo.Shutdown` before
+  closing the database pool.
 
 ## [0.16.0] - 2026-12-18
 
