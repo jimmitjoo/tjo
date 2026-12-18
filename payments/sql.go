@@ -499,10 +499,10 @@ type rowScanner interface {
 
 func scanIntent(s rowScanner) (*Intent, error) {
 	var (
-		in                                     Intent
-		amt, capAmt, refAmt, reportedRefAmt    int64
-		currency, capMode, status              string
-		metaJSON                               string
+		in                                  Intent
+		amt, capAmt, refAmt, reportedRefAmt int64
+		currency, capMode, status           string
+		metaJSON                            string
 	)
 	if err := s.Scan(
 		&in.ID, &in.Provider, &in.ProviderID, &in.ProviderReference, &in.IdempotencyKey, &in.CustomerID, &in.Reference,
@@ -525,10 +525,10 @@ func scanIntent(s rowScanner) (*Intent, error) {
 
 func scanRefund(s rowScanner) (*Refund, error) {
 	var (
-		r                  Refund
-		provRefID          sql.NullString
-		amt                int64
-		currency, status   string
+		r                Refund
+		provRefID        sql.NullString
+		amt              int64
+		currency, status string
 	)
 	if err := s.Scan(
 		&r.ID, &r.IntentID, &r.Provider, &provRefID, &r.IdempotencyKey,
@@ -545,6 +545,18 @@ func scanRefund(s rowScanner) (*Refund, error) {
 
 func (m *Manager) getRefundByIdempotencyKey(ctx context.Context, intentID, key string) (*Refund, error) {
 	row := m.db.QueryRowContext(ctx, m.rebind(`
+		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		FROM tjo_payment_refunds
+		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)
+	r, err := scanRefund(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (m *Manager) getRefundByIdempotencyKeyTx(ctx context.Context, tx *sql.Tx, intentID, key string) (*Refund, error) {
+	row := tx.QueryRowContext(ctx, m.rebind(`
 		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
 		FROM tjo_payment_refunds
 		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)

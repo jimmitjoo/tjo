@@ -292,6 +292,7 @@ type ProviderMethod struct {
 type WebhookRefund struct {
 	ProviderRefundID string
 	LocalRefundID    string // optional local Refund.ID echoed via provider metadata
+	IdempotencyKey   string // optional local Refund.IdempotencyKey echoed via provider metadata
 	Status           RefundStatus
 	Amount           int64
 	FailureMessage   string
@@ -483,22 +484,22 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 		ProviderID:        pi.ProviderID,
 		ProviderReference: pi.ProviderReference,
 		IdempotencyKey:    req.IdempotencyKey,
-		CustomerID:     req.CustomerID,
-		Reference:      req.Reference,
-		Amount:         req.Amount,
-		CapturedAmount: money.New(pi.CapturedAmount, req.Amount.Currency),
-		RefundedAmount: money.New(0, req.Amount.Currency),
-		CaptureMode:    req.CaptureMode,
-		Status:         pi.Status,
-		ClientSecret:   pi.ClientSecret,
-		RedirectURL:    pi.RedirectURL,
-		MethodID:       req.MethodID,
-		Description:    req.Description,
-		FailureCode:    pi.FailureCode,
-		FailureMessage: pi.FailureMessage,
-		Metadata:       cloneMap(req.Metadata),
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		CustomerID:        req.CustomerID,
+		Reference:         req.Reference,
+		Amount:            req.Amount,
+		CapturedAmount:    money.New(pi.CapturedAmount, req.Amount.Currency),
+		RefundedAmount:    money.New(0, req.Amount.Currency),
+		CaptureMode:       req.CaptureMode,
+		Status:            pi.Status,
+		ClientSecret:      pi.ClientSecret,
+		RedirectURL:       pi.RedirectURL,
+		MethodID:          req.MethodID,
+		Description:       req.Description,
+		FailureCode:       pi.FailureCode,
+		FailureMessage:    pi.FailureMessage,
+		Metadata:          cloneMap(req.Metadata),
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 
 	if err := m.insertIntent(ctx, intent); err != nil {
@@ -724,21 +725,34 @@ func (m *Manager) Capture(ctx context.Context, intentID string, amount *money.Mo
 		return nil, err
 	}
 
-	captured := pi.CapturedAmount
-	if captured <= 0 {
-		captured = captureAmt.Amount
-	}
 	status := pi.Status
 	if status == "" {
 		status = StatusSucceeded
+	}
+	nextStatus := intent.Status
+	if canAdvanceStatus(intent.Status, status) {
+		nextStatus = status
+	}
+	nextRank := statusRank(nextStatus)
+	captured := pi.CapturedAmount
+	if captured <= 0 && nextStatus == StatusSucceeded {
+		captured = captureAmt.Amount
 	}
 
 	now := m.clock()
 	res, err := m.db.ExecContext(ctx, m.rebind(`
 		UPDATE tjo_payment_intents
-		SET status = ?, captured_amount = ?, failure_code = ?, failure_message = ?, updated_at = ?
+		SET failure_code = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_code ELSE ? END,
+		    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
+		    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
+		    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
+		    updated_at = ?
 		WHERE id = ? AND status = ?`),
-		string(status), captured, pi.FailureCode, pi.FailureMessage, now, intent.ID, string(StatusAuthorized),
+		nextRank, pi.FailureCode,
+		nextRank, pi.FailureMessage,
+		nextRank, string(nextStatus),
+		captured, captured,
+		now, intent.ID, string(StatusAuthorized),
 	)
 	if err != nil {
 		return nil, err
@@ -751,7 +765,9 @@ func (m *Manager) Capture(ctx context.Context, intentID string, amount *money.Mo
 	if err != nil {
 		return nil, err
 	}
-	m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: StatusAuthorized, Intent: cloneIntent(updated)})
+	if updated.Status != StatusAuthorized || updated.CapturedAmount.Amount != intent.CapturedAmount.Amount {
+		m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: StatusAuthorized, Intent: cloneIntent(updated)})
+	}
 	return updated, nil
 }
 
@@ -821,12 +837,26 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 		return nil, err
 	}
 
-	var refund *Refund
+	var (
+		refund   *Refund
+		retrying bool
+	)
 	if req.IdempotencyKey != "" {
 		existing, err := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey)
 		if err == nil {
 			if req.Amount != nil && existing.Amount != *req.Amount {
 				return nil, ErrIdempotencyConflict
+			}
+			// Before retrying an orphan pending row (provider_refund_id IS NULL),
+			// reconcile with the provider so a refund that already succeeded
+			// (even past Stripe's 24h idempotency window) is adopted instead of
+			// issuing a second refund request.
+			if existing.Status == RefundStatusPending && existing.ProviderRefundID == "" {
+				if _, recErr := m.Reconcile(ctx, intent.ID); recErr == nil {
+					if refreshed, rErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); rErr == nil {
+						existing = refreshed
+					}
+				}
 			}
 			switch existing.Status {
 			case RefundStatusSucceeded:
@@ -842,6 +872,7 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 				// provider_refund_id: retry the provider call with the exact
 				// same idempotency key without reserving a second time.
 				refund = existing
+				retrying = true
 			}
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
@@ -927,16 +958,17 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
 	pr, err := d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
 	if err != nil {
-		if isPermanentProviderError(err) {
-			// Definitive provider rejection: release the reservation safely even
-			// if the caller's request context is already canceled.
+		if !retrying && isPermanentProviderError(err) {
+			// Definitive provider rejection on the initial attempt: release the
+			// reservation safely even if the caller's context is canceled. Never
+			// release on a retry, because the original call may still be running
+			// or may have just succeeded at the provider.
 			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, err.Error())
 			return nil, err
 		}
-		// On an ambiguous error (timeout, network error, 5xx), keep the refund
-		// pending and reservation held, and return the pending *Refund (with its
-		// generated IdempotencyKey) alongside err so the caller can safely retry
-		// using the exact same key instead of issuing a second refund.
+		// On an ambiguous error (timeout, 409 idempotency_key_in_use, 5xx) or
+		// any retry error, keep the refund pending and reservation held, and
+		// return the pending *Refund alongside err for safe retry/reconcile.
 		return cloneRefund(refund), err
 	}
 
@@ -953,28 +985,40 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	if finalStatus == RefundStatusFailed || finalStatus == RefundStatusCanceled {
 		m.releaseFailedRefund(context.WithoutCancel(ctx), refund, pr.FailureMessage)
 	} else {
-		_, err = m.db.ExecContext(ctx, m.rebind(`
+		tx, txErr := m.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return nil, txErr
+		}
+		_, err = tx.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_refunds
 			SET provider_refund_id = ?, status = ?, failure_message = ?, updated_at = ?
 			WHERE id = ?`),
 			nullString(refund.ProviderRefundID), string(refund.Status), refund.FailureMessage, refund.UpdatedAt, refund.ID,
 		)
 		if err != nil {
+			_ = tx.Rollback()
 			if isUniqueViolation(err) && refund.ProviderRefundID != "" {
 				// A provider webhook already recorded this provider_refund_id while
 				// the HTTP call was returning; remove our placeholder row and
 				// recompute refunded_amount from tjo_payment_refunds.
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
-				if tx, txErr := m.db.BeginTx(cleanupCtx, nil); txErr == nil {
-					_, _ = tx.ExecContext(cleanupCtx, m.rebind(`DELETE FROM tjo_payment_refunds WHERE id = ?`), refund.ID)
-					_ = m.recomputeRefundedTx(cleanupCtx, tx, intent.ID, m.clock())
-					_ = tx.Commit()
+				if ctxTx, cErr := m.db.BeginTx(cleanupCtx, nil); cErr == nil {
+					_, _ = ctxTx.ExecContext(cleanupCtx, m.rebind(`DELETE FROM tjo_payment_refunds WHERE id = ?`), refund.ID)
+					_ = m.recomputeRefundedTx(cleanupCtx, ctxTx, intent.ID, m.clock())
+					_ = ctxTx.Commit()
 				}
 				if existing, lookupErr := m.getRefundByProviderID(ctx, intent.Provider, refund.ProviderRefundID); lookupErr == nil {
 					return existing, nil
 				}
 			}
+			return nil, err
+		}
+		if err := m.recomputeRefundedTx(ctx, tx, intent.ID, updatedAt); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 	}
@@ -992,12 +1036,23 @@ func (m *Manager) releaseFailedRefund(ctx context.Context, refund *Refund, reaso
 	if err != nil {
 		return
 	}
-	_, _ = tx.ExecContext(cctx, m.rebind(`
+	res, err := tx.ExecContext(cctx, m.rebind(`
 		UPDATE tjo_payment_refunds
-		SET provider_refund_id = ?, status = ?, failure_message = ?, updated_at = ?
-		WHERE id = ?`),
+		SET provider_refund_id = CASE WHEN provider_refund_id IS NULL THEN ? ELSE provider_refund_id END,
+		    status = ?,
+		    failure_message = ?,
+		    updated_at = ?
+		WHERE id = ? AND status = 'pending'`),
 		nullString(refund.ProviderRefundID), string(RefundStatusFailed), reason, now, refund.ID,
 	)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		_ = tx.Rollback()
+		return
+	}
 	_ = m.recomputeRefundedTx(cctx, tx, refund.IntentID, now)
 	_ = tx.Commit()
 }
@@ -1262,10 +1317,13 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		if errors.Is(rErr, ErrNotFound) && wr.LocalRefundID != "" {
 			existing, rErr = m.getRefundByIDTx(ctx, tx, wr.LocalRefundID, intent.ID)
 		}
-		if errors.Is(rErr, ErrNotFound) {
-			// Adopt an orphan pending refund row (created before a timeout) that
-			// matches this intent and amount so the pending row and webhook row
-			// are never double-counted.
+		if errors.Is(rErr, ErrNotFound) && wr.IdempotencyKey != "" {
+			existing, rErr = m.getRefundByIdempotencyKeyTx(ctx, tx, intent.ID, wr.IdempotencyKey)
+		}
+		if errors.Is(rErr, ErrNotFound) && wr.LocalRefundID == "" && wr.IdempotencyKey == "" {
+			// Fallback for drivers/events that do not echo metadata: adopt an
+			// orphan pending refund row matching this intent and amount so the
+			// pending row and webhook row are never double-counted.
 			existing, rErr = m.findOrphanPendingRefundTx(ctx, tx, intent.ID, wr.Amount)
 		}
 
@@ -1286,19 +1344,28 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 				CreatedAt:        now,
 				UpdatedAt:        now,
 			}
-			_, insErr := tx.ExecContext(ctx, m.rebind(`
+			insertSQL := `
 				INSERT INTO tjo_payment_refunds
 					(id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`),
+				VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+				ON CONFLICT DO NOTHING`
+			if m.dialect == jobs.DialectMySQL {
+				insertSQL = `
+					INSERT IGNORE INTO tjo_payment_refunds
+						(id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at)
+					VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`
+			}
+			insRes, insErr := tx.ExecContext(ctx, m.rebind(insertSQL),
 				rec.ID, rec.IntentID, rec.Provider, nullString(rec.ProviderRefundID), rec.IdempotencyKey,
 				rec.Amount.Amount, rec.Amount.Currency, string(rec.Status), rec.FailureMessage,
 				rec.CreatedAt, rec.UpdatedAt,
 			)
-			if insErr == nil {
+			if insErr != nil {
+				return insErr
+			}
+			if n, _ := insRes.RowsAffected(); n > 0 {
 				updatedRefund = rec
 				refundsTouched = true
-			} else if !isUniqueViolation(insErr) {
-				return insErr
 			}
 		} else if rErr == nil {
 			needAttachID := existing.ProviderRefundID == "" && wr.ProviderRefundID != ""
@@ -1306,7 +1373,8 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 			if needAttachID || needStatus {
 				newStatus := existing.Status
 				if needStatus {
-					if existing.Status == RefundStatusSucceeded && (wr.Status == RefundStatusFailed || wr.Status == RefundStatusCanceled) {
+					if (existing.Status == RefundStatusSucceeded || existing.Status == RefundStatusPending) &&
+						(wr.Status == RefundStatusFailed || wr.Status == RefundStatusCanceled) {
 						reversedRefunded += existing.Amount.Amount
 					}
 					newStatus = wr.Status

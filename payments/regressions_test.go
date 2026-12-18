@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jimmitjoo/tjo/jobs"
@@ -433,5 +435,353 @@ func TestRecomputeNeverDropsBelowReportedRefundTotal(t *testing.T) {
 	cur, _ := mgr.GetIntent(ctx, intent.ID)
 	if cur.RefundedAmount.Amount != 500 {
 		t.Fatalf("RefundedAmount dropped to %d, want 500 (must keep reported total floor)", cur.RefundedAmount.Amount)
+	}
+}
+
+// Regression #226-R4: Stripe HTTP 409 idempotency_key_in_use means the first
+// call with that key is still running. It must be treated as ambiguous (never
+// releasing the pending reservation), and the first call's success path must
+// leave RefundedAmount at 600 and refuse a second 600 refund on 1000 captured.
+func TestStripe409IdempotencyInUseDoesNotReleaseRefund(t *testing.T) {
+	ctx := context.Background()
+	firstIn := make(chan struct{})
+	release := make(chan struct{})
+	var refundCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_409_1",
+				"status":          "succeeded",
+				"amount":          1000,
+				"amount_received": 1000,
+				"currency":        "sek",
+				"client_secret":   "sec",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+			n := refundCalls.Add(1)
+			switch n {
+			case 1:
+				close(firstIn)
+				<-release
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":             "re_1",
+					"amount":         600,
+					"currency":       "sek",
+					"status":         "succeeded",
+					"payment_intent": "pi_409_1",
+				})
+			case 2:
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"type":    "idempotency_error",
+						"code":    "idempotency_key_in_use",
+						"message": "A request with this idempotency key is currently in progress.",
+					},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":             "re_2",
+					"amount":         600,
+					"currency":       "sek",
+					"status":         "succeeded",
+					"payment_intent": "pi_409_1",
+				})
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := newTestSQLiteManager(t)
+	sd, err := payments.NewStripeDriver("sk_test_409", payments.WithStripeBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mgr.RegisterDriver(sd)
+
+	intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	amt600 := money.New(600, "SEK")
+	done := make(chan error, 1)
+	go func() {
+		_, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &amt600, IdempotencyKey: "k1"})
+		done <- err
+	}()
+	<-firstIn
+
+	// Concurrent same-key call hits Stripe 409 idempotency_key_in_use.
+	_, errB := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &amt600, IdempotencyKey: "k1"})
+	if errB == nil {
+		t.Fatal("expected error from 409 response")
+	}
+
+	close(release)
+	if errA := <-done; errA != nil {
+		t.Fatalf("first refund failed: %v", errA)
+	}
+
+	cur, err := mgr.GetIntent(ctx, intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.RefundedAmount.Amount != 600 {
+		t.Fatalf("RefundedAmount = %d, want 600", cur.RefundedAmount.Amount)
+	}
+
+	// A second 600 refund on 1000 captured must be refused locally (never sent to Stripe).
+	_, err2 := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &amt600, IdempotencyKey: "k2"})
+	if !errors.Is(err2, payments.ErrRefundExceedsCaptured) {
+		t.Fatalf("second 600 refund err = %v, want ErrRefundExceedsCaptured", err2)
+	}
+	if got := refundCalls.Load(); got != 2 {
+		t.Fatalf("Stripe /v1/refunds calls = %d, want 2 (second 600 refund must not reach Stripe)", got)
+	}
+}
+
+// Regression #226-R5: When a refund starts as pending, a total-only
+// charge.refunded sets the reported floor to 1000, and then refund.failed
+// transitions pending -> failed, RefundedAmount must drop back to 0.
+func TestPendingRefundFailedAfterChargeRefundedReducesTotal(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_pendfail_1",
+				"status":          "succeeded",
+				"amount":          1000,
+				"amount_received": 1000,
+				"currency":        "sek",
+				"client_secret":   "sec",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "re_p",
+				"amount":         1000,
+				"currency":       "sek",
+				"status":         "pending",
+				"payment_intent": "pi_pendfail_1",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := newTestSQLiteManager(t)
+	sd, _ := payments.NewStripeDriver("sk_test_pf", payments.WithStripeBaseURL(srv.URL))
+	_ = mgr.RegisterDriver(sd)
+
+	intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{IdempotencyKey: "kp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Status != payments.RefundStatusPending {
+		t.Fatalf("refund status = %q, want pending", ref.Status)
+	}
+
+	applyRaw := func(evType, raw string) {
+		t.Helper()
+		if err := mgr.ApplyWebhook(ctx, "stripe", &webhook.InboundEvent{EventType: evType, Payload: []byte(raw)}); err != nil {
+			t.Fatalf("ApplyWebhook(%s): %v", evType, err)
+		}
+	}
+
+	applyRaw("charge.refunded", `{"id":"evt_pf1","type":"charge.refunded","data":{"object":{"payment_intent":"pi_pendfail_1","amount_refunded":1000,"currency":"sek"}}}`)
+	applyRaw("refund.failed", `{"id":"evt_pf2","type":"refund.failed","data":{"object":{"id":"re_p","amount":1000,"currency":"sek","status":"failed","payment_intent":"pi_pendfail_1","failure_reason":"expired_or_canceled_card"}}}`)
+
+	cur, err := mgr.GetIntent(ctx, intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.RefundedAmount.Amount != 0 {
+		t.Fatalf("RefundedAmount = %d, want 0 after pending->failed", cur.RefundedAmount.Amount)
+	}
+}
+
+// Regression #226-R6: StripeDriver sends metadata[tjo_idempotency_key], handles
+// refund.created, expands latest_charge.refunds on FetchIntent, and Manager.Refund
+// reconciles orphan pending rows before retrying so a retry after 24h cannot
+// create a second refund at Stripe.
+func TestRefundCreatedAndReconcilePrevent24hDoubleRefund(t *testing.T) {
+	ctx := context.Background()
+	var (
+		refundCalls    atomic.Int32
+		sentMetaKey    string
+		sawExpandQuery string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_rec24_1",
+				"status":          "succeeded",
+				"amount":          1000,
+				"amount_received": 1000,
+				"currency":        "sek",
+				"client_secret":   "sec",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+			_ = r.ParseForm()
+			sentMetaKey = r.Form.Get("metadata[tjo_idempotency_key]")
+			if refundCalls.Add(1) == 1 {
+				// Simulate Stripe completing the refund server-side while returning 504 timeout.
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "timeout"}})
+				return
+			}
+			t.Errorf("unexpected second POST /v1/refunds after refund was already reconciled")
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_rec24_1":
+			sawExpandQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_rec24_1",
+				"status":          "succeeded",
+				"amount":          1000,
+				"amount_received": 1000,
+				"currency":        "sek",
+				"latest_charge": map[string]any{
+					"payment_intent":  "pi_rec24_1",
+					"currency":        "sek",
+					"amount_refunded": 500,
+					"refunds": map[string]any{
+						"data": []map[string]any{{
+							"id":             "re_from_expand",
+							"amount":         500,
+							"currency":       "sek",
+							"status":         "succeeded",
+							"payment_intent": "pi_rec24_1",
+							"metadata":       map[string]string{"tjo_idempotency_key": sentMetaKey},
+						}},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := newTestSQLiteManager(t)
+	sd, _ := payments.NewStripeDriver("sk_test_rec24",
+		payments.WithStripeBaseURL(srv.URL),
+		payments.WithStripeHTTPClient(&http.Client{}), // disable retry so 504 returns immediately
+	)
+	_ = mgr.RegisterDriver(sd)
+
+	intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	amt500 := money.New(500, "SEK")
+	pendingRef, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &amt500, IdempotencyKey: "k24"})
+	if err == nil || pendingRef == nil {
+		t.Fatalf("expected (pendingRefund, err) on 504, got (%+v, %v)", pendingRef, err)
+	}
+	if sentMetaKey == "" {
+		t.Fatal("StripeDriver.Refund did not send metadata[tjo_idempotency_key]")
+	}
+
+	// Retry with the same key: Manager must reconcile via FetchIntent (expanding latest_charge.refunds)
+	// and return the reconciled refund WITHOUT calling POST /v1/refunds again.
+	reconciled, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &amt500, IdempotencyKey: "k24"})
+	if err != nil {
+		t.Fatalf("reconciled retry failed: %v", err)
+	}
+	if reconciled.ProviderRefundID != "re_from_expand" || reconciled.Status != payments.RefundStatusSucceeded {
+		t.Fatalf("reconciled = %+v, want re_from_expand/succeeded", reconciled)
+	}
+	if !strings.Contains(sawExpandQuery, "latest_charge.refunds") {
+		t.Fatalf("FetchIntent query = %q, want latest_charge.refunds expansion", sawExpandQuery)
+	}
+	if got := refundCalls.Load(); got != 1 {
+		t.Fatalf("POST /v1/refunds calls = %d, want 1", got)
+	}
+
+	// Also verify refund.created webhook event is handled (not ignored) and attaches provider_refund_id.
+	rawCreated := `{"id":"evt_rc1","type":"refund.created","data":{"object":{"id":"re_created_200","amount":200,"currency":"sek","status":"pending","payment_intent":"pi_rec24_1"}}}`
+	if err := mgr.ApplyWebhook(ctx, "stripe", &webhook.InboundEvent{EventType: "refund.created", Payload: []byte(rawCreated)}); err != nil {
+		t.Fatalf("ApplyWebhook(refund.created): %v", err)
+	}
+	cur, _ := mgr.GetIntent(ctx, intent.ID)
+	if cur.RefundedAmount.Amount != 700 {
+		t.Fatalf("RefundedAmount after refund.created = %d, want 700", cur.RefundedAmount.Amount)
+	}
+}
+
+// Regression #226-R7: Capture must not move an authorized intent backwards to
+// pending if Stripe responds with status="processing".
+func TestCaptureProcessingDoesNotRegressAuthorizedToPending(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_cap_proc",
+				"status":          "requires_capture",
+				"amount":          1000,
+				"amount_received": 0,
+				"currency":        "sek",
+				"client_secret":   "sec",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents/pi_cap_proc/capture":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_cap_proc",
+				"status":          "processing",
+				"amount":          1000,
+				"amount_received": 0,
+				"currency":        "sek",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := newTestSQLiteManager(t)
+	sd, _ := payments.NewStripeDriver("sk_test_cap", payments.WithStripeBaseURL(srv.URL))
+	_ = mgr.RegisterDriver(sd)
+
+	intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+		Amount:      money.New(1000, "SEK"),
+		CaptureMode: payments.CaptureManual,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent.Status != payments.StatusAuthorized {
+		t.Fatalf("initial status = %q, want authorized", intent.Status)
+	}
+
+	got, err := mgr.Capture(ctx, intent.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != payments.StatusAuthorized {
+		t.Fatalf("status after processing capture = %q, want authorized (must not regress to pending)", got.Status)
 	}
 }

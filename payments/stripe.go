@@ -39,10 +39,12 @@ func (e *StripeError) Error() string {
 }
 
 // Permanent reports whether Stripe definitely rejected the request without
-// executing it (HTTP 4xx except 408 Request Timeout and 429 Too Many Requests).
+// executing it (HTTP 4xx except 408 Request Timeout, 409 Conflict such as
+// idempotency_key_in_use, and 429 Too Many Requests).
 func (e *StripeError) Permanent() bool {
 	return e.HTTPStatus >= 400 && e.HTTPStatus < 500 &&
 		e.HTTPStatus != http.StatusRequestTimeout &&
+		e.HTTPStatus != http.StatusConflict &&
 		e.HTTPStatus != http.StatusTooManyRequests
 }
 
@@ -171,12 +173,27 @@ type stripePaymentIntent struct {
 }
 
 type stripeRefund struct {
-	ID            string `json:"id"`
-	Amount        int64  `json:"amount"`
-	Currency      string `json:"currency"`
-	Status        string `json:"status"`
-	PaymentIntent string `json:"payment_intent"`
-	FailureReason string `json:"failure_reason"`
+	ID            string            `json:"id"`
+	Amount        int64             `json:"amount"`
+	Currency      string            `json:"currency"`
+	Status        string            `json:"status"`
+	PaymentIntent string            `json:"payment_intent"`
+	FailureReason string            `json:"failure_reason"`
+	Metadata      map[string]string `json:"metadata"`
+}
+
+func stripeRefundIdempotencyKey(meta map[string]string) string {
+	raw := strings.TrimSpace(meta["tjo_idempotency_key"])
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "refund:") {
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) == 3 {
+			return parts[2]
+		}
+	}
+	return raw
 }
 
 type stripePaymentMethod struct {
@@ -244,7 +261,7 @@ func (d *StripeDriver) Confirm(ctx context.Context, providerIntentID string, req
 
 func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string) (ProviderIntent, error) {
 	var pi stripePaymentIntent
-	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "?expand[]=latest_charge"
+	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "?expand[]=latest_charge&expand[]=latest_charge.refunds"
 	if err := d.doForm(ctx, http.MethodGet, endpoint, nil, "", &pi); err != nil {
 		return ProviderIntent{}, err
 	}
@@ -265,6 +282,7 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 					}
 					out.Refunds = append(out.Refunds, WebhookRefund{
 						ProviderRefundID: sr.ID,
+						IdempotencyKey:   stripeRefundIdempotencyKey(sr.Metadata),
 						Status:           mapStripeRefundStatus(sr.Status),
 						Amount:           fromStripeAmount(sr.Amount, rc),
 						FailureMessage:   sr.FailureReason,
@@ -313,6 +331,9 @@ func (d *StripeDriver) Refund(ctx context.Context, providerIntentID string, amou
 	form := url.Values{}
 	form.Set("payment_intent", providerIntentID)
 	form.Set("amount", strconv.FormatInt(stripeAmt, 10))
+	if idempotencyKey != "" {
+		form.Set("metadata[tjo_idempotency_key]", idempotencyKey)
+	}
 	switch reason {
 	case "duplicate", "fraudulent", "requested_by_customer":
 		form.Set("reason", reason)
@@ -456,6 +477,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 				}
 				upd.Refunds = append(upd.Refunds, WebhookRefund{
 					ProviderRefundID: sr.ID,
+					IdempotencyKey:   stripeRefundIdempotencyKey(sr.Metadata),
 					Status:           mapStripeRefundStatus(sr.Status),
 					Amount:           fromStripeAmount(sr.Amount, cur),
 					FailureMessage:   sr.FailureReason,
@@ -467,7 +489,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 		}
 		return upd, nil
 
-	case "refund.updated", "refund.failed", "charge.refund.updated":
+	case "refund.created", "refund.updated", "refund.failed", "charge.refund.updated":
 		var sr stripeRefund
 		if err := json.Unmarshal(env.Data.Object, &sr); err != nil {
 			return WebhookUpdate{}, fmt.Errorf("payments/stripe: decode refund: %w", err)
@@ -483,6 +505,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 			ProviderIntentID: sr.PaymentIntent,
 			Refunds: []WebhookRefund{{
 				ProviderRefundID: sr.ID,
+				IdempotencyKey:   stripeRefundIdempotencyKey(sr.Metadata),
 				Status:           st,
 				Amount:           fromStripeAmount(sr.Amount, sr.Currency),
 				FailureMessage:   sr.FailureReason,
