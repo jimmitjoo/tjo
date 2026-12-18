@@ -383,7 +383,7 @@ func (d *StripeDriver) FindPendingIntent(ctx context.Context, intent *Intent) (*
 	}
 	const (
 		maxPages       = 20
-		clockSkewSlack = 15 * time.Minute
+		clockSkewSlack = time.Hour
 	)
 	var cutoff int64
 	if !intent.CreatedAt.IsZero() {

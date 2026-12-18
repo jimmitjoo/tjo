@@ -331,8 +331,10 @@ type DriverUnwrapper interface {
 }
 
 func unwrapDriver[T any](d Driver) (T, bool) {
+	const maxUnwrapDepth = 16
 	var zero T
-	for cur := d; cur != nil; {
+	cur := d
+	for i := 0; i < maxUnwrapDepth && cur != nil; i++ {
 		if target, ok := cur.(T); ok {
 			return target, true
 		}
@@ -340,11 +342,7 @@ func unwrapDriver[T any](d Driver) (T, bool) {
 		if !ok {
 			break
 		}
-		next := u.Unwrap()
-		if next == cur {
-			break
-		}
-		cur = next
+		cur = u.Unwrap()
 	}
 	return zero, false
 }

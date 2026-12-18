@@ -1156,63 +1156,22 @@ func (h *Handlers) tryAutoRenew(ctx context.Context, sub *data.Subscription, now
 
 	switch intent.Status {
 	case payments.StatusSucceeded:
-		nextPeriodEnd := now.AddDate(0, 1, 0)
-		res, err := h.db.ExecContext(ctx, h.rebind(`
-			UPDATE subscriptions
-			SET active_intent_id = ?, pending_plan_id = '', pending_intent_id = '',
-			    current_period_end = ?, updated_at = ?
-			WHERE id = ? AND status = ? AND active_intent_id = ?`),
-			intent.ID, nextPeriodEnd, now, sub.ID, string(data.SubStatusActive), sub.ActiveIntentID,
-		)
-		if err != nil {
-			return false, false, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			return true, false, nil
-		}
-		cur, curErr := h.Models.Subscriptions.GetByTeam(ctx, sub.TeamID)
-		if curErr != nil {
+		applied, applyErr := h.tryApplyRenewalCAS(ctx, sub.TeamID, intent, sub.ActiveIntentID, now)
+		if applyErr != nil {
 			// Charge succeeded; never fall through to active -> past_due.
-			return true, false, curErr
+			return true, false, applyErr
 		}
-		if cur.Status == string(data.SubStatusActive) && cur.ActiveIntentID == intent.ID {
-			// Concurrent sweep already extended this period.
-			return true, false, nil
-		}
-		if cur.Status == string(data.SubStatusPastDue) && cur.ActiveIntentID == sub.ActiveIntentID {
-			// A concurrent sweep moved active -> past_due while our off-session
-			// charge succeeded; promote past_due -> active with the new period.
-			tx, txErr := h.db.BeginTx(ctx, nil)
-			if txErr != nil {
-				return true, false, txErr
-			}
-			if trErr := h.StateMachine.Transition(ctx, tx, strconv.Itoa(cur.ID), data.SubStatusPastDue, data.SubStatusActive); trErr != nil {
-				_ = tx.Rollback()
-				return true, false, trErr
-			}
-			if _, upErr := tx.ExecContext(ctx, h.rebind(`
-				UPDATE subscriptions
-				SET active_intent_id = ?, pending_plan_id = '', pending_intent_id = '',
-				    current_period_end = ?, updated_at = ?
-				WHERE id = ?`),
-				intent.ID, nextPeriodEnd, now, cur.ID,
-			); upErr != nil {
-				_ = tx.Rollback()
-				return true, false, upErr
-			}
-			if cmErr := tx.Commit(); cmErr != nil {
-				return true, false, cmErr
-			}
+		if applied {
 			return true, false, nil
 		}
 		// Any other concurrent state change (canceled, downgraded to free, or
 		// switched to another plan / re-subscribed with a new active_intent_id,
 		// optionally followed by cancel): active_intent_id is preserved across
-		// cancel and switchToFree, so cur.ActiveIntentID == intent.ID is the
-		// exact proof that this renewal was already applied. Otherwise refund
-		// it automatically (and retry on subsequent sweeps if transient) and
-		// NEVER fall through to past_due (#236 I6/I7).
-		if cur.ActiveIntentID != intent.ID {
+		// cancel and switchToFree, so tryApplyRenewalCAS returned false only
+		// when this renewal was never applied and cannot be applied. Refund it
+		// automatically (and retry on subsequent sweeps if transient) and NEVER
+		// fall through to past_due (#236 I6/I7/J1).
+		if !h.intentHasActiveRefund(ctx, intent) {
 			if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
 				Reason:         "requested_by_customer",
 				IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
@@ -1321,27 +1280,132 @@ func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
 	}
 }
 
+// intentHasActiveRefund reports whether intent already has captured funds
+// refunded or a pending/succeeded refund recorded, so apply paths refuse to
+// activate a subscription backed by a refunded payment (#236 J1).
+func (h *Handlers) intentHasActiveRefund(ctx context.Context, intent *payments.Intent) bool {
+	if intent == nil {
+		return false
+	}
+	if intent.RefundedAmount.Amount > 0 {
+		return true
+	}
+	if fresh, err := h.Payments.GetIntent(ctx, intent.ID); err == nil && fresh.RefundedAmount.Amount > 0 {
+		return true
+	}
+	refunds, err := h.Payments.ListRefunds(ctx, intent.ID)
+	if err != nil {
+		return false
+	}
+	for _, r := range refunds {
+		if r.Status == payments.RefundStatusPending || r.Status == payments.RefundStatusSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+// tryApplyRenewalCAS atomically applies a succeeded renewal intent to teamID's
+// subscription when it still matches baseActive in status active or past_due
+// (with no competing pending_intent_id) and has no active refund. Returns
+// applied=true if this call or a concurrent caller already applied intent.ID,
+// and applied=false when the renewal can no longer be applied (#236 J1).
+func (h *Handlers) tryApplyRenewalCAS(ctx context.Context, teamID int, intent *payments.Intent, baseActive string, now time.Time) (bool, error) {
+	if h.intentHasActiveRefund(ctx, intent) {
+		return false, nil
+	}
+	cur, err := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if err != nil {
+		return false, err
+	}
+	if cur.ActiveIntentID == intent.ID {
+		return true, nil
+	}
+	canApply := baseActive != "" &&
+		cur.ActiveIntentID == baseActive &&
+		(cur.Status == string(data.SubStatusActive) || cur.Status == string(data.SubStatusPastDue)) &&
+		(cur.PendingIntentID == "" || cur.PendingIntentID == intent.ID)
+	if canApply {
+		nextPeriodEnd := now.AddDate(0, 1, 0)
+		tx, txErr := h.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return false, txErr
+		}
+		if cur.Status == string(data.SubStatusPastDue) {
+			if trErr := h.StateMachine.Transition(ctx, tx, strconv.Itoa(cur.ID), data.SubStatusPastDue, data.SubStatusActive); trErr != nil {
+				_ = tx.Rollback()
+				if !errors.Is(trErr, statemachine.ErrStale) {
+					return false, trErr
+				}
+				// Re-check fresh state below in case a concurrent caller applied it.
+				goto recheck
+			}
+		}
+		res, upErr := tx.ExecContext(ctx, h.rebind(`
+			UPDATE subscriptions
+			SET active_intent_id = ?, pending_plan_id = '', pending_intent_id = '',
+			    current_period_end = ?, updated_at = ?
+			WHERE id = ? AND status = ? AND active_intent_id = ?
+			  AND (pending_intent_id = '' OR pending_intent_id IS NULL OR pending_intent_id = ?)`),
+			intent.ID, nextPeriodEnd, now, cur.ID, string(data.SubStatusActive), baseActive, intent.ID,
+		)
+		if upErr != nil {
+			_ = tx.Rollback()
+			return false, upErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if cmErr := tx.Commit(); cmErr != nil {
+				return false, cmErr
+			}
+			if hasRealStripeCustomer(intent.CustomerID) && intent.MethodID != "" {
+				if _, saveErr := h.Payments.SaveMethod(ctx, h.driverName, payments.SaveMethodRequest{
+					CustomerID:       intent.CustomerID,
+					ProviderMethodID: intent.MethodID,
+				}); saveErr != nil {
+					h.logError("billing: save payment method for renewals", saveErr)
+				}
+			}
+			return true, nil
+		}
+		_ = tx.Rollback()
+	}
+
+recheck:
+	fresh, freshErr := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if freshErr != nil {
+		return false, freshErr
+	}
+	return fresh.ActiveIntentID == intent.ID, nil
+}
+
 func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.Intent) error {
+	if h.intentHasActiveRefund(ctx, intent) {
+		return nil
+	}
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// Invariant (#236 I1/I2/I6): a succeeded renewal intent must end up
-			// either as the subscription's applied active_intent_id or refunded,
-			// never kept silently regardless of local row state (failed,
-			// locally canceled, or past_due). Skip refunding only when:
-			//   1. cur.ActiveIntentID == intent.ID (already applied, preserved
-			//      even if later canceled or switched to free), or
-			//   2. cur.Status == active and active_intent_id still matches
-			//      base_active_intent_id (a fast webhook beat CreateIntent's
-			//      HTTP response during a normal in-flight renewal; tryAutoRenew
-			//      will apply or refund it when CreateIntent returns, #236 H5).
+			// Invariant (#236 I1/I2/I6/J1): a succeeded renewal intent must end
+			// up either as the subscription's applied active_intent_id or
+			// refunded, never kept silently and never both applied and refunded.
+			// First try to apply via CAS (active or past_due on baseActive with
+			// no competing checkout); refund only when CAS cannot apply and a
+			// fresh read confirms cur.ActiveIntentID != intent.ID.
 			if intent.Metadata["renewal"] == "true" {
 				if teamID := parseTeamIDFromReference(intent.Reference); teamID > 0 {
+					baseActive := intent.Metadata["base_active_intent_id"]
+					applied, applyErr := h.tryApplyRenewalCAS(ctx, teamID, intent, baseActive, h.now())
+					if applyErr != nil {
+						return applyErr
+					}
+					if applied {
+						return nil
+					}
 					if cur, curErr := h.Models.Subscriptions.GetByTeam(ctx, teamID); curErr == nil && cur.ActiveIntentID != intent.ID {
-						baseActive := intent.Metadata["base_active_intent_id"]
-						inFlightNormal := cur.Status == string(data.SubStatusActive) &&
-							(baseActive == "" || cur.ActiveIntentID == baseActive)
-						if !inFlightNormal {
+						if cur.Status == string(data.SubStatusActive) && baseActive == "" {
+							return nil
+						}
+						if !h.intentHasActiveRefund(ctx, intent) {
 							if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
 								Reason:         "requested_by_customer",
 								IdempotencyKey: "refund-canceled-renewal:" + intent.ID,

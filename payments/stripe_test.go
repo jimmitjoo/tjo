@@ -855,7 +855,7 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 				t.Fatalf("late webhook did not adopt locally canceled pending row: %+v", adopted)
 			}
 
-			// Case 3: has_more=true, but page reaches an intent created before CreatedAt - 15m ->
+			// Case 3: has_more=true, but page reaches an intent created before CreatedAt - 1h ->
 			// proves absence on page 1 (I3) and marks failed once >= 5m elapsed.
 			res3, err3 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
@@ -865,7 +865,7 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 				t.Fatalf("429 CreateIntent #3 = (%+v, %v), want (reserved, err)", res3, err3)
 			}
 			mu.Lock()
-			oldCreated := now.Add(-30 * time.Minute).Unix()
+			oldCreated := now.Add(-2 * time.Hour).Unix()
 			now = now.Add(6 * time.Minute)
 			listBefore3 := listCalls
 			listData = []map[string]any{{"id": "pi_older", "status": "succeeded", "created": oldCreated, "amount": 100, "currency": "usd"}}
@@ -932,5 +932,74 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 				t.Fatalf("Cancel behind bare decorator past 5m = (%+v, %v), want canceled", canceled5, err)
 			}
 		})
+	}
+}
+
+type nonComparableDecorator struct {
+	payments.Driver
+	tags []string
+}
+
+func (w nonComparableDecorator) Unwrap() payments.Driver { return w.Driver }
+
+type cyclicDecorator struct {
+	payments.Driver
+	next *cyclicDecorator
+	hops int
+}
+
+func (c *cyclicDecorator) Unwrap() payments.Driver {
+	c.hops++
+	return c.next
+}
+
+// Regression (#236 J3, #259): unwrapDriver must never panic when unwrapping
+// nested non-comparable decorators (such as structs containing slices) and must
+// terminate within a bounded hop limit on cyclic Unwrap chains.
+func TestDriverUnwrapSafetyNonComparableAndCycles(t *testing.T) {
+	eng := testEngines(t)[0]
+	db := eng.open(t)
+	mgr, err := payments.NewManager(db, eng.dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nested non-comparable decorator wrapping FakeDriver (which implements CustomerDriver).
+	fd := payments.NewFakeDriver()
+	nested := nonComparableDecorator{
+		Driver: nonComparableDecorator{Driver: fd, tags: []string{"inner"}},
+		tags:   []string{"outer"},
+	}
+	if err := mgr.RegisterDriver(nested); err != nil {
+		t.Fatal(err)
+	}
+	cusID, err := mgr.CreateCustomer(context.Background(), "fake", payments.CreateCustomerRequest{
+		Name: "J3", IdempotencyKey: "j3-nested",
+	})
+	if err != nil || cusID == "" {
+		t.Fatalf("CreateCustomer through nested non-comparable decorators = (%q, %v)", cusID, err)
+	}
+
+	// Cyclic Unwrap chain A -> B -> A must stop cleanly without hanging.
+	mgr2, err := payments.NewManager(db, eng.dialect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &cyclicDecorator{Driver: fd}
+	b := &cyclicDecorator{Driver: fd, next: a}
+	a.next = b
+	if err := mgr2.RegisterDriver(a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr2.CreateCustomer(context.Background(), "fake", payments.CreateCustomerRequest{
+		Name: "J3-cycle", IdempotencyKey: "j3-cycle",
+	}); !errors.Is(err, payments.ErrUnsupported) {
+		t.Fatalf("CreateCustomer through cyclic decorator = %v, want ErrUnsupported", err)
+	}
+	if a.hops+b.hops > 32 {
+		t.Fatalf("cyclic decorator unwrapped %d times, want bounded <= 32", a.hops+b.hops)
 	}
 }

@@ -208,10 +208,19 @@ _, _ = mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 })
 ```
 
-`CustomerDriver` is an optional driver capability (implemented by Stripe and
-`FakeDriver`). Klarna and Swish return `payments.ErrUnsupported` when
-`OffSession` is set. Use `mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a
-periodic sweep to retry refunds whose initial call returned an ambiguous error.
+`CustomerDriver` and `PendingIntentFinder` are optional driver capabilities
+(implemented by `StripeDriver`; `FakeDriver` also implements `CustomerDriver`),
+and driver decorators can implement `DriverUnwrapper` (`Unwrap() Driver`) so
+`Manager` discovers them through wrappers. Off-session `CreateIntent`
+pre-reserves a local `pending:<id>` row with `metadata[tjo_idempotency_key]`;
+`Manager.Reconcile` resolves it read-only (marking absent only after a 5-minute
+settle window), `Manager.Cancel` can locally cancel an unresolved off-session
+placeholder after that 5-minute window following a read-only `Reconcile` check,
+and `ApplyWebhook` still adopts late `payment_intent.succeeded` webhooks onto
+locally canceled `pending:<id>` rows. Klarna and Swish return
+`payments.ErrUnsupported` when `OffSession` is set. Use
+`mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep to
+retry refunds whose initial call returned an ambiguous error.
 
 ## Conventions in this codebase
 
