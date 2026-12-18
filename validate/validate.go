@@ -140,7 +140,7 @@ func (v *Validator) Struct(ctx context.Context, ptr any) error {
 			if !ok {
 				panic(fmt.Sprintf("validate: %s.%s: unknown rule %q", rv.Type().Name(), pf.goName, rule.Name))
 			}
-			if !alwaysRuns[rule.Name] && isEmpty(value) {
+			if !alwaysRuns[rule.Name] && isAbsent(value) {
 				continue
 			}
 			field := Field{Name: pf.name, Value: value, Arg: rule.Arg, Struct: rv, names: plan.names, v: v, abort: &aborted}
@@ -187,11 +187,12 @@ func Parse(tag string) ([]Rule, error) {
 	return rules, nil
 }
 
-// ClientName is the name a field is sent under: form tag, json tag, Go name.
+// ClientName is the name a field is sent under: form tag, json tag, path,
+// query or header tag, Go name.
 // A form:"-" field is never bound from a form, and keeps its Go name for
 // messages.
 func ClientName(f reflect.StructField) string {
-	for _, key := range []string{"form", "json"} {
+	for _, key := range []string{"form", "json", "path", "query", "header"} {
 		if name, _, _ := strings.Cut(f.Tag.Get(key), ","); name != "" && name != "-" {
 			return name
 		}
@@ -235,6 +236,19 @@ func planFor(t reflect.Type) *plan {
 	}
 	plans.Store(t, p)
 	return p
+}
+
+// isAbsent is what makes a rule other than required skip a field: a blank
+// string, a nil pointer, an empty slice. A number or bool is never absent: 0
+// is a value, so min=1 refuses it. A struct that wants "not sent" for a number
+// uses a pointer.
+func isAbsent(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String, reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Array:
+		return isEmpty(v)
+	default:
+		return false
+	}
 }
 
 // isEmpty is what required means: blank after trimming, nil, or empty. A

@@ -301,3 +301,13 @@ func TestUniqueWithAnUnknownIgnoreFieldFailsLoudly(t *testing.T) {
 	}()
 	v.Struct(context.Background(), &in{ID: 1, Email: "taken@example.com"})
 }
+
+// 0 is a number, not a missing one: min=1 refuses it on a plain int.
+func TestMinRefusesZeroOnAPlainNumber(t *testing.T) {
+	type in struct {
+		Quantity int `form:"quantity" validate:"min=1"`
+	}
+	if errs := errorsOf(t, New().Struct(context.Background(), &in{})); errs["quantity"] == "" {
+		t.Fatalf("errors = %v", errs)
+	}
+}

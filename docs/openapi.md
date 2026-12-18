@@ -3,6 +3,53 @@
 An API described in Go, and an OpenAPI 3.1 document generated from the routes
 that were actually registered.
 
+## Typed handlers
+
+The shortest way: a function from a request type to a response type. The types
+are the description.
+
+```go
+type CreateOrder struct {
+    ShopID   int    `path:"shop" validate:"min=1"`
+    DryRun   bool   `query:"dry_run"`
+    Tenant   string `header:"X-Tenant" validate:"required"`
+    Email    string `json:"email" validate:"required,email,max=254"`
+    Quantity *int   `json:"quantity" validate:"required,min=1,max=99"`
+}
+
+func (h *Orders) Create(ctx context.Context, in CreateOrder) (Order, error) {
+    if soldOut {
+        return Order{}, api.Problem(http.StatusConflict, "OUT_OF_STOCK", "That item is sold out")
+    }
+    return order, nil
+}
+
+r.Method("POST", "/shops/{shop}/orders",
+    api.Handle(app.Validate, api.Op{Summary: "Create an order", Status: http.StatusCreated}, h.Create))
+```
+
+`api.Handle` binds the body by `json` (or form) tags and the fields tagged
+`path`, `query` and `header` from the request line and headers. Those are set
+after the body and override it, so a body cannot change the shop an order goes
+to. Everything is validated together (see validation.md), and a bad field
+answers 422 naming it the way the client sent it.
+
+The function's result is written in the standard envelope with `Op.Status`
+(200 when zero; 204 writes no body, and its response type is `struct{}`).
+An `api.Problem` answers its status, code and message. Any other error is a
+500 whose message is logged and not sent.
+
+The document gets the request body, the query and header parameters, the
+success body and the 400 and 422 responses from the same types. Validation
+rules become schema constraints (`required`, `minLength`/`maxLength`,
+`minimum`/`maximum`, `minItems`/`maxItems`, `enum`, and `email`, `uri` and
+`date` formats). Anything set on `Op` wins over what is derived.
+
+`tjo new -t api` registers its resource routes this way. A handler written
+against `http.ResponseWriter` is described with `api.Describe`, below.
+
+## Describing a handler by hand
+
 ```go
 r.Method("POST", "/invoices", api.Describe(api.Op{
     Summary:  "Create an invoice",
