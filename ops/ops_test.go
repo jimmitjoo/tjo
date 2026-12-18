@@ -302,22 +302,21 @@ func TestEveryPanelSaysWhenItIsNotConfigured(t *testing.T) {
 }
 
 func TestCronStatusIsShown(t *testing.T) {
+	next := time.Now().Add(4 * time.Hour)
 	cron := CronFunc(func() []CronRun {
 		return []CronRun{
-			{Name: "nightly-report", LastRun: time.Now().Add(-2 * time.Hour), Duration: 1500 * time.Millisecond, Runs: 12},
-			{Name: "prune-tokens", Runs: 0},
+			{Name: "nightly-report", Schedule: "0 2 * * *", LastRun: time.Now().Add(-2 * time.Hour), NextRun: next, Duration: 1500 * time.Millisecond, Runs: 12},
+			{Name: "prune-tokens", Schedule: "@hourly", NextRun: next, Runs: 0, Failures: 1, LastError: "connection refused"},
 		}
 	})
 
 	h := mount(t, Config{Cron: cron}, admin.AllowAll)
 	body := get(t, h, "/p/ops").Body.String()
 
-	if !strings.Contains(body, "nightly-report") || !strings.Contains(body, "prune-tokens") {
-		t.Fatal("the scheduled jobs are not listed")
-	}
-	// A job that has never run says so rather than showing a zero timestamp.
-	if !strings.Contains(body, "never") {
-		t.Fatal("a job that has never run does not say so")
+	for _, want := range []string{"nightly-report", "prune-tokens", "0 2 * * *", "@hourly", "Next run", "Schedule", "connection refused", "never"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("ops page lacks %q", want)
+		}
 	}
 }
 

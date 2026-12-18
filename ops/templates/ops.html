@@ -185,12 +185,14 @@
   <h3>{{.T "ops.scheduled_jobs"}}</h3>
   {{if .Cron}}
   <div class="scroll"><table>
-    <thead><tr><th>{{.T "ops.name"}}</th><th>{{.T "ops.last_run"}}</th><th>{{.T "ops.took"}}</th><th>{{.T "ops.runs"}}</th><th>{{.T "ops.failures"}}</th><th>{{.T "ops.last_error"}}</th></tr></thead>
+    <thead><tr><th>{{.T "ops.name"}}</th><th>{{.T "ops.schedule"}}</th><th>{{.T "ops.last_run"}}</th><th>{{.T "ops.next_run"}}</th><th>{{.T "ops.took"}}</th><th>{{.T "ops.runs"}}</th><th>{{.T "ops.failures"}}</th><th>{{.T "ops.last_error"}}</th></tr></thead>
     <tbody>
       {{range .Cron}}
       <tr>
         <td>{{.Name}}</td>
+        <td style="white-space:nowrap">{{if .Schedule}}<code>{{.Schedule}}</code>{{else}}-{{end}}</td>
         <td style="white-space:nowrap">{{if .LastRun.IsZero}}{{$.T "ops.never"}}{{else}}{{stamp .LastRun}}{{end}}</td>
+        <td style="white-space:nowrap">{{if .NextRun.IsZero}}-{{else}}{{stamp .NextRun}}{{end}}</td>
         <td>{{duration .Duration}}</td>
         <td>{{.Runs}}</td>
         <td>{{if .Failures}}<strong>{{.Failures}}</strong>{{else}}0{{end}}</td>

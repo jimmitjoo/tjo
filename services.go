@@ -16,6 +16,7 @@ import (
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/render"
+	"github.com/jimmitjoo/tjo/scheduler"
 	"github.com/jimmitjoo/tjo/security"
 	"github.com/robfig/cron/v3"
 )
@@ -107,6 +108,7 @@ type BackgroundService struct {
 	// they return ErrNoMailer and ErrNoSMSSender.
 	Mail        Mailer
 	SMS         SMSSender
+	schedule    *scheduler.Scheduler
 	cronEntries map[string]cron.EntryID
 	cronRuns    map[string]*CronRun
 	cronMu      sync.RWMutex
@@ -121,19 +123,26 @@ type CronRun struct {
 	// Name is the scheduled job.
 	Name string
 
+	// Schedule is the cron expression or descriptor (e.g. "0 2 * * *", "@hourly").
+	Schedule string
+
 	// LastRun is when it last started. Zero means it has not run since the
 	// process started -- which for a nightly job is normal for most of the day,
 	// and is why the dashboard shows the schedule next to it.
 	LastRun time.Time
 
+	// NextRun is when the task is next scheduled to fire.
+	NextRun time.Time
+
 	// Duration is how long the last run took.
 	Duration time.Duration
 
-	// Runs and Failures count since the process started.
+	// Runs and Failures count since the process started (or across instances
+	// when backed by a shared cache store).
 	Runs     int
 	Failures int
 
-	// LastError is the panic recovered from the last failed run.
+	// LastError is the error or recovered panic from the last failed run.
 	LastError string
 }
 
@@ -160,7 +169,7 @@ func (b *BackgroundService) ScheduleCron(name, expr string, fn func()) (cron.Ent
 	}
 
 	b.cronEntries[name] = id
-	b.cronRuns[name] = &CronRun{Name: name}
+	b.cronRuns[name] = &CronRun{Name: name, Schedule: expr}
 	return id, nil
 }
 
@@ -193,15 +202,40 @@ func (b *BackgroundService) runCron(name string, fn func()) {
 	fn()
 }
 
-// CronStatus reports the last run of every scheduled job, sorted by name.
+// CronStatus reports the schedule, last run and next run of every scheduled
+// task (both app.Schedule tasks and legacy ScheduleCron jobs), sorted by name.
 func (b *BackgroundService) CronStatus() []CronRun {
 	b.cronMu.RLock()
-	defer b.cronMu.RUnlock()
-
 	out := make([]CronRun, 0, len(b.cronRuns))
-	for _, run := range b.cronRuns {
-		out = append(out, *run)
+	for name, run := range b.cronRuns {
+		cr := *run
+		if b.Scheduler != nil {
+			if id, ok := b.cronEntries[name]; ok {
+				if entry := b.Scheduler.Entry(id); entry.ID != 0 {
+					cr.NextRun = entry.Next
+				}
+			}
+		}
+		out = append(out, cr)
 	}
+	sched := b.schedule
+	b.cronMu.RUnlock()
+
+	if sched != nil {
+		for _, st := range sched.Status() {
+			out = append(out, CronRun{
+				Name:      st.Name,
+				Schedule:  st.Schedule,
+				LastRun:   st.LastRun,
+				NextRun:   st.NextRun,
+				Duration:  st.Duration,
+				Runs:      st.Runs,
+				Failures:  st.Failures,
+				LastError: st.LastError,
+			})
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }

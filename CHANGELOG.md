@@ -34,6 +34,17 @@ major version is 0, breaking changes may land in a minor release.
   - **Rolling deploy note:** drain older (pre-v0.19) workers before
     dispatching job batches, because older workers do not update
     `tjo_job_batches` counters when they settle jobs.
+- **Distributed scheduler (`#151`)**: new `scheduler` package wired onto
+  `app.Schedule` with `OnOneInstance()` (tick-slot fencing via `cache.Locker`,
+  failing closed with `ErrNoLocker` when no locker is configured),
+  `WithoutOverlapping()` (in-process and auto-extended distributed lock
+  released on completion or panic), `Dispatch(...)` to enqueue scheduled tasks
+  onto the job queue instead of running inline, and `OnMissedRun`
+  (`MissedSkip` / `MissedRunOnce`) using process start time as the boundary.
+  `app.Background.CronStatus()` and the ops dashboard now show each task's
+  `Schedule`, `LastRun`, `NextRun`, `Duration`, `Runs`, `Failures` and
+  `LastError` (merged across instances when a shared cache store is
+  configured). See [docs/scheduling.md](docs/scheduling.md).
 - **Mail templates in the views (`#155`)**: `app.SendMail(ctx, msg)` renders
   `views/mail/<Template>.html` (with `views/mail/layout.html`) and the optional
   `.txt`, escapes the HTML part, and sends through the configured mailer.

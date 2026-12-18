@@ -22,6 +22,7 @@ import (
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/render"
+	"github.com/jimmitjoo/tjo/scheduler"
 	"github.com/jimmitjoo/tjo/session"
 	"github.com/jimmitjoo/tjo/validate"
 	"github.com/joho/godotenv"
@@ -58,6 +59,11 @@ type Tjo struct {
 	// the database for unique and exists when one is configured. See
 	// validate.Bind and RedirectWithErrors.
 	Validate *validate.Validator
+
+	// Schedule coordinates recurring tasks with OnOneInstance,
+	// WithoutOverlapping, job queue dispatch and missed-run recovery. Backed by
+	// Data.Cache (when it implements cache.Locker) and Background.Jobs.
+	Schedule *scheduler.Scheduler
 
 	// Modules (opt-in components)
 	Modules *ModuleRegistry
@@ -182,9 +188,9 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// exposed through BackgroundService.ScheduleCron -- but never started, so
 	// badger never reclaimed value-log space and every user cron silently
 	// no-opped while returning an entry ID.
-	scheduler := cron.New()
-	scheduler.Start()
-	g.Background.Scheduler = scheduler
+	cronSched := cron.New()
+	cronSched.Start()
+	g.Background.Scheduler = cronSched
 
 	// initialize job manager
 	jobConfig := jobs.DefaultManagerConfig()
@@ -302,6 +308,18 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 		return err
 	}
 
+	// Wire the distributed scheduler after modules have initialized so any
+	// module-provided cache (and Redis/SQL cache configured above) is ready.
+	var schedOpts []scheduler.Option
+	if g.Data.Cache != nil {
+		schedOpts = append(schedOpts, scheduler.WithCache(g.Data.Cache))
+	}
+	if g.Background.Jobs != nil {
+		schedOpts = append(schedOpts, scheduler.WithEnqueuer(g.Background.Jobs))
+	}
+	g.Schedule = scheduler.New(schedOpts...)
+	g.Background.schedule = g.Schedule
+
 	return nil
 }
 
@@ -368,11 +386,14 @@ func (g *Tjo) ListenAndServe() error {
 	// Channel for server errors
 	serverErr := make(chan error, 1)
 
-	// Start job manager
+	// Start job manager and distributed scheduler
 	if err := g.Background.Jobs.Start(); err != nil {
 		g.Logging.Logger.Error("Failed to start job manager", map[string]interface{}{
 			"error": err.Error(),
 		})
+	}
+	if g.Schedule != nil {
+		g.Schedule.Start()
 	}
 
 	// Start server in goroutine
@@ -608,7 +629,15 @@ func (g *Tjo) createRedisPool() *redis.Pool {
 func (g *Tjo) Shutdown(ctx context.Context) error {
 	var errs []error
 
-	// Stop the job manager first. Jobs in flight get until ctx is done to
+	// Stop the distributed scheduler before the job manager and cache/DB pools
+	// so no new tasks enqueue jobs or lose their overlap lock during shutdown.
+	if g.Schedule != nil {
+		if err := g.Schedule.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("scheduler stop: %w", err))
+		}
+	}
+
+	// Stop the job manager next. Jobs in flight get until ctx is done to
 	// finish, and what is still running then goes back to the queue.
 	if g.Background.Jobs != nil {
 		if err := g.Background.Jobs.Shutdown(ctx); err != nil {
