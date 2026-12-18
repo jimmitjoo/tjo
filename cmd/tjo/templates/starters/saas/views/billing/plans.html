@@ -61,13 +61,14 @@
     <div class="mt-8 p-4 bg-gray-100 rounded-lg">
         <h3 class="font-semibold mb-2">Cancel Subscription</h3>
         <p class="text-gray-600 mb-4">Canceling revokes paid plan access immediately and does not issue an automatic refund.</p>
-        <form action="/team/{{.Data.Team.Slug}}/billing/cancel" method="POST">
+        <form action="/team/{{.Data.Team.Slug}}/billing/cancel" method="POST" data-confirm="Cancel your subscription? Your access to paid features will end immediately.">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-            <button type="submit" class="bg-red-500 hover:bg-red-700 text-white font-bold py-2 px-4 rounded" onclick="return confirm('Are you sure you want to cancel your subscription?')">
+            <button type="submit" class="bg-red-500 hover:bg-red-700 text-white font-bold py-2 px-4 rounded">
                 Cancel Subscription
             </button>
         </form>
     </div>
     {{end}}
 </div>
+<script src="/public/js/confirm.js" defer></script>
 {{end}}

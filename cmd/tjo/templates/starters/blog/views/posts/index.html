@@ -37,9 +37,9 @@
                 <span>{{.CreatedAt.Format "Jan 02, 2006"}}</span>
                 <div class="space-x-2">
                     <a href="/posts/{{.ID}}/edit" class="text-blue-500 hover:text-blue-700">Edit</a>
-                    <form action="/posts/{{.ID}}/delete" method="POST" class="inline">
+                    <form action="/posts/{{.ID}}/delete" method="POST" class="inline" data-confirm="Delete this post?">
                         <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                        <button type="submit" class="text-red-500 hover:text-red-700" onclick="return confirm('Are you sure?')">Delete</button>
+                        <button type="submit" class="text-red-500 hover:text-red-700">Delete</button>
                     </form>
                 </div>
             </div>
@@ -49,4 +49,5 @@
         {{end}}
     </div>
 </div>
+<script src="/public/js/confirm.js" defer></script>
 {{end}}

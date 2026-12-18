@@ -53,6 +53,30 @@ major version is 0, breaking changes may land in a minor release.
   (such as 403/404 on restricted Stripe keys without PaymentIntent read
   access) log a warning and fall back to the local total path instead of
   dropping the webhook.
+- **Auth and starter views under production CSP (`#246`)**: `tjo make auth`
+  views (`login.html`, `register.html`, `forgot.html`, `reset-password.html`)
+  now use native `<button type="submit">` controls with HTML5 validation
+  attributes (`required`, `type="email"`, `minlength="8"`) and no inline
+  `<script>`, `onclick`, `onkeydown`, or `javascript:` links, so authentication
+  forms submit cleanly under the framework's production `script-src 'self'`
+  CSP. The 2FA views (`2fa-challenge.html`, `2fa-setup.html`,
+  `2fa-disable.html`) use HTML `autofocus` instead of inline `<script>`, and
+  all seven auth views now reference `/public/images/tjo-logo.webp` (matching
+  the skeleton asset instead of the missing `.png`). Blog delete and SaaS
+  cancel forms replace inline `onclick="return confirm(...)"` with
+  `data-confirm` handled by the external `/public/js/confirm.js` script.
+  `PostResetPassword` also verifies `verify_password` server-side and redirects
+  back to `/reset-password?token=...` with `auth.reset_password_mismatch` when
+  the two fields differ, keeping the reset token valid. Existing apps keep
+  their generated files: either run `tjo make auth` in a scratch directory and
+  copy the updated `views/*.html` over, or manually replace
+  `<a href="javascript:void(0)" onclick="val()">` with `<button type="submit">`,
+  remove `novalidate`, `onkeydown`, `onclick`, and inline `<script>` blocks,
+  add `autofocus` on the 2FA code input, switch `tjo-logo.png` to
+  `tjo-logo.webp`, add the `verify_password` mismatch check to
+  `handlers/auth-handlers.go` (otherwise removing the old inline JS leaves
+  password confirmation unchecked), and add `public/js/confirm.js` plus
+  `data-confirm` on blog/SaaS destructive forms.
 
 ### Security
 

@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"html"
 	"html/template"
 	"io/fs"
 	"net/http"
@@ -691,6 +692,19 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		}{{Slug: "acme", Name: "Acme", CreatedAt: now}}}, "Acme"},
 	}
 
+	reSubmitControl := regexp.MustCompile(`(?is)<(?:button|input)\b[^>]*\btype\s*=\s*"submit"`)
+	rePublicAsset := regexp.MustCompile(`(?i)\b(?:src|href)\s*=\s*"/public/([^"?#]+)"`)
+
+	authFormViews := map[string]bool{
+		"login":          true,
+		"register":       true,
+		"forgot":         true,
+		"reset-password": true,
+		"2fa-setup":      true,
+		"2fa-challenge":  true,
+		"2fa-disable":    true,
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.view, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -705,8 +719,246 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			if !strings.Contains(body, tc.wantContain) {
 				t.Errorf("Page(%q) missing %q", tc.view, tc.wantContain)
 			}
+			// Regression (#246): production CSP sends script-src 'self' and
+			// style-src 'self', so embedded views must not rely on inline
+			// <script>, inline <style>, inline on*= or style= attributes, or
+			// javascript: URLs.
+			for _, v := range checkHTMLCSP(body) {
+				t.Errorf("Page(%q) violates production CSP: %s", tc.view, v)
+			}
+			for _, m := range rePublicAsset.FindAllStringSubmatch(body, -1) {
+				rel := m[1]
+				if _, err := fs.Stat(skeletonFS, "skeleton/public/"+rel); err != nil {
+					if _, err2 := fs.Stat(templateFS, "templates/starters/saas/public/"+rel); err2 != nil {
+						t.Errorf("Page(%q) references /public/%s which does not exist in skeleton/public or starter public assets", tc.view, rel)
+					}
+				}
+			}
+			if authFormViews[tc.view] {
+				if !reSubmitControl.MatchString(body) {
+					t.Errorf("Page(%q) is missing a native submit button (<button type=\"submit\">)", tc.view)
+				}
+				if !strings.Contains(body, `name="csrf_token"`) {
+					t.Errorf("Page(%q) is missing hidden csrf_token field", tc.view)
+				}
+				if strings.Contains(strings.ToLower(body), "novalidate") {
+					t.Errorf("Page(%q) uses novalidate, disabling native HTML5 validation", tc.view)
+				}
+			}
 		})
 	}
+}
+
+// checkHTMLCSP scans HTML start tags and attributes using pure stdlib parsing
+// and reports constructs blocked by production CSP (script-src 'self',
+// style-src 'self'): inline <script> (without a src attribute), <style>,
+// inline on*= event handlers, inline style= attributes, and javascript: URLs
+// (including HTML entity and control-char obfuscation).
+func checkHTMLCSP(doc string) []string {
+	var violations []string
+	i, n := 0, len(doc)
+	for i < n {
+		lt := strings.IndexByte(doc[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt
+		if strings.HasPrefix(doc[i:], "<!--") {
+			end := strings.Index(doc[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		i++ // skip '<'
+		if i >= n || doc[i] == '/' || doc[i] == '!' || doc[i] == '?' {
+			continue
+		}
+		// Read tag name.
+		nameStart := i
+		for i < n && isHTMLNameChar(doc[i]) {
+			i++
+		}
+		tagName := strings.ToLower(doc[nameStart:i])
+		if tagName == "" {
+			continue
+		}
+		hasSrc := false
+		// Parse attributes until unquoted '>'. Treat Go template actions
+		// ({{...}}) inside start tags as separators so attributes immediately
+		// following an action (e.g. `{{if .X}}onclick="x()"`) are scanned too.
+		for i < n {
+			for i < n && (isHTMLSpace(doc[i]) || doc[i] == '/') {
+				i++
+			}
+			if strings.HasPrefix(doc[i:], "{{") {
+				if end := strings.Index(doc[i+2:], "}}"); end >= 0 {
+					i += 2 + end + 2
+					continue
+				}
+			}
+			if i >= n || doc[i] == '>' {
+				if i < n {
+					i++
+				}
+				break
+			}
+			aStart := i
+			for i < n && !isHTMLSpace(doc[i]) && doc[i] != '=' && doc[i] != '>' && doc[i] != '/' && !strings.HasPrefix(doc[i:], "{{") {
+				i++
+			}
+			attrName := strings.ToLower(doc[aStart:i])
+			for i < n && isHTMLSpace(doc[i]) {
+				i++
+			}
+			var attrVal string
+			hasVal := false
+			if i < n && doc[i] == '=' {
+				hasVal = true
+				i++
+				for i < n && isHTMLSpace(doc[i]) {
+					i++
+				}
+				if i < n && (doc[i] == '"' || doc[i] == '\'') {
+					quote := doc[i]
+					i++
+					vStart := i
+					for i < n && doc[i] != quote {
+						i++
+					}
+					attrVal = doc[vStart:i]
+					if i < n {
+						i++
+					}
+				} else {
+					vStart := i
+					for i < n && !isHTMLSpace(doc[i]) && doc[i] != '>' {
+						i++
+					}
+					attrVal = doc[vStart:i]
+				}
+			}
+			if attrName == "" {
+				continue
+			}
+			if tagName == "script" && attrName == "src" && hasVal && strings.TrimSpace(attrVal) != "" {
+				hasSrc = true
+			}
+			if len(attrName) > 2 && strings.HasPrefix(attrName, "on") && isASCIIAlpha(attrName[2]) {
+				violations = append(violations, "inline event handler "+attrName+" on <"+tagName+">")
+			}
+			if attrName == "style" {
+				violations = append(violations, "inline style attribute on <"+tagName+">")
+			}
+			if hasVal && isJavaScriptURL(attrVal) {
+				violations = append(violations, "javascript: URL in "+attrName+" on <"+tagName+">")
+			}
+		}
+		if tagName == "script" && !hasSrc {
+			violations = append(violations, "inline <script> without src")
+		}
+		if tagName == "style" {
+			violations = append(violations, "inline <style> block")
+		}
+	}
+	return violations
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isHTMLNameChar(c byte) bool {
+	return isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '-' || c == ':'
+}
+
+func isJavaScriptURL(raw string) bool {
+	unescaped := html.UnescapeString(raw)
+	var b strings.Builder
+	for i := 0; i < len(unescaped); i++ {
+		c := unescaped[i]
+		// Browsers strip ASCII tabs, newlines, and leading control/whitespace
+		// before matching URL schemes.
+		if c <= 0x20 {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return strings.HasPrefix(strings.ToLower(b.String()), "javascript:")
+}
+
+func TestCheckHTMLCSPEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		blocked bool
+	}{
+		{"plain inline script", `<script>x()</script>`, true},
+		{"upper-case SCRIPT", `<SCRIPT>x()</SCRIPT>`, true},
+		{"module script", `<script type="module">x()</script>`, true},
+		{"external script", `<script src="/public/x.js"></script>`, false},
+		{"external script, spaces around =", `<script src = "/public/x.js"></script>`, false},
+		{"inline script with data-src attr", `<script data-src="x">x()</script>`, true},
+		{"onclick", `<button onclick="x()">`, true},
+		{"ONCLICK with spaces", `<button ONCLICK = "x()">`, true},
+		{"unquoted onload", `<img src=x onload=x()>`, true},
+		{"newline before =", "<body onload\n=\"x()\">", true},
+		{"slash-separated handler", `<img/onerror="x()" src=x>`, true},
+		{"query string onboarding=1", `<a href="/x?onboarding=1">`, false},
+		{"javascript: href", `<a href="javascript:void(0)">`, true},
+		{"JavaScript: href", `<a href="JavaScript:x()">`, true},
+		{"entity-encoded javascript:", `<a href="javascript&colon;x()">`, true},
+		{"tab-split javascript:", "<a href=\"java\tscript:x()\">", true},
+		{"inline style attribute", `<div style="color:red">`, true},
+		{"inline <style> block", `<style>.a{}</style>`, true},
+		{"handler after template action", `<button {{if .Confirm}}onclick="return confirm('x')">`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkHTMLCSP(tc.body)
+			if (len(got) > 0) != tc.blocked {
+				t.Fatalf("checkHTMLCSP(%q) = %v, want blocked=%v", tc.body, got, tc.blocked)
+			}
+		})
+	}
+}
+
+// TestAllEmbeddedHTMLTemplatesWalkCSP walks every .html file embedded in
+// templateFS (excluding email templates, which are not served over HTTP with
+// CSP) and skeletonFS so any newly added view is checked automatically (#246).
+func TestAllEmbeddedHTMLTemplatesWalkCSP(t *testing.T) {
+	walk := func(fsys fs.FS, root string) {
+		t.Helper()
+		err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(p, ".html") {
+				return nil
+			}
+			if strings.Contains(p, "/mail/") {
+				return nil
+			}
+			raw, err := fs.ReadFile(fsys, p)
+			if err != nil {
+				return err
+			}
+			for _, v := range checkHTMLCSP(string(raw)) {
+				t.Errorf("%s violates production CSP: %s", p, v)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+	walk(templateFS, "templates")
+	walk(skeletonFS, "skeleton/views")
 }
 
 // skeletonDataDB mirrors data/db.go in jimmitjoo/tjo-bare: the handle every

@@ -42,6 +42,7 @@
   "auth.registered": "You have been registered. Please check your email for an activation link.",
   "auth.reset_done": "Password reset. You can now log in.",
   "auth.reset_invalid": "That reset link is invalid or has expired, or the password is too short.",
+  "auth.reset_password_mismatch": "The passwords do not match.",
   "auth.reset_sent": "If that address has an account, a reset link is on its way.",
   "auth.setup_expired": "Setup session expired. Please try again.",
   "auth.social.account_exists": "An account already uses that email address. Sign in, then link the provider from your profile.",
