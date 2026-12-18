@@ -974,11 +974,11 @@ func shopViewCases() []struct {
 	data        any
 	wantContain string
 } {
-	type card struct{ Slug, Name, ImageURL, Srcset, FromPrice string }
+	type card struct{ Slug, Name, ImageURL, FromPrice string }
 	type list struct {
-		Products                 []card
-		Query                    string
-		Page, NextPage, PrevPage int
+		Products           []card
+		Query              string
+		NextPage, PrevPage int
 	}
 	type option struct {
 		ID        int64
@@ -1001,12 +1001,12 @@ func shopViewCases() []struct {
 	}
 	type rate struct{ Percent, VAT string }
 	type cart struct {
-		Lines             []line
-		Net, VAT, Gross   string
-		Rates             []rate
-		Removed           int
-		MaxQuantity       int
-		Empty, AllInStock bool
+		Lines       []line
+		VAT, Gross  string
+		Rates       []rate
+		Removed     int
+		MaxQuantity int
+		Empty       bool
 	}
 
 	mug := card{Slug: "mug", Name: "Stoneware mug", ImageURL: "/media/_v/products/mug.png/thumb.webp", FromPrice: "229,00 kr"}
@@ -1016,7 +1016,7 @@ func shopViewCases() []struct {
 		wantContain string
 	}{
 		{"shop/index", list{Products: []card{mug}}, `href="/products/mug"`},
-		{"shop/products", list{Products: []card{mug}, Query: "mug", Page: 2, PrevPage: 1, NextPage: 3}, `href="/products?page=3"`},
+		{"shop/products", list{Products: []card{mug}, Query: "mug", PrevPage: 1, NextPage: 3}, `href="/products?page=3"`},
 		{"shop/products", list{}, "No products here"},
 		{"shop/product", product{
 			Name: "Stoneware mug", ImageURL: "/media/_v/products/mug.png/large.webp",
@@ -1027,7 +1027,7 @@ func shopViewCases() []struct {
 		{"shop/product", product{Name: "Sold out", Variants: []option{{ID: 3, Name: "Only", Price: "1,00 kr"}}}, "Out of stock."},
 		{"shop/cart", cart{
 			Lines: []line{{VariantID: 1, Slug: "mug", Name: "Stoneware mug", Variant: "Blue", UnitPrice: "229,00 kr", Total: "458,00 kr", Quantity: 2, Available: 1}},
-			Gross: "458,00 kr", VAT: "91,60 kr", Net: "366,40 kr", Rates: []rate{{Percent: "25 %", VAT: "91,60 kr"}}, MaxQuantity: 99,
+			Gross: "458,00 kr", VAT: "91,60 kr", Rates: []rate{{Percent: "25 %", VAT: "91,60 kr"}}, MaxQuantity: 99,
 		}, "Only 1 left"},
 		{"shop/cart", cart{Empty: true}, "Your cart is empty"},
 	}

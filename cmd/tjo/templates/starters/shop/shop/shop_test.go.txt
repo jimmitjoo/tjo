@@ -1,12 +1,20 @@
 package shop_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"${APP_NAME}/shop"
 
@@ -15,13 +23,31 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// The tests run on SQLite, as tjotest does; the project's migrations are
-// for the database it was generated for.
-func requireSQLite(t *testing.T) {
-	t.Helper()
-	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
-		t.Skip("the shop tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+// The tests run on SQLite through tjotest. With SHOP_TEST_DSN and
+// SHOP_TEST_DATABASE_TYPE set they run on that PostgreSQL, MySQL or MariaDB
+// server instead:
+//
+//	SHOP_TEST_DATABASE_TYPE=postgres \
+//	SHOP_TEST_DSN='postgres://user:pass@localhost:5432/db?sslmode=disable' go test ./shop/
+//	SHOP_TEST_DATABASE_TYPE=mysql \
+//	SHOP_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/db?parseTime=true&loc=UTC' go test ./shop/
+//
+// Each test gets a schema (PostgreSQL) or a database (MySQL, MariaDB) of its
+// own, with a name nobody else uses, and drops only that, so the server can
+// be shared. The DSN's user must be allowed to create them. The migrations
+// are this project's, so the type is the one it was generated for.
+
+// dbFamily is the migrations a database type takes.
+func dbFamily(dbType string) string {
+	switch strings.ToLower(dbType) {
+	case "postgres", "postgresql", "pgx":
+		return "postgres"
+	case "mysql", "mariadb":
+		return "mysql"
+	case "sqlite", "sqlite3", "":
+		return "sqlite"
 	}
+	return dbType
 }
 
 func testConfig(t *testing.T) shop.Config {
@@ -38,13 +64,10 @@ func testConfig(t *testing.T) shop.Config {
 	return cfg
 }
 
-func newShop(t *testing.T) (*tjotest.App, *shop.Shop) {
+func newShop(t *testing.T) *shop.Shop {
 	t.Helper()
-	requireSQLite(t)
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("../migrations")
-	})
-	s, err := shop.New(app.Data.DB.Pool, app.Config.Database.Type, testConfig(t), nil, app.Now)
+	db, dbType, now := openTestDB(t)
+	s, err := shop.New(db, dbType, testConfig(t), nil, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +75,94 @@ func newShop(t *testing.T) (*tjotest.App, *shop.Shop) {
 	if err := s.Prepare(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return app, s
+	return s
+}
+
+// openTestDB returns a migrated database for one test, its type, and the
+// clock to use (nil for the machine's).
+func openTestDB(t *testing.T) (*sql.DB, string, func() time.Time) {
+	t.Helper()
+	dsn, dbType := os.Getenv("SHOP_TEST_DSN"), os.Getenv("SHOP_TEST_DATABASE_TYPE")
+	project, _ := godotenv.Read("../.env")
+
+	if dsn == "" && dbType == "" {
+		if dbFamily(project["DATABASE_TYPE"]) != "sqlite" {
+			t.Skip("this project's migrations are for " + project["DATABASE_TYPE"] + "; set SHOP_TEST_DSN and SHOP_TEST_DATABASE_TYPE to run the tests there")
+		}
+		app := tjotest.New(t, func(g *tjo.Tjo) {
+			g.Migrations = os.DirFS("../migrations")
+		})
+		return app.Data.DB.Pool, app.Config.Database.Type, app.Now
+	}
+	if dsn == "" || dbType == "" {
+		t.Fatal("set both SHOP_TEST_DSN and SHOP_TEST_DATABASE_TYPE")
+	}
+	if want := dbFamily(project["DATABASE_TYPE"]); dbFamily(dbType) != want {
+		t.Fatalf("SHOP_TEST_DATABASE_TYPE is %s, but this project's migrations are for %s", dbType, want)
+	}
+
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	name := "shop_test_" + hex.EncodeToString(suffix[:])
+
+	var driver, own, migrateURL string
+	switch dbFamily(dbType) {
+	case "postgres":
+		driver = "pgx"
+		u, err := url.Parse(dsn)
+		if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+			t.Fatalf("SHOP_TEST_DSN must be a postgres:// URL for PostgreSQL")
+		}
+		q := u.Query()
+		q.Set("search_path", name)
+		u.RawQuery = q.Encode()
+		own, migrateURL = u.String(), u.String()
+		exec(t, driver, dsn, "CREATE SCHEMA "+name)
+		t.Cleanup(func() { exec(t, driver, dsn, "DROP SCHEMA IF EXISTS "+name+" CASCADE") })
+	case "mysql":
+		driver = "mysql"
+		slash := strings.LastIndex(dsn, "/")
+		if slash < 0 {
+			t.Fatalf("SHOP_TEST_DSN must be a MySQL DSN like user:pass@tcp(host:port)/db")
+		}
+		rest := dsn[slash+1:]
+		query := ""
+		if i := strings.Index(rest, "?"); i >= 0 {
+			query = rest[i:]
+		}
+		own = dsn[:slash+1] + name + query
+		migrateURL = "mysql://" + own
+		exec(t, driver, dsn, "CREATE DATABASE "+name)
+		t.Cleanup(func() { exec(t, driver, dsn, "DROP DATABASE IF EXISTS "+name) })
+	default:
+		t.Fatalf("SHOP_TEST_DATABASE_TYPE %q: want postgres, mysql or mariadb", dbType)
+	}
+
+	migrator := &tjo.Tjo{Migrations: os.DirFS("../migrations")}
+	if err := migrator.MigrateUp(migrateURL); err != nil {
+		t.Fatalf("migrate %s: %v", name, err)
+	}
+	db, err := sql.Open(driver, own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db, dbType, nil
+}
+
+// exec runs one statement on its own connection to dsn.
+func exec(t *testing.T, driver, dsn, stmt string) {
+	t.Helper()
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(stmt); err != nil {
+		t.Fatalf("%s: %v", stmt, err)
+	}
 }
 
 func addProduct(t *testing.T, s *shop.Shop, slug, category string, published bool) int64 {
@@ -90,9 +200,8 @@ func TestStockKeyIsVariantDashID(t *testing.T) {
 	}
 }
 
-// The cart comes from the session, which a cookie session hands to the
-// client, so its bounds are enforced when it is read as well as when it is
-// written.
+// The cart's bounds are enforced when it is read from the session as well as
+// when it is written, so a cart stored by older code is bounded too.
 func TestCartAcceptsOnlyBoundedLines(t *testing.T) {
 	if got := shop.ParseCart(`not json`); len(got) != 0 {
 		t.Errorf("ParseCart(garbage) = %v, want empty", got)
@@ -173,7 +282,7 @@ func TestConfigFromEnvFailsClosed(t *testing.T) {
 // cart holds only ids and quantities, so a price can be neither posted nor
 // kept from before a change.
 func TestPriceCartTakesPricesAndVATFromTheDatabase(t *testing.T) {
-	_, s := newShop(t)
+	s := newShop(t)
 	ctx := context.Background()
 
 	mug := addProduct(t, s, "mug", "standard", true)
@@ -222,7 +331,7 @@ func TestPriceCartTakesPricesAndVATFromTheDatabase(t *testing.T) {
 // Adding to the cart checks the variant is for sale and in stock, counting
 // what the cart already holds.
 func TestAddToCartChecksSaleAndStock(t *testing.T) {
-	_, s := newShop(t)
+	s := newShop(t)
 	ctx := context.Background()
 
 	mug := addProduct(t, s, "mug", "standard", true)
@@ -233,17 +342,17 @@ func TestAddToCartChecksSaleAndStock(t *testing.T) {
 
 	cart := shop.Cart{}
 	for _, id := range []int64{999, retired, secret} {
-		if err := s.AddToCart(ctx, cart, id, 1); !errors.Is(err, shop.ErrNotFound) {
+		if _, err := s.AddToCart(ctx, cart, id, 1); !errors.Is(err, shop.ErrNotFound) {
 			t.Errorf("AddToCart(%d): %v, want ErrNotFound", id, err)
 		}
 	}
-	if err := s.AddToCart(ctx, cart, mugBlue, 2); err != nil {
-		t.Fatal(err)
+	if added, err := s.AddToCart(ctx, cart, mugBlue, 2); err != nil || added != 2 {
+		t.Fatalf("AddToCart 2 = %d, %v", added, err)
 	}
-	if err := s.AddToCart(ctx, cart, mugBlue, 2); !errors.Is(err, shop.ErrOutOfStock) {
+	if _, err := s.AddToCart(ctx, cart, mugBlue, 2); !errors.Is(err, shop.ErrOutOfStock) {
 		t.Errorf("2 more of 3 with 2 in the cart: %v, want ErrOutOfStock", err)
 	}
-	if err := s.AddToCart(ctx, cart, mugBlue, 0); !errors.Is(err, shop.ErrQuantity) {
+	if _, err := s.AddToCart(ctx, cart, mugBlue, 0); !errors.Is(err, shop.ErrQuantity) {
 		t.Errorf("quantity 0: %v, want ErrQuantity", err)
 	}
 	if cart[mugBlue] != 2 || len(cart) != 1 {
@@ -251,10 +360,30 @@ func TestAddToCartChecksSaleAndStock(t *testing.T) {
 	}
 }
 
+// A line holds at most MaxQuantity. AddToCart adds what fits and says how
+// many that was, and refuses a line that is already full.
+func TestAddToCartFillsALineToTheMostAndNoFurther(t *testing.T) {
+	s := newShop(t)
+	ctx := context.Background()
+	mug := addProduct(t, s, "mug", "standard", true)
+	mugBlue := addVariant(t, s, mug, "MUG-BLUE", 12500, 500, true)
+
+	cart := shop.Cart{mugBlue: shop.MaxQuantity - 4}
+	if added, err := s.AddToCart(ctx, cart, mugBlue, 10); err != nil || added != 4 {
+		t.Errorf("10 more with room for 4: added %d, %v; want 4", added, err)
+	}
+	if cart[mugBlue] != shop.MaxQuantity {
+		t.Errorf("line = %d, want %d", cart[mugBlue], shop.MaxQuantity)
+	}
+	if added, err := s.AddToCart(ctx, cart, mugBlue, 1); !errors.Is(err, shop.ErrLineFull) || added != 0 {
+		t.Errorf("1 more to a full line: added %d, %v; want ErrLineFull", added, err)
+	}
+}
+
 // The index can be behind the table; a product unpublished since it was
 // indexed must still not be found.
 func TestSearchShowsOnlyPublishedProducts(t *testing.T) {
-	_, s := newShop(t)
+	s := newShop(t)
 	ctx := context.Background()
 
 	honey := addProduct(t, s, "honey", "food", true)
@@ -282,7 +411,7 @@ func TestSearchShowsOnlyPublishedProducts(t *testing.T) {
 // Seeding is part of setting a project up, so it runs more than once; the
 // second run must create nothing and leave stock alone.
 func TestSeedTwiceCreatesTheCatalogueOnce(t *testing.T) {
-	_, s := newShop(t)
+	s := newShop(t)
 	ctx := context.Background()
 
 	first, err := s.Seed(ctx)
@@ -330,5 +459,36 @@ func TestSeedTwiceCreatesTheCatalogueOnce(t *testing.T) {
 	found, err := s.SearchProducts(ctx, "honey", 10)
 	if err != nil || len(found) != 1 || found[0].Slug != "forest-honey" {
 		t.Errorf("search after seeding: %v, %v", found, err)
+	}
+}
+
+// An image is decoded whole before it is stored: a header that promises an
+// image is not enough, since its variants could never be made.
+func TestUploadImageRefusesAnImageThatDoesNotDecode(t *testing.T) {
+	s := newShop(t)
+	ctx := context.Background()
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 64, 64))); err != nil {
+		t.Fatal(err)
+	}
+	whole := buf.Bytes()
+
+	for name, data := range map[string][]byte{
+		"truncated":  whole[:len(whole)/2],
+		"not image":  []byte("hello"),
+		"empty file": nil,
+	} {
+		if _, err := s.UploadImage(ctx, "products/x", "x.png", bytes.NewReader(data)); !errors.Is(err, shop.ErrImage) {
+			t.Errorf("%s: %v, want ErrImage", name, err)
+		}
+	}
+	if files, err := s.Media.List(ctx, "products/"); err != nil || len(files) != 0 {
+		t.Errorf("refused uploads stored %v (%v)", files, err)
+	}
+
+	key, err := s.UploadImage(ctx, "products/x", "x.png", bytes.NewReader(whole))
+	if err != nil || key != "products/x/x.png" {
+		t.Errorf("a whole image: %q, %v", key, err)
 	}
 }

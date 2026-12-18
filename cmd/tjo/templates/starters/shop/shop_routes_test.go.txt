@@ -13,15 +13,18 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"${APP_NAME}/handlers"
 	"${APP_NAME}/middleware"
 	"${APP_NAME}/shop"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/inventory"
 	"github.com/jimmitjoo/tjo/security"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
@@ -278,6 +281,75 @@ func TestCartUpdateChangesAndRemovesLines(t *testing.T) {
 	}
 }
 
+// A line holds at most shop.MaxQuantity. Adding past it adds what fits and
+// says so, and adding to a full line says nothing was added.
+func TestAddingPastTheMostOfOneItemSaysWhatHappened(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	if err := a.Shop.Inventory.SetStock(context.Background(), shop.StockKey(f.mugBlue), 500); err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(f.mugBlue, 10)
+
+	app.Post("/cart/items", url.Values{"variant_id": {id}, "quantity": {"95"}})
+	app.Get("/cart") // shows, and so clears, the first message
+
+	app.Post("/cart/items", url.Values{"variant_id": {id}, "quantity": {"10"}})
+	page := app.Get("/cart").Body.String()
+	if got := cartOf(t, app)[f.mugBlue]; got != shop.MaxQuantity {
+		t.Fatalf("95 and 10 more: the cart holds %d, want %d", got, shop.MaxQuantity)
+	}
+	if !strings.Contains(page, "Added 4 to your cart: 99 is the most of one item.") {
+		t.Errorf("adding 10 to 95 does not say that 4 were added:\n%s", page)
+	}
+
+	app.Post("/cart/items", url.Values{"variant_id": {id}, "quantity": {"5"}})
+	page = app.Get("/cart").Body.String()
+	if got := cartOf(t, app)[f.mugBlue]; got != shop.MaxQuantity {
+		t.Fatalf("the cart holds %d, want %d", got, shop.MaxQuantity)
+	}
+	if strings.Contains(page, "Added") {
+		t.Error("adding to a line of 99 says something was added")
+	}
+	if !strings.Contains(page, "Your cart already holds 99 of that item, the most it can.") {
+		t.Errorf("adding to a line of 99 does not say why nothing was added:\n%s", page)
+	}
+}
+
+// A line whose variant is no longer for sale leaves the cart when the cart
+// is shown, so the session and the page agree.
+func TestCartPageDropsWhatIsNoLongerForSale(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	app.Post("/cart/items", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}})
+
+	if _, err := a.Shop.Table("product_variants").Where("id", "=", f.mugBlue).Update(context.Background(), map[string]any{"active": false}); err != nil {
+		t.Fatal(err)
+	}
+	if page := app.Get("/cart").Body.String(); !strings.Contains(page, "Your cart is empty") {
+		t.Error("the cart page still shows the deactivated variant")
+	}
+	if got := cartOf(t, app); len(got) != 0 {
+		t.Errorf("cart = %v after showing it, want the deactivated line gone", got)
+	}
+}
+
+// An update without a quantity is a broken form, not a request to remove the
+// line.
+func TestCartUpdateWithoutAQuantityIsRefused(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	id := strconv.FormatInt(f.mugBlue, 10)
+	app.Post("/cart/items", url.Values{"variant_id": {id}, "quantity": {"2"}})
+
+	if res := app.Post("/cart/update", url.Values{"variant_id": {id}}); res.Code != http.StatusBadRequest {
+		t.Errorf("update without a quantity = %d, want 400", res.Code)
+	}
+	if got := cartOf(t, app); got[f.mugBlue] != 2 {
+		t.Errorf("cart = %v, want the 2 mugs kept", got)
+	}
+}
+
 func TestCartHoldsAtMostTwentyLines(t *testing.T) {
 	app, a := newShopApp(t)
 	ctx := context.Background()
@@ -499,6 +571,96 @@ func TestAdminUploadsAnImageAndSetsStock(t *testing.T) {
 	}
 }
 
+// The Stock page edits what is on hand, so it shows on hand. Pre-filled with
+// what is available and saved unchanged, it would lower on hand by what
+// checkouts hold.
+func TestStockPageSavedUnchangedKeepsStock(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	ctx := context.Background()
+	key := shop.StockKey(f.mugBlue)
+
+	if err := a.Shop.Inventory.SetStock(ctx, key, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Shop.Inventory.Reserve(ctx, "order:test", []inventory.Item{{SKU: key, Quantity: 4}}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	login(t, app, testAdminID)
+	page := app.Get("/admin/p/stock").Body.String()
+	re := regexp.MustCompile(`name="variant_id" value="` + strconv.FormatInt(f.mugBlue, 10) + `">\s*<input type="number" name="on_hand" min="0" value="(\d+)"`)
+	m := re.FindStringSubmatch(page)
+	if m == nil {
+		t.Fatalf("no stock form for the blue mug:\n%s", page)
+	}
+	if m[1] != "10" {
+		t.Errorf("the form is pre-filled with %s, want 10 on hand", m[1])
+	}
+
+	if res := app.Post("/admin/p/stock", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "on_hand": {m[1]}}); res.Code != http.StatusSeeOther {
+		t.Fatalf("save = %d", res.Code)
+	}
+	if n, err := a.Shop.Inventory.OnHand(ctx, key); err != nil || n != 10 {
+		t.Errorf("on hand after saving unchanged = %d (%v), want 10", n, err)
+	}
+	if n, err := a.Shop.Available(ctx, f.mugBlue); err != nil || n != 6 {
+		t.Errorf("available after saving unchanged = %d (%v), want 6", n, err)
+	}
+}
+
+// /admin without the slash is where people type; it leads to the panel, not
+// to the storefront.
+func TestAdminWithoutSlashReachesThePanel(t *testing.T) {
+	app, a := newShopApp(t)
+	addFixture(t, a.Shop)
+	login(t, app, testAdminID)
+
+	res := app.Get("/admin")
+	if loc := res.Header().Get("Location"); res.Code != http.StatusMovedPermanently || loc != "/admin/" {
+		t.Errorf("GET /admin = %d to %q, want 301 to /admin/", res.Code, loc)
+	}
+	if res := app.Get("/admin/"); res.Code != http.StatusOK {
+		t.Errorf("GET /admin/ = %d", res.Code)
+	}
+}
+
+// A file whose header is a valid image but whose pixels are cut short would
+// pass a header check, be stored, and never get its variants: the product
+// would show no picture and nobody would be told. It is refused at upload.
+func TestAdminRefusesATruncatedImage(t *testing.T) {
+	app, a := newShopApp(t)
+	login(t, app, testAdminID)
+
+	whole := testPNG(t, 64)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for k, v := range map[string]string{
+		"csrf_token": app.CSRFToken(), "slug": "cut", "name": "Cut", "vat_category": "standard", "published": "on",
+	} {
+		_ = mw.WriteField(k, v)
+	}
+	part, _ := mw.CreateFormFile("image_key", "cut.png")
+	_, _ = part.Write(whole[:len(whole)/2])
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/admin/r/products", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	res := app.Do(req)
+	if res.Code != http.StatusUnprocessableEntity {
+		t.Errorf("create with a truncated image = %d, want 422", res.Code)
+	}
+	if !strings.Contains(res.Body.String(), "not a usable image") {
+		t.Error("the form does not say what is wrong with the image")
+	}
+	if n, _ := a.Shop.Table("products").Where("slug", "=", "cut").Count(context.Background()); n != 0 {
+		t.Error("the product was created")
+	}
+	if files, _ := a.Shop.Media.List(context.Background(), "products/"); len(files) != 0 {
+		t.Errorf("the truncated file was stored: %v", files)
+	}
+}
+
 // /media serves the variants the pipeline generated and nothing else: not
 // the original upload, no listings, nothing outside the media directory.
 func TestMediaServesOnlyGeneratedVariants(t *testing.T) {
@@ -527,6 +689,15 @@ func TestMediaServesOnlyGeneratedVariants(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(dir, "_v", "evil", "thumb.webp")); err != nil {
 		t.Fatal(err)
 	}
+	// Files named like variants outside _v/, and under a hidden directory.
+	for _, p := range []string{"products/orig/thumb.webp", "_v/.hidden/thumb.webp"} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	if res := app.Get("/media/_v/products/tile.png/thumb.webp"); res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/webp" {
 		t.Fatalf("variant = %d %q, want 200 image/webp", res.Code, res.Header().Get("Content-Type"))
@@ -542,10 +713,36 @@ func TestMediaServesOnlyGeneratedVariants(t *testing.T) {
 		"/media/_v/products/tile.png/../../../secret.txt",
 		"/media/_v/products/%2e%2e/%2e%2e/secret.txt",
 		"/media/_v/evil/thumb.webp",
+		"/media/products/orig/thumb.webp",
+		"/media/_v/.hidden/thumb.webp",
 	} {
 		res := app.Do(httptest.NewRequest(http.MethodGet, path, nil))
 		if res.Code == http.StatusOK || strings.Contains(res.Body.String(), "secret") || strings.Contains(res.Body.String(), "<a href") {
 			t.Errorf("GET %s = %d, want it refused", path, res.Code)
 		}
+	}
+}
+
+// Every response here passes the session and CSRF middleware, so an image
+// can carry a new visitor's session cookie and CSRF token. A shared cache
+// must not keep such a response and hand it to the next visitor.
+func TestMediaIsNotStoredBySharedCaches(t *testing.T) {
+	app, a := newShopApp(t)
+	ctx := context.Background()
+	up, err := a.Shop.Images.Upload(ctx, "products", "tile.png", bytes.NewReader(testPNG(t, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Shop.Images.Process(ctx, up.OriginalKey); err != nil {
+		t.Fatal(err)
+	}
+
+	res := app.Do(httptest.NewRequest(http.MethodGet, "/media/_v/products/tile.png/thumb.webp", nil))
+	if res.Code != http.StatusOK {
+		t.Fatalf("variant = %d", res.Code)
+	}
+	cc := res.Header().Get("Cache-Control")
+	if strings.Contains(cc, "public") || !strings.Contains(cc, "private") {
+		t.Errorf("Cache-Control = %q on a response with Set-Cookie %q, want private", cc, res.Header().Get("Set-Cookie"))
 	}
 }

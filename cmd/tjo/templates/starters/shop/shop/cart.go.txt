@@ -12,9 +12,10 @@ import (
 	"github.com/jimmitjoo/tjo/tax"
 )
 
-// The cart's bounds. It lives in the session, which the client may hold
-// (SESSION_TYPE=cookie), so they are checked every time it is read, not
-// only when it is written.
+// The cart's bounds. They are checked every time the cart is read from the
+// session, not only when it is written: the session store (memory, Redis or
+// the database, see SESSION_TYPE) is the server's, but a cart written by an
+// older version of the code, or by hand, is still read back.
 const (
 	MaxCartLines = 20
 	MaxQuantity  = 99
@@ -25,6 +26,8 @@ var (
 	ErrQuantity = fmt.Errorf("shop: quantity must be between 1 and %d", MaxQuantity)
 	// ErrCartFull is a new line in a cart that has MaxCartLines.
 	ErrCartFull = fmt.Errorf("shop: a cart holds at most %d different items", MaxCartLines)
+	// ErrLineFull is adding to a line that already holds MaxQuantity.
+	ErrLineFull = fmt.Errorf("shop: a cart holds at most %d of one item", MaxQuantity)
 	// ErrOutOfStock is more than is available.
 	ErrOutOfStock = errors.New("shop: not enough in stock")
 )
@@ -89,9 +92,6 @@ func (c Cart) Set(id, qty int64) error {
 	c[id] = qty
 	return nil
 }
-
-// Lines is the number of different items.
-func (c Cart) Lines() int { return len(c) }
 
 // CartLine is one priced line of a cart.
 type CartLine struct {
@@ -174,13 +174,23 @@ func (s *Shop) PriceCart(ctx context.Context, cart Cart) (PricedCart, error) {
 	return out, nil
 }
 
-// AddToCart adds qty of variant id to cart, if it is for sale and that many
-// are in stock counting what the cart already holds.
-func (s *Shop) AddToCart(ctx context.Context, cart Cart, id, qty int64) error {
+// AddToCart adds qty of variant id to cart, if it is for sale and in stock
+// counting what the cart already holds, and returns how many it added. A
+// line holds at most MaxQuantity: what does not fit is not added, so the
+// result can be less than qty, and a line that is already full is
+// ErrLineFull.
+func (s *Shop) AddToCart(ctx context.Context, cart Cart, id, qty int64) (int64, error) {
 	if qty < 1 || qty > MaxQuantity {
-		return ErrQuantity
+		return 0, ErrQuantity
 	}
-	return s.SetInCart(ctx, cart, id, min(cart[id]+qty, MaxQuantity))
+	added := min(qty, MaxQuantity-cart[id])
+	if added <= 0 {
+		return 0, ErrLineFull
+	}
+	if err := s.SetInCart(ctx, cart, id, cart[id]+added); err != nil {
+		return 0, err
+	}
+	return added, nil
 }
 
 // SetInCart sets variant id's quantity in cart, checking it is for sale and

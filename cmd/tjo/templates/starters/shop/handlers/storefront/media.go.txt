@@ -22,6 +22,13 @@ import (
 //   - nothing outside dir: the key is checked for shape first, and the file
 //     is opened through os.Root, which refuses ".." and symlinks that leave
 //     it.
+//
+// The responses are cacheable by the browser only (private). They pass the
+// framework's session and CSRF middleware like every route, so the first
+// request of a new visitor carries a Set-Cookie and an X-CSRF-Token, and a
+// shared cache that kept it would hand them to the next visitor. To put the
+// images behind a CDN, serve dir/_v from the web server or the CDN's origin
+// directly instead of through the application.
 func Media(dir string) (http.Handler, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -50,7 +57,7 @@ func Media(dir string) (http.Handler, error) {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	}), nil
 }

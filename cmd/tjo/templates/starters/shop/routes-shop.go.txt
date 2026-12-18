@@ -62,8 +62,7 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 
 	// The panel's own policy allows its inline styles; the rest of the
 	// application keeps the strict one.
-	mux.Mount(backoffice.MountPath, backoffice.WithCSP(
-		http.StripPrefix(backoffice.MountPath, panel.Handler(backoffice.MountPath))))
+	mux.Mount(backoffice.MountPath, backoffice.Handler(panel))
 
 	return s, nil
 }

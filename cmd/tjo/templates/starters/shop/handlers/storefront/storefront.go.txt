@@ -33,7 +33,7 @@ type Handlers struct {
 }
 
 type productCard struct {
-	Slug, Name, ImageURL, Srcset, FromPrice string
+	Slug, Name, ImageURL, FromPrice string
 }
 
 type variantOption struct {
@@ -56,7 +56,6 @@ type productPage struct {
 type listPage struct {
 	Products []productCard
 	Query    string
-	Page     int
 	NextPage int
 	PrevPage int
 }
@@ -73,12 +72,12 @@ type rateLine struct {
 }
 
 type cartPage struct {
-	Lines             []cartLine
-	Net, VAT, Gross   string
-	Rates             []rateLine
-	Removed           int
-	MaxQuantity       int
-	Empty, AllInStock bool
+	Lines       []cartLine
+	VAT, Gross  string
+	Rates       []rateLine
+	Removed     int
+	MaxQuantity int
+	Empty       bool
 }
 
 // Home lists the newest products.
@@ -111,7 +110,7 @@ func (h *Handlers) Products(w http.ResponseWriter, r *http.Request) {
 	var (
 		products []*shop.Product
 		err      error
-		data     = listPage{Query: q, Page: page}
+		data     = listPage{Query: q}
 	)
 	if q != "" {
 		products, err = h.Shop.SearchProducts(r.Context(), q, 50)
@@ -204,13 +203,11 @@ func (h *Handlers) Cart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := cartPage{
-		Net:         h.Shop.Format(priced.Breakdown.Net),
 		VAT:         h.Shop.Format(priced.Breakdown.VAT),
 		Gross:       h.Shop.Format(priced.Breakdown.Gross),
 		Removed:     len(priced.Removed),
 		MaxQuantity: shop.MaxQuantity,
 		Empty:       priced.Empty(),
-		AllInStock:  true,
 	}
 	for _, line := range priced.Lines {
 		data.Lines = append(data.Lines, cartLine{
@@ -225,9 +222,6 @@ func (h *Handlers) Cart(w http.ResponseWriter, r *http.Request) {
 			Available: line.Available,
 			InStock:   line.InStock(),
 		})
-		if !line.InStock() {
-			data.AllInStock = false
-		}
 	}
 	for _, rate := range priced.Breakdown.Rates {
 		data.Rates = append(data.Rates, rateLine{
@@ -251,12 +245,17 @@ func (h *Handlers) AddToCart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cart := h.cart(r)
-	if err := h.Shop.AddToCart(r.Context(), cart, id, qty); err != nil {
+	added, err := h.Shop.AddToCart(r.Context(), cart, id, qty)
+	if err != nil {
 		h.refuse(w, r, id, err)
 		return
 	}
 	h.saveCart(r, cart)
-	h.App.HTTP.Session.Put(r.Context(), "flash", "Added to your cart.")
+	msg := "Added to your cart."
+	if added < qty {
+		msg = fmt.Sprintf("Added %d to your cart: %d is the most of one item.", added, shop.MaxQuantity)
+	}
+	h.App.HTTP.Session.Put(r.Context(), "flash", msg)
 	http.Redirect(w, r, "/cart", http.StatusSeeOther)
 }
 
@@ -305,6 +304,8 @@ func (h *Handlers) refuse(w http.ResponseWriter, r *http.Request, id int64, err 
 		msg = fmt.Sprintf("Choose a quantity from 1 to %d.", shop.MaxQuantity)
 	case errors.Is(err, shop.ErrCartFull):
 		msg = fmt.Sprintf("Your cart holds at most %d different items.", shop.MaxCartLines)
+	case errors.Is(err, shop.ErrLineFull):
+		msg = fmt.Sprintf("Your cart already holds %d of that item, the most it can.", shop.MaxQuantity)
 	case errors.Is(err, shop.ErrOutOfStock):
 		available, aerr := h.Shop.Available(r.Context(), id)
 		if aerr != nil || available <= 0 {
