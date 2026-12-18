@@ -141,10 +141,15 @@ off-session renewals:
    pre-reserves the local intent row before calling the provider and attaches
    `metadata[tjo_idempotency_key]` so an ambiguous 5xx/timeout/429/409 still
    leaves a durable local row that the settlement webhook or a strictly
-   read-only `mgr.Reconcile` (`GET /v1/payment_intents?customer=...`, never
-   replaying `POST`) can adopt or mark `failed` once confirmed absent. Klarna
-   and Swish fail closed with `payments.ErrUnsupported` when `OffSession` is
-   set.
+   read-only `mgr.Reconcile` (`PendingIntentFinder`, implemented by
+   `StripeDriver` via `GET /v1/payment_intents?customer=...` stopping once
+   entries predate the reservation, never replaying `POST`) can adopt or mark
+   `failed` once confirmed absent after a 5-minute settle window. Driver
+   decorators can implement `DriverUnwrapper` (`Unwrap() Driver`) to expose
+   `CustomerDriver`, `PendingIntentFinder`, and other optional capabilities;
+   late `payment_intent.succeeded` webhooks still adopt locally canceled
+   `pending:<id>` rows so callers can refund them. Klarna and Swish fail closed
+   with `payments.ErrUnsupported` when `OffSession` is set.
 4. Use `mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep
    to retry any refund whose initial attempt hit an ambiguous error.
 

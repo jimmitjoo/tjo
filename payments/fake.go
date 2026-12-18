@@ -80,12 +80,12 @@ type FakeDriver struct {
 	webhookSecret string
 	autoSucceed   bool
 
-	mu             sync.Mutex
-	seq            int
-	customers      map[string]string
-	intents        map[string]*fakeIntentState
-	refunds        map[string]ProviderRefund
-	methods        map[string]ProviderMethod
+	mu                 sync.Mutex
+	seq                int
+	customers          map[string]string
+	intents            map[string]*fakeIntentState
+	refunds            map[string]ProviderRefund
+	methods            map[string]ProviderMethod
 	failNextRefund     error
 	failNextCreate     error
 	failNextCancel     error

@@ -1206,17 +1206,13 @@ func (h *Handlers) tryAutoRenew(ctx context.Context, sub *data.Subscription, now
 			return true, false, nil
 		}
 		// Any other concurrent state change (canceled, downgraded to free, or
-		// switched to another plan / re-subscribed with a new active_intent_id):
-		// refund this superseded renewal charge automatically (and retry on
-		// subsequent sweeps if transient) and NEVER fall through to past_due.
-		// Exclude a renewal that was already applied by another sweep and later
-		// canceled (status=canceled with current_period_end already past the
-		// pre-renewal period), while still refunding concurrent plan switches
-		// whose new subscription has its own active_intent_id and period end.
-		canceledAfterApplied := cur.Status == string(data.SubStatusCanceled) &&
-			sub.CurrentPeriodEnd != nil && cur.CurrentPeriodEnd != nil &&
-			cur.CurrentPeriodEnd.After(*sub.CurrentPeriodEnd)
-		if cur.ActiveIntentID != intent.ID && !canceledAfterApplied {
+		// switched to another plan / re-subscribed with a new active_intent_id,
+		// optionally followed by cancel): active_intent_id is preserved across
+		// cancel and switchToFree, so cur.ActiveIntentID == intent.ID is the
+		// exact proof that this renewal was already applied. Otherwise refund
+		// it automatically (and retry on subsequent sweeps if transient) and
+		// NEVER fall through to past_due (#236 I6/I7).
+		if cur.ActiveIntentID != intent.ID {
 			if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
 				Reason:         "requested_by_customer",
 				IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
@@ -1329,20 +1325,23 @@ func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.I
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// If an off-session renewal settled AFTER it was provably superseded
-			// by a concurrent cancel, downgrade to free, or paid plan switch
-			// (replacing base_active_intent_id), refund it automatically. When
-			// active_intent_id still equals base_active_intent_id on an active
-			// subscription (e.g. a fast webhook arriving before CreateIntent's
-			// HTTP response returns), do NOT refund (#236 H5).
+			// Invariant (#236 I1/I2/I6): a succeeded renewal intent must end up
+			// either as the subscription's applied active_intent_id or refunded,
+			// never kept silently regardless of local row state (failed,
+			// locally canceled, or past_due). Skip refunding only when:
+			//   1. cur.ActiveIntentID == intent.ID (already applied, preserved
+			//      even if later canceled or switched to free), or
+			//   2. cur.Status == active and active_intent_id still matches
+			//      base_active_intent_id (a fast webhook beat CreateIntent's
+			//      HTTP response during a normal in-flight renewal; tryAutoRenew
+			//      will apply or refund it when CreateIntent returns, #236 H5).
 			if intent.Metadata["renewal"] == "true" {
 				if teamID := parseTeamIDFromReference(intent.Reference); teamID > 0 {
 					if cur, curErr := h.Models.Subscriptions.GetByTeam(ctx, teamID); curErr == nil && cur.ActiveIntentID != intent.ID {
 						baseActive := intent.Metadata["base_active_intent_id"]
-						superseded := cur.Status == string(data.SubStatusCanceled) ||
-							cur.Status == string(data.SubStatusFree) ||
-							(baseActive != "" && cur.ActiveIntentID != baseActive)
-						if superseded {
+						inFlightNormal := cur.Status == string(data.SubStatusActive) &&
+							(baseActive == "" || cur.ActiveIntentID == baseActive)
+						if !inFlightNormal {
 							if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
 								Reason:         "requested_by_customer",
 								IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
@@ -1674,10 +1673,12 @@ func (h *Handlers) switchToFree(ctx context.Context, sub *data.Subscription) err
 			return err
 		}
 	}
+	// Preserve active_intent_id across switchToFree so renewal handlers can
+	// prove whether an intent was already applied before the downgrade (#236 I6).
 	if _, err := tx.ExecContext(ctx, h.rebind(`
 		UPDATE subscriptions
 		SET plan_id = 'free', pending_plan_id = '', pending_intent_id = '',
-		    active_intent_id = '', current_period_end = NULL, canceled_at = NULL, updated_at = ?
+		    current_period_end = NULL, canceled_at = NULL, updated_at = ?
 		WHERE id = ?`),
 		now, sub.ID,
 	); err != nil {
@@ -1705,9 +1706,11 @@ func (h *Handlers) cancelSubscription(ctx context.Context, sub *data.Subscriptio
 	if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusCanceled); err != nil {
 		return err
 	}
+	// Preserve active_intent_id across cancel so renewal handlers can prove
+	// whether an intent was already applied before cancellation (#236 I6/I7).
 	if _, err := tx.ExecContext(ctx, h.rebind(`
 		UPDATE subscriptions
-		SET pending_plan_id = '', pending_intent_id = '', active_intent_id = '',
+		SET pending_plan_id = '', pending_intent_id = '',
 		    canceled_at = ?, updated_at = ?
 		WHERE id = ?`),
 		now, now, sub.ID,

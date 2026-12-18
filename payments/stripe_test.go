@@ -664,24 +664,43 @@ func TestKlarnaAndSwishRejectOffSession(t *testing.T) {
 	}
 }
 
-// Regression (#236 Blocker G, H1-H4): Reconcile on a pre-reserved pending:<id>
-// off-session intent must be strictly read-only via GET /v1/payment_intents
-// (never issuing POST /v1/payment_intents):
+type bareStripeWrapper struct{ payments.Driver }
+
+type unwrappingStripeWrapper struct{ payments.Driver }
+
+func (w unwrappingStripeWrapper) Unwrap() payments.Driver { return w.Driver }
+
+// Regression (#236 Blocker G, H1-H4, I1-I5): Reconcile on a pre-reserved
+// pending:<id> off-session intent must be strictly read-only via
+// GET /v1/payment_intents (never issuing POST /v1/payment_intents):
 //   - when Stripe already created the intent (e.g. 500 + lost webhook, even
-//     past the 24h idempotency window), Reconcile finds and adopts it;
-//   - when Stripe never received the request (429 / network error) and
-//     has_more=false, Reconcile marks it failed and unblocks Cancel;
-//   - when has_more=true across the page cap, Reconcile fails safe (keeps pending).
+//     past the 24h idempotency window), Reconcile adopts it immediately;
+//   - before pendingAbsenceMinAge (5m), absence is NOT marked failed and Cancel
+//     refuses to cancel locally (protecting slow-create / list-lag windows);
+//   - once >= 5m elapsed and absence is confirmed (has_more=false OR list
+//     reaches intents created before the reservation minus clock skew),
+//     Reconcile marks failed and Cancel cancels locally;
+//   - a late payment_intent.succeeded webhook still adopts a locally canceled
+//     pending:<id> row so callers can refund it;
+//   - a wrapped driver implementing Unwrap() delegates FindPendingIntent, and a
+//     bare wrapper without Unwrap() still unblocks Cancel once >= 5m elapsed.
 func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 	for _, eng := range testEngines(t) {
 		t.Run(eng.name, func(t *testing.T) {
 			var (
 				mu        sync.Mutex
+				now       = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 				postMode  = "500"
 				postCalls int
+				listCalls int
 				listData  []map[string]any
 				listMore  bool
 			)
+			clock := func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_ = r.ParseForm()
 				w.Header().Set("Content-Type", "application/json")
@@ -700,6 +719,7 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "api_error", "message": "500 after charge"}})
 				case r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents":
 					mu.Lock()
+					listCalls++
 					data := append([]map[string]any(nil), listData...)
 					more := listMore
 					mu.Unlock()
@@ -715,7 +735,13 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 			defer srv.Close()
 
 			db := eng.open(t)
-			mgr, err := payments.NewManager(db, eng.dialect)
+			var events []payments.Event
+			mgr, err := payments.NewManager(db, eng.dialect,
+				payments.WithClock(clock),
+				payments.WithOnEvent(func(_ context.Context, ev payments.Event) {
+					events = append(events, ev)
+				}),
+			)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -729,12 +755,12 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := mgr.RegisterDriver(sd); err != nil {
+			if err := mgr.RegisterDriver(unwrappingStripeWrapper{sd}); err != nil {
 				t.Fatal(err)
 			}
 			ctx := context.Background()
 
-			// Case 1: 500 after charge -> read-only Reconcile finds pi_reconciled_500 with 0 extra POSTs.
+			// Case 1: 500 after charge -> read-only Reconcile finds pi_reconciled_500 immediately (even at age 0) via Unwrap() with 0 extra POSTs.
 			res1, err1 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
 				OffSession: true, IdempotencyKey: "renew-g-1",
@@ -768,7 +794,9 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 			postMode = "429"
 			mu.Unlock()
 
-			// Case 2: 429 never reached Stripe -> GET list empty (has_more=false) marks failed & unblocks Cancel.
+			// Case 2: 429 never reached Stripe -> before 5m stays pending & Cancel refuses;
+			// after 5m Reconcile marks failed and Cancel cancels locally; a late
+			// payment_intent.succeeded webhook still adopts the locally canceled row (I1).
 			res2, err2 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
 				OffSession: true, IdempotencyKey: "renew-g-2",
@@ -782,9 +810,21 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 			listMore = false
 			mu.Unlock()
 
+			rec2Early, err := mgr.Reconcile(ctx, res2.ID)
+			if err != nil || rec2Early.Status != payments.StatusPending {
+				t.Fatalf("early Reconcile (<5m) = (%+v, %v), want pending", rec2Early, err)
+			}
+			if _, err := mgr.Cancel(ctx, res2.ID); !errors.Is(err, payments.ErrInvalidState) {
+				t.Fatalf("early Cancel (<5m) = %v, want ErrInvalidState", err)
+			}
+
+			mu.Lock()
+			now = now.Add(6 * time.Minute)
+			mu.Unlock()
+
 			rec2, err := mgr.Reconcile(ctx, res2.ID)
 			if err != nil {
-				t.Fatalf("Reconcile absent: %v", err)
+				t.Fatalf("Reconcile absent (>=5m): %v", err)
 			}
 			if rec2.Status != payments.StatusFailed {
 				t.Fatalf("Reconcile absent status = %q, want failed", rec2.Status)
@@ -800,7 +840,23 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 				t.Fatalf("Cancel after failed pending: (%+v, %v), want canceled", canceled, err)
 			}
 
-			// Case 3: has_more=true across page cap -> fails safe (stays pending).
+			// Late payment_intent.succeeded webhook arrives for the locally canceled placeholder.
+			latePayload := []byte(`{"id":"evt_late_i1","type":"payment_intent.succeeded","data":{"object":{"id":"pi_late_i1","status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_g","metadata":{"tjo_idempotency_key":"renew-g-2"}}}}`)
+			if err := mgr.ApplyWebhook(ctx, "stripe", &webhook.InboundEvent{
+				Provider: "stripe", EventType: "payment_intent.succeeded", Payload: latePayload,
+			}); err != nil {
+				t.Fatalf("ApplyWebhook late succeeded on locally canceled pending: %v", err)
+			}
+			adopted, err := mgr.GetIntent(ctx, res2.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if adopted.Status != payments.StatusSucceeded || adopted.ProviderID != "pi_late_i1" || adopted.CapturedAmount.Amount != 4900 {
+				t.Fatalf("late webhook did not adopt locally canceled pending row: %+v", adopted)
+			}
+
+			// Case 3: has_more=true, but page reaches an intent created before CreatedAt - 15m ->
+			// proves absence on page 1 (I3) and marks failed once >= 5m elapsed.
 			res3, err3 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
 				OffSession: true, IdempotencyKey: "renew-g-3",
@@ -809,15 +865,71 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 				t.Fatalf("429 CreateIntent #3 = (%+v, %v), want (reserved, err)", res3, err3)
 			}
 			mu.Lock()
-			listData = []map[string]any{{"id": "pi_unrelated", "status": "succeeded", "amount": 100, "currency": "usd"}}
+			oldCreated := now.Add(-30 * time.Minute).Unix()
+			now = now.Add(6 * time.Minute)
+			listBefore3 := listCalls
+			listData = []map[string]any{{"id": "pi_older", "status": "succeeded", "created": oldCreated, "amount": 100, "currency": "usd"}}
 			listMore = true
 			mu.Unlock()
 			rec3, err := mgr.Reconcile(ctx, res3.ID)
 			if err != nil {
-				t.Fatalf("Reconcile truncated: %v", err)
+				t.Fatalf("Reconcile created-cutoff: %v", err)
 			}
-			if rec3.Status != payments.StatusPending {
-				t.Fatalf("truncated Reconcile status = %q, want pending (fail safe)", rec3.Status)
+			if rec3.Status != payments.StatusFailed {
+				t.Fatalf("created-cutoff Reconcile status = %q, want failed", rec3.Status)
+			}
+			mu.Lock()
+			if listCalls-listBefore3 != 1 {
+				mu.Unlock()
+				t.Fatalf("created-cutoff listCalls = %d, want 1 page", listCalls-listBefore3)
+			}
+			mu.Unlock()
+
+			// Case 4: has_more=true with newer/missing created -> Reconcile keeps pending,
+			// but Cancel past 5m still locally cancels to avoid wedging the team (I3).
+			res4, err4 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
+				OffSession: true, IdempotencyKey: "renew-g-4",
+			})
+			if err4 == nil || res4 == nil {
+				t.Fatalf("429 CreateIntent #4 = (%+v, %v), want (reserved, err)", res4, err4)
+			}
+			mu.Lock()
+			now = now.Add(6 * time.Minute)
+			listData = []map[string]any{{"id": "pi_newer", "status": "succeeded", "amount": 100, "currency": "usd"}}
+			listMore = true
+			mu.Unlock()
+			rec4, err := mgr.Reconcile(ctx, res4.ID)
+			if err != nil || rec4.Status != payments.StatusPending {
+				t.Fatalf("truncated Reconcile = (%+v, %v), want pending", rec4, err)
+			}
+			canceled4, err := mgr.Cancel(ctx, res4.ID)
+			if err != nil || canceled4.Status != payments.StatusCanceled {
+				t.Fatalf("Cancel past 5m with truncated list = (%+v, %v), want canceled", canceled4, err)
+			}
+
+			// Case 5: bare decorator without Unwrap() or PendingIntentFinder ->
+			// Cancel still unblocks once >= 5m elapsed (I5).
+			bareMgr, err := payments.NewManager(db, eng.dialect, payments.WithClock(clock))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bareMgr.RegisterDriver(bareStripeWrapper{sd}); err != nil {
+				t.Fatal(err)
+			}
+			res5, err5 := bareMgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
+				OffSession: true, IdempotencyKey: "renew-g-5",
+			})
+			if err5 == nil || res5 == nil {
+				t.Fatalf("429 CreateIntent #5 = (%+v, %v), want (reserved, err)", res5, err5)
+			}
+			mu.Lock()
+			now = now.Add(6 * time.Minute)
+			mu.Unlock()
+			canceled5, err := bareMgr.Cancel(ctx, res5.ID)
+			if err != nil || canceled5.Status != payments.StatusCanceled {
+				t.Fatalf("Cancel behind bare decorator past 5m = (%+v, %v), want canceled", canceled5, err)
 			}
 		})
 	}

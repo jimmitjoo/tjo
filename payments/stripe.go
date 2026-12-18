@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jimmitjoo/tjo/httpclient"
 	"github.com/jimmitjoo/tjo/money"
@@ -157,6 +158,7 @@ func fromStripeAmount(stripeAmt int64, currency string) int64 {
 type stripePaymentIntent struct {
 	ID               string            `json:"id"`
 	Status           string            `json:"status"`
+	Created          int64             `json:"created"`
 	Amount           int64             `json:"amount"`
 	AmountReceived   int64             `json:"amount_received"`
 	AmountCapturable int64             `json:"amount_capturable"`
@@ -365,10 +367,11 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 
 // FindPendingIntent performs a strictly read-only lookup for an unresolved
 // off-session pending:<id> intent by listing the customer's PaymentIntents
-// (GET /v1/payment_intents?customer=...&limit=100, which is strongly consistent
-// and works beyond Stripe's 24h idempotency window) and matching
-// metadata[tjo_idempotency_key]. It returns confirmedAbsent=true only when the
-// customer's PaymentIntent list is exhausted without a match (#236).
+// (GET /v1/payment_intents?customer=...&limit=100, newest-first, strongly
+// consistent, and valid beyond Stripe's 24h idempotency window) and matching
+// metadata[tjo_idempotency_key]. It returns confirmedAbsent=true when the list
+// ends without a match OR once pagination reaches PaymentIntents created before
+// the local reservation minus clock skew (#236 I3).
 func (d *StripeDriver) FindPendingIntent(ctx context.Context, intent *Intent) (*ProviderIntent, bool, error) {
 	if intent == nil {
 		return nil, false, nil
@@ -378,7 +381,14 @@ func (d *StripeDriver) FindPendingIntent(ctx context.Context, intent *Intent) (*
 	if cusID == "" || key == "" {
 		return nil, false, nil
 	}
-	const maxPages = 5
+	const (
+		maxPages       = 20
+		clockSkewSlack = 15 * time.Minute
+	)
+	var cutoff int64
+	if !intent.CreatedAt.IsZero() {
+		cutoff = intent.CreatedAt.Add(-clockSkewSlack).Unix()
+	}
 	startingAfter := ""
 	for page := 0; page < maxPages; page++ {
 		q := url.Values{}
@@ -407,10 +417,16 @@ func (d *StripeDriver) FindPendingIntent(ctx context.Context, intent *Intent) (*
 		if len(listResp.Data) == 0 {
 			return nil, false, nil
 		}
-		startingAfter = listResp.Data[len(listResp.Data)-1].ID
-		if startingAfter == "" {
+		last := listResp.Data[len(listResp.Data)-1]
+		if cutoff > 0 && last.Created > 0 && last.Created < cutoff {
+			// Stripe returns PaymentIntents newest-first; every subsequent page
+			// is older than the reservation minus clock skew, so absence is proven.
+			return nil, true, nil
+		}
+		if last.ID == "" || last.ID == startingAfter {
 			return nil, false, nil
 		}
+		startingAfter = last.ID
 	}
 	return nil, false, nil
 }
