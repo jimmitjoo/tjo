@@ -29,7 +29,7 @@ if err != nil {
 // Store original and enqueue variant generation:
 res, err := pipe.Upload(r.Context(), "products/"+productID, header.Filename, file)
 // res.OriginalKey == "products/42/shoe.jpg"
-// res.VariantKeys["thumb"] == "products/42/shoe-jpg_thumb.webp"
+// res.VariantKeys["thumb"] == "_v/products/42/shoe.jpg/thumb.webp"
 ```
 
 ## Resizing, cropping, orientation and formats
@@ -53,9 +53,10 @@ res, err := pipe.Upload(r.Context(), "products/"+productID, header.Filename, fil
   20 MiB) and `MaxSourcePixels` (default 25,000,000 px via `image.DecodeConfig`
   before full decode) to guard against decompression bombs. Corrupt files fail
   permanently in the job worker without wasting retries.
-- **Collision-free keys**: derived variant keys include the source extension
-  (`shoe-jpg_thumb.webp` vs `shoe-png_thumb.webp`) so files sharing a stem in
-  the same folder never overwrite each other.
+- **Collision-free keys**: derived variants are stored under the reserved
+  `_v/` prefix (`_v/products/42/shoe.jpg/thumb.webp`), which `Upload` rejects
+  for originals, so distinct originals (`shoe.jpg`, `shoe.png`, `shoe-jpg`) and
+  variants can never collide.
 
 ## WebP encoding (`cwebp` vs pure Go)
 
@@ -110,5 +111,5 @@ generation without touching disk or S3:
 fs := memfs.New()
 pipe, err := images.New(fs, jm, images.WithVariants(...))
 _, err = pipe.Upload(ctx, "products/42", "shoe.png", reader)
-// Start jm, wait for processing, then inspect fs.File("products/42/shoe-png_thumb.webp").
+// Start jm, wait for processing, then inspect fs.File("_v/products/42/shoe.png/thumb.webp").
 ```

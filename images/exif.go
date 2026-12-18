@@ -71,14 +71,16 @@ func parseTIFFOrientation(tiff []byte) int {
 	if bo.Uint16(tiff[2:4]) != 42 {
 		return 1
 	}
-	ifdOff := int(bo.Uint32(tiff[4:8]))
-	if ifdOff < 8 || ifdOff+2 > len(tiff) {
+	// Use uint64 bounds arithmetic so offsets near 0x7FFFFFFF never overflow int on 32-bit builds.
+	rawOff := bo.Uint32(tiff[4:8])
+	if rawOff < 8 || len(tiff) < 10 || uint64(rawOff) > uint64(len(tiff)-2) {
 		return 1
 	}
+	ifdOff := int(rawOff)
 	count := int(bo.Uint16(tiff[ifdOff : ifdOff+2]))
 	entryPos := ifdOff + 2
 	for i := 0; i < count; i++ {
-		if entryPos+12 > len(tiff) {
+		if entryPos > len(tiff)-12 {
 			return 1
 		}
 		tag := bo.Uint16(tiff[entryPos : entryPos+2])

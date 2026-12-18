@@ -32,25 +32,66 @@ type WebPEncoderFunc func(ctx context.Context, w io.Writer, img image.Image, qua
 // PATH (providing lossy WebP compression honoring Variant.Quality), and falls
 // back to pure-Go compressed lossless EncodeWebPLossless otherwise.
 func DefaultWebPEncoder() WebPEncoderFunc {
-	if p, err := exec.LookPath("cwebp"); err == nil && p != "" {
-		return CWebPEncoder(p)
-	}
-	return EncodeWebPLossless
+	fn, _ := defaultWebPEncoderNamed()
+	return fn
 }
 
-type vp8lToken struct {
-	isRef      bool
-	g, r, b, a uint8
-	lenCode    int
-	lenExtra   uint32
-	lenNBits   uint
-	distCode   int // 0 => dist=width (above), 1 => dist=1 (left)
+func defaultWebPEncoderNamed() (WebPEncoderFunc, string) {
+	if p, err := exec.LookPath("cwebp"); err == nil && p != "" {
+		return CWebPEncoder(p), "cwebp"
+	}
+	return EncodeWebPLossless, "vp8l-lossless"
+}
+
+// scanVP8L walks pixels once using greedy LZ77 backward references at distance 1
+// (left pixel) and distance width (pixel above), invoking onRef or onLit without
+// allocating an intermediate token slice.
+func scanVP8L(
+	pixels []uint32,
+	width int,
+	onRef func(lenCode int, extra uint32, nbits uint, distCode int),
+	onLit func(r, g, b, a uint8),
+) {
+	total := len(pixels)
+	for i := 0; i < total; {
+		bestLen := 0
+		bestDistCode := 0
+
+		// Horizontal run: distance = 1 (VP8L plane code 2 -> prefix symbol 1).
+		if i > 0 && pixels[i] == pixels[i-1] {
+			l := matchLen(pixels, i, i-1, maxVP8LLen)
+			if l >= 2 && l > bestLen {
+				bestLen = l
+				bestDistCode = 1
+			}
+		}
+		// Vertical / row match: distance = width (VP8L plane code 1 -> prefix symbol 0).
+		if i >= width && pixels[i] == pixels[i-width] {
+			l := matchLen(pixels, i, i-width, maxVP8LLen)
+			if l >= 2 && l > bestLen {
+				bestLen = l
+				bestDistCode = 0
+			}
+		}
+
+		if bestLen >= 2 {
+			lc, extra, nbits := vp8lLengthCode(bestLen)
+			onRef(lc, extra, nbits, bestDistCode)
+			i += bestLen
+			continue
+		}
+
+		px := pixels[i]
+		onLit(uint8(px), uint8(px>>8), uint8(px>>16), uint8(px>>24))
+		i++
+	}
 }
 
 // EncodeWebPLossless encodes img as a standard RFC 9649 WebP lossless (VP8L)
 // image in pure Go with zero cgo or external binary dependencies, using the
-// SubtractGreen transform, LZ77 backward references (horizontal and vertical
-// scanline runs), and canonical Huffman prefix coding.
+// SubtractGreen transform, two-pass LZ77 backward references (horizontal and
+// vertical scanline runs with zero token-slice allocation), and canonical
+// Huffman prefix coding.
 func EncodeWebPLossless(_ context.Context, w io.Writer, img image.Image, _ int) error {
 	if img == nil {
 		return errors.New("images: cannot encode nil image")
@@ -87,8 +128,8 @@ func EncodeWebPLossless(_ context.Context, w io.Writer, img image.Image, _ int) 
 		}
 	}
 
-	// Build LZ77 token stream (distance 1 = left pixel, distance width = above pixel)
-	// and count symbol frequencies for all 5 Huffman alphabets.
+	// Pass 1: count symbol frequencies for all 5 Huffman alphabets without
+	// materializing a token slice.
 	var (
 		freqG [280]int
 		freqR [256]int
@@ -96,56 +137,18 @@ func EncodeWebPLossless(_ context.Context, w io.Writer, img image.Image, _ int) 
 		freqA [256]int
 		freqD [40]int
 	)
-	tokens := make([]vp8lToken, 0, min(total, 4096))
-
-	for i := 0; i < total; {
-		bestLen := 0
-		bestDistCode := 0
-
-		// Horizontal run: distance = 1 (VP8L plane code 2 -> prefix symbol 1).
-		if i > 0 && pixels[i] == pixels[i-1] {
-			l := matchLen(pixels, i, i-1, maxVP8LLen)
-			if l >= 2 && l > bestLen {
-				bestLen = l
-				bestDistCode = 1
-			}
-		}
-		// Vertical / row match: distance = width (VP8L plane code 1 -> prefix symbol 0).
-		if i >= width && pixels[i] == pixels[i-width] {
-			l := matchLen(pixels, i, i-width, maxVP8LLen)
-			if l >= 2 && l > bestLen {
-				bestLen = l
-				bestDistCode = 0
-			}
-		}
-
-		if bestLen >= 2 {
-			lc, extra, nbits := vp8lLengthCode(bestLen)
-			tokens = append(tokens, vp8lToken{
-				isRef:    true,
-				lenCode:  lc,
-				lenExtra: extra,
-				lenNBits: nbits,
-				distCode: bestDistCode,
-			})
-			freqG[256+lc]++
-			freqD[bestDistCode]++
-			i += bestLen
-			continue
-		}
-
-		px := pixels[i]
-		r := uint8(px)
-		g := uint8(px >> 8)
-		bl := uint8(px >> 16)
-		a := uint8(px >> 24)
-		tokens = append(tokens, vp8lToken{g: g, r: r, b: bl, a: a})
-		freqG[g]++
-		freqR[r]++
-		freqB[bl]++
-		freqA[a]++
-		i++
-	}
+	scanVP8L(pixels, width,
+		func(lenCode int, _ uint32, _ uint, distCode int) {
+			freqG[256+lenCode]++
+			freqD[distCode]++
+		},
+		func(r, g, bl, a uint8) {
+			freqG[g]++
+			freqR[r]++
+			freqB[bl]++
+			freqA[a]++
+		},
+	)
 
 	codeG := buildVP8LCode(freqG[:])
 	codeR := buildVP8LCode(freqR[:])
@@ -182,22 +185,23 @@ func EncodeWebPLossless(_ context.Context, w io.Writer, img image.Image, _ int) 
 	writeVP8LPrefixCode(&bw, codeA)
 	writeVP8LPrefixCode(&bw, codeD)
 
-	// Emit compressed pixel/reference token stream.
-	for _, tok := range tokens {
-		if tok.isRef {
-			sym := 256 + tok.lenCode
+	// Pass 2: stream encoded symbols directly into the bit writer.
+	scanVP8L(pixels, width,
+		func(lenCode int, extra uint32, nbits uint, distCode int) {
+			sym := 256 + lenCode
 			bw.writeBits(uint64(codeG.codes[sym]), uint(codeG.lengths[sym]))
-			if tok.lenNBits > 0 {
-				bw.writeBits(uint64(tok.lenExtra), tok.lenNBits)
+			if nbits > 0 {
+				bw.writeBits(uint64(extra), nbits)
 			}
-			bw.writeBits(uint64(codeD.codes[tok.distCode]), uint(codeD.lengths[tok.distCode]))
-			continue
-		}
-		bw.writeBits(uint64(codeG.codes[tok.g]), uint(codeG.lengths[tok.g]))
-		bw.writeBits(uint64(codeR.codes[tok.r]), uint(codeR.lengths[tok.r]))
-		bw.writeBits(uint64(codeB.codes[tok.b]), uint(codeB.lengths[tok.b]))
-		bw.writeBits(uint64(codeA.codes[tok.a]), uint(codeA.lengths[tok.a]))
-	}
+			bw.writeBits(uint64(codeD.codes[distCode]), uint(codeD.lengths[distCode]))
+		},
+		func(r, g, bl, a uint8) {
+			bw.writeBits(uint64(codeG.codes[g]), uint(codeG.lengths[g]))
+			bw.writeBits(uint64(codeR.codes[r]), uint(codeR.lengths[r]))
+			bw.writeBits(uint64(codeB.codes[bl]), uint(codeB.lengths[bl]))
+			bw.writeBits(uint64(codeA.codes[a]), uint(codeA.lengths[a]))
+		},
+	)
 
 	vp8l := bw.bytes()
 	pad := len(vp8l) & 1

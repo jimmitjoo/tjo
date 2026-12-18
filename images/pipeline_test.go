@@ -173,7 +173,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 
 	// 1. thumb: 80x80 center-cropped JPEG.
-	thumbBytes := fs.File("products/42/shoe-png_thumb.jpg")
+	thumbBytes := fs.File("_v/products/42/shoe.png/thumb.jpg")
 	if len(thumbBytes) == 0 {
 		t.Fatalf("missing thumb variant in memfs (keys=%v)", fs.Keys())
 	}
@@ -186,7 +186,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 
 	// 2. card: 200x100 aspect-preserved WebP (valid RIFF/WEBP/VP8L container).
-	cardBytes := fs.File("products/42/shoe-png_card.webp")
+	cardBytes := fs.File("_v/products/42/shoe.png/card.webp")
 	if len(cardBytes) < 25 {
 		t.Fatalf("missing or tiny WebP variant (%d bytes)", len(cardBytes))
 	}
@@ -204,7 +204,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 
 	// 3. hero: 300x150 aspect-preserved PNG.
-	heroBytes := fs.File("products/42/shoe-png_hero.png")
+	heroBytes := fs.File("_v/products/42/shoe.png/hero.png")
 	if len(heroBytes) == 0 {
 		t.Fatal("missing hero PNG variant")
 	}
@@ -382,9 +382,8 @@ func TestVariantKeysNoCollisionAndActualSrcsetWidths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. shoe.jpg and shoe.png in the same folder produce distinct variant keys.
-	// Also upload PNG bytes named "shoe.jpg" to verify FormatOriginal stores at
-	// the exact key VariantKey predicts.
+	// 1. shoe.jpg, shoe.png, and shoe-jpg in the same folder produce distinct
+	// variant keys under "_v/", and uploading into "_v" is rejected.
 	pngBytes := makeTestPNG(t, 100, 200, false) // 1:2 portrait
 	upJPG, err := pipe.Upload(ctx, "products", "shoe.jpg", bytes.NewReader(pngBytes))
 	if err != nil {
@@ -394,8 +393,17 @@ func TestVariantKeysNoCollisionAndActualSrcsetWidths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if upJPG.VariantKeys["thumb"] == upPNG.VariantKeys["thumb"] {
-		t.Fatalf("shoe.jpg and shoe.png collided on variant key %q", upJPG.VariantKeys["thumb"])
+	upDash, err := pipe.Upload(ctx, "products", "shoe-jpg", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upJPG.VariantKeys["thumb"] == upPNG.VariantKeys["thumb"] ||
+		upJPG.VariantKeys["thumb"] == upDash.VariantKeys["thumb"] {
+		t.Fatalf("variant keys collided: jpg=%q png=%q dash=%q",
+			upJPG.VariantKeys["thumb"], upPNG.VariantKeys["thumb"], upDash.VariantKeys["thumb"])
+	}
+	if _, err := pipe.Upload(ctx, "_v/products", "shoe.jpg", bytes.NewReader(pngBytes)); !errors.Is(err, images.ErrInvalidKey) {
+		t.Fatalf("upload to reserved _v prefix = %v, want ErrInvalidKey", err)
 	}
 
 	resJPG, err := pipe.Process(ctx, upJPG.OriginalKey)
@@ -415,9 +423,57 @@ func TestVariantKeysNoCollisionAndActualSrcsetWidths(t *testing.T) {
 	// Result.Srcset emits the actual generated width (50w for 100x200 contained
 	// in 200x100, not the configured max 200w!).
 	gotSrcset := resJPG.Srcset("https://cdn.example", images.FormatJPEG)
-	wantSrcset := "https://cdn.example/products/shoe-jpg_orig.jpg 50w"
+	wantSrcset := "https://cdn.example/_v/products/shoe.jpg/orig.jpg 50w"
 	if gotSrcset != wantSrcset {
 		t.Fatalf("Result.Srcset = %q, want %q", gotSrcset, wantSrcset)
+	}
+}
+
+// A corrupt file stored in fs fails permanently in the job worker and reports
+// the error through OnProcessed instead of silently completing or retrying 3 times.
+func TestCorruptStoredFileNotifiesOnProcessedWithError(t *testing.T) {
+	ctx := context.Background()
+	fs := memfs.New()
+	jm := newTestJobManager(t)
+
+	tmp := filepath.Join(t.TempDir(), "corrupt.png")
+	// Valid PNG header bytes followed by garbage so DecodeConfig/Decode fails.
+	if err := os.WriteFile(tmp, []byte("\x89PNG\r\n\x1a\nnot-really-a-png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Put(ctx, tmp, "broken"); err != nil {
+		t.Fatal(err)
+	}
+
+	gotCh := make(chan images.Result, 4)
+	pipe, err := images.New(fs, jm,
+		images.WithVariants(images.Variant{Name: "sm", Width: 50, Format: images.FormatPNG}),
+		images.WithOnProcessed(func(_ context.Context, res images.Result) {
+			gotCh <- res
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Enqueue(ctx, "broken/corrupt.png"); err != nil {
+		t.Fatal(err)
+	}
+	if err := jm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = jm.Shutdown(stopCtx)
+	}()
+
+	select {
+	case res := <-gotCh:
+		if res.SourceKey != "broken/corrupt.png" || !errors.Is(res.Err, images.ErrInvalidSource) {
+			t.Fatalf("OnProcessed result = %+v, want ErrInvalidSource", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnProcessed failure notification")
 	}
 }
 
@@ -480,7 +536,7 @@ func TestSrcsetAndTemplateFuncs(t *testing.T) {
 	}
 
 	got := images.Srcset("https://cdn.example/media", "products/42/my shoe.jpg", variants[:2]...)
-	want := "https://cdn.example/media/products/42/my%20shoe-jpg_sm.webp 400w, https://cdn.example/media/products/42/my%20shoe-jpg_lg.webp 1200w"
+	want := "https://cdn.example/media/_v/products/42/my%20shoe.jpg/sm.webp 400w, https://cdn.example/media/_v/products/42/my%20shoe.jpg/lg.webp 1200w"
 	if got != want {
 		t.Fatalf("Srcset = %q, want %q", got, want)
 	}
@@ -496,9 +552,9 @@ func TestSrcsetAndTemplateFuncs(t *testing.T) {
 	}
 	html := out.String()
 	for _, sub := range []string{
-		`srcset="https://cdn.example/media/products/42/shoe-jpg_sm.webp 400w, https://cdn.example/media/products/42/shoe-jpg_lg.webp 1200w"`,
-		`src="https://cdn.example/media/products/42/shoe-jpg_thumb.jpg"`,
-		`srcset="https://cdn.example/media/products/42/shoe-jpg_thumb.jpg 160w, https://cdn.example/media/products/42/shoe-jpg_fallback_md.jpg 800w"`,
+		`srcset="https://cdn.example/media/_v/products/42/shoe.jpg/sm.webp 400w, https://cdn.example/media/_v/products/42/shoe.jpg/lg.webp 1200w"`,
+		`src="https://cdn.example/media/_v/products/42/shoe.jpg/thumb.jpg"`,
+		`srcset="https://cdn.example/media/_v/products/42/shoe.jpg/thumb.jpg 160w, https://cdn.example/media/_v/products/42/shoe.jpg/fallback_md.jpg 800w"`,
 	} {
 		if !strings.Contains(html, sub) {
 			t.Errorf("rendered HTML missing %s:\n%s", sub, html)

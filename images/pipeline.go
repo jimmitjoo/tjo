@@ -27,6 +27,7 @@ const (
 	defaultMaxSourceBytes  = 20 << 20   // 20 MiB
 	defaultMaxSourcePixels = 25_000_000 // 25 MP decompression bomb and memory guard
 	processJobType         = "images.process"
+	variantKeyPrefix       = "_v"
 )
 
 var (
@@ -71,10 +72,12 @@ type StoredVariant struct {
 	Bytes  int64
 }
 
-// Result is produced when Process finishes generating variants for a source key.
+// Result is produced when Process finishes generating variants for a source key
+// (or when a queued job fails permanently on a corrupt upload, with Err set).
 type Result struct {
 	SourceKey string
 	Variants  []StoredVariant
+	Err       error
 }
 
 // Pipeline coordinates image uploads, queued variant generation, and storage.
@@ -172,20 +175,29 @@ func New(fs filesystems.FS, jm *jobs.JobManager, opts ...Option) (*Pipeline, err
 	if fs == nil {
 		return nil, errors.New("images: Pipeline requires a non-nil filesystems.FS")
 	}
+	defaultWebP, webpName := defaultWebPEncoderNamed()
 	p := &Pipeline{
 		fs:              fs,
 		jobs:            jm,
 		queueName:       defaultQueueName,
 		maxSourceBytes:  defaultMaxSourceBytes,
 		maxSourcePixels: defaultMaxSourcePixels,
-		webpEncoder:     DefaultWebPEncoder(),
+		webpEncoder:     defaultWebP,
 	}
+	customWebP := false
 	for _, opt := range opts {
 		if opt != nil {
+			before := p.webpEncoder
 			if err := opt(p); err != nil {
 				return nil, err
 			}
+			if fmt.Sprintf("%p", p.webpEncoder) != fmt.Sprintf("%p", before) {
+				customWebP = true
+			}
 		}
+	}
+	if !customWebP && jm != nil {
+		slog.Info("images: webp encoder selected", "encoder", webpName)
 	}
 	if jm != nil {
 		jm.RegisterHandlerFunc(processJobType, p.handleProcessJob)
@@ -298,9 +310,12 @@ func (p *Pipeline) handleProcessJob(ctx context.Context, job *jobs.Job) error {
 	}
 	_, err := p.Process(ctx, sourceKey)
 	if errors.Is(err, ErrInvalidSource) || errors.Is(err, ErrInvalidKey) {
-		// Corrupt uploads or invalid keys will never succeed on retry; fail
-		// permanently instead of re-downloading and re-decoding three times.
+		// Corrupt uploads or invalid keys will never succeed on retry; report
+		// the permanent failure through onProcessed instead of wasting retries.
 		slog.Warn("images: permanently skipping invalid source", "source_key", sourceKey, "error", err)
+		if p.onProcessed != nil {
+			p.onProcessed(ctx, Result{SourceKey: sourceKey, Err: err})
+		}
 		return nil
 	}
 	return err
@@ -408,10 +423,11 @@ func (p *Pipeline) Process(ctx context.Context, sourceKey string) (Result, error
 }
 
 // VariantKey returns the deterministic storage key for variant v derived from
-// sourceKey. The source extension is preserved in the stem so shoe.jpg and
-// shoe.png in the same folder never collide (for example,
-// "products/42/shoe.jpg" + Variant{Name:"thumb", Format:FormatWebP} ->
-// "products/42/shoe-jpg_thumb.webp").
+// sourceKey. Variants live under the reserved "_v/" prefix (rejected for
+// uploads) using the full source key as a directory, so neither distinct
+// originals (shoe.jpg, shoe.png, shoe-jpg) nor uploads and variants can ever
+// collide (for example, "products/42/shoe.jpg" + thumb WebP ->
+// "_v/products/42/shoe.jpg/thumb.webp").
 func VariantKey(sourceKey string, v Variant) string {
 	return VariantKeyForFormat(sourceKey, v.Name, resolvedFormat(sourceKey, v.Format))
 }
@@ -426,18 +442,7 @@ func resolvedFormat(sourceKey string, requested Format) Format {
 // VariantKeyForFormat builds the storage key for a named variant and output format.
 func VariantKeyForFormat(sourceKey, variantName string, format Format) string {
 	clean := strings.TrimPrefix(path.Clean(sourceKey), "/")
-	dir := path.Dir(clean)
-	base := path.Base(clean)
-	ext := path.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	if extTag := strings.ToLower(strings.TrimPrefix(ext, ".")); extTag != "" {
-		stem = stem + "-" + extTag
-	}
-	outName := stem + "_" + variantName + formatExtension(format)
-	if dir == "." || dir == "" {
-		return outName
-	}
-	return path.Join(dir, outName)
+	return path.Join(variantKeyPrefix, clean, variantName+formatExtension(format))
 }
 
 func (p *Pipeline) checkDimensions(w, h int) error {
@@ -497,6 +502,9 @@ func cleanStorageFolder(folder string) (string, error) {
 	clean := strings.TrimPrefix(path.Clean(trimmed), "/")
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("%w: invalid folder %q", ErrInvalidKey, folder)
+	}
+	if clean == variantKeyPrefix || strings.HasPrefix(clean, variantKeyPrefix+"/") {
+		return "", fmt.Errorf("%w: folder %q uses reserved variant prefix %q", ErrInvalidKey, folder, variantKeyPrefix)
 	}
 	return clean, nil
 }
