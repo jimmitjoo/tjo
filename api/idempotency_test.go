@@ -995,3 +995,52 @@ func (nonLockingCache) Set(context.Context, string, any, ...int) error         {
 func (nonLockingCache) Forget(context.Context, string) error                   { return nil }
 func (nonLockingCache) EmptyByMatch(context.Context, string) error             { return nil }
 func (nonLockingCache) Flush(context.Context) error                            { return nil }
+
+// slowRecheck delays the second read of the store: the double-check the
+// middleware makes after taking the lock, as a slow store does under load.
+type slowRecheck struct {
+	*cache.SQLCache
+	gets  atomic.Int32
+	delay time.Duration
+}
+
+func (s *slowRecheck) Get(ctx context.Context, key string) (any, error) {
+	if s.gets.Add(1) == 2 {
+		time.Sleep(s.delay)
+	}
+	return s.SQLCache.Get(ctx, key)
+}
+
+// The lock's lifetime counts from when it was taken, not from when the
+// handler starts. A slow read in between used to leave the renewer believing
+// the lock had a full TTL left, so its first renewal came after the lock had
+// expired and the handler was cancelled (a flaky test under CI load).
+func TestIdempotencyRenewsFromWhenTheLockWasTaken(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "idemp.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	sc := cache.NewSQLCache(db, cache.DialectSQLite, "idemp:")
+	if err := sc.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The lock lives 300ms; the read after it is taken costs 220ms, so a
+	// renewal timed from after that read (220 + 100ms) comes too late.
+	store := &slowRecheck{SQLCache: sc, delay: 220 * time.Millisecond}
+
+	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-r.Context().Done():
+			t.Errorf("handler cancelled: %v", context.Cause(r.Context()))
+		}
+		w.WriteHeader(http.StatusCreated)
+	}, WithIdempotencyLockTTL(300*time.Millisecond), WithIdempotencyConcurrentWait(0))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, authPost("/orders", `{}`, "slow-recheck", "alice"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+}
