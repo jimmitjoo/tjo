@@ -1,6 +1,7 @@
 package render
 
 import (
+	"context"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -322,4 +324,53 @@ func TestTemplateDataHasNoLegacyMaps(t *testing.T) {
 	if _, ok := reflect.TypeOf(Render{}).FieldByName("JetViews"); ok {
 		t.Error("Render still exposes JetViews")
 	}
+}
+
+func TestRender_CanTemplateHelper(t *testing.T) {
+	type post struct {
+		Title   string
+		OwnerID string
+	}
+
+	gate := authz.New()
+	authz.PolicyFor(gate, "posts", func(_ context.Context, actor authz.Actor, ability string, p post) bool {
+		return ability == "edit" && p.OwnerID == actor.ID
+	})
+
+	renderer := &Render{
+		Debug: false,
+		Views: fstest.MapFS{
+			"post.html": {Data: []byte(`<h1>{{.Data.Title}}</h1>{{if can "edit" .Data}}<a href="/edit">Edit</a>{{end}}`)},
+		},
+	}
+
+	p := post{Title: "Hello", OwnerID: "alice"}
+
+	t.Run("owner sees edit link", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/posts/1", nil)
+		ctx := authz.WithGate(r.Context(), gate)
+		ctx = authz.WithActor(ctx, authz.Actor{ID: "alice"})
+		w := httptest.NewRecorder()
+
+		require.NoError(t, renderer.Page(w, r.WithContext(ctx), "post", p))
+		assert.Contains(t, w.Body.String(), `<a href="/edit">Edit</a>`)
+	})
+
+	t.Run("other user does not see edit link", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/posts/1", nil)
+		ctx := authz.WithGate(r.Context(), gate)
+		ctx = authz.WithActor(ctx, authz.Actor{ID: "bob"})
+		w := httptest.NewRecorder()
+
+		require.NoError(t, renderer.Page(w, r.WithContext(ctx), "post", p))
+		assert.NotContains(t, w.Body.String(), `<a href="/edit">Edit</a>`)
+	})
+
+	t.Run("unauthenticated fails closed", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/posts/1", nil)
+		w := httptest.NewRecorder()
+
+		require.NoError(t, renderer.Page(w, r, "post", p))
+		assert.NotContains(t, w.Body.String(), `<a href="/edit">Edit</a>`)
+	})
 }

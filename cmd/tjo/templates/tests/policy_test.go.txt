@@ -1,0 +1,69 @@
+package policies
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/authz"
+)
+
+func Test$POLICYNAME$Policy(t *testing.T) {
+	gate := authz.New()
+	authz.PolicyFor(gate, "$POLICYRESOURCE$", $POLICYNAME$Policy{}.Can)
+
+	r := chi.NewRouter()
+	r.Use(gate.Attach)
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if id := req.Header.Get("X-Test-User"); id != "" {
+				req = req.WithContext(authz.WithActor(req.Context(), authz.Actor{
+					ID:   id,
+					Role: req.Header.Get("X-Test-Role"),
+				}))
+			}
+			next.ServeHTTP(w, req)
+		})
+	})
+
+	r.With(gate.Require("delete", func(*http.Request) (any, error) {
+		return authz.Resource{Name: "$POLICYRESOURCE$"}, nil
+	})).Delete("/$POLICYRESOURCE$/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t.Run("owner can delete", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/$POLICYRESOURCE$/1", nil)
+		req.Header.Set("X-Test-User", "u-owner")
+		req.Header.Set("X-Test-Role", "owner")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("member cannot delete", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/$POLICYRESOURCE$/1", nil)
+		req.Header.Set("X-Test-User", "u-member")
+		req.Header.Set("X-Test-Role", "member")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("unauthenticated cannot delete", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/$POLICYRESOURCE$/1", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	})
+}

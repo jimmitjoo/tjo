@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/jimmitjoo/tjo/auth"
+	"github.com/jimmitjoo/tjo/authz"
 )
 
 // Action is what a request is trying to do.
@@ -128,6 +129,49 @@ func RoleAuthorizer(store auth.OrganizationStore, perms auth.Permissions, who Or
 		}
 
 		if err := auth.Authorize(ctx, store, perms, orgID, accountID, permission); err != nil {
+			return ErrForbidden
+		}
+		return nil
+	})
+}
+
+// PolicyAuthorizer implements Authorizer on top of an authz.Gate so the admin
+// panel and application handlers share the same policies.
+//
+// resolve extracts the authz.Actor for an incoming admin request; returning an
+// error or an unauthenticated Actor yields ErrUnauthenticated (404 in admin,
+// keeping the panel invisible to anonymous visitors). When resolve is nil,
+// PolicyAuthorizer reads the actor already attached to ctx via authz.WithActor.
+func PolicyAuthorizer(gate *authz.Gate, resolve func(ctx Context) (authz.Actor, error)) Authorizer {
+	return AuthorizerFunc(func(ctx Context, q Query) error {
+		if gate == nil {
+			return ErrUnauthenticated
+		}
+
+		var (
+			actor authz.Actor
+			err   error
+		)
+		if resolve != nil {
+			actor, err = resolve(ctx)
+			if err != nil || !actor.IsAuthenticated() {
+				return ErrUnauthenticated
+			}
+		} else {
+			var ok bool
+			actor, ok = authz.ActorFrom(ctx)
+			if !ok || !actor.IsAuthenticated() {
+				return ErrUnauthenticated
+			}
+		}
+
+		checkCtx := authz.WithActor(ctx, actor)
+		res := authz.Resource{
+			Name:   q.Resource,
+			Field:  q.Field,
+			Record: q.Record,
+		}
+		if !gate.Allows(checkCtx, string(q.Action), res) {
 			return ErrForbidden
 		}
 		return nil

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/authz"
 	_ "modernc.org/sqlite"
 )
 
@@ -669,4 +670,100 @@ func TestInvalidResourcesAreRefused(t *testing.T) {
 			t.Errorf("%s was accepted", name)
 		}
 	}
+}
+
+// PolicyAuthorizer bridges admin.Authorizer onto authz.Gate so admin panels
+// and application handlers evaluate one shared policy.
+func TestPolicyAuthorizerSharesRulesWithApp(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+
+		gate := authz.New()
+		authz.PolicyFor(gate, "articles", func(ctx context.Context, actor authz.Actor, ability string, _ Article) bool {
+			if authz.FieldFrom(ctx) == "views" && ability == string(ActionUpdate) {
+				return actor.HasRole("owner")
+			}
+			switch ability {
+			case string(ActionList), string(ActionView):
+				return actor.HasRole("owner", "editor")
+			case string(ActionUpdate):
+				return actor.HasRole("owner", "editor")
+			case string(ActionDelete):
+				return actor.HasRole("owner")
+			default:
+				return false
+			}
+		})
+
+		authorizer := PolicyAuthorizer(gate, func(ctx Context) (authz.Actor, error) {
+			id := ctx.Request.Header.Get("X-User")
+			if id == "" {
+				return authz.Actor{}, nil
+			}
+			return authz.Actor{ID: id, Role: ctx.Request.Header.Get("X-Role")}, nil
+		})
+
+		h := testPanel(db, driver, authorizer).Handler("/admin")
+
+		// Anonymous visitor gets 404 (admin stealth preserved).
+		anon := httptest.NewRequest(http.MethodGet, "/r/articles", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, anon)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("anonymous admin list = %d, want 404", rec.Code)
+		}
+
+		// Signed-in viewer without role gets 403.
+		viewer := httptest.NewRequest(http.MethodGet, "/r/articles", nil)
+		viewer.Header.Set("X-User", "u-viewer")
+		viewer.Header.Set("X-Role", "viewer")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, viewer)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("viewer admin list = %d, want 403", rec.Code)
+		}
+
+		// Editor can list (200) but cannot delete (403).
+		editorList := httptest.NewRequest(http.MethodGet, "/r/articles", nil)
+		editorList.Header.Set("X-User", "u-editor")
+		editorList.Header.Set("X-Role", "editor")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, editorList)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("editor admin list = %d, want 200", rec.Code)
+		}
+
+		editorDelete := httptest.NewRequest(http.MethodPost, "/r/articles/1/delete", nil)
+		editorDelete.Header.Set("X-User", "u-editor")
+		editorDelete.Header.Set("X-Role", "editor")
+		editorDelete.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, editorDelete)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("editor admin delete = %d, want 403", rec.Code)
+		}
+
+		// The exact same gate governs an application HTTP route.
+		appRoute := gate.Require(string(ActionDelete), func(*http.Request) (any, error) {
+			return authz.Resource{Name: "articles"}, nil
+		})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		reqEditor := httptest.NewRequest(http.MethodDelete, "/api/articles/1", nil)
+		reqEditor = reqEditor.WithContext(authz.WithActor(reqEditor.Context(), authz.Actor{ID: "u-editor", Role: "editor"}))
+		rec = httptest.NewRecorder()
+		appRoute.ServeHTTP(rec, reqEditor)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("editor app delete = %d, want 403", rec.Code)
+		}
+
+		reqOwner := httptest.NewRequest(http.MethodDelete, "/api/articles/1", nil)
+		reqOwner = reqOwner.WithContext(authz.WithActor(reqOwner.Context(), authz.Actor{ID: "u-owner", Role: "owner"}))
+		rec = httptest.NewRecorder()
+		appRoute.ServeHTTP(rec, reqOwner)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("owner app delete = %d, want 200", rec.Code)
+		}
+	})
 }

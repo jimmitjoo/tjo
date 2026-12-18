@@ -28,6 +28,17 @@ major version is 0, breaking changes may land in a minor release.
   `TemplateData`; passwords, the CSRF token, files and values over 1 KB are
   never flashed back. Form strings are bound as sent (not trimmed), like JSON;
   `required` trims only to decide whether a field is blank.
+- **Authorization policies and gates (`#148`)**: new standalone,
+  stdlib-only package `authz` with fail-closed named gates (`Gate.Define`),
+  typed per-model policies (`authz.PolicyFor[T]`), `Before` hooks,
+  guest-capable rules, panic-on-misregistration checks, request middleware
+  (`Gate.Attach`, `Gate.Require` returning 401/403 JSON, optional `LoginURL`
+  redirect, or a custom `OnDeny` handler while logging denials via `log/slog`),
+  `auth` organization/role/scope actor resolution (`auth.ActorForOrganization`,
+  `auth.ActorMiddleware`), admin panel integration (`admin.PolicyAuthorizer`),
+  the `{{ if can "ability" .Data.Subject }}` template helper in `render`,
+  `tjo make policy <Name>` code and test generation, and
+  [docs/authorization.md](docs/authorization.md).
 
 ### Fixed
 

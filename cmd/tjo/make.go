@@ -217,6 +217,9 @@ func doMake(arg2, arg3 string) error {
 	case "middleware":
 		return doMiddleware(arg3)
 
+	case "policy":
+		return doPolicy(arg3)
+
 	case "test":
 		return doTest(arg3)
 
@@ -302,6 +305,50 @@ func handlerTest(name string) string {
 	).Replace(string(test))
 }
 
+func doPolicy(name string) error {
+	if name == "" {
+		return errors.New("you must give the policy a name")
+	}
+
+	rootPath := getRootPath()
+	dir := filepath.Join(rootPath, "policies")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	plur := pluralize.NewClient()
+	camel := strcase.ToCamel(name)
+	snake := strcase.ToSnake(name)
+	resource := strings.ToLower(plur.Plural(snake))
+
+	fileName := filepath.Join(dir, snake+"_policy.go")
+	if fileExists(fileName) {
+		return errors.New(fileName + " already exists.")
+	}
+
+	data, err := templateFS.ReadFile("templates/policies/policy.go.txt")
+	if err != nil {
+		return err
+	}
+	replacer := strings.NewReplacer(
+		"$POLICYNAME$", camel,
+		"$POLICYRESOURCE$", resource,
+	)
+	if err := os.WriteFile(fileName, []byte(replacer.Replace(string(data))), 0644); err != nil {
+		return err
+	}
+
+	testFileName := filepath.Join(dir, snake+"_policy_test.go")
+	if fileExists(testFileName) {
+		return nil
+	}
+	testData, err := templateFS.ReadFile("templates/tests/policy_test.go.txt")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(testFileName, []byte(replacer.Replace(string(testData))), 0644)
+}
+
 func doMigration(name string) error {
 	if name == "" {
 		return errors.New("migration name is required")
@@ -338,12 +385,12 @@ func doMigration(name string) error {
 	if err != nil {
 		return err
 	}
-	
+
 	err = reformatMigration(migrationDownFile, name)
 	if err != nil {
 		return err
 	}
-	
+
 	return nil
 }
 
@@ -359,7 +406,7 @@ func reformatMigration(migrationFile string, tableName string) error {
 			return err
 		}
 	}
-	
+
 	return nil
 }
 
@@ -480,7 +527,7 @@ func doAPIController(name string) error {
 	rootPath := getRootPath()
 	controllerName := strcase.ToCamel(name)
 	fileName := rootPath + "/controllers/" + strings.ToLower(name) + "_controller.go"
-	
+
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
@@ -507,16 +554,16 @@ func doAPIController(name string) error {
 	}
 
 	color.Green("API Controller created: %s", fileName)
-	
+
 	// Also create the test file
 	testFileName := rootPath + "/controllers/" + strings.ToLower(name) + "_controller_test.go"
-	
+
 	testData, err := templateFS.ReadFile("templates/tests/api_controller_test.go.txt")
 	if err == nil {
 		test := string(testData)
 		test = strings.ReplaceAll(test, "$CONTROLLERNAME$", controllerName)
 		test = strings.ReplaceAll(test, "$ROUTE_PREFIX$", pluralize.NewClient().Plural(strings.ToLower(name)))
-		
+
 		err = os.WriteFile(testFileName, []byte(test), 0644)
 		if err == nil {
 			color.Green("Test file created: %s", testFileName)
@@ -535,7 +582,7 @@ func doResourceController(name string) error {
 	rootPath := getRootPath()
 	controllerName := strcase.ToCamel(name)
 	fileName := rootPath + "/handlers/" + strings.ToLower(name) + "_handlers.go"
-	
+
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
@@ -555,10 +602,10 @@ func doResourceController(name string) error {
 	}
 
 	color.Green("Resource Controller created: %s", fileName)
-	
+
 	// Also create the test file
 	testFileName := rootPath + "/handlers/" + strings.ToLower(name) + "_handlers_test.go"
-	
+
 	testData, err := templateFS.ReadFile("templates/tests/resource_test.go.txt")
 	if err == nil {
 		test := string(testData)
@@ -583,7 +630,7 @@ func doMiddleware(name string) error {
 	rootPath := getRootPath()
 	middlewareName := strcase.ToCamel(name)
 	fileName := rootPath + "/middleware/" + strings.ToLower(name) + ".go"
-	
+
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
@@ -626,7 +673,7 @@ func doTest(name string) error {
 
 	rootPath := getRootPath()
 	fileName := rootPath + "/handlers/" + strings.ToLower(name) + "_test.go"
-	
+
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
@@ -643,18 +690,18 @@ func doTest(name string) error {
 // doDocker creates Docker configuration files
 func doDocker() error {
 	files := map[string]string{
-		"Dockerfile":              "templates/docker/Dockerfile.txt",
-		"Dockerfile.dev":          "templates/docker/Dockerfile.dev.txt",
-		"docker-compose.yml":      "templates/docker/docker-compose.yml.txt",
-		"docker-compose.dev.yml":  "templates/docker/docker-compose.dev.yml.txt",
-		"nginx.conf":              "templates/docker/nginx.conf.txt",
-		".air.toml":               "templates/docker/air.toml.txt",
+		"Dockerfile":             "templates/docker/Dockerfile.txt",
+		"Dockerfile.dev":         "templates/docker/Dockerfile.dev.txt",
+		"docker-compose.yml":     "templates/docker/docker-compose.yml.txt",
+		"docker-compose.dev.yml": "templates/docker/docker-compose.dev.yml.txt",
+		"nginx.conf":             "templates/docker/nginx.conf.txt",
+		".air.toml":              "templates/docker/air.toml.txt",
 	}
 
 	rootPath := getRootPath()
 	for fileName, templatePath := range files {
 		filePath := rootPath + "/" + fileName
-		
+
 		if fileExists(filePath) {
 			color.Yellow("File %s already exists, skipping...", fileName)
 			continue
@@ -694,15 +741,15 @@ func doDocker() error {
 // which ships the app itself; the name is qualified so the two do not collide.
 func doMakeDeployScripts() error {
 	files := map[string]string{
-		"deploy.sh":                       "templates/deploy/deploy.sh.txt",
-		".github/workflows/deploy.yml":   "templates/deploy/github-actions.yml.txt",
-		"Makefile":                       "templates/deploy/Makefile.txt",
+		"deploy.sh":                    "templates/deploy/deploy.sh.txt",
+		".github/workflows/deploy.yml": "templates/deploy/github-actions.yml.txt",
+		"Makefile":                     "templates/deploy/Makefile.txt",
 	}
 
 	rootPath := getRootPath()
 	for fileName, templatePath := range files {
 		filePath := rootPath + "/" + fileName
-		
+
 		// Create directory if it doesn't exist
 		dir := rootPath + "/" + strings.Join(strings.Split(fileName, "/")[:len(strings.Split(fileName, "/"))-1], "/")
 		if dir != rootPath+"/" {
@@ -710,7 +757,7 @@ func doMakeDeployScripts() error {
 				return err
 			}
 		}
-		
+
 		if fileExists(filePath) {
 			color.Yellow("File %s already exists, skipping...", fileName)
 			continue
