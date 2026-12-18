@@ -1,0 +1,865 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/alexedwards/scs/v2"
+	"github.com/jimmitjoo/tjo/authz"
+	"github.com/jimmitjoo/tjo/cache"
+	"github.com/jimmitjoo/tjo/session"
+)
+
+const (
+	// IdempotencyKeyHeader is the request header carrying the client's
+	// idempotency key (Stripe / IETF draft-ietf-httpapi-idempotency-key-header).
+	IdempotencyKeyHeader = "Idempotency-Key"
+
+	// IdempotencyReplayedHeader is set to "true" on responses served from the
+	// idempotency cache rather than a fresh handler execution.
+	IdempotencyReplayedHeader = "Idempotency-Replayed"
+
+	defaultIdempotencyTTL             = 24 * time.Hour
+	defaultIdempotencyLockTTL         = 30 * time.Second
+	defaultIdempotencyConcurrentWait  = 5 * time.Second
+	defaultIdempotencyMaxRequestBody  = 1 << 20 // 1 MiB
+	defaultIdempotencyMaxResponseBody = 1 << 20 // 1 MiB
+	maxIdempotencyKeyLen              = 255
+	idempotencySaveTimeout            = 5 * time.Second
+	idempotencyPollInterval           = 25 * time.Millisecond
+)
+
+var (
+	// ErrIdempotencyStoreRequired is returned by NewIdempotency when store is nil.
+	ErrIdempotencyStoreRequired = errors.New("api: idempotency middleware requires a cache.Cache")
+
+	// ErrIdempotencyLockerRequired is returned by NewIdempotency when neither
+	// store nor WithIdempotencyLocker provides a cache.Locker.
+	ErrIdempotencyLockerRequired = errors.New("api: idempotency middleware requires a cache.Locker")
+)
+
+type idempotencyConfig struct {
+	store           cache.Cache
+	locker          cache.Locker
+	ttl             time.Duration
+	lockTTL         time.Duration
+	concurrentWait  time.Duration
+	methods         map[string]bool
+	callerID        func(*http.Request) string
+	requireKey      bool
+	maxRequestBody  int64
+	maxResponseBody int
+}
+
+// IdempotencyOption configures the Idempotency middleware.
+type IdempotencyOption func(*idempotencyConfig)
+
+// WithIdempotencyTTL sets how long stored responses are kept for replay.
+// Defaults to 24 hours.
+func WithIdempotencyTTL(d time.Duration) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		if d > 0 {
+			c.ttl = d
+		}
+	}
+}
+
+// WithIdempotencyLockTTL sets the TTL of the in-flight distributed lock.
+// Running handlers renew the lock automatically before expiry. Defaults to 30s.
+func WithIdempotencyLockTTL(d time.Duration) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		if d > 0 {
+			c.lockTTL = d
+		}
+	}
+}
+
+// WithIdempotencyConcurrentWait sets how long a concurrent duplicate request
+// waits for the first request to finish before returning 409 Conflict. Set to 0
+// to return 409 Conflict immediately. Defaults to 5 seconds.
+func WithIdempotencyConcurrentWait(d time.Duration) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		if d >= 0 {
+			c.concurrentWait = d
+		}
+	}
+}
+
+// WithIdempotencyMethods sets which HTTP methods the middleware intercepts.
+// Defaults to POST.
+func WithIdempotencyMethods(methods ...string) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		m := make(map[string]bool, len(methods))
+		for _, method := range methods {
+			method = strings.ToUpper(strings.TrimSpace(method))
+			if method != "" {
+				m[method] = true
+			}
+		}
+		if len(m) > 0 {
+			c.methods = m
+		}
+	}
+}
+
+// WithIdempotencyCaller sets a function that extracts a stable caller identity
+// (such as an authenticated user ID from the session or an API client ID) used
+// to scope idempotency keys so distinct callers never collide or read each
+// other's responses.
+//
+// When unset, the middleware reads the authenticated actor from authz.ActorFrom
+// (using OrganizationID and ID). For standard session-based tjo apps, pass
+// WithIdempotencySession(app.HTTP.Session) (or WithIdempotencyCaller(SessionCaller(app.HTTP.Session))).
+// If the caller identity is empty, the request fails closed with 400 Bad Request
+// rather than sharing an anonymous scope. Mount this middleware AFTER
+// authentication middleware.
+func WithIdempotencyCaller(fn func(*http.Request) string) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		c.callerID = fn
+	}
+}
+
+// WithIdempotencySession configures the middleware to scope idempotency keys by
+// the authenticated actor (authz.ActorFrom) or the signed-in session's "userID"
+// in sess (app.HTTP.Session).
+func WithIdempotencySession(sess *scs.SessionManager) IdempotencyOption {
+	return WithIdempotencyCaller(SessionCaller(sess))
+}
+
+// SessionCaller returns a caller-identity function for WithIdempotencyCaller
+// that checks authz.ActorFrom(ctx) first and falls back to the signed-in user's
+// session.KeyUserID ("userID") in sess (app.HTTP.Session). Unauthenticated
+// requests return "" so the middleware fails closed with 400 Bad Request.
+func SessionCaller(sess *scs.SessionManager) func(*http.Request) string {
+	return func(r *http.Request) string {
+		if actor := defaultIdempotencyCaller(r); actor != "" {
+			return actor
+		}
+		if sess == nil {
+			return ""
+		}
+		val, ok := sessionUserID(r.Context(), sess)
+		if !ok {
+			return ""
+		}
+		switch v := val.(type) {
+		case nil:
+			return ""
+		case string:
+			v = strings.TrimSpace(v)
+			if v == "" {
+				return ""
+			}
+			return "session:" + v
+		case int:
+			if v == 0 {
+				return ""
+			}
+			return fmt.Sprintf("session:%d", v)
+		case int64:
+			if v == 0 {
+				return ""
+			}
+			return fmt.Sprintf("session:%d", v)
+		case uint:
+			if v == 0 {
+				return ""
+			}
+			return fmt.Sprintf("session:%d", v)
+		case uint64:
+			if v == 0 {
+				return ""
+			}
+			return fmt.Sprintf("session:%d", v)
+		default:
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s == "" || s == "0" {
+				return ""
+			}
+			return "session:" + s
+		}
+	}
+}
+
+func sessionUserID(ctx context.Context, sess *scs.SessionManager) (val any, ok bool) {
+	defer func() {
+		// scs panics if SessionLoad middleware was not mounted on this route.
+		// Fail closed with an empty caller rather than crashing the request.
+		if rec := recover(); rec != nil {
+			slog.Warn("api: SessionCaller called without session middleware in context", "panic", rec)
+			val, ok = nil, false
+		}
+	}()
+	if !sess.Exists(ctx, session.KeyUserID) {
+		return nil, false
+	}
+	return sess.Get(ctx, session.KeyUserID), true
+}
+
+// WithIdempotencyLocker sets an explicit cache.Locker when store itself does
+// not implement cache.Locker.
+func WithIdempotencyLocker(l cache.Locker) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		c.locker = l
+	}
+}
+
+// WithIdempotencyRequireKey rejects requests on covered methods that omit the
+// Idempotency-Key header with 400 Bad Request.
+func WithIdempotencyRequireKey() IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		c.requireKey = true
+	}
+}
+
+// WithIdempotencyMaxRequestBody caps the request body buffered for
+// fingerprinting. Larger bodies are rejected with 413 Request Entity Too Large.
+// Defaults to 1 MiB.
+func WithIdempotencyMaxRequestBody(n int64) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		if n > 0 {
+			c.maxRequestBody = n
+		}
+	}
+}
+
+// WithIdempotencyMaxResponseBody caps the response body buffered for caching.
+// Larger responses are still written in full to the caller but are not cached.
+// Defaults to 1 MiB.
+func WithIdempotencyMaxResponseBody(n int) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		if n > 0 {
+			c.maxResponseBody = n
+		}
+	}
+}
+
+type idempotencyRecord struct {
+	Fingerprint   string      `json:"fingerprint"`
+	Status        int         `json:"status,omitempty"`
+	Headers       http.Header `json:"headers,omitempty"`
+	Body          []byte      `json:"body,omitempty"`
+	NotReplayable bool        `json:"not_replayable,omitempty"`
+}
+
+// NewIdempotency builds an Idempotency-Key middleware backed by store and its
+// cache.Locker. Returns an error if store is nil or no cache.Locker is
+// available, so misconfiguration fails closed at boot.
+func NewIdempotency(store cache.Cache, opts ...IdempotencyOption) (func(http.Handler) http.Handler, error) {
+	cfg := &idempotencyConfig{
+		store:           store,
+		ttl:             defaultIdempotencyTTL,
+		lockTTL:         defaultIdempotencyLockTTL,
+		concurrentWait:  defaultIdempotencyConcurrentWait,
+		methods:         map[string]bool{http.MethodPost: true},
+		callerID:        defaultIdempotencyCaller,
+		maxRequestBody:  defaultIdempotencyMaxRequestBody,
+		maxResponseBody: defaultIdempotencyMaxResponseBody,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cfg)
+		}
+	}
+	if cfg.store == nil {
+		return nil, ErrIdempotencyStoreRequired
+	}
+	if cfg.locker == nil {
+		if l, ok := cfg.store.(cache.Locker); ok {
+			cfg.locker = l
+		}
+	}
+	if cfg.locker == nil {
+		return nil, ErrIdempotencyLockerRequired
+	}
+	if cfg.callerID == nil {
+		cfg.callerID = defaultIdempotencyCaller
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cfg.serveHTTP(w, r, next)
+		})
+	}, nil
+}
+
+// Idempotency returns a chi/net/http middleware enforcing Idempotency-Key on
+// POST (or configured) requests. If store is nil or does not provide a
+// cache.Locker, the middleware fails closed with 503 Service Unavailable
+// instead of silently allowing duplicate executions.
+func Idempotency(store cache.Cache, opts ...IdempotencyOption) func(http.Handler) http.Handler {
+	mw, err := NewIdempotency(store, opts...)
+	if err == nil {
+		return mw
+	}
+	slog.Error("api: idempotency middleware misconfigured; failing closed", "error", err)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Still inspect whether the request would be covered by idempotency.
+			if r.Header.Get(IdempotencyKeyHeader) != "" || r.Method == http.MethodPost {
+				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is not configured", nil)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func defaultIdempotencyCaller(r *http.Request) string {
+	actor, ok := authz.ActorFrom(r.Context())
+	if !ok || !actor.IsAuthenticated() {
+		return ""
+	}
+	if actor.OrganizationID != "" {
+		return "actor:" + actor.OrganizationID + ":" + actor.ID
+	}
+	return "actor:" + actor.ID
+}
+
+// isCacheableIdempotencyStatus reports whether a response status should be
+// stored for replay. Following Stripe's model, only 2xx successes and
+// deterministic client errors (400, 404, 422) are cached; transient failures
+// (401, 403, 408, 409, 429 and all 5xx) are not cached so clients can retry
+// with the same Idempotency-Key once auth, rate limits or outages clear.
+func isCacheableIdempotencyStatus(status int) bool {
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		return true
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateIdempotencyKey(values []string) (string, bool, error) {
+	if len(values) == 0 {
+		return "", false, nil
+	}
+	if len(values) > 1 {
+		return "", true, errors.New("multiple Idempotency-Key headers are not allowed")
+	}
+	key := strings.TrimSpace(values[0])
+	if key == "" {
+		return "", true, errors.New("Idempotency-Key header cannot be empty")
+	}
+	if len(key) > maxIdempotencyKeyLen {
+		return "", true, fmt.Errorf("Idempotency-Key header exceeds %d bytes", maxIdempotencyKeyLen)
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] == 0x7f {
+			return "", true, errors.New("Idempotency-Key header contains invalid control characters")
+		}
+	}
+	return key, true, nil
+}
+
+func idempotencyCacheKeys(caller, key string) (resKey, lockKey string) {
+	// Length-prefix both components before hashing so distinct (caller, key)
+	// pairs can never collide and raw keys/tokens never appear in store keys.
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%s:%d:%s", len(caller), caller, len(key), key)
+	digest := hex.EncodeToString(h.Sum(nil))
+	return "idemp:res:" + digest, "idemp:lock:" + digest
+}
+
+func requestFingerprint(r *http.Request, body []byte) string {
+	h := sha256.New()
+	h.Write([]byte(r.Method))
+	h.Write([]byte{0})
+	h.Write([]byte(r.URL.Path))
+	h.Write([]byte{0})
+	h.Write([]byte(r.URL.RawQuery))
+	h.Write([]byte{0})
+	h.Write(body)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	if !c.methods[r.Method] {
+		next.ServeHTTP(w, r)
+		return
+	}
+
+	key, present, err := validateIdempotencyKey(r.Header.Values(IdempotencyKeyHeader))
+	if err != nil {
+		Error(w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", err.Error(), nil)
+		return
+	}
+	if !present {
+		if c.requireKey {
+			Error(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required", nil)
+			return
+		}
+		next.ServeHTTP(w, r)
+		return
+	}
+
+	// Read and bound the request body so we can fingerprint it and restore
+	// r.Body for downstream handlers.
+	var bodyBytes []byte
+	if r.Body != nil {
+		limited := io.LimitReader(r.Body, c.maxRequestBody+1)
+		raw, readErr := io.ReadAll(limited)
+		_ = r.Body.Close()
+		if readErr != nil {
+			Error(w, http.StatusBadRequest, "INVALID_REQUEST_BODY", "Could not read request body", nil)
+			return
+		}
+		if int64(len(raw)) > c.maxRequestBody {
+			Error(w, http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "Request body exceeds idempotency limit", nil)
+			return
+		}
+		bodyBytes = raw
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	}
+
+	caller := strings.TrimSpace(c.callerID(r))
+	if caller == "" {
+		slog.Warn("api: idempotency middleware rejected request without caller identity; mount after auth or set WithIdempotencyCaller",
+			"path", r.URL.Path)
+		Error(w, http.StatusBadRequest, "IDEMPOTENCY_CALLER_REQUIRED",
+			"Idempotency-Key requires an authenticated caller", nil)
+		return
+	}
+
+	resKey, lockKey := idempotencyCacheKeys(caller, key)
+	fp := requestFingerprint(r, bodyBytes)
+
+	// Fast path: check for an already completed response.
+	if rec, ok, err := c.loadRecord(r.Context(), resKey); err != nil {
+		slog.Error("api: idempotency store read failed", "error", err)
+		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
+		return
+	} else if ok {
+		replayOrConflict(w, rec, fp)
+		return
+	}
+
+	// Acquire the distributed lock for this (caller, key) pair, waiting up to
+	// concurrentWait if another request is currently executing.
+	lk, rec, handled := c.acquireOrWait(w, r, resKey, lockKey)
+	if handled {
+		return
+	}
+	if rec != nil {
+		replayOrConflict(w, rec, fp)
+		return
+	}
+
+	// Double-check after acquiring the lock in case the prior holder finished
+	// and released the lock right between our initial Get and Lock.
+	if existing, ok, err := c.loadRecord(r.Context(), resKey); err != nil {
+		c.releaseLock(lk)
+		slog.Error("api: idempotency store read failed after lock", "error", err)
+		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
+		return
+	} else if ok {
+		c.releaseLock(lk)
+		replayOrConflict(w, existing, fp)
+		return
+	}
+
+	// Run the handler while keeping the distributed lock extended. If the lock
+	// is lost mid-flight, cancel the handler's context and do not overwrite the
+	// cache entry.
+	handlerCtx, cancelHandler := context.WithCancelCause(r.Context())
+	defer cancelHandler(nil)
+
+	var lockLost atomic.Bool
+	stopExtender := startIdempotencyLockExtender(lk, c.lockTTL, func(cause error) {
+		lockLost.Store(true)
+		cancelHandler(cause)
+	})
+
+	buf := newResponseBuffer(w, c.maxResponseBody)
+	completed := false
+	defer func() {
+		stopExtender()
+		if !completed {
+			// Handler panicked; release the lock without storing a response.
+			c.releaseLock(lk)
+		}
+	}()
+
+	next.ServeHTTP(buf, r.WithContext(handlerCtx))
+	completed = true
+	stopExtender()
+
+	status := buf.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+
+	// Persist deterministic responses BEFORE releasing the lock so any waiting
+	// duplicate sees the stored record immediately upon wake-up. Use a detached
+	// context so a client disconnect after the side effect does not drop it.
+	//
+	// If the response exceeded MaxResponseBody, store a small NotReplayable
+	// sentinel so retries get 409 instead of running the side effect again.
+	// If storing fails after a cacheable side effect, keep the lock held until
+	// lockTTL expires rather than releasing it immediately.
+	keepLock := false
+	if isCacheableIdempotencyStatus(status) && !lockLost.Load() {
+		var record *idempotencyRecord
+		if buf.overflow {
+			slog.Warn("api: idempotency response exceeded MaxResponseBody; storing non-replayable marker",
+				"path", r.URL.Path, "limit", c.maxResponseBody)
+			record = &idempotencyRecord{
+				Fingerprint:   fp,
+				NotReplayable: true,
+			}
+		} else {
+			record = &idempotencyRecord{
+				Fingerprint: fp,
+				Status:      status,
+				Headers:     cloneCacheableHeaders(buf.headers),
+				Body:        buf.body.Bytes(),
+			}
+		}
+		if err := c.saveRecord(resKey, record); err != nil {
+			slog.Error("api: could not store idempotency response; retaining lock until TTL", "error", err)
+			keepLock = true
+		}
+	}
+
+	if !keepLock {
+		c.releaseLock(lk)
+	}
+
+	if !buf.overflow {
+		buf.flushTo(w)
+	}
+}
+
+func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request, resKey, lockKey string) (*cache.Lock, *idempotencyRecord, bool) {
+	ctx := r.Context()
+	lk, err := c.locker.Lock(ctx, lockKey, c.lockTTL)
+	if err == nil {
+		return lk, nil, false
+	}
+	if !errors.Is(err, cache.ErrLockNotAcquired) {
+		slog.Error("api: idempotency lock failed", "error", err)
+		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
+		return nil, nil, true
+	}
+
+	if c.concurrentWait <= 0 {
+		w.Header().Set("Retry-After", "1")
+		Error(w, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
+		return nil, nil, true
+	}
+
+	deadline := time.NewTimer(c.concurrentWait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(idempotencyPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, nil, true
+		case <-deadline.C:
+			w.Header().Set("Retry-After", "1")
+			Error(w, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
+			return nil, nil, true
+		case <-ticker.C:
+			if rec, ok, err := c.loadRecord(ctx, resKey); err != nil {
+				slog.Error("api: idempotency store read failed while waiting", "error", err)
+				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
+				return nil, nil, true
+			} else if ok {
+				return nil, rec, false
+			}
+
+			// The first holder may have failed with 5xx or panicked and released
+			// the lock without caching a response; try taking ownership now.
+			lk, err := c.locker.Lock(ctx, lockKey, c.lockTTL)
+			if err == nil {
+				return lk, nil, false
+			}
+			if !errors.Is(err, cache.ErrLockNotAcquired) {
+				slog.Error("api: idempotency lock retry failed", "error", err)
+				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
+				return nil, nil, true
+			}
+		}
+	}
+}
+
+func (c *idempotencyConfig) loadRecord(ctx context.Context, resKey string) (*idempotencyRecord, bool, error) {
+	val, err := c.store.Get(ctx, resKey)
+	if errors.Is(err, cache.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var raw []byte
+	switch v := val.(type) {
+	case string:
+		raw = []byte(v)
+	case []byte:
+		raw = v
+	default:
+		return nil, false, fmt.Errorf("api: unexpected idempotency cache value type %T", val)
+	}
+	var rec idempotencyRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, false, err
+	}
+	return &rec, true, nil
+}
+
+func (c *idempotencyConfig) saveRecord(resKey string, rec *idempotencyRecord) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	ttlSec := int(c.ttl / time.Second)
+	if ttlSec < 1 {
+		ttlSec = 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), idempotencySaveTimeout)
+	defer cancel()
+	return c.store.Set(ctx, resKey, string(raw), ttlSec)
+}
+
+func (c *idempotencyConfig) releaseLock(lk *cache.Lock) {
+	if lk == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), idempotencySaveTimeout)
+	defer cancel()
+	if err := lk.Release(ctx); err != nil && !errors.Is(err, cache.ErrLockNotHeld) {
+		slog.Warn("api: could not release idempotency lock", "error", err)
+	}
+}
+
+func replayOrConflict(w http.ResponseWriter, rec *idempotencyRecord, fp string) {
+	if subtle.ConstantTimeCompare([]byte(rec.Fingerprint), []byte(fp)) != 1 {
+		Error(w, http.StatusUnprocessableEntity, "IDEMPOTENCY_KEY_MISMATCH",
+			"Idempotency-Key was already used with a different request payload or endpoint", nil)
+		return
+	}
+	if rec.NotReplayable {
+		Error(w, http.StatusConflict, "IDEMPOTENCY_RESPONSE_NOT_REPLAYABLE",
+			"Original request already completed, but its response exceeded the cache limit and cannot be replayed", nil)
+		return
+	}
+	dst := w.Header()
+	for k, vals := range rec.Headers {
+		dst[k] = append([]string(nil), vals...)
+	}
+	dst.Set(IdempotencyReplayedHeader, "true")
+	status := rec.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
+	if len(rec.Body) > 0 {
+		_, _ = w.Write(rec.Body)
+	}
+}
+
+var uncacheableHeaders = map[string]bool{
+	"Connection":              true,
+	"Keep-Alive":              true,
+	"Proxy-Authenticate":      true,
+	"Proxy-Authorization":     true,
+	"Te":                      true,
+	"Trailer":                 true,
+	"Transfer-Encoding":       true,
+	"Upgrade":                 true,
+	"Date":                    true,
+	"Content-Length":          true,
+	"Set-Cookie":              true,
+	IdempotencyReplayedHeader: true,
+}
+
+func cloneCacheableHeaders(src http.Header) http.Header {
+	out := make(http.Header, len(src))
+	for k, vals := range src {
+		canon := http.CanonicalHeaderKey(k)
+		if uncacheableHeaders[canon] {
+			continue
+		}
+		out[canon] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+type responseBuffer struct {
+	w        http.ResponseWriter
+	headers  http.Header
+	status   int
+	wroteHdr bool
+	body     bytes.Buffer
+	maxBytes int
+	overflow bool
+}
+
+func newResponseBuffer(w http.ResponseWriter, maxBytes int) *responseBuffer {
+	return &responseBuffer{
+		w:        w,
+		headers:  make(http.Header),
+		maxBytes: maxBytes,
+	}
+}
+
+func (b *responseBuffer) Header() http.Header {
+	if b.overflow {
+		return b.w.Header()
+	}
+	return b.headers
+}
+
+func (b *responseBuffer) WriteHeader(code int) {
+	if b.wroteHdr {
+		return
+	}
+	b.wroteHdr = true
+	b.status = code
+	if b.overflow {
+		b.w.WriteHeader(code)
+	}
+}
+
+func (b *responseBuffer) Write(p []byte) (int, error) {
+	if !b.wroteHdr {
+		b.WriteHeader(http.StatusOK)
+	}
+	if b.overflow {
+		return b.w.Write(p)
+	}
+	if b.body.Len()+len(p) > b.maxBytes {
+		b.overflow = true
+		b.copyHeadersTo(b.w)
+		b.w.WriteHeader(b.status)
+		if b.body.Len() > 0 {
+			if _, err := b.w.Write(b.body.Bytes()); err != nil {
+				return 0, err
+			}
+			b.body.Reset()
+		}
+		return b.w.Write(p)
+	}
+	return b.body.Write(p)
+}
+
+func (b *responseBuffer) copyHeadersTo(dst http.ResponseWriter) {
+	out := dst.Header()
+	for k, vals := range b.headers {
+		out[k] = append([]string(nil), vals...)
+	}
+}
+
+func (b *responseBuffer) flushTo(dst http.ResponseWriter) {
+	b.copyHeadersTo(dst)
+	status := b.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	dst.WriteHeader(status)
+	if b.body.Len() > 0 {
+		_, _ = dst.Write(b.body.Bytes())
+	}
+}
+
+func startIdempotencyLockExtender(lk *cache.Lock, ttl time.Duration, onLost func(error)) func() {
+	every := ttl / 3
+	if every <= 0 {
+		return func() {}
+	}
+	margin := ttl / 6
+	if margin > 5*time.Second {
+		margin = 5 * time.Second
+	}
+	retryDelay := every / 4
+	if retryDelay < 10*time.Millisecond {
+		retryDelay = 10 * time.Millisecond
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		confirmed := time.Now()
+		wait := every
+
+		for {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+
+			giveUpAt := confirmed.Add(ttl - margin)
+			remaining := time.Until(giveUpAt)
+			if remaining <= 0 {
+				onLost(fmt.Errorf("%w: could not extend idempotency lock: %v", cache.ErrLockNotHeld, context.DeadlineExceeded))
+				return
+			}
+
+			opTimeout := remaining
+			if opTimeout > idempotencySaveTimeout {
+				opTimeout = idempotencySaveTimeout
+			}
+			attemptStart := time.Now()
+			extCtx, extCancel := context.WithTimeout(ctx, opTimeout)
+			err := lk.Extend(extCtx, ttl)
+			extCancel()
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			switch {
+			case err == nil:
+				confirmed = attemptStart
+				wait = time.Until(confirmed.Add(every))
+				if wait < 0 {
+					wait = 0
+				}
+
+			case errors.Is(err, cache.ErrLockNotHeld):
+				onLost(cache.ErrLockNotHeld)
+				return
+
+			case !time.Now().Before(giveUpAt):
+				onLost(fmt.Errorf("%w: could not extend idempotency lock: %v", cache.ErrLockNotHeld, err))
+				return
+
+			default:
+				wait = time.Until(giveUpAt)
+				if wait > retryDelay {
+					wait = retryDelay
+				}
+				if wait < 0 {
+					wait = 0
+				}
+			}
+		}
+	}()
+
+	return func() {
+		cancel()
+		<-done
+	}
+}

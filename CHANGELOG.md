@@ -9,6 +9,18 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Idempotency-Key middleware (`#159`)**: `api.Idempotency` and
+  `api.NewIdempotency` replay stored `2xx` and deterministic `4xx` (`400`,
+  `404`, `422`) responses (excluding `Set-Cookie`, with
+  `Idempotency-Replayed: true`) per authenticated `(caller, Idempotency-Key)`
+  (via `authz.ActorFrom` or `api.WithIdempotencySession(app.HTTP.Session)` /
+  `api.SessionCaller`, failing closed with `400` when caller is empty so cookie
+  users never share a scope and replays cannot bypass auth), reject mismatched
+  payloads or paths with `422 Unprocessable Entity`, serialize concurrent
+  duplicates with `cache.Locker` (waiting or returning `409 Conflict`), prevent
+  double execution on oversized responses or failed saves, and fail closed with
+  `503` when the store or lock backend is missing or unreachable. See
+  [docs/idempotency.md](docs/idempotency.md).
 - **HTTP client (`#156`)**: `httpclient.New()` returns an `*http.Client`
   with a 30 s timeout, retries with backoff and jitter for network errors and
   429/502/503/504 on idempotent requests or ones with an `Idempotency-Key`

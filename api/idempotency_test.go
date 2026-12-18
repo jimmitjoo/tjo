@@ -1,0 +1,997 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alexedwards/scs/v2"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/go-chi/chi/v5"
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/gomodule/redigo/redis"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/authz"
+	"github.com/jimmitjoo/tjo/cache"
+	"github.com/jimmitjoo/tjo/session"
+	_ "modernc.org/sqlite"
+)
+
+func eachIdempotencyStore(t *testing.T, fn func(t *testing.T, store cache.Cache)) {
+	t.Helper()
+
+	t.Run("sqlite", func(t *testing.T) {
+		dsn := "file:" + filepath.Join(t.TempDir(), "idemp.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db.Close() })
+
+		c := cache.NewSQLCache(db, cache.DialectSQLite, "idemp:")
+		if err := c.Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		fn(t, c)
+	})
+
+	t.Run("redis", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		pool := &redis.Pool{
+			Dial: func() (redis.Conn, error) {
+				return redis.Dial("tcp", mr.Addr())
+			},
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		fn(t, &cache.RedisCache{Conn: pool, Prefix: "idemp:"})
+	})
+
+	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
+		t.Run("postgres", func(t *testing.T) {
+			db, err := sql.Open("pgx", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'idemp:%'")
+				_ = db.Close()
+			})
+			c := cache.NewSQLCache(db, cache.DialectPostgres, fmt.Sprintf("idemp:%d:", time.Now().UnixNano()))
+			if err := c.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			fn(t, c)
+		})
+	}
+
+	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
+		t.Run("mysql", func(t *testing.T) {
+			db, err := sql.Open("mysql", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'idemp:%'")
+				_ = db.Close()
+			})
+			c := cache.NewSQLCache(db, cache.DialectMySQL, fmt.Sprintf("idemp:%d:", time.Now().UnixNano()))
+			if err := c.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			fn(t, c)
+		})
+	}
+
+	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
+		t.Run("mariadb", func(t *testing.T) {
+			db, err := sql.Open("mysql", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'idemp:%'")
+				_ = db.Close()
+			})
+			c := cache.NewSQLCache(db, cache.DialectMySQL, fmt.Sprintf("idemp:%d:", time.Now().UnixNano()))
+			if err := c.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			fn(t, c)
+		})
+	}
+}
+
+func newIdempotencyRouter(store cache.Cache, handler http.HandlerFunc, opts ...IdempotencyOption) http.Handler {
+	r := chi.NewRouter()
+	// Simulate auth middleware attaching an authz.Actor from X-Test-User when present.
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if uid := r.Header.Get("X-Test-User"); uid != "" {
+				r = r.WithContext(authz.WithActor(r.Context(), authz.Actor{
+					ID:             uid,
+					OrganizationID: r.Header.Get("X-Test-Org"),
+				}))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	r.Use(Idempotency(store, opts...))
+	r.Post("/orders", handler)
+	r.Post("/refunds", handler)
+	r.Get("/orders", handler)
+	return r
+}
+
+func authPost(path, body, key, user string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if key != "" {
+		req.Header.Set(IdempotencyKeyHeader, key)
+	}
+	if user != "" {
+		req.Header.Set("X-Test-User", user)
+	}
+	return req
+}
+
+// Two identical POSTs through the router produce one side effect and the exact
+// same status, headers and body, with Idempotency-Replayed: true on the repeat.
+func TestIdempotencyReplaysResponseAndRunsOnce(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var calls atomic.Int32
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Location", fmt.Sprintf("/orders/%d", n))
+			w.Header().Set("X-Side-Effect", fmt.Sprintf("%d", n))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"order_id": n, "echo": string(raw)})
+		})
+
+		body := `{"sku":"ABC-1","qty":2}`
+
+		req1 := authPost("/orders", body, "order-key-1", "alice")
+		req1.Header.Set("Authorization", "Bearer jwt-v1")
+		rec1 := httptest.NewRecorder()
+		r.ServeHTTP(rec1, req1)
+
+		if rec1.Code != http.StatusCreated {
+			t.Fatalf("first status = %d, want 201 (%s)", rec1.Code, rec1.Body.String())
+		}
+		if rec1.Header().Get(IdempotencyReplayedHeader) != "" {
+			t.Fatalf("first response should not have %s header", IdempotencyReplayedHeader)
+		}
+
+		// Retry after JWT refresh (same authz.Actor ID, new bearer token) still replays.
+		req2 := authPost("/orders", body, "order-key-1", "alice")
+		req2.Header.Set("Authorization", "Bearer jwt-v2-refreshed")
+		rec2 := httptest.NewRecorder()
+		r.ServeHTTP(rec2, req2)
+
+		if rec2.Code != http.StatusCreated {
+			t.Fatalf("second status = %d, want 201 (%s)", rec2.Code, rec2.Body.String())
+		}
+		if rec2.Header().Get(IdempotencyReplayedHeader) != "true" {
+			t.Fatalf("second response missing %s: true", IdempotencyReplayedHeader)
+		}
+		if rec2.Header().Get("Location") != "/orders/1" || rec2.Header().Get("X-Side-Effect") != "1" {
+			t.Fatalf("replayed headers = %v", rec2.Header())
+		}
+		if rec2.Body.String() != rec1.Body.String() {
+			t.Fatalf("replayed body = %q, want %q", rec2.Body.String(), rec1.Body.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("handler ran %d times, want 1", got)
+		}
+	})
+}
+
+// Reusing an Idempotency-Key with a different body or different path returns
+// 422 Unprocessable Entity without executing the handler again.
+func TestIdempotencyRejectsDifferentBodyOrPathWith422(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var calls atomic.Int32
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
+
+		req1 := authPost("/orders", `{"amount":100}`, "k-422", "alice")
+		rec1 := httptest.NewRecorder()
+		r.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusCreated {
+			t.Fatalf("first status = %d, want 201", rec1.Code)
+		}
+
+		// Same key, different body -> 422.
+		req2 := authPost("/orders", `{"amount":200}`, "k-422", "alice")
+		rec2 := httptest.NewRecorder()
+		r.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("different body status = %d, want 422 (%s)", rec2.Code, rec2.Body.String())
+		}
+
+		// Same key, same body, different endpoint path -> 422.
+		req3 := authPost("/refunds", `{"amount":100}`, "k-422", "alice")
+		rec3 := httptest.NewRecorder()
+		r.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("different path status = %d, want 422 (%s)", rec3.Code, rec3.Body.String())
+		}
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("handler ran %d times, want 1", got)
+		}
+	})
+}
+
+// Distinct callers using the same Idempotency-Key must be isolated so one
+// caller never receives another caller's response.
+func TestIdempotencyIsolatesDistinctCallers(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var calls atomic.Int32
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			actor, _ := authz.ActorFrom(r.Context())
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"caller":%q,"n":%d}`, actor.ID, n)
+		})
+
+		reqAlice := authPost("/orders", `{"item":1}`, "shared-key", "alice")
+		recAlice := httptest.NewRecorder()
+		r.ServeHTTP(recAlice, reqAlice)
+
+		reqBob := authPost("/orders", `{"item":1}`, "shared-key", "bob")
+		recBob := httptest.NewRecorder()
+		r.ServeHTTP(recBob, reqBob)
+
+		if recAlice.Code != http.StatusCreated || recBob.Code != http.StatusCreated {
+			t.Fatalf("statuses = (%d, %d), want (201, 201)", recAlice.Code, recBob.Code)
+		}
+		if strings.Contains(recBob.Body.String(), "alice") {
+			t.Fatalf("Bob received Alice's cached response: %s", recBob.Body.String())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("handler ran %d times across 2 distinct callers, want 2", got)
+		}
+	})
+}
+
+// Concurrent identical POSTs with the same Idempotency-Key execute the handler
+// once and return the identical response to every caller.
+func TestIdempotencyConcurrentIdenticalPOSTsRunOnceAndReplay(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var calls atomic.Int32
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			time.Sleep(80 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"order_id":%d}`, n)
+		}, WithIdempotencyConcurrentWait(3*time.Second))
+
+		const workers = 8
+		start := make(chan struct{})
+		results := make([]*httptest.ResponseRecorder, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				req := authPost("/orders", `{"sku":"X"}`, "concurrent-1", "alice")
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, req)
+				results[idx] = rec
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("handler ran %d times under %d concurrent identical POSTs, want 1", got, workers)
+		}
+		replayedCount := 0
+		for i, rec := range results {
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("worker %d status = %d, want 201 (%s)", i, rec.Code, rec.Body.String())
+			}
+			if rec.Body.String() != `{"order_id":1}` {
+				t.Fatalf("worker %d body = %q, want {\"order_id\":1}", i, rec.Body.String())
+			}
+			if rec.Header().Get(IdempotencyReplayedHeader) == "true" {
+				replayedCount++
+			}
+		}
+		if replayedCount != workers-1 {
+			t.Fatalf("replayed responses = %d, want %d", replayedCount, workers-1)
+		}
+	})
+}
+
+// With ConcurrentWait == 0 (or when the wait budget expires), a concurrent
+// duplicate gets 409 Conflict with Retry-After, and a later retry replays 201.
+func TestIdempotencyConcurrentConflictReturns409WhenNotWaiting(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"ord-1"}`))
+		}, WithIdempotencyConcurrentWait(0))
+
+		rec1 := httptest.NewRecorder()
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			req1 := authPost("/orders", `{"a":1}`, "in-flight-1", "alice")
+			r.ServeHTTP(rec1, req1)
+		}()
+
+		<-entered
+
+		req2 := authPost("/orders", `{"a":1}`, "in-flight-1", "alice")
+		rec2 := httptest.NewRecorder()
+		r.ServeHTTP(rec2, req2)
+
+		if rec2.Code != http.StatusConflict {
+			t.Fatalf("in-flight duplicate status = %d, want 409 (%s)", rec2.Code, rec2.Body.String())
+		}
+		if rec2.Header().Get("Retry-After") == "" {
+			t.Errorf("409 response missing Retry-After header")
+		}
+
+		close(release)
+		<-done1
+
+		if rec1.Code != http.StatusCreated {
+			t.Fatalf("first status = %d, want 201", rec1.Code)
+		}
+
+		// Retry after completion replays 201.
+		req3 := authPost("/orders", `{"a":1}`, "in-flight-1", "alice")
+		rec3 := httptest.NewRecorder()
+		r.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusCreated || rec3.Header().Get(IdempotencyReplayedHeader) != "true" {
+			t.Fatalf("post-completion retry = (%d, replayed=%q), want (201, true)",
+				rec3.Code, rec3.Header().Get(IdempotencyReplayedHeader))
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("handler ran %d times, want 1", got)
+		}
+	})
+}
+
+// 5xx responses and panics must NOT be cached and must release the lock so a
+// client retry with the same Idempotency-Key can succeed once the server recovers.
+func TestIdempotencyDoesNotCache5xxOrPanicAndAllowsRetry(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var attempt atomic.Int32
+		r := chi.NewRouter()
+		r.Use(ErrorHandler(false))
+		r.Use(Idempotency(store, WithIdempotencyCaller(func(*http.Request) string { return "alice" })))
+		r.Post("/orders", func(w http.ResponseWriter, r *http.Request) {
+			switch attempt.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"db down"}`))
+			case 2:
+				panic("transient nil deref")
+			default:
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+		})
+
+		do := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{"x":1}`))
+			req.Header.Set(IdempotencyKeyHeader, "retry-after-5xx")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			return rec
+		}
+
+		if rec := do(); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("attempt 1 status = %d, want 503", rec.Code)
+		}
+		if rec := do(); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("attempt 2 (panic) status = %d, want 500", rec.Code)
+		}
+		if rec := do(); rec.Code != http.StatusCreated || rec.Header().Get(IdempotencyReplayedHeader) != "" {
+			t.Fatalf("attempt 3 status = %d (replayed=%q), want fresh 201", rec.Code, rec.Header().Get(IdempotencyReplayedHeader))
+		}
+		if rec := do(); rec.Code != http.StatusCreated || rec.Header().Get(IdempotencyReplayedHeader) != "true" {
+			t.Fatalf("attempt 4 status = %d (replayed=%q), want replayed 201", rec.Code, rec.Header().Get(IdempotencyReplayedHeader))
+		}
+		if got := attempt.Load(); got != 3 {
+			t.Fatalf("attempts = %d, want 3", got)
+		}
+	})
+}
+
+// If the first client disconnects right as the handler finishes, the response
+// must still be persisted so the client's retry replays instead of duplicating.
+func TestIdempotencyStoresResponseEvenIfFirstClientDisconnects(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var calls atomic.Int32
+		ctx1, cancel1 := context.WithCancel(context.Background())
+
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			cancel1() // Simulate client disconnect right after side effect commits.
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"order":"ord-99"}`))
+		})
+
+		req1 := authPost("/orders", `{"x":1}`, "disconnect-1", "alice").WithContext(ctx1)
+		rec1 := httptest.NewRecorder()
+		r.ServeHTTP(rec1, req1)
+
+		req2 := authPost("/orders", `{"x":1}`, "disconnect-1", "alice")
+		rec2 := httptest.NewRecorder()
+		r.ServeHTTP(rec2, req2)
+
+		if rec2.Code != http.StatusCreated || rec2.Header().Get(IdempotencyReplayedHeader) != "true" {
+			t.Fatalf("retry after client disconnect = (%d, replayed=%q), want (201, true)",
+				rec2.Code, rec2.Header().Get(IdempotencyReplayedHeader))
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("handler ran %d times after disconnect, want 1", got)
+		}
+	})
+}
+
+// Slow handlers automatically extend their distributed lock past lockTTL.
+func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		var calls atomic.Int32
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			// Exceed lockTTL (120ms) so the lock must be extended to stay held.
+			select {
+			case <-time.After(260 * time.Millisecond):
+			case <-r.Context().Done():
+				t.Errorf("handler context cancelled unexpectedly: %v", context.Cause(r.Context()))
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"slow":true}`))
+		}, WithIdempotencyLockTTL(120*time.Millisecond), WithIdempotencyConcurrentWait(0))
+
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := authPost("/orders", `{}`, "slow-1", "alice")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			done <- rec
+		}()
+
+		// Wait past initial lockTTL (120ms): lock must still be held so duplicate gets 409.
+		time.Sleep(170 * time.Millisecond)
+		reqDup := authPost("/orders", `{}`, "slow-1", "alice")
+		recDup := httptest.NewRecorder()
+		r.ServeHTTP(recDup, reqDup)
+		if recDup.Code != http.StatusConflict {
+			t.Fatalf("duplicate after initial lockTTL = %d, want 409 (lock was not extended)", recDup.Code)
+		}
+
+		rec1 := <-done
+		if rec1.Code != http.StatusCreated {
+			t.Fatalf("slow handler status = %d, want 201", rec1.Code)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+	})
+}
+
+// Validation, opt-in/required key, safe methods, body/response limits, and
+// fail-closed behavior when misconfigured or when the cache is down.
+func TestIdempotencyValidationLimitsAndFailClosed(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	pool := &redis.Pool{
+		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) },
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "val:"}
+
+	// 1. NewIdempotency fails closed on nil store or store without cache.Locker.
+	if _, err := NewIdempotency(nil); !errors.Is(err, ErrIdempotencyStoreRequired) {
+		t.Fatalf("NewIdempotency(nil) = %v, want ErrIdempotencyStoreRequired", err)
+	}
+	if _, err := NewIdempotency(nonLockingCache{}); !errors.Is(err, ErrIdempotencyLockerRequired) {
+		t.Fatalf("NewIdempotency(nonLocking) = %v, want ErrIdempotencyLockerRequired", err)
+	}
+	var ranMisconfigured atomic.Bool
+	rBad := newIdempotencyRouter(nil, func(w http.ResponseWriter, r *http.Request) {
+		ranMisconfigured.Store(true)
+		w.WriteHeader(http.StatusOK)
+	})
+	reqBad := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`))
+	reqBad.Header.Set(IdempotencyKeyHeader, "k1")
+	recBad := httptest.NewRecorder()
+	rBad.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusServiceUnavailable || ranMisconfigured.Load() {
+		t.Fatalf("misconfigured middleware = (%d, ran=%v), want (503, false)", recBad.Code, ranMisconfigured.Load())
+	}
+
+	// 2. Safe methods pass through; missing key passes through by default and 400 with RequireKey.
+	var calls atomic.Int32
+	rReq := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}, WithIdempotencyRequireKey(), WithIdempotencyMaxRequestBody(16), WithIdempotencyMaxResponseBody(32))
+
+	// GET bypasses even with RequireKey.
+	recGet := httptest.NewRecorder()
+	rReq.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/orders", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", recGet.Code)
+	}
+
+	// POST without key -> 400 when RequireKey is set.
+	recNoKey := httptest.NewRecorder()
+	rReq.ServeHTTP(recNoKey, httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`)))
+	if recNoKey.Code != http.StatusBadRequest {
+		t.Fatalf("missing required key status = %d, want 400", recNoKey.Code)
+	}
+
+	// Invalid keys (whitespace, control chars, > 255 bytes, multiple headers) -> 400.
+	for name, headers := range map[string][]string{
+		"empty":     {"   "},
+		"control":   {"abc\ndef"},
+		"too-long":  {strings.Repeat("a", 256)},
+		"duplicate": {"k1", "k2"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`))
+		for _, h := range headers {
+			req.Header.Add(IdempotencyKeyHeader, h)
+		}
+		rec := httptest.NewRecorder()
+		rReq.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s key status = %d, want 400", name, rec.Code)
+		}
+	}
+
+	// Oversized request body -> 413.
+	reqBig := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewReader(bytes.Repeat([]byte("x"), 32)))
+	reqBig.Header.Set(IdempotencyKeyHeader, "big-req")
+	recBig := httptest.NewRecorder()
+	rReq.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized request status = %d, want 413", recBig.Code)
+	}
+
+	// Oversized response body streams in full without truncation AND stores a
+	// non-replayable sentinel so retries return 409 without executing twice.
+	bigPayload := strings.Repeat("Z", 100)
+	var bigCalls atomic.Int32
+	rBigResp := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		bigCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(bigPayload))
+	}, WithIdempotencyMaxResponseBody(32))
+
+	recBig1 := httptest.NewRecorder()
+	rBigResp.ServeHTTP(recBig1, authPost("/orders", `{}`, "big-resp", "alice"))
+	if recBig1.Code != http.StatusOK || recBig1.Body.String() != bigPayload {
+		t.Fatalf("first oversized response truncated: code=%d len=%d", recBig1.Code, recBig1.Body.Len())
+	}
+	recBig2 := httptest.NewRecorder()
+	rBigResp.ServeHTTP(recBig2, authPost("/orders", `{}`, "big-resp", "alice"))
+	if recBig2.Code != http.StatusConflict {
+		t.Fatalf("retry of oversized response = %d, want 409 (not replayable)", recBig2.Code)
+	}
+	recBigDiff := httptest.NewRecorder()
+	rBigResp.ServeHTTP(recBigDiff, authPost("/orders", `{"other":1}`, "big-resp", "alice"))
+	if recBigDiff.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched retry of oversized response = %d, want 422", recBigDiff.Code)
+	}
+	if got := bigCalls.Load(); got != 1 {
+		t.Fatalf("oversized response handler ran %d times, want 1", got)
+	}
+
+	// 3. Cache backend down -> fail closed with 503, handler never runs.
+	mr.Close()
+	var ranWhenDown atomic.Bool
+	rDown := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		ranWhenDown.Store(true)
+		w.WriteHeader(http.StatusCreated)
+	})
+	reqDown := authPost("/orders", `{}`, "down-1", "alice")
+	recDown := httptest.NewRecorder()
+	rDown.ServeHTTP(recDown, reqDown)
+	if recDown.Code != http.StatusServiceUnavailable || ranWhenDown.Load() {
+		t.Fatalf("down cache = (%d, ran=%v), want (503, false)", recDown.Code, ranWhenDown.Load())
+	}
+}
+
+// A concurrent duplicate with a DIFFERENT body waits for the first request to
+// finish and then receives 422 Unprocessable Entity without executing again.
+func TestIdempotencyConcurrentDifferentBodyReturns422(t *testing.T) {
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"amount":100}`))
+		}, WithIdempotencyConcurrentWait(3*time.Second))
+
+		rec1 := httptest.NewRecorder()
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			req1 := authPost("/orders", `{"amount":100}`, "conc-422", "alice")
+			r.ServeHTTP(rec1, req1)
+		}()
+
+		<-entered
+
+		rec2 := httptest.NewRecorder()
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			req2 := authPost("/orders", `{"amount":200}`, "conc-422", "alice")
+			r.ServeHTTP(rec2, req2)
+		}()
+
+		time.Sleep(40 * time.Millisecond)
+		close(release)
+		<-done1
+		<-done2
+
+		if rec1.Code != http.StatusCreated {
+			t.Fatalf("first status = %d, want 201", rec1.Code)
+		}
+		if rec2.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("concurrent different body status = %d, want 422 (%s)", rec2.Code, rec2.Body.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+	})
+}
+
+// After the configured TTL expires, reusing the same Idempotency-Key runs fresh.
+func TestIdempotencyExpiresAfterTTL(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	pool := &redis.Pool{
+		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) },
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "ttl:"}
+
+	var calls atomic.Int32
+	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprintf(w, `{"n":%d}`, n)
+	}, WithIdempotencyTTL(2*time.Second))
+
+	do := func() *httptest.ResponseRecorder {
+		req := authPost("/orders", `{}`, "exp-1", "alice")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := do(); rec.Body.String() != `{"n":1}` {
+		t.Fatalf("first = %q", rec.Body.String())
+	}
+	if rec := do(); rec.Body.String() != `{"n":1}` || rec.Header().Get(IdempotencyReplayedHeader) != "true" {
+		t.Fatalf("before expiry = %q (replayed=%q)", rec.Body.String(), rec.Header().Get(IdempotencyReplayedHeader))
+	}
+
+	mr.FastForward(3 * time.Second)
+
+	if rec := do(); rec.Body.String() != `{"n":2}` || rec.Header().Get(IdempotencyReplayedHeader) != "" {
+		t.Fatalf("after expiry = %q (replayed=%q), want fresh {\"n\":2}", rec.Body.String(), rec.Header().Get(IdempotencyReplayedHeader))
+	}
+}
+
+// If the distributed lock is forcibly lost mid-handler, the handler's context
+// is cancelled with cache.ErrLockNotHeld and the stale handler does not cache.
+func TestIdempotencyLostLockCancelsHandlerAndSkipsCache(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	pool := &redis.Pool{
+		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) },
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "lost:"}
+
+	entered := make(chan struct{})
+	var ctxCause atomic.Value
+
+	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		ctxCause.Store(context.Cause(r.Context()))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"stale":true}`))
+	}, WithIdempotencyLockTTL(90*time.Millisecond))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := authPost("/orders", `{}`, "lost-1", "alice")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+	}()
+
+	<-entered
+	// Flush Redis so the lock key disappears and the next Extend returns ErrLockNotHeld.
+	mr.FlushAll()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler was not cancelled when its lock was lost")
+	}
+
+	if cause, ok := ctxCause.Load().(error); !ok || !errors.Is(cause, cache.ErrLockNotHeld) {
+		t.Fatalf("context cause = %v, want ErrLockNotHeld", ctxCause.Load())
+	}
+
+	// Because the lock was lost, nothing must have been cached.
+	resKey, _ := idempotencyCacheKeys("actor:alice", "lost-1")
+	if _, err := store.Get(context.Background(), resKey); !errors.Is(err, cache.ErrNotFound) {
+		t.Fatalf("stale handler cached a response after losing lock: err=%v", err)
+	}
+}
+
+// Regression tests for PR #203 security and reliability review:
+// - Empty caller (no authz.Actor and no WithIdempotencyCaller) must fail closed
+//   with 400 rather than sharing an "anon" scope across cookie-session users.
+// - Transient 4xx (401, 403, 408, 409, 429) must NOT be cached.
+// - Set-Cookie must NOT be replayed on cached responses.
+// - Oversized responses must NOT allow the handler to execute twice on retry.
+func TestIdempotencySecurityAndReliabilityRegressions(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	pool := &redis.Pool{
+		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) },
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "reg:"}
+
+	// 1. Cookie-authenticated users without auth context or WithIdempotencyCaller
+	// must NOT share an "anon" scope (must fail closed with 400).
+	var anonCalls atomic.Int32
+	rNoCaller := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		anonCalls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"secret":"alice-data"}`))
+	})
+	reqCookie := httptest.NewRequest(http.MethodPost, "/orders", nil)
+	reqCookie.Header.Set("Cookie", "session=alice-cookie")
+	reqCookie.Header.Set(IdempotencyKeyHeader, "export-1")
+	recCookie := httptest.NewRecorder()
+	rNoCaller.ServeHTTP(recCookie, reqCookie)
+	if recCookie.Code != http.StatusBadRequest || anonCalls.Load() != 0 {
+		t.Fatalf("empty caller = (%d, calls=%d), want (400, 0) instead of shared anon scope", recCookie.Code, anonCalls.Load())
+	}
+
+	// 2. Transient 4xx (429, 401, 403, 408, 409) must NOT be cached.
+	for _, status := range []int{401, 403, 408, 409, 429} {
+		var tries atomic.Int32
+		r4xx := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			if tries.Add(1) == 1 {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":"transient"}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}, WithIdempotencyCaller(func(*http.Request) string { return "user-1" }))
+
+		key := fmt.Sprintf("transient-%d", status)
+		req1 := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`))
+		req1.Header.Set(IdempotencyKeyHeader, key)
+		rec1 := httptest.NewRecorder()
+		r4xx.ServeHTTP(rec1, req1)
+
+		req2 := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`))
+		req2.Header.Set(IdempotencyKeyHeader, key)
+		rec2 := httptest.NewRecorder()
+		r4xx.ServeHTTP(rec2, req2)
+
+		if rec2.Code != http.StatusCreated || tries.Load() != 2 {
+			t.Errorf("status %d was cached: retry got (%d, tries=%d), want (201, 2)", status, rec2.Code, tries.Load())
+		}
+	}
+
+	// 3. Set-Cookie must NOT be replayed on cached responses.
+	rCookie := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "fresh-token"})
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, WithIdempotencyCaller(func(*http.Request) string { return "user-cookie" }))
+
+	reqC1 := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`))
+	reqC1.Header.Set(IdempotencyKeyHeader, "cookie-key")
+	recC1 := httptest.NewRecorder()
+	rCookie.ServeHTTP(recC1, reqC1)
+	if len(recC1.Header().Values("Set-Cookie")) != 1 {
+		t.Fatalf("first response missing Set-Cookie")
+	}
+
+	reqC2 := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{}`))
+	reqC2.Header.Set(IdempotencyKeyHeader, "cookie-key")
+	recC2 := httptest.NewRecorder()
+	rCookie.ServeHTTP(recC2, reqC2)
+	if len(recC2.Header().Values("Set-Cookie")) != 0 {
+		t.Fatalf("replayed response leaked Set-Cookie: %v", recC2.Header().Values("Set-Cookie"))
+	}
+
+	// 4. Deterministic 4xx (400, 404, 422) ARE cached and replayed.
+	for _, status := range []int{400, 404, 422} {
+		var tries atomic.Int32
+		rDet := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			tries.Add(1)
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":"deterministic"}`))
+		}, WithIdempotencyCaller(func(*http.Request) string { return "user-det" }))
+
+		key := fmt.Sprintf("det-%d", status)
+		rDet.ServeHTTP(httptest.NewRecorder(), authPost("/orders", `{}`, key, ""))
+		rec2 := httptest.NewRecorder()
+		rDet.ServeHTTP(rec2, authPost("/orders", `{}`, key, ""))
+		if rec2.Code != status || rec2.Header().Get(IdempotencyReplayedHeader) != "true" || tries.Load() != 1 {
+			t.Errorf("deterministic %d not replayed: code=%d replayed=%q tries=%d",
+				status, rec2.Code, rec2.Header().Get(IdempotencyReplayedHeader), tries.Load())
+		}
+	}
+
+	// 5. If store.Set fails right after a cacheable handler finishes, the lock
+	// is retained until LockTTL expires so an immediate retry returns 409 rather
+	// than executing the side effect a second time.
+	failStore := &failingSetCache{RedisCache: store}
+	var payCalls atomic.Int32
+	rFailSave := newIdempotencyRouter(failStore, func(w http.ResponseWriter, r *http.Request) {
+		payCalls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"charged":true}`))
+	}, WithIdempotencyConcurrentWait(0), WithIdempotencyLockTTL(time.Second))
+
+	recP1 := httptest.NewRecorder()
+	rFailSave.ServeHTTP(recP1, authPost("/orders", `{"charge":100}`, "pay-1", "alice"))
+	if recP1.Code != http.StatusCreated {
+		t.Fatalf("first payment status = %d, want 201", recP1.Code)
+	}
+	recP2 := httptest.NewRecorder()
+	rFailSave.ServeHTTP(recP2, authPost("/orders", `{"charge":100}`, "pay-1", "alice"))
+	if recP2.Code != http.StatusConflict || payCalls.Load() != 1 {
+		t.Fatalf("retry after failed save = (%d, calls=%d), want (409, 1)", recP2.Code, payCalls.Load())
+	}
+}
+
+type failingSetCache struct {
+	*cache.RedisCache
+}
+
+func (f *failingSetCache) Set(context.Context, string, any, ...int) error {
+	return errors.New("simulated cache write failure")
+}
+
+// Session-based tjo apps (using app.HTTP.Session / scs.SessionManager with
+// session.KeyUserID = "userID") replay per signed-in user, isolate User A from
+// User B even with the same Idempotency-Key, and fail closed with 400 when
+// logged out.
+func TestIdempotencySessionCallerScopesCookieUsersAndRejectsLoggedOut(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	pool := &redis.Pool{
+		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) },
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "sess:"}
+
+	sm := scs.New()
+	var calls atomic.Int32
+
+	r := chi.NewRouter()
+	r.Use(sm.LoadAndSave)
+	r.Post("/login/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var uid int
+		_, _ = fmt.Sscanf(chi.URLParam(r, "id"), "%d", &uid)
+		sm.Put(r.Context(), session.KeyUserID, uid)
+		w.WriteHeader(http.StatusOK)
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(Idempotency(store, WithIdempotencySession(sm)))
+		r.Post("/api/orders", func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			uid := sm.GetInt(r.Context(), session.KeyUserID)
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"user":%d,"call":%d}`, uid, n)
+		})
+	})
+
+	login := func(id int) *http.Cookie {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/login/%d", id), nil))
+		cookies := rec.Result().Cookies()
+		if len(cookies) == 0 {
+			t.Fatalf("login %d produced no session cookie", id)
+		}
+		return cookies[0]
+	}
+
+	cookieA := login(101)
+	cookieB := login(202)
+
+	post := func(c *http.Cookie, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/orders", strings.NewReader(`{"sku":"A"}`))
+		req.Header.Set(IdempotencyKeyHeader, key)
+		if c != nil {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Logged-out visitor gets 400 and never executes handler.
+	if rec := post(nil, "same-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("logged-out POST status = %d, want 400", rec.Code)
+	}
+
+	// User A first POST runs once; repeat replays User A's response.
+	recA1 := post(cookieA, "same-key")
+	if recA1.Code != http.StatusCreated || recA1.Body.String() != `{"user":101,"call":1}` {
+		t.Fatalf("A1 = (%d, %q)", recA1.Code, recA1.Body.String())
+	}
+	recA2 := post(cookieA, "same-key")
+	if recA2.Code != http.StatusCreated || recA2.Header().Get(IdempotencyReplayedHeader) != "true" || recA2.Body.String() != `{"user":101,"call":1}` {
+		t.Fatalf("A2 = (%d, replayed=%q, %q)", recA2.Code, recA2.Header().Get(IdempotencyReplayedHeader), recA2.Body.String())
+	}
+
+	// User B sending the exact same key does NOT receive User A's response.
+	recB1 := post(cookieB, "same-key")
+	if recB1.Code != http.StatusCreated || recB1.Header().Get(IdempotencyReplayedHeader) != "" || recB1.Body.String() != `{"user":202,"call":2}` {
+		t.Fatalf("B1 = (%d, replayed=%q, %q), want fresh response for user 202",
+			recB1.Code, recB1.Header().Get(IdempotencyReplayedHeader), recB1.Body.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("total handler calls = %d, want 2", got)
+	}
+}
+
+type nonLockingCache struct{}
+
+func (nonLockingCache) Has(context.Context, string) (bool, error)              { return false, nil }
+func (nonLockingCache) Get(context.Context, string) (any, error)               { return nil, cache.ErrNotFound }
+func (nonLockingCache) Set(context.Context, string, any, ...int) error         { return nil }
+func (nonLockingCache) Forget(context.Context, string) error                   { return nil }
+func (nonLockingCache) EmptyByMatch(context.Context, string) error             { return nil }
+func (nonLockingCache) Flush(context.Context) error                            { return nil }
