@@ -75,6 +75,14 @@ func New(opts ...Option) *http.Client {
 
 type transport struct{ config }
 
+// method is the request's method; empty means GET, as net/http reads it.
+func method(r *http.Request) string {
+	if r.Method == "" {
+		return http.MethodGet
+	}
+	return r.Method
+}
+
 var idempotent = map[string]bool{
 	http.MethodGet: true, http.MethodHead: true, http.MethodOptions: true,
 	http.MethodPut: true, http.MethodDelete: true,
@@ -86,7 +94,7 @@ func retryable(status int) bool {
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	canRetry := idempotent[req.Method] || req.Header.Get("Idempotency-Key") != ""
+	canRetry := idempotent[method(req)] || req.Header.Get("Idempotency-Key") != ""
 	// A body has to be sent again on a retry; without GetBody it cannot be.
 	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
 		canRetry = false
@@ -105,7 +113,8 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		res, err := t.transport.RoundTrip(req)
 		t.log(req, res, err, attempt, time.Since(start))
 
-		last := !canRetry || attempt >= t.retries
+		// A fake's "no route" is a mistake in the test, not a flaky network.
+		last := !canRetry || attempt >= t.retries || errors.Is(err, ErrUnexpected)
 		switch {
 		case err != nil && (last || req.Context().Err() != nil):
 			return nil, err
@@ -133,9 +142,12 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *transport) backoff(attempt int) time.Duration {
-	d := t.base << attempt
-	if d <= 0 || d > t.max {
-		d = t.max
+	if t.max <= 0 || t.base <= 0 {
+		return 0
+	}
+	d := t.max
+	if attempt < 30 { // beyond that the shift can wrap
+		d = min(t.base<<attempt, t.max)
 	}
 	// Jitter, so clients that failed together do not retry together.
 	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
@@ -192,7 +204,7 @@ func redactURL(u *url.URL) string {
 // else is an error, so a test cannot pass by accident against an empty 200.
 type Fake struct {
 	mu       sync.Mutex
-	routes   []*route
+	routes   []*Route
 	requests []Recorded
 }
 
@@ -204,7 +216,9 @@ type Recorded struct {
 	Body   string
 }
 
-type route struct {
+// Route is one URL a Fake answers.
+type Route struct {
+	fake        *Fake
 	method, url string
 	status      int
 	body        string
@@ -213,17 +227,23 @@ type route struct {
 // NewFake returns a Fake with no routes.
 func NewFake() *Fake { return &Fake{} }
 
-// On starts a route for method and exact URL.
-func (f *Fake) On(method, url string) *route {
-	r := &route{method: method, url: url, status: http.StatusOK}
+// On starts a route for method and exact URL, answering 200 until Respond.
+func (f *Fake) On(method, url string) *Route {
+	r := &Route{fake: f, method: method, url: url, status: http.StatusOK}
 	f.mu.Lock()
 	f.routes = append(f.routes, r)
 	f.mu.Unlock()
 	return r
 }
 
-// Respond sets the route's answer.
-func (r *route) Respond(status int, body string) { r.status, r.body = status, body }
+// Respond sets the route's answer. It may be called again while requests are
+// in flight, to make an endpoint fail and then recover.
+func (r *Route) Respond(status int, body string) *Route {
+	r.fake.mu.Lock()
+	r.status, r.body = status, body
+	r.fake.mu.Unlock()
+	return r
+}
 
 // Requests returns what was received, in order.
 func (f *Fake) Requests() []Recorded {
@@ -242,22 +262,22 @@ func (f *Fake) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.Body.Close()
 	}
 	f.mu.Lock()
-	f.requests = append(f.requests, Recorded{Method: req.Method, URL: req.URL.String(), Header: req.Header.Clone(), Body: string(body)})
-	var match *route
+	f.requests = append(f.requests, Recorded{Method: method(req), URL: req.URL.String(), Header: req.Header.Clone(), Body: string(body)})
+	found, status, answer := false, 0, ""
 	for _, r := range f.routes {
-		if r.method == req.Method && r.url == req.URL.String() {
-			match = r
+		if r.method == method(req) && r.url == req.URL.String() {
+			found, status, answer = true, r.status, r.body
 		}
 	}
 	f.mu.Unlock()
-	if match == nil {
+	if !found {
 		return nil, ErrUnexpected
 	}
 	return &http.Response{
-		StatusCode: match.status,
-		Status:     http.StatusText(match.status),
+		StatusCode: status,
+		Status:     http.StatusText(status),
 		Header:     http.Header{"Content-Type": {"application/json"}},
-		Body:       io.NopCloser(bytes.NewReader([]byte(match.body))),
+		Body:       io.NopCloser(bytes.NewReader([]byte(answer))),
 		Request:    req,
 	}, nil
 }

@@ -180,3 +180,59 @@ func TestTheFakeRecordsRequestsAndAnswers(t *testing.T) {
 		t.Fatal("an unexpected request was answered")
 	}
 }
+
+// A route can be changed while requests are in flight, such as an endpoint
+// that recovers mid-test.
+func TestAFakeRouteCanChangeWhileInUse(t *testing.T) {
+	fake := httpclient.NewFake()
+	route := fake.On(http.MethodGet, "https://api.example.com/health").Respond(503, "")
+	c := httpclient.New(httpclient.WithTransport(fake), httpclient.WithRetries(0))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			if res, err := c.Get("https://api.example.com/health"); err == nil {
+				res.Body.Close()
+			}
+		}
+	}()
+	route.Respond(200, "ok")
+	<-done
+}
+
+// A request the fake was not told about is a mistake in the test; retrying it
+// only hides that behind backoff and duplicate records.
+func TestAnUnexpectedFakeRequestIsNotRetried(t *testing.T) {
+	fake := httpclient.NewFake()
+	c := httpclient.New(httpclient.WithTransport(fake), httpclient.WithRetries(3), httpclient.WithBackoff(time.Second, time.Second))
+	start := time.Now()
+	if _, err := c.Get("https://api.example.com/nope"); !errors.Is(err, httpclient.ErrUnexpected) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(fake.Requests()) != 1 || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("%d requests in %s", len(fake.Requests()), time.Since(start))
+	}
+}
+
+// Cookie and URL credentials are redacted too, and a body that cannot be sent
+// again is not retried.
+func TestMoreRedactionAndUnreplayableBodies(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	s, calls := server(t, 503, 200)
+	u := strings.Replace(s.URL, "http://", "http://user:secret-pass@", 1)
+	req, _ := http.NewRequest(http.MethodPut, u, io.NopCloser(strings.NewReader("x")))
+	req.Header.Set("Cookie", "session=secret-cookie")
+	req.GetBody = nil
+	res, err := httpclient.New(httpclient.WithLogger(logger), httpclient.WithRetries(3), httpclient.WithBackoff(time.Millisecond, time.Millisecond)).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if strings.Contains(logs.String(), "secret") {
+		t.Fatalf("a secret reached the log:\n%s", logs.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("an unreplayable body was sent %d times", calls.Load())
+	}
+}
