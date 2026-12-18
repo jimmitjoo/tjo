@@ -1143,6 +1143,204 @@ func TestKlarnaReviewRegressions(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("R5_2_klarna_cross_process_cancel_wins_fraud_pending_recovers_order", func(t *testing.T) {
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				var (
+					mu         sync.Mutex
+					placed     bool
+					orderStart = make(chan struct{})
+					orderGo    = make(chan struct{})
+				)
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					p := r.URL.Path
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodPost && p == "/payments/v1/sessions":
+						_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "sess_r5_2", "client_token": "ct"})
+					case r.Method == http.MethodGet && p == "/payments/v1/sessions/sess_r5_2":
+						mu.Lock()
+						st := "incomplete"
+						if placed {
+							st = "complete"
+						}
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+					case r.Method == http.MethodPost && strings.HasSuffix(p, "/order"):
+						close(orderStart)
+						<-orderGo
+						mu.Lock()
+						placed = true
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "ord_r5_2", "fraud_status": "PENDING"})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer api.Close()
+
+				d, err := payments.NewKlarnaDriver("u", "p", payments.WithKlarnaBaseURL(api.URL), payments.WithKlarnaHTTPClient(&http.Client{}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				db := eng.open(t)
+				mgr1, err := payments.NewManager(db, eng.dialect)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr1.Migrate(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr1.RegisterDriver(d); err != nil {
+					t.Fatal(err)
+				}
+				mgr2, err := payments.NewManager(db, eng.dialect)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr2.RegisterDriver(d); err != nil {
+					t.Fatal(err)
+				}
+
+				ctx := context.Background()
+				in, err := mgr1.CreateIntent(ctx, "klarna", payments.CreateIntentRequest{Amount: money.New(5000, "SEK"), Reference: "o-r5-2"})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				done := make(chan struct{})
+				var confErr error
+				go func() {
+					_, confErr = mgr1.Confirm(ctx, in.ID, payments.ConfirmRequest{AuthorizationToken: "tok"})
+					close(done)
+				}()
+				<-orderStart
+				if _, err := mgr2.Cancel(ctx, in.ID); err != nil {
+					t.Fatalf("mgr2.Cancel: %v", err)
+				}
+				close(orderGo)
+				<-done
+
+				final, err := mgr1.GetIntent(ctx, in.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if final.Status != payments.StatusPending || final.ProviderID != "ord_r5_2" || final.ProviderReference != "ord_r5_2" {
+					t.Fatalf("final = %+v (confErr=%v); want pending with ord_r5_2 recorded", final, confErr)
+				}
+				if !errors.Is(confErr, payments.ErrInvalidState) {
+					t.Fatalf("Confirm err = %v, want ErrInvalidState", confErr)
+				}
+			})
+		}
+	})
+
+	t.Run("R5_3_klarna_cross_process_cancel_cas_preserves_authorized_order", func(t *testing.T) {
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				var (
+					mu          sync.Mutex
+					placed      bool
+					orderStart  = make(chan struct{})
+					orderGo     = make(chan struct{})
+					sessStarted = make(chan struct{})
+					sessGo      = make(chan struct{})
+				)
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					p := r.URL.Path
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodPost && p == "/payments/v1/sessions":
+						_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "sess_r5_3", "client_token": "ct"})
+					case r.Method == http.MethodGet && p == "/payments/v1/sessions/sess_r5_3":
+						mu.Lock()
+						st := "incomplete"
+						if placed {
+							st = "complete"
+						}
+						mu.Unlock()
+						close(sessStarted)
+						<-sessGo
+						_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+					case r.Method == http.MethodPost && strings.HasSuffix(p, "/order"):
+						close(orderStart)
+						<-orderGo
+						mu.Lock()
+						placed = true
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "ord_r5_3", "fraud_status": "ACCEPTED"})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer api.Close()
+
+				d, err := payments.NewKlarnaDriver("u", "p", payments.WithKlarnaBaseURL(api.URL), payments.WithKlarnaHTTPClient(&http.Client{}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				db := eng.open(t)
+				mgr1, err := payments.NewManager(db, eng.dialect)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr1.Migrate(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr1.RegisterDriver(d); err != nil {
+					t.Fatal(err)
+				}
+				mgr2, err := payments.NewManager(db, eng.dialect)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mgr2.RegisterDriver(d); err != nil {
+					t.Fatal(err)
+				}
+
+				ctx := context.Background()
+				in, err := mgr1.CreateIntent(ctx, "klarna", payments.CreateIntentRequest{Amount: money.New(5000, "SEK"), Reference: "o-r5-3", CaptureMode: payments.CaptureManual})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				confDone := make(chan struct{})
+				var confErr error
+				go func() {
+					_, confErr = mgr1.Confirm(ctx, in.ID, payments.ConfirmRequest{AuthorizationToken: "tok"})
+					close(confDone)
+				}()
+				<-orderStart
+
+				cancelDone := make(chan struct{})
+				var cancelErr error
+				go func() {
+					_, cancelErr = mgr2.Cancel(ctx, in.ID)
+					close(cancelDone)
+				}()
+				<-sessStarted
+				close(orderGo)
+				<-confDone
+				close(sessGo)
+				<-cancelDone
+
+				final, err := mgr1.GetIntent(ctx, in.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if confErr != nil {
+					t.Fatalf("Confirm err = %v", confErr)
+				}
+				if !errors.Is(cancelErr, payments.ErrInvalidState) {
+					t.Fatalf("stale local Cancel err = %v, want ErrInvalidState", cancelErr)
+				}
+				if final.Status != payments.StatusAuthorized || final.ProviderID != "ord_r5_3" {
+					t.Fatalf("final = %+v; want authorized with ord_r5_3 preserved", final)
+				}
+			})
+		}
+	})
 }
 
 func TestSwishRefundLateCallbackAndMultiGenRegression(t *testing.T) {

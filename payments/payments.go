@@ -691,7 +691,9 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		if cur.Status == StatusSucceeded {
 			return cur, nil
 		}
-		return nil, fmt.Errorf("%w: cannot confirm intent in status %q", ErrInvalidState, cur.Status)
+		if cur.Status == StatusCanceled {
+			return nil, fmt.Errorf("%w: cannot confirm intent in status %q", ErrInvalidState, cur.Status)
+		}
 	}
 
 	m.beginConfirm(intent.ID)
@@ -771,18 +773,24 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	// Cross-process race recovery: if another node locally canceled an
 	// unconfirmed session (e.g. Klarna session still "incomplete") while this
 	// Confirm call was in flight and the provider actually placed/captured an
-	// order, never drop the order_id. Record the authoritative provider state
-	// on the intent row and surface ErrInvalidState so callers know a concurrent
-	// cancel lost the race and can refund or cancel the placed order.
-	placedAtProvider := nextStatus == StatusSucceeded ||
-		nextStatus == StatusAuthorized ||
-		(nextStatus == StatusPending && pi.ProviderReference != "")
-	if n, _ := res.RowsAffected(); n == 0 && placedAtProvider {
+	// order (including fraud-PENDING orders where pi.Status is StatusPending
+	// and pi.ProviderReference carries order_id), never drop the order_id.
+	// Record the authoritative provider state on the intent row and surface
+	// ErrInvalidState so callers know a concurrent cancel lost the race and can
+	// refund or cancel the placed order.
+	placedAtProvider := pi.Status == StatusSucceeded ||
+		pi.Status == StatusAuthorized ||
+		(pi.ProviderReference != "" && pi.Status != StatusCanceled && pi.Status != StatusFailed)
+	if n, _ := res.RowsAffected(); n == 0 {
 		cur, curErr := m.GetIntent(bookCtx, intent.ID)
 		if curErr != nil {
 			return nil, curErr
 		}
-		if cur.Status == StatusCanceled {
+		if cur.Status == StatusCanceled && placedAtProvider {
+			recoveredStatus := nextStatus
+			if pi.Status == StatusPending && pi.ProviderReference != "" {
+				recoveredStatus = StatusPending
+			}
 			if _, recErr := m.db.ExecContext(bookCtx, m.rebind(`
 				UPDATE tjo_payment_intents
 				SET provider_id = ?,
@@ -796,20 +804,23 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 				WHERE id = ? AND status = 'canceled'`),
 				nextProviderID,
 				nextProviderRef, nextProviderRef,
-				string(nextStatus),
+				string(recoveredStatus),
 				nextCaptured, nextCaptured,
 				nextRedirect, now, intent.ID,
 			); recErr != nil {
 				return nil, recErr
 			}
 			m.logger.Warn("payments: Confirm placed provider order while intent was concurrently canceled; recorded authoritative provider state",
-				"intent_id", intent.ID, "provider", intent.Provider, "provider_id", nextProviderID, "status", nextStatus)
+				"intent_id", intent.ID, "provider", intent.Provider, "provider_id", nextProviderID, "status", recoveredStatus)
 			updated, getErr := m.GetIntent(bookCtx, intent.ID)
 			if getErr != nil {
 				return nil, getErr
 			}
 			m.emit(bookCtx, Event{Type: "intent.updated", PreviousStatus: StatusCanceled, Intent: cloneIntent(updated)})
 			return updated, fmt.Errorf("%w: intent %s was canceled concurrently while provider placed order %s; recorded authoritative provider state on intent", ErrInvalidState, intent.ID, nextProviderID)
+		}
+		if cur.Status == StatusCanceled {
+			return cur, fmt.Errorf("%w: intent %s was canceled concurrently during Confirm", ErrInvalidState, intent.ID)
 		}
 	}
 
@@ -1079,17 +1090,24 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	}
 
 	now := m.clock()
+	// CAS against the snapshot used for CancelIntent/Cancel so a local cancel
+	// of an unconfirmed session can never overwrite an order that another node
+	// concurrently placed/authorized without canceling it at the provider.
 	res, err := m.db.ExecContext(ctx, m.rebind(`
 		UPDATE tjo_payment_intents
 		SET status = ?, updated_at = ?
-		WHERE id = ? AND status <> ?`),
-		string(StatusCanceled), now, intent.ID, string(StatusSucceeded),
+		WHERE id = ? AND status = ? AND provider_reference = ?`),
+		string(StatusCanceled), now, intent.ID, string(intent.Status), intent.ProviderReference,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, fmt.Errorf("%w: intent already succeeded before cancel completed", ErrInvalidState)
+		cur, curErr := m.GetIntent(ctx, intent.ID)
+		if curErr == nil && cur.Status == StatusCanceled {
+			return cur, nil
+		}
+		return nil, fmt.Errorf("%w: intent %s changed state concurrently during cancel", ErrInvalidState, intent.ID)
 	}
 
 	updated, err := m.GetIntent(ctx, intent.ID)
