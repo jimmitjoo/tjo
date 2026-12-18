@@ -27,6 +27,10 @@ major version is 0, breaking changes may land in a minor release.
   hidden `csrf_token` field. Custom pages render it with
   `admin.CSRFField(ctx)`.
 
+### Security
+
+- **SaaS starter dashboard team routes (`#235`)**: `TeamDashboard` (`GET /team/{team}`) and `Settings` (`GET /team/{team}/settings`) in generated SaaS apps now require an authenticated session (`userID`) before slug lookup and enforce `Models.Teams.IsMember` (`403 Forbidden` for non-members), and `UpdateSettings` (`POST /team/{team}/settings`) enforces owner/admin role plus CSRF. Existing apps generated from `v0.22.0` or earlier keep their own `handlers/dashboard/dashboard.go` (unmodified apps returned 500 because `views/dashboard/team.html` and `settings.html` were absent, but adding those views exposes team data without a session). Patch existing SaaS apps by adding session `userID` and `Models.Teams.IsMember(ctx, team.ID, userID)` checks to `TeamDashboard` and `Settings`, and `Models.Teams.CanManageBilling(ctx, team, userID)` to any settings mutation handler.
+
 ## [0.22.0] - 2026-12-18
 
 Commerce: VAT, stock reservation with order states, payments with Stripe,

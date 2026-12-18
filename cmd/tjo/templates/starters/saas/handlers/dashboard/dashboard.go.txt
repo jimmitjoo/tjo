@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"${APP_NAME}/data"
 
@@ -206,7 +207,7 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		name = strings.TrimSpace(r.FormValue("name"))
 	}
 
-	if name == "" || len(name) > 100 {
+	if name == "" || utf8.RuneCountInString(name) > 100 {
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team name must be between 1 and 100 characters"})
 			return
@@ -216,9 +217,7 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := *team
-	updated.Name = name
-	if err := h.Models.Teams.Update(r.Context(), updated); err != nil {
+	if err := h.Models.Teams.UpdateName(r.Context(), team.ID, name); err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update team"})
@@ -231,9 +230,9 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if wantsJSON(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"id":   updated.ID,
-			"name": updated.Name,
-			"slug": updated.Slug,
+			"id":   team.ID,
+			"name": name,
+			"slug": team.Slug,
 		})
 		return
 	}
