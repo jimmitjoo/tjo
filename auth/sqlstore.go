@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/jimmitjoo/tjo/clock"
 	"strings"
 	"time"
 )
@@ -120,13 +121,13 @@ func (s *SQLResetStore) Save(ctx context.Context, t *ResetToken) error {
 	// nowhere else, so a database read gives an attacker nothing redeemable.
 	_, err := s.db.ExecContext(ctx, s.rebind(
 		`INSERT INTO `+s.table+` (hash, user_id, purpose, expiry, created_at) VALUES (?, ?, ?, ?, ?)`),
-		t.Hash, t.UserID, string(t.Purpose), t.Expiry.UTC(), time.Now().UTC())
+		t.Hash, t.UserID, string(t.Purpose), t.Expiry.UTC(), clock.Now(ctx).UTC())
 	return err
 }
 
 // Consume claims a token atomically.
 func (s *SQLResetStore) Consume(ctx context.Context, hash []byte, purpose ResetPurpose) (*ResetToken, error) {
-	now := time.Now().UTC()
+	now := clock.Now(ctx).UTC()
 
 	if s.dialect == DialectPostgres {
 		// One statement: the UPDATE both checks and claims, so two concurrent
@@ -200,7 +201,7 @@ func scanReset(row *sql.Row, hash []byte) (*ResetToken, error) {
 func (s *SQLResetStore) InvalidateUser(ctx context.Context, userID string, purpose ResetPurpose) error {
 	_, err := s.db.ExecContext(ctx, s.rebind(
 		`UPDATE `+s.table+` SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL`),
-		time.Now().UTC(), userID, string(purpose))
+		clock.Now(ctx).UTC(), userID, string(purpose))
 	return err
 }
 
@@ -209,7 +210,7 @@ func (s *SQLResetStore) InvalidateUser(ctx context.Context, userID string, purpo
 // Without this the table grows forever: every password-reset request anyone
 // ever made stays in it. Run it from the scheduler.
 func (s *SQLResetStore) DeleteExpired(ctx context.Context, olderThan time.Duration) (int64, error) {
-	cutoff := time.Now().UTC().Add(-olderThan)
+	cutoff := clock.Now(ctx).UTC().Add(-olderThan)
 
 	res, err := s.db.ExecContext(ctx, s.rebind(
 		`DELETE FROM `+s.table+` WHERE expiry < ? OR (used_at IS NOT NULL AND used_at < ?)`),

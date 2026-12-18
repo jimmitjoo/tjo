@@ -98,6 +98,8 @@ type App struct {
 	mails      []tjo.MailMessage
 	texts      []Text
 	dispatched []any
+
+	clock *fakeClock
 }
 
 // Text is one SMS the application sent.
@@ -145,6 +147,8 @@ func New(t testing.TB, opts ...Option) *App {
 	}
 
 	app := &App{Tjo: &tjo.Tjo{}, t: t, cookies: map[string]*http.Cookie{}}
+	app.clock = &fakeClock{}
+	app.Clock = app.clock.now
 	app.Env = func(key string) (string, bool) {
 		if v, ok := settings[key]; ok {
 			return v, true

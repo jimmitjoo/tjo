@@ -51,6 +51,10 @@ func NewSQLCache(db *sql.DB, dialect Dialect, prefix string) *SQLCache {
 	}
 }
 
+// SetClock replaces time.Now for expiry, as the application's Clock does.
+// Call it before the cache is used.
+func (c *SQLCache) SetClock(now func() time.Time) { c.now = now }
+
 func (c *SQLCache) clock() time.Time {
 	if c.now != nil {
 		return c.now().UTC()

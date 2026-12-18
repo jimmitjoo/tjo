@@ -2,6 +2,7 @@ package tjo
 
 import (
 	"errors"
+	"github.com/jimmitjoo/tjo/clock"
 	"net/http"
 	"strings"
 	"sync"
@@ -69,6 +70,16 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 
 	// Outside session and CSRF, so a rejected request carries the headers
 	// too.
+	// The application's clock on every request context, so expiry checks
+	// (reset tokens and the like) ask the request what time it is.
+	if g.Clock != nil {
+		mux.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next.ServeHTTP(w, r.WithContext(clock.With(r.Context(), g.Clock)))
+			})
+		})
+	}
+
 	mux.Use(g.securityMiddleware)
 
 	mux.Use(g.SessionLoad)

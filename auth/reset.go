@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/jimmitjoo/tjo/clock"
 	"time"
 )
 
@@ -134,7 +135,7 @@ func Redeem(ctx context.Context, store ResetStore, plain string, purpose ResetPu
 
 	// Belt and braces: a store that forgot the expiry predicate must not turn
 	// an old token into a working one.
-	if !time.Now().Before(token.Expiry) {
+	if !clock.Now(ctx).Before(token.Expiry) {
 		return "", ErrInvalidReset
 	}
 
