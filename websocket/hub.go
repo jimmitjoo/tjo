@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -124,7 +124,7 @@ func NewHub(config *Config) *Hub {
 func (h *Hub) checkOrigin(r *http.Request) bool {
 	// If no origins configured, reject all (secure default)
 	if len(h.config.AllowedOrigins) == 0 {
-		log.Printf("WebSocket connection rejected: no allowed origins configured")
+		slog.Warn("websocket: connection rejected, no allowed origins configured")
 		return false
 	}
 
@@ -142,7 +142,7 @@ func (h *Hub) checkOrigin(r *http.Request) bool {
 		}
 	}
 
-	log.Printf("WebSocket connection rejected: origin %q not in allowed list", origin)
+	slog.Warn("websocket: connection rejected, origin not in allowed list", "origin", origin)
 	return false
 }
 
@@ -174,7 +174,7 @@ func (h *Hub) registerClient(client *Client) {
 		h.config.OnConnect(client)
 	}
 
-	log.Printf("Client %s connected. Total clients: %d", client.id, total)
+	slog.Info("websocket: client connected", "client", client.id, "clients", total)
 }
 
 func (h *Hub) unregisterClient(client *Client) {
@@ -215,7 +215,7 @@ func (h *Hub) unregisterClient(client *Client) {
 		h.config.OnDisconnect(client)
 	}
 
-	log.Printf("Client %s disconnected. Total clients: %d", client.id, total)
+	slog.Info("websocket: client disconnected", "client", client.id, "clients", total)
 }
 
 func (h *Hub) broadcastToAll(message []byte) {
@@ -305,7 +305,7 @@ func (h *Hub) JoinRoom(client *Client, roomName string) {
 		h.config.OnJoinRoom(client, roomName)
 	}
 
-	log.Printf("Client %s joined room %s", client.id, roomName)
+	slog.Info("websocket: client joined room", "client", client.id, "room", roomName)
 }
 
 func (h *Hub) LeaveRoom(client *Client, roomName string) {
@@ -326,7 +326,7 @@ func (h *Hub) leaveRoom(client *Client, roomName string) {
 		h.config.OnLeaveRoom(client, roomName)
 	}
 
-	log.Printf("Client %s left room %s", client.id, roomName)
+	slog.Info("websocket: client left room", "client", client.id, "room", roomName)
 }
 
 // leaveRoomLocked removes client from roomName and reports whether the room
@@ -365,7 +365,7 @@ func (h *Hub) BroadcastToAll(message []byte) {
 	case h.broadcast <- message:
 	case <-h.done:
 	default:
-		log.Printf("Broadcast channel is full, dropping message")
+		slog.Warn("websocket: broadcast channel is full, dropping message")
 	}
 }
 
@@ -380,7 +380,7 @@ func (h *Hub) BroadcastToRoom(roomName string, message []byte, exclude *Client) 
 	case h.roomMessages <- roomMsg:
 	case <-h.done:
 	default:
-		log.Printf("Room message channel is full, dropping message for room %s", roomName)
+		slog.Warn("websocket: room message channel is full, dropping message", "room", roomName)
 	}
 }
 
@@ -443,7 +443,7 @@ func (h *Hub) shutdown() {
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("WebSocket upgrade error: %v", err)
+		slog.Warn("websocket: upgrade failed", "error", err)
 		return
 	}
 
@@ -454,7 +454,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if h.config.AuthenticateConnection != nil {
 		userID, err = h.config.AuthenticateConnection(r)
 		if err != nil {
-			log.Printf("WebSocket authentication failed for client %s: %v", clientID, err)
+			slog.Warn("websocket: authentication failed", "client", clientID, "error", err)
 			conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(4001, "authentication failed"))
 			conn.Close()
@@ -498,14 +498,14 @@ func (c *Client) readPump() {
 		_, messageBytes, err := c.conn.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("WebSocket error: %v", err)
+				slog.Warn("websocket: connection closed unexpectedly", "error", err)
 			}
 			break
 		}
 
 		var msg Message
 		if err := json.Unmarshal(messageBytes, &msg); err != nil {
-			log.Printf("Error unmarshaling message: %v", err)
+			slog.Warn("websocket: could not decode message", "error", err)
 			continue
 		}
 
@@ -574,34 +574,34 @@ func (c *Client) handleMessage(msg *Message) {
 		if roomName, ok := msg.Data.(string); ok {
 			c.hub.JoinRoom(c, roomName)
 		} else {
-			log.Printf("Client %s: join_room requires string room name", c.id)
+			slog.Warn("websocket: join_room requires a string room name", "client", c.id)
 		}
 	case "leave_room":
 		if roomName, ok := msg.Data.(string); ok {
 			c.hub.LeaveRoom(c, roomName)
 		} else {
-			log.Printf("Client %s: leave_room requires string room name", c.id)
+			slog.Warn("websocket: leave_room requires a string room name", "client", c.id)
 		}
 	case "room_message":
 		if msg.Room == "" {
-			log.Printf("Client %s: room_message requires room field", c.id)
+			slog.Warn("websocket: room_message requires a room field", "client", c.id)
 			return
 		}
 		messageBytes, err := json.Marshal(msg)
 		if err != nil {
-			log.Printf("Client %s: failed to marshal room message: %v", c.id, err)
+			slog.Error("websocket: could not encode room message", "client", c.id, "error", err)
 			return
 		}
 		c.hub.BroadcastToRoom(msg.Room, messageBytes, c)
 	case "broadcast":
 		messageBytes, err := json.Marshal(msg)
 		if err != nil {
-			log.Printf("Client %s: failed to marshal broadcast message: %v", c.id, err)
+			slog.Error("websocket: could not encode broadcast message", "client", c.id, "error", err)
 			return
 		}
 		c.hub.BroadcastToAll(messageBytes)
 	default:
-		log.Printf("Client %s: unknown message type: %s", c.id, msg.Type)
+		slog.Warn("websocket: unknown message type", "client", c.id, "type", msg.Type)
 	}
 }
 

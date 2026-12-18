@@ -3,7 +3,7 @@ package security
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -445,7 +445,7 @@ func SecureMiddleware(config SecurityConfig) func(next http.Handler) http.Handle
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Value(securedKey{}) != nil {
 				warnMountedTwice.Do(func() {
-					log.Printf("security: SecureMiddleware is mounted behind the framework's own security layer; " +
+					slog.Warn("security: SecureMiddleware is mounted behind the framework's own security layer; " +
 						"remove it from routes.go and configure app.HTTP.Security instead (tjo issue #93)")
 				})
 			}

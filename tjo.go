@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -492,6 +493,13 @@ func (g *Tjo) initLogger() {
 	})
 	g.Logging.Error = g.Logging.Logger.StdLogger(logging.ErrorLevel)
 	g.Logging.Info = g.Logging.Logger.StdLogger(logging.InfoLevel)
+
+	// Packages that never see LoggingService (jobs, websocket, render and the
+	// like) log through log/slog, and setting the slog default also captures
+	// the standard log package, third-party libraries included. Without this
+	// those lines came out plain next to the JSON ones and a log shipper
+	// dropped them (#135).
+	slog.SetDefault(slog.New(g.Logging.Logger.Handler()))
 }
 
 func (g *Tjo) setupStructuredLogging() {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -129,7 +129,7 @@ func (w *Worker) processNextJob() {
 		if err == context.Canceled {
 			return
 		}
-		log.Printf("Worker %s: Error popping job from queue: %v", w.id, err)
+		slog.Error("jobs: could not take a job from the queue", "worker", w.id, "error", err)
 		time.Sleep(time.Second)
 		return
 	}
@@ -198,7 +198,7 @@ func (w *Worker) giveBack(job *Job) {
 		// here with more than an ID.
 		if job.Type != "" {
 			if err := w.queue.Push(job); err != nil {
-				log.Printf("Worker %s: could not return job %s to queue %q: %v", w.id, job.ID, w.queue.Name(), err)
+				slog.Error("jobs: could not return job to queue", "worker", w.id, "job", job.ID, "queue", w.queue.Name(), "error", err)
 			}
 		}
 		return
@@ -209,7 +209,7 @@ func (w *Worker) giveBack(job *Job) {
 
 	// Already released by abandon is the usual case here, and not news.
 	if err := leaser.Release(ctx, job); err != nil && !errors.Is(err, ErrLeaseLost) {
-		log.Printf("Worker %s: could not release job %s: %v", w.id, job.ID, err)
+		slog.Error("jobs: could not release job", "worker", w.id, "job", job.ID, "error", err)
 	}
 }
 
@@ -264,7 +264,7 @@ func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func
 				confirmed = time.Now()
 
 			case errors.Is(err, ErrLeaseLost):
-				log.Printf("Worker %s: lost its claim on job %s while running it; cancelling the handler", w.id, held.ID)
+				slog.Warn("jobs: lost the claim on a running job; cancelling the handler", "worker", w.id, "job", held.ID)
 				cancel(ErrLeaseLost)
 				return
 
@@ -273,13 +273,13 @@ func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func
 				// by the next try it may have expired. A handler that cannot
 				// show it holds its job has to stop: carrying on is how the
 				// job comes to be running twice.
-				log.Printf("Worker %s: could not extend its claim on job %s for %s (%v); cancelling the handler",
-					w.id, held.ID, time.Since(confirmed).Round(time.Millisecond), err)
+				slog.Error("jobs: could not extend the claim on a running job; cancelling the handler",
+					"worker", w.id, "job", held.ID, "since_confirmed", time.Since(confirmed).Round(time.Millisecond).String(), "error", err)
 				cancel(fmt.Errorf("%w: it could not be extended: %v", ErrLeaseLost, err))
 				return
 
 			default:
-				log.Printf("Worker %s: could not extend its claim on job %s, will try again: %v", w.id, held.ID, err)
+				slog.Warn("jobs: could not extend the claim on a running job, will try again", "worker", w.id, "job", held.ID, "error", err)
 			}
 		}
 	}()
@@ -339,10 +339,10 @@ func (w *Worker) logSettle(job *Job, what string, err error) {
 	switch {
 	case err == nil:
 	case errors.Is(err, ErrLeaseLost):
-		log.Printf("Worker %s: no longer holds job %s, so did not %s it; another worker has it or has finished it",
-			w.id, job.ID, what)
+		slog.Warn("jobs: no longer holds the job, so did not "+what+" it; another worker has it or has finished it",
+			"worker", w.id, "job", job.ID)
 	default:
-		log.Printf("Worker %s: could not %s job %s: %v", w.id, what, job.ID, err)
+		slog.Error("jobs: could not "+what+" job", "worker", w.id, "job", job.ID, "error", err)
 	}
 }
 
@@ -353,8 +353,8 @@ func (w *Worker) park(job *Job, parked *Parked) {
 		// Loudly. On a MemoryQueue the job was removed by Pop and there is no
 		// row to reschedule, so the workflow is gone -- and a workflow that
 		// vanishes at its first Sleep is worth more than a silent return.
-		log.Printf("Worker %s: job %s parked until %s (%s) but queue %q cannot park jobs -- the workflow is lost; use a durable queue such as SQLQueue",
-			w.id, job.ID, parked.Until.Format(time.RFC3339), parked.Why, w.queue.Name())
+		slog.Error("jobs: job parked but the queue cannot park jobs, so the workflow is lost; use a durable queue such as SQLQueue",
+			"worker", w.id, "job", job.ID, "until", parked.Until.Format(time.RFC3339), "why", parked.Why, "queue", w.queue.Name())
 		return
 	}
 
@@ -542,7 +542,7 @@ func (wp *WorkerPool) Shutdown(ctx context.Context) {
 		case <-worker.done:
 			// Finished as the deadline passed.
 		default:
-			log.Printf("Worker %s was still running a job when the time to stop ran out; the job goes back to the queue", worker.id)
+			slog.Warn("jobs: worker was still running a job when the time to stop ran out; the job goes back to the queue", "worker", worker.id)
 			worker.abandon()
 		}
 	}

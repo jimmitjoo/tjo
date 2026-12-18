@@ -66,10 +66,6 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 		}
 	}
 
-	if g.Debug {
-		mux.Use(middleware.Logger)
-	}
-
 	mux.Use(middleware.Recoverer)
 
 	// Outside session and CSRF, so a rejected request carries the headers

@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -142,7 +142,7 @@ func (jm *JobManager) Start() error {
 	go jm.runScheduledJobProcessor(jm.ctx)
 
 	jm.running = true
-	log.Println("Job manager started")
+	slog.Info("jobs: manager started")
 	return nil
 }
 
@@ -190,7 +190,7 @@ func (jm *JobManager) Shutdown(ctx context.Context) error {
 		jm.savePersistentJobs()
 	}
 
-	log.Println("Job manager stopped")
+	slog.Info("jobs: manager stopped")
 	return nil
 }
 
@@ -282,7 +282,7 @@ func (jm *JobManager) ScheduleCron(cronExpr string, jobType string, queue string
 	return jm.scheduler.AddFunc(cronExpr, func() {
 		job := NewJob(jobType, queue, payload)
 		if err := jm.Enqueue(job); err != nil {
-			log.Printf("Failed to enqueue scheduled job: %v", err)
+			slog.Error("jobs: could not enqueue scheduled job", "error", err)
 		}
 	})
 }
@@ -481,7 +481,7 @@ func (jm *JobManager) saveJobToDB(job *Job) {
 	)
 
 	if err != nil {
-		log.Printf("Failed to save job to database: %v", err)
+		slog.Error("jobs: could not save job to the database", "error", err)
 	}
 }
 

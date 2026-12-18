@@ -268,7 +268,7 @@ jobs:
           "$RUNNER_TEMP/demo-app" migrate
           "$RUNNER_TEMP/demo-app" migrate
 
-          PORT=4111 "$RUNNER_TEMP/demo-app" &
+          PORT=4111 "$RUNNER_TEMP/demo-app" > "$RUNNER_TEMP/app.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
 
@@ -302,6 +302,16 @@ jobs:
           # app is serving without CSRF protection.
           if ! grep -q 'csrf_token" content="..*"' "$RUNNER_TEMP/page.html"; then
             echo "::error::CSRF token is empty: session middleware did not mount"
+            exit 1
+          fi
+
+          # Everything the app logs goes through its Logger as JSON. Packages
+          # that used the standard log package, and chi's request logger, once
+          # wrote plain lines a log shipper dropped (#135).
+          kill "$pid"
+          wait "$pid" 2>/dev/null || true
+          if grep -v '^{' "$RUNNER_TEMP/app.log"; then
+            echo "::error::the app wrote log lines that are not JSON (above)"
             exit 1
           fi
 
