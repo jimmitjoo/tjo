@@ -92,9 +92,10 @@ type App struct {
 	shutdown    sync.Once
 	shutdownErr error
 
-	mu    sync.Mutex
-	mails []tjo.MailMessage
-	texts []Text
+	mu         sync.Mutex
+	mails      []tjo.MailMessage
+	texts      []Text
+	dispatched []any
 }
 
 // Text is one SMS the application sent.
@@ -173,6 +174,13 @@ func New(t testing.TB, opts ...Option) *App {
 	app.HTTP.Render.OnError = func(view string, err error) {
 		t.Errorf("tjotest: rendering the view %q: %v", view, err)
 	}
+
+	// Every event dispatched through app.Events, for Dispatched.
+	app.Events.Observe(func(e any) {
+		app.mu.Lock()
+		app.dispatched = append(app.dispatched, e)
+		app.mu.Unlock()
+	})
 
 	// Migrate, not MigrateUp: an application that has no migrations yet has
 	// a directory holding only .gitkeep, which MigrateUp reports as an error.
