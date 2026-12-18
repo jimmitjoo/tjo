@@ -26,6 +26,15 @@ major version is 0, breaking changes may land in a minor release.
   tjo.CSRFToken(app.HTTP.Session, r) }` and every POST form carries it as a
   hidden `csrf_token` field. Custom pages render it with
   `admin.CSRFField(ctx)`.
+- **Payments: release orphan refund reservation on permanent 4xx retry (`#230`)**:
+  when a refund retry on a non-tracked driver (such as Stripe) runs pre-retry
+  `Reconcile` without adopting the orphan pending row and the retry POST then
+  returns a permanent 4xx (such as `charge_already_refunded`), `Manager.Refund`
+  now releases the orphan reservation (CAS-guarded on
+  `provider_refund_id IS NULL`) and triggers a best-effort post-release
+  `Reconcile` so total-only providers keep `refunded_amount` accurate. Swish
+  (`trackedRefundDriver`) retains its own settle-window and proof-of-absence
+  path.
 
 ### Security
 

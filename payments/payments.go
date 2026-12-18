@@ -1142,8 +1142,9 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	}
 
 	var (
-		refund   *Refund
-		retrying bool
+		refund            *Refund
+		retrying          bool
+		reconciledOnRetry bool
 	)
 	if req.IdempotencyKey != "" {
 		existing, err := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey)
@@ -1161,8 +1162,11 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 					if !errors.Is(recErr, ErrUnsupported) {
 						return cloneRefund(existing), fmt.Errorf("payments: reconcile pending refund before retry: %w", recErr)
 					}
-				} else if refreshed, rErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); rErr == nil {
-					existing = refreshed
+				} else {
+					reconciledOnRetry = true
+					if refreshed, rErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); rErr == nil {
+						existing = refreshed
+					}
 				}
 			}
 			switch existing.Status {
@@ -1269,7 +1273,8 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	// so keys never collide account-wide at providers such as Stripe.
 	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
 	var pr ProviderRefund
-	if trd, ok := d.(trackedRefundDriver); ok {
+	trd, tracked := d.(trackedRefundDriver)
+	if tracked {
 		pr, err = trd.RefundTracked(ctx, intent, refund, providerIdemKey, m.clock, func(uuid string, at time.Time) error {
 			return m.recordRefundAttempt(context.WithoutCancel(ctx), refund, uuid, at)
 		})
@@ -1277,23 +1282,38 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 		pr, err = d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
 	}
 	if err != nil {
-		if (!retrying && isPermanentProviderError(err)) || isConfirmedNotCreatedError(err) {
-			// Definitive provider rejection on the initial attempt, or a
-			// provider-verified absence (e.g. Swish RP09 + GET 404 for every
-			// tried UUID): release the reservation safely even if the caller's
-			// context is canceled. Never release on an unverified retry error,
-			// because the original call may still be running or may have just
-			// succeeded at the provider.
+		releaseOnRetry := retrying && reconciledOnRetry && !tracked
+		if ((!retrying || releaseOnRetry) && isPermanentProviderError(err)) || isConfirmedNotCreatedError(err) {
+			// Release the reservation safely (even if the caller's context is
+			// canceled) on:
+			//   - a definitive provider rejection on the initial attempt,
+			//   - a permanent 4xx on a non-tracked driver retry after pre-retry
+			//     Reconcile ran without adopting the orphan row (#230); tracked
+			//     drivers (Swish) keep their own proof-of-absence / settle-window
+			//     path so verification 4xx or RF08 never bypasses it, or
+			//   - a provider-verified absence (e.g. Swish RP09 + GET 404 after
+			//     settle window).
+			// Never release on an unverified retry error (e.g. when FetchIntent
+			// is unsupported or the error is ambiguous like 409/5xx/timeout).
 			failMsg := err.Error()
 			if isConfirmedNotCreatedError(err) {
 				failMsg = refundSettleWindowReleasePrefix + failMsg
 			}
-			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, failMsg)
+			released := m.releaseFailedRefund(context.WithoutCancel(ctx), refund, failMsg)
+			if releaseOnRetry && released {
+				// Best-effort reconcile after releasing our pending row so
+				// total-only FetchIntent responses (Fake, Klarna, or Stripe
+				// without expanded refunds.data) immediately recompute
+				// reported_refunded_amount instead of temporarily showing 0.
+				recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_, _ = m.Reconcile(recCtx, intent.ID)
+				recCancel()
+			}
 			return nil, err
 		}
 		// On an ambiguous error (timeout, 409 idempotency_key_in_use, 5xx) or
-		// any retry error, keep the refund pending and reservation held, and
-		// return the pending *Refund alongside err for safe retry/reconcile.
+		// any unverified retry error, keep the refund pending and reservation
+		// held, and return the pending *Refund alongside err for safe retry.
 		return cloneRefund(refund), err
 	}
 
@@ -1371,37 +1391,46 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	return refund, nil
 }
 
-func (m *Manager) releaseFailedRefund(ctx context.Context, refund *Refund, reason string) {
+func (m *Manager) releaseFailedRefund(ctx context.Context, refund *Refund, reason string) bool {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	now := m.clock()
 	tx, err := m.db.BeginTx(cctx, nil)
 	if err != nil {
-		return
+		return false
 	}
 	if err := m.lockIntentTx(cctx, tx, refund.IntentID); err != nil {
 		_ = tx.Rollback()
-		return
+		return false
 	}
+	// Guard with provider_refund_id IS NULL (or matching the same provider ID on
+	// synchronous failed responses) so a concurrent webhook or Swish CREATED
+	// callback that attached a real provider_refund_id while our attempt was in
+	// flight is never overwritten to failed.
 	res, err := tx.ExecContext(cctx, m.rebind(`
 		UPDATE tjo_payment_refunds
 		SET provider_refund_id = CASE WHEN provider_refund_id IS NULL THEN ? ELSE provider_refund_id END,
 		    status = ?,
 		    failure_message = ?,
 		    updated_at = ?
-		WHERE id = ? AND status = 'pending'`),
-		nullString(refund.ProviderRefundID), string(RefundStatusFailed), reason, now, refund.ID,
+		WHERE id = ? AND status = 'pending'
+		  AND (provider_refund_id IS NULL OR (? <> '' AND provider_refund_id = ?))`),
+		nullString(refund.ProviderRefundID), string(RefundStatusFailed), reason, now,
+		refund.ID, refund.ProviderRefundID, refund.ProviderRefundID,
 	)
 	if err != nil {
 		_ = tx.Rollback()
-		return
+		return false
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		_ = tx.Rollback()
-		return
+		return false
 	}
 	_ = m.recomputeRefundedTx(cctx, tx, refund.IntentID, now)
-	_ = tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false
+	}
+	return true
 }
 
 // lockIntentTx serializes refund mutations on the same intent across
