@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"mime"
 	"net"
 	"net/http"
@@ -181,16 +182,26 @@ func (g *Tjo) CSRF(next http.Handler) http.Handler {
 			// temporary files) and the body size by the MaxRequestBytes layer
 			// mounted ahead of this middleware. A streaming handler that reads
 			// r.MultipartReader itself must send the token in X-CSRF-Token.
+			var err error
 			if isMultipartForm(r) {
-				_ = r.ParseMultipartForm(csrfMultipartMemory)
+				parsedHere := r.MultipartForm == nil
+				err = r.ParseMultipartForm(csrfMultipartMemory)
 				// net/http only removes spilled files for the request it
 				// created, and this is a copy (SessionLoad calls
 				// WithContext), so remove them here once the handler is done.
-				if form := r.MultipartForm; form != nil {
+				// A form an earlier layer parsed is that layer's to remove.
+				if form := r.MultipartForm; parsedHere && form != nil {
 					defer func() { _ = form.RemoveAll() }()
 				}
 			} else {
-				_ = r.ParseForm()
+				err = r.ParseForm()
+			}
+			// A chunked body over the size cap is only discovered here. Say
+			// so, as RequestSizeMiddleware does for a known Content-Length,
+			// rather than blaming the token.
+			if maxErr := (*http.MaxBytesError)(nil); errors.As(err, &maxErr) {
+				http.Error(cw, "Request too large", http.StatusRequestEntityTooLarge)
+				return
 			}
 			submitted = r.PostFormValue(csrfFormField)
 		}

@@ -591,3 +591,111 @@ func TestCSRFRemovesTheMultipartFilesItParsed(t *testing.T) {
 		t.Errorf("%d temporary multipart file(s) left behind after the request", len(entries))
 	}
 }
+
+// multipartUpload builds a multipart POST to /upload with a 64 KiB file part.
+func multipartUpload(t *testing.T, token string, cookies []*http.Cookie) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if token != "" {
+		_ = mw.WriteField("csrf_token", token)
+	}
+	fw, _ := mw.CreateFormFile("file", "big.bin")
+	_, _ = fw.Write(bytes.Repeat([]byte("x"), 64<<10))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+	req.Host = "example.test"
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	return req
+}
+
+// A refused request must clean up too: the 403 path returns before the
+// handler runs.
+func TestCSRFRemovesMultipartFilesWhenItRefuses(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	old := csrfMultipartMemory
+	csrfMultipartMemory = 1
+	t.Cleanup(func() { csrfMultipartMemory = old })
+
+	mux, _ := csrfApp(t)
+	mux.Post("/upload", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	_, cookies := get(t, mux)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, multipartUpload(t, "forged", cookies))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
+		t.Errorf("%d temporary multipart file(s) left behind after a refused request", len(entries))
+	}
+}
+
+// A body over the size cap is a 413, as it is when Content-Length announces
+// it, not a CSRF failure. A chunked body only hits the cap while the form is
+// being parsed.
+func TestCSRFAnswers413WhenTheFormIsTooLarge(t *testing.T) {
+	mux, _ := csrfApp(t)
+	mux.Post("/upload", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	token, cookies := get(t, mux)
+
+	for _, kind := range []string{"multipart", "urlencoded"} {
+		t.Run(kind, func(t *testing.T) {
+			var req *http.Request
+			if kind == "multipart" {
+				req = multipartUpload(t, token, cookies)
+			} else {
+				form := url.Values{"csrf_token": {token}, "blob": {strings.Repeat("x", 64<<10)}}
+				req = httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(form.Encode()))
+				req.Host = "example.test"
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				for _, c := range cookies {
+					req.AddCookie(c)
+				}
+			}
+			req.ContentLength = -1 // chunked: the size is only known while reading
+			rec := httptest.NewRecorder()
+			req.Body = http.MaxBytesReader(rec, req.Body, 1<<10)
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Errorf("status = %d, want 413", rec.Code)
+			}
+		})
+	}
+}
+
+// A form something earlier in the chain parsed belongs to that layer; the
+// CSRF middleware must not remove its files.
+func TestCSRFLeavesAFormItDidNotParse(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	old := csrfMultipartMemory
+	csrfMultipartMemory = 1
+	t.Cleanup(func() { csrfMultipartMemory = old })
+
+	mux, _ := csrfApp(t)
+	mux.Post("/upload", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	token, cookies := get(t, mux)
+
+	req := multipartUpload(t, token, cookies)
+	if err := req.ParseMultipartForm(1); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) == 0 {
+		t.Error("the middleware removed temporary files of a form it did not parse")
+	}
+}
