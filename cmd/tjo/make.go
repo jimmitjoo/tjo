@@ -170,6 +170,7 @@ func updateEnvDatabase(dbType string) error {
 var writesFrameworkCode = map[string]bool{
 	"auth": true, "mail": true, "handler": true, "model": true, "session": true,
 	"api-controller": true, "controller": true, "middleware": true, "test": true,
+	"listener": true,
 }
 
 func doMake(arg2, arg3 string) error {
@@ -195,6 +196,12 @@ func doMake(arg2, arg3 string) error {
 
 	case "handler":
 		return doHandler(arg3)
+
+	case "event":
+		return doEvent(arg3)
+
+	case "listener":
+		return doListener(arg3)
 
 	case "migration":
 		return doMigration(arg3)
