@@ -291,13 +291,20 @@ type intentAwareFetcher interface {
 // single-use refund instruction UUIDs (such as Swish) so Manager persists every
 // attempted UUID and enforces a settle window before advancing generations or
 // confirming absence.
+// refundSettleWindowReleasePrefix marks refunds failed solely because our local
+// settle window elapsed with 404 for every attempted single-use UUID (as opposed
+// to a provider-confirmed rejection). Only rows carrying this prefix may later
+// transition failed -> succeeded when a per-refund, provider-verified success
+// callback arrives for one of their recorded provider_attempts.
+const refundSettleWindowReleasePrefix = "settle_window_released: "
+
 type trackedRefundDriver interface {
 	RefundTracked(
 		ctx context.Context,
 		intent *Intent,
 		refund *Refund,
 		providerIdemKey string,
-		now time.Time,
+		clock func() time.Time,
 		recordAttempt func(uuid string, at time.Time) error,
 	) (ProviderRefund, error)
 	ReconcilePendingRefund(
@@ -406,6 +413,9 @@ type Manager struct {
 
 	mu      sync.RWMutex
 	drivers map[string]Driver
+
+	confirmMu        sync.Mutex
+	inFlightConfirms map[string]int
 }
 
 // ManagerOption configures NewManager.
@@ -445,10 +455,11 @@ func NewManager(db *sql.DB, dialect jobs.Dialect, opts ...ManagerOption) (*Manag
 		return nil, errors.New("payments: Manager requires a non-nil *sql.DB")
 	}
 	m := &Manager{
-		db:      db,
-		dialect: dialect,
-		logger:  slog.Default(),
-		drivers: make(map[string]Driver),
+		db:               db,
+		dialect:          dialect,
+		logger:           slog.Default(),
+		drivers:          make(map[string]Driver),
+		inFlightConfirms: make(map[string]int),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -663,16 +674,28 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	}
 
 	wasConfirmAttempted := intent.confirmAttempted
-	if !wasConfirmAttempted {
-		if _, err := m.db.ExecContext(ctx, m.rebind(`
-			UPDATE tjo_payment_intents
-			SET confirm_attempted = 1, updated_at = ?
-			WHERE id = ?`),
-			m.clock(), intent.ID,
-		); err != nil {
-			return nil, err
-		}
+	markRes, err := m.db.ExecContext(ctx, m.rebind(`
+		UPDATE tjo_payment_intents
+		SET confirm_attempted = 1, updated_at = ?
+		WHERE id = ? AND status NOT IN ('succeeded', 'canceled')`),
+		m.clock(), intent.ID,
+	)
+	if err != nil {
+		return nil, err
 	}
+	if n, _ := markRes.RowsAffected(); n == 0 {
+		cur, curErr := m.GetIntent(ctx, intent.ID)
+		if curErr != nil {
+			return nil, curErr
+		}
+		if cur.Status == StatusSucceeded {
+			return cur, nil
+		}
+		return nil, fmt.Errorf("%w: cannot confirm intent in status %q", ErrInvalidState, cur.Status)
+	}
+
+	m.beginConfirm(intent.ID)
+	defer m.endConfirm(intent.ID)
 
 	pi, err := d.Confirm(ctx, intent.ProviderID, req)
 	if err != nil {
@@ -717,7 +740,12 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		nextRedirect = pi.RedirectURL
 	}
 
-	_, err = m.db.ExecContext(ctx, m.rebind(`
+	// Detach post-Confirm bookkeeping from caller cancellation so a placed or
+	// captured provider order cannot be dropped after the provider accepted it.
+	bookCtx, bookCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer bookCancel()
+
+	res, err := m.db.ExecContext(bookCtx, m.rebind(`
 		UPDATE tjo_payment_intents
 		SET provider_id = ?,
 		    provider_reference = CASE WHEN ? <> '' THEN ? ELSE provider_reference END,
@@ -739,14 +767,82 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	if err != nil {
 		return nil, err
 	}
-	updated, err := m.GetIntent(ctx, intent.ID)
+
+	// Cross-process race recovery: if another node locally canceled an
+	// unconfirmed session (e.g. Klarna session still "incomplete") while this
+	// Confirm call was in flight and the provider actually placed/captured an
+	// order, never drop the order_id. Record the authoritative provider state
+	// on the intent row and surface ErrInvalidState so callers know a concurrent
+	// cancel lost the race and can refund or cancel the placed order.
+	placedAtProvider := nextStatus == StatusSucceeded ||
+		nextStatus == StatusAuthorized ||
+		(nextStatus == StatusPending && pi.ProviderReference != "")
+	if n, _ := res.RowsAffected(); n == 0 && placedAtProvider {
+		cur, curErr := m.GetIntent(bookCtx, intent.ID)
+		if curErr != nil {
+			return nil, curErr
+		}
+		if cur.Status == StatusCanceled {
+			if _, recErr := m.db.ExecContext(bookCtx, m.rebind(`
+				UPDATE tjo_payment_intents
+				SET provider_id = ?,
+				    provider_reference = CASE WHEN ? <> '' THEN ? ELSE provider_reference END,
+				    failure_code = '',
+				    failure_message = '',
+				    status = ?,
+				    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
+				    redirect_url = ?,
+				    updated_at = ?
+				WHERE id = ? AND status = 'canceled'`),
+				nextProviderID,
+				nextProviderRef, nextProviderRef,
+				string(nextStatus),
+				nextCaptured, nextCaptured,
+				nextRedirect, now, intent.ID,
+			); recErr != nil {
+				return nil, recErr
+			}
+			m.logger.Warn("payments: Confirm placed provider order while intent was concurrently canceled; recorded authoritative provider state",
+				"intent_id", intent.ID, "provider", intent.Provider, "provider_id", nextProviderID, "status", nextStatus)
+			updated, getErr := m.GetIntent(bookCtx, intent.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			m.emit(bookCtx, Event{Type: "intent.updated", PreviousStatus: StatusCanceled, Intent: cloneIntent(updated)})
+			return updated, fmt.Errorf("%w: intent %s was canceled concurrently while provider placed order %s; recorded authoritative provider state on intent", ErrInvalidState, intent.ID, nextProviderID)
+		}
+	}
+
+	updated, err := m.GetIntent(bookCtx, intent.ID)
 	if err != nil {
 		return nil, err
 	}
 	if updated.Status != prevStatus || updated.ProviderID != intent.ProviderID {
-		m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: prevStatus, Intent: cloneIntent(updated)})
+		m.emit(bookCtx, Event{Type: "intent.updated", PreviousStatus: prevStatus, Intent: cloneIntent(updated)})
 	}
 	return updated, nil
+}
+
+func (m *Manager) beginConfirm(intentID string) {
+	m.confirmMu.Lock()
+	m.inFlightConfirms[intentID]++
+	m.confirmMu.Unlock()
+}
+
+func (m *Manager) endConfirm(intentID string) {
+	m.confirmMu.Lock()
+	if n := m.inFlightConfirms[intentID]; n <= 1 {
+		delete(m.inFlightConfirms, intentID)
+	} else {
+		m.inFlightConfirms[intentID] = n - 1
+	}
+	m.confirmMu.Unlock()
+}
+
+func (m *Manager) isConfirmInFlight(intentID string) bool {
+	m.confirmMu.Lock()
+	defer m.confirmMu.Unlock()
+	return m.inFlightConfirms[intentID] > 0
 }
 
 // Reconcile queries the provider for the authoritative state of intentID and
@@ -832,7 +928,7 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 							return nil, err
 						}
 					} else if confirmedAbsent {
-						m.releaseFailedRefund(context.WithoutCancel(ctx), ref, "provider confirmed no refund exists for any attempted UUID after settle window")
+						m.releaseFailedRefund(context.WithoutCancel(ctx), ref, refundSettleWindowReleasePrefix+"provider confirmed no refund exists for any attempted UUID after settle window")
 					}
 				}
 			}
@@ -965,6 +1061,9 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	}
 	if intent.Status == StatusSucceeded {
 		return nil, fmt.Errorf("%w: cannot cancel succeeded intent; use Refund", ErrInvalidState)
+	}
+	if m.isConfirmInFlight(intent.ID) {
+		return nil, fmt.Errorf("%w: Confirm is currently in flight for intent %s", ErrInvalidState, intent.ID)
 	}
 
 	d, err := m.driver(intent.Provider)
@@ -1153,7 +1252,7 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
 	var pr ProviderRefund
 	if trd, ok := d.(trackedRefundDriver); ok {
-		pr, err = trd.RefundTracked(ctx, intent, refund, providerIdemKey, m.clock(), func(uuid string, at time.Time) error {
+		pr, err = trd.RefundTracked(ctx, intent, refund, providerIdemKey, m.clock, func(uuid string, at time.Time) error {
 			return m.recordRefundAttempt(context.WithoutCancel(ctx), refund, uuid, at)
 		})
 	} else {
@@ -1167,7 +1266,11 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 			// context is canceled. Never release on an unverified retry error,
 			// because the original call may still be running or may have just
 			// succeeded at the provider.
-			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, err.Error())
+			failMsg := err.Error()
+			if isConfirmedNotCreatedError(err) {
+				failMsg = refundSettleWindowReleasePrefix + failMsg
+			}
+			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, failMsg)
 			return nil, err
 		}
 		// On an ambiguous error (timeout, 409 idempotency_key_in_use, 5xx) or
@@ -1330,7 +1433,7 @@ func (m *Manager) ListRefunds(ctx context.Context, intentID string) ([]Refund, e
 
 	var out []Refund
 	for rows.Next() {
-		r, err := scanRefund(rows)
+		r, err := m.scanRefund(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1559,8 +1662,12 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		if errors.Is(rErr, ErrNotFound) && wr.IdempotencyKey != "" {
 			existing, rErr = m.getRefundByIdempotencyKeyTx(ctx, tx, intent.ID, wr.IdempotencyKey)
 		}
+		matchedByAttempt := false
 		if errors.Is(rErr, ErrNotFound) {
 			existing, rErr = m.findRefundByProviderAttemptTx(ctx, tx, intent.ID, wr.ProviderRefundID)
+			if rErr == nil {
+				matchedByAttempt = true
+			}
 		}
 		if errors.Is(rErr, ErrNotFound) && !wr.MetadataTracked && wr.LocalRefundID == "" && wr.IdempotencyKey == "" {
 			// Fallback ONLY for drivers that do not attach per-refund metadata
@@ -1613,8 +1720,18 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 				newlyInsertedRefunded += rec.Amount.Amount
 			}
 		} else if rErr == nil {
+			// Narrowly permit failed -> succeeded ONLY when a per-refund,
+			// provider-verified success matches a row that was failed solely by
+			// our local settle-window release (not by a provider rejection),
+			// keeping general failed -> succeeded forbidden so stale aggregate
+			// charge.refunded events can never resurrect a failed refund.
+			settleWindowResurrect := matchedByAttempt &&
+				existing.Status == RefundStatusFailed &&
+				existing.ProviderRefundID == "" &&
+				strings.HasPrefix(existing.FailureMessage, refundSettleWindowReleasePrefix) &&
+				wr.Status == RefundStatusSucceeded
 			needAttachID := existing.ProviderRefundID == "" && wr.ProviderRefundID != ""
-			needStatus := wr.Status != "" && existing.Status != wr.Status && canTransitionRefund(existing.Status, wr.Status)
+			needStatus := wr.Status != "" && existing.Status != wr.Status && (canTransitionRefund(existing.Status, wr.Status) || settleWindowResurrect)
 			if needAttachID || needStatus {
 				newStatus := existing.Status
 				if needStatus {

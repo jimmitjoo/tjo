@@ -1,11 +1,13 @@
 package payments_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1034,6 +1036,274 @@ func TestKlarnaReviewRegressions(t *testing.T) {
 					t.Fatalf("Cancel on incomplete session = %+v, %v", canceled, err)
 				}
 			})
+		}
+	})
+
+	t.Run("R4_2_klarna_cancel_races_inflight_confirm_same_and_cross_manager", func(t *testing.T) {
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				for _, crossManager := range []bool{false, true} {
+					mode := "same_manager"
+					if crossManager {
+						mode = "cross_manager"
+					}
+					t.Run(mode, func(t *testing.T) {
+						var (
+							mu      sync.Mutex
+							placed  bool
+							started = make(chan struct{})
+							release = make(chan struct{})
+						)
+						api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							p := r.URL.Path
+							w.Header().Set("Content-Type", "application/json")
+							switch {
+							case r.Method == http.MethodPost && p == "/payments/v1/sessions":
+								_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "sess_r4", "client_token": "ct"})
+							case r.Method == http.MethodGet && p == "/payments/v1/sessions/sess_r4":
+								mu.Lock()
+								st := "incomplete"
+								if placed {
+									st = "complete"
+								}
+								mu.Unlock()
+								_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+							case r.Method == http.MethodPost && strings.HasSuffix(p, "/order"):
+								close(started)
+								<-release
+								mu.Lock()
+								placed = true
+								mu.Unlock()
+								_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "ord_r4", "fraud_status": "ACCEPTED"})
+							default:
+								w.WriteHeader(http.StatusNotFound)
+							}
+						}))
+						defer api.Close()
+
+						d, err := payments.NewKlarnaDriver("u", "p", payments.WithKlarnaBaseURL(api.URL), payments.WithKlarnaHTTPClient(&http.Client{}))
+						if err != nil {
+							t.Fatal(err)
+						}
+						db := eng.open(t)
+						mgr1, err := payments.NewManager(db, eng.dialect)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := mgr1.Migrate(context.Background()); err != nil {
+							t.Fatal(err)
+						}
+						if err := mgr1.RegisterDriver(d); err != nil {
+							t.Fatal(err)
+						}
+						cancelMgr := mgr1
+						if crossManager {
+							mgr2, err := payments.NewManager(db, eng.dialect)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if err := mgr2.RegisterDriver(d); err != nil {
+								t.Fatal(err)
+							}
+							cancelMgr = mgr2
+						}
+
+						ctx := context.Background()
+						in, err := mgr1.CreateIntent(ctx, "klarna", payments.CreateIntentRequest{Amount: money.New(5000, "SEK"), Reference: "o-r4"})
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						done := make(chan struct{})
+						var confErr error
+						go func() {
+							_, confErr = mgr1.Confirm(ctx, in.ID, payments.ConfirmRequest{AuthorizationToken: "tok"})
+							close(done)
+						}()
+						<-started
+						_, cancelErr := cancelMgr.Cancel(ctx, in.ID)
+						close(release)
+						<-done
+
+						final, err := mgr1.GetIntent(ctx, in.ID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if final.Status != payments.StatusSucceeded || final.ProviderID != "ord_r4" || final.CapturedAmount.Amount != 5000 {
+							t.Fatalf("final = %+v (cancelErr=%v confErr=%v); want succeeded with ord_r4 and captured 5000", final, cancelErr, confErr)
+						}
+						if !crossManager && !errors.Is(cancelErr, payments.ErrInvalidState) {
+							t.Fatalf("same-manager Cancel during in-flight Confirm err = %v, want ErrInvalidState", cancelErr)
+						}
+						if crossManager && !errors.Is(confErr, payments.ErrInvalidState) {
+							t.Fatalf("cross-manager Confirm after concurrent Cancel err = %v, want ErrInvalidState alongside recovered intent", confErr)
+						}
+					})
+				}
+			})
+		}
+	})
+}
+
+func TestSwishRefundLateCallbackAndMultiGenRegression(t *testing.T) {
+	t.Run("R4_1_verified_paid_callback_after_settle_release_counts_refund", func(t *testing.T) {
+		for _, eng := range testEngines(t) {
+			t.Run(eng.name, func(t *testing.T) {
+				var (
+					mu       sync.Mutex
+					order    []string
+					executed = map[string]bool{}
+					consumed = map[string]bool{}
+					visible  bool
+					parentID string
+				)
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					p := r.URL.Path
+					id := p[strings.LastIndex(p, "/")+1:]
+					switch {
+					case r.Method == http.MethodPut && strings.HasPrefix(p, "/api/v2/paymentrequests/"):
+						w.WriteHeader(http.StatusCreated)
+					case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/paymentrequests/"):
+						_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": "PAID", "paymentReference": "BANKREF1", "payeeAlias": "1231181189", "amount": 1000.00, "currency": "SEK"})
+					case r.Method == http.MethodPut && strings.HasPrefix(p, "/api/v2/refunds/"):
+						if consumed[id] {
+							w.WriteHeader(http.StatusUnprocessableEntity)
+							_, _ = io.WriteString(w, `[{"errorCode":"RP09","errorMessage":"used"}]`)
+							return
+						}
+						consumed[id] = true
+						order = append(order, id)
+						if len(order) == 1 {
+							executed[id] = true
+							w.WriteHeader(http.StatusGatewayTimeout)
+							return
+						}
+						w.WriteHeader(http.StatusInternalServerError)
+					case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/refunds/"):
+						if !executed[id] || !visible {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"amount":300.00,"currency":"SEK","status":"PAID"}`, id, parentID))
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer api.Close()
+
+				d, err := payments.NewSwishDriver(payments.SwishConfig{
+					PayeeAlias:  "1231181189",
+					CallbackURL: "https://shop.example/cb",
+					BaseURL:     api.URL,
+				}, payments.WithSwishHTTPClient(fastSwishRetryClient()), payments.WithSwishCallbackToken("tok"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+				var clkMu sync.Mutex
+				clk := func() time.Time {
+					clkMu.Lock()
+					defer clkMu.Unlock()
+					return now
+				}
+				mgr := regManagerWithClock(t, eng, d, clk)
+				ctx := context.Background()
+
+				in, err := mgr.CreateIntent(ctx, "swish", payments.CreateIntentRequest{Amount: money.New(100000, "SEK"), Reference: "order1", IdempotencyKey: "k-r4-1"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				parentID = in.ProviderID
+				mu.Unlock()
+				cb := fmt.Sprintf(`{"id":%q,"status":"PAID","paymentReference":"BANKREF1"}`, in.ProviderID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(cb)}); err != nil {
+					t.Fatal(err)
+				}
+
+				amt := money.New(30000, "SEK")
+				for i := 0; i < 3; i++ {
+					_, _ = mgr.Refund(ctx, in.ID, payments.RefundRequest{Amount: &amt, IdempotencyKey: "ref-r4-1"})
+					clkMu.Lock()
+					now = now.Add(16 * time.Minute)
+					clkMu.Unlock()
+				}
+				got, _ := mgr.GetIntent(ctx, in.ID)
+				if got.RefundedAmount.Amount != 0 {
+					t.Fatalf("after settle release, RefundedAmount = %d, want 0", got.RefundedAmount.Amount)
+				}
+
+				// Late verified PAID callback for gen0 must resurrect the settle-released row and count 30000.
+				mu.Lock()
+				visible = true
+				g0 := order[0]
+				g1 := order[1]
+				mu.Unlock()
+				refCB0 := fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"status":"PAID","amount":300.00,"currency":"SEK"}`, g0, in.ProviderID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(refCB0)}); err != nil {
+					t.Fatal(err)
+				}
+				got, _ = mgr.GetIntent(ctx, in.ID)
+				if got.RefundedAmount.Amount != 30000 {
+					t.Fatalf("after verified PAID callback for gen0, RefundedAmount = %d, want 30000", got.RefundedAmount.Amount)
+				}
+
+				// If gen1 ALSO executed at Swish, its verified PAID callback must insert a distinct succeeded row so both 30000 payouts are counted (60000 total).
+				mu.Lock()
+				executed[g1] = true
+				mu.Unlock()
+				refCB1 := fmt.Sprintf(`{"id":%q,"originalPaymentReference":"BANKREF1","payerPaymentReference":%q,"status":"PAID","amount":300.00,"currency":"SEK"}`, g1, in.ProviderID)
+				if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{Payload: []byte(refCB1)}); err != nil {
+					t.Fatal(err)
+				}
+				got, _ = mgr.GetIntent(ctx, in.ID)
+				list, _ := mgr.ListRefunds(ctx, in.ID)
+				if got.RefundedAmount.Amount != 60000 || len(list) != 2 {
+					t.Fatalf("after both gen0 and gen1 PAID callbacks: RefundedAmount = %d, rows = %d; want 60000 and 2", got.RefundedAmount.Amount, len(list))
+				}
+			})
+		}
+	})
+
+	t.Run("R4_low_corrupt_provider_attempts_logged_and_fails_safe", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		eng := testEngines(t)[0]
+		db := eng.open(t)
+		d := payments.NewFakeDriver()
+		mgr, err := payments.NewManager(db, eng.dialect, payments.WithLogger(logger))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.RegisterDriver(d); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		in, err := mgr.CreateIntent(ctx, "fake", payments.CreateIntentRequest{Amount: money.New(1000, "SEK")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.Confirm(ctx, in.ID, payments.ConfirmRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := mgr.Refund(ctx, in.ID, payments.RefundRequest{IdempotencyKey: "k-corrupt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE tjo_payment_refunds SET provider_attempts = '{not-json' WHERE id = ?`, ref.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ListRefunds(ctx, in.ID); err != nil {
+			t.Fatalf("ListRefunds on corrupt provider_attempts: %v", err)
+		}
+		if !strings.Contains(logBuf.String(), "corrupt provider_attempts") {
+			t.Fatalf("expected warning log for corrupt provider_attempts, got %q", logBuf.String())
 		}
 	})
 }

@@ -601,18 +601,22 @@ func encodeRefundAttempts(attempts []refundAttempt) string {
 	return string(b)
 }
 
-func decodeRefundAttempts(raw sql.NullString) []refundAttempt {
+func (m *Manager) decodeRefundAttempts(refundID string, raw sql.NullString) []refundAttempt {
 	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
 		return nil
 	}
 	var out []refundAttempt
 	if err := json.Unmarshal([]byte(raw.String), &out); err != nil {
+		if m != nil && m.logger != nil {
+			m.logger.Warn("payments: ignoring corrupt provider_attempts JSON on refund row",
+				"refund_id", refundID, "error", err)
+		}
 		return nil
 	}
 	return out
 }
 
-func scanRefund(s rowScanner) (*Refund, error) {
+func (m *Manager) scanRefund(s rowScanner) (*Refund, error) {
 	var (
 		r                Refund
 		provRefID        sql.NullString
@@ -630,7 +634,7 @@ func scanRefund(s rowScanner) (*Refund, error) {
 	r.ProviderRefundID = provRefID.String
 	r.Amount = money.New(amt, strings.TrimSpace(currency))
 	r.Status = RefundStatus(status)
-	r.providerAttempts = decodeRefundAttempts(attemptsRaw)
+	r.providerAttempts = m.decodeRefundAttempts(r.ID, attemptsRaw)
 	return &r, nil
 }
 
@@ -662,7 +666,7 @@ func (m *Manager) getRefundByIdempotencyKey(ctx context.Context, intentID, key s
 		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -674,7 +678,7 @@ func (m *Manager) getRefundByIdempotencyKeyTx(ctx context.Context, tx *sql.Tx, i
 		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -686,7 +690,7 @@ func (m *Manager) getRefundByProviderID(ctx context.Context, provider, provRefun
 		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -698,7 +702,7 @@ func (m *Manager) getRefundByProviderIDTx(ctx context.Context, tx *sql.Tx, provi
 		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -710,25 +714,31 @@ func (m *Manager) getRefundByIDTx(ctx context.Context, tx *sql.Tx, id, intentID 
 		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
 		WHERE id = ? AND intent_id = ?`), id, intentID)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return r, err
 }
 
+// findRefundByProviderAttemptTx finds an unattached refund row (provider_refund_id
+// IS NULL) whose persisted provider_attempts contains provRefundID. Filtering
+// provider_refund_id IS NULL ensures that if two retry generations both executed
+// at the provider, the second generation never collides with the row that already
+// carries the first generation's provider_refund_id and instead inserts a distinct
+// refund row so both payouts are accounted for.
 func (m *Manager) findRefundByProviderAttemptTx(ctx context.Context, tx *sql.Tx, intentID, provRefundID string) (*Refund, error) {
 	rows, err := tx.QueryContext(ctx, m.rebind(`
 		SELECT `+refundColumns+`
 		FROM tjo_payment_refunds
-		WHERE intent_id = ? AND provider_attempts IS NOT NULL AND provider_attempts <> ''
+		WHERE intent_id = ? AND provider_refund_id IS NULL AND provider_attempts IS NOT NULL AND provider_attempts <> ''
 		ORDER BY created_at ASC, id ASC`), intentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		r, err := scanRefund(rows)
+		r, err := m.scanRefund(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -751,7 +761,7 @@ func (m *Manager) findOrphanPendingRefundTx(ctx context.Context, tx *sql.Tx, int
 		WHERE intent_id = ? AND provider_refund_id IS NULL AND status = 'pending' AND amount = ?
 		ORDER BY created_at ASC, id ASC
 		LIMIT 1`), intentID, amount)
-	r, err := scanRefund(row)
+	r, err := m.scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

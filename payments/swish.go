@@ -226,6 +226,11 @@ func WithSwishVerifyCallbacksViaAPI(v bool) SwishOption {
 // that returned an ambiguous error (such as 504/500/RP09) must remain absent
 // (GET /api/v1/refunds/{uuid} == 404) before a later retry may send a fresh
 // generation UUID or release the reservation (default 15 minutes).
+//
+// Attempt timestamps are recorded immediately before PUT using Manager's clock.
+// In multi-node deployments, clock skew between servers reduces the effective
+// settle window by the skew amount, so keep nodes NTP-synchronized or add margin
+// to the configured window.
 func WithSwishRefundSettleWindow(window time.Duration) SwishOption {
 	return func(d *SwishDriver) error {
 		if window < 0 {
@@ -489,9 +494,12 @@ func (d *SwishDriver) RefundTracked(
 	intent *Intent,
 	refund *Refund,
 	providerIdemKey string,
-	now time.Time,
+	clock func() time.Time,
 	recordAttempt func(uuid string, at time.Time) error,
 ) (ProviderRefund, error) {
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
 	if strings.ToUpper(refund.Amount.Currency) != "SEK" {
 		return ProviderRefund{}, fmt.Errorf("%w: Swish supports SEK only, got %q", ErrInvalidAmount, refund.Amount.Currency)
 	}
@@ -516,7 +524,7 @@ func (d *SwishDriver) RefundTracked(
 				return *found, nil
 			}
 		}
-		age := now.UTC().Sub(time.Unix(0, lastAt))
+		age := clock().UTC().Sub(time.Unix(0, lastAt))
 		if age < d.refundSettleWindow {
 			return ProviderRefund{}, &SwishError{
 				HTTPStatus: http.StatusGatewayTimeout,
@@ -538,7 +546,7 @@ func (d *SwishDriver) RefundTracked(
 	seed := fmt.Sprintf("ref:%s:%s:g%d", intent.ProviderID, providerIdemKey, gen)
 	refundUUID := swishUUID(seed)
 	if recordAttempt != nil {
-		if err := recordAttempt(refundUUID, now); err != nil {
+		if err := recordAttempt(refundUUID, clock().UTC()); err != nil {
 			return ProviderRefund{}, err
 		}
 	}
@@ -584,7 +592,7 @@ func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amoun
 		&Intent{ProviderID: providerIntentID},
 		&Refund{Amount: amount, Reason: reason},
 		refIdem,
-		time.Now().UTC(),
+		nil,
 		nil,
 	)
 }
