@@ -422,10 +422,10 @@ func newSwishHarness(t *testing.T) conformanceHarness {
 	const cbToken = "swish_cb_secret_token"
 
 	var (
-		mu         sync.Mutex
-		payStatus  = map[string]string{}
-		refStatus  = map[string]string{}
-		refParent  = map[string]string{}
+		mu        sync.Mutex
+		payStatus = map[string]string{}
+		refStatus = map[string]string{}
+		refParent = map[string]string{}
 	)
 
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -545,6 +545,22 @@ func TestKlarnaSessionConfirmAndManualPartialCapture(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/payments/v1/sessions":
 			_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "ksess_42", "client_token": "ctok_42"})
 		case r.Method == http.MethodPost && r.URL.Path == "/payments/v1/authorizations/auth_ok/order":
+			var body struct {
+				OrderAmount int64 `json:"order_amount"`
+				OrderLines  []struct {
+					TotalAmount int64 `json:"total_amount"`
+				} `json:"order_lines"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			var lineSum int64
+			for _, ol := range body.OrderLines {
+				lineSum += ol.TotalAmount
+			}
+			if body.OrderAmount != lineSum {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error_code": "BAD_VALUE", "error_messages": []string{"order_amount != sum(order_lines)"}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "kord_42", "fraud_status": "ACCEPTED"})
 		case r.Method == http.MethodPost && r.URL.Path == "/payments/v1/authorizations/auth_bad/order":
 			w.WriteHeader(http.StatusBadRequest)
@@ -599,19 +615,26 @@ func TestKlarnaSessionConfirmAndManualPartialCapture(t *testing.T) {
 		t.Fatalf("Klarna error leaked password: %v", err)
 	}
 
-	// Step 2: Confirm with authorization_token -> ProviderID becomes kord_42, status authorized.
+	// Step 2: Confirm with authorization_token and a discounted line without explicit Total ->
+	// order_amount must equal UnitPrice*Qty - DiscountAmount, ProviderID becomes kord_42, status authorized.
 	ord, err := mgr.Confirm(ctx, sess.ID, payments.ConfirmRequest{
 		AuthorizationToken: "auth_ok",
 		Lines: []payments.LineItem{{
-			Name:      "Coffee grinder",
-			Quantity:  1,
-			UnitPrice: money.New(25000, "SEK"),
-			TaxRateBP: 2500,
-			Total:     money.New(25000, "SEK"),
+			Name:           "Coffee grinder",
+			Quantity:       1,
+			UnitPrice:      money.New(27500, "SEK"),
+			DiscountAmount: money.New(2500, "SEK"),
+			TaxRateBP:      2500,
 		}},
 	})
 	if err != nil || ord.ProviderID != "kord_42" || ord.Status != payments.StatusAuthorized {
 		t.Fatalf("confirmed order = %+v, %v", ord, err)
+	}
+	if (&payments.KlarnaError{HTTPStatus: http.StatusConflict}).Permanent() {
+		t.Fatal("Klarna HTTP 409 must not be treated as permanent")
+	}
+	if (&payments.SwishError{HTTPStatus: http.StatusConflict}).Permanent() {
+		t.Fatal("Swish HTTP 409 must not be treated as permanent")
 	}
 
 	// Step 3: Partial capture + Reconcile via FetchIntent.
@@ -637,9 +660,9 @@ func TestSwishMTLSAPIVerifiedCallbackAndAsyncRefundRollback(t *testing.T) {
 	caPool.AppendCertsFromPEM(caPEM)
 
 	var (
-		mu       sync.Mutex
-		payState = "CREATED"
-		refState = "CREATED"
+		mu        sync.Mutex
+		payState  = "CREATED"
+		refState  = "CREATED"
 		refParent string
 	)
 
@@ -766,8 +789,12 @@ func TestSwishMTLSAPIVerifiedCallbackAndAsyncRefundRollback(t *testing.T) {
 
 	// Even with a valid callback token, a forged "PAID" body while Swish's mTLS
 	// API still says "CREATED" must NOT mark the payment succeeded!
-	postCB(fmt.Sprintf(`{"id":%q,"status":"CREATED"}`, intent.ProviderID))
-	time.Sleep(150 * time.Millisecond)
+	if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{
+		EventType: "swish.payment.paid",
+		Payload:   []byte(fmt.Sprintf(`{"id":%q,"status":"PAID","amount":100.00,"currency":"SEK"}`, intent.ProviderID)),
+	}); err == nil {
+		t.Fatal("expected error when forged PAID callback contradicts CREATED API state")
+	}
 	stillPending, _ := mgr.GetIntent(ctx, intent.ID)
 	if stillPending.Status == payments.StatusSucceeded {
 		t.Fatal("forged callback marked unpaid Swish intent as succeeded")

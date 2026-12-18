@@ -45,10 +45,11 @@ func (e *KlarnaError) Error() string {
 }
 
 // Permanent reports whether Klarna definitely rejected the request (HTTP 4xx
-// except 408 Request Timeout and 429 Too Many Requests).
+// except 408 Request Timeout, 409 Conflict, and 429 Too Many Requests).
 func (e *KlarnaError) Permanent() bool {
 	return e.HTTPStatus >= 400 && e.HTTPStatus < 500 &&
 		e.HTTPStatus != http.StatusRequestTimeout &&
+		e.HTTPStatus != http.StatusConflict &&
 		e.HTTPStatus != http.StatusTooManyRequests
 }
 
@@ -288,19 +289,11 @@ func (d *KlarnaDriver) Confirm(ctx context.Context, _ string, req ConfirmRequest
 		currency = "SEK"
 	}
 
+	orderLines, orderTax := d.buildOrderLines(req.Lines, "Order", money.New(0, currency))
 	var orderAmt int64
-	for _, l := range req.Lines {
-		if l.Total.Amount != 0 {
-			orderAmt += l.Total.Amount
-		} else {
-			qty := l.Quantity
-			if qty <= 0 {
-				qty = 1
-			}
-			orderAmt += l.UnitPrice.Amount * qty
-		}
+	for _, ol := range orderLines {
+		orderAmt += ol.TotalAmount
 	}
-	orderLines, orderTax := d.buildOrderLines(req.Lines, "Order", money.New(orderAmt, currency))
 	payload := klarnaSessionRequest{
 		PurchaseCountry:  country,
 		PurchaseCurrency: currency,

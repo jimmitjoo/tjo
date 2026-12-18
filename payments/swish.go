@@ -50,10 +50,11 @@ func (e *SwishError) Error() string {
 }
 
 // Permanent reports whether Swish definitely rejected the request (HTTP 4xx
-// except 408 Request Timeout and 429 Too Many Requests).
+// except 408 Request Timeout, 409 Conflict, and 429 Too Many Requests).
 func (e *SwishError) Permanent() bool {
 	return e.HTTPStatus >= 400 && e.HTTPStatus < 500 &&
 		e.HTTPStatus != http.StatusRequestTimeout &&
+		e.HTTPStatus != http.StatusConflict &&
 		e.HTTPStatus != http.StatusTooManyRequests
 }
 
@@ -213,7 +214,11 @@ func (d *SwishDriver) CreateIntent(ctx context.Context, req CreateIntentRequest,
 		return ProviderIntent{}, fmt.Errorf("%w: Swish supports SEK only, got %q", ErrInvalidAmount, req.Amount.Currency)
 	}
 
-	instructionUUID := swishUUID("pay:" + req.IdempotencyKey)
+	idem := req.IdempotencyKey
+	if idem == "" {
+		idem = newID("swishpay")
+	}
+	instructionUUID := swishUUID("pay:" + idem)
 	body := map[string]any{
 		"payeePaymentReference": req.Reference,
 		"callbackUrl":           d.callbackURL,
@@ -296,7 +301,11 @@ func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amoun
 		return ProviderRefund{}, fmt.Errorf("%w: Swish payment %q has no paymentReference yet", ErrInvalidState, providerIntentID)
 	}
 
-	refundUUID := swishUUID("ref:" + idempotencyKey)
+	refIdem := idempotencyKey
+	if refIdem == "" {
+		refIdem = newID("swishref")
+	}
+	refundUUID := swishUUID("ref:" + providerIntentID + ":" + refIdem)
 	body := map[string]any{
 		"originalPaymentReference": orig.PaymentReference,
 		"payerPaymentReference":    providerIntentID,
@@ -360,16 +369,32 @@ func (d *SwishDriver) WebhookVerifier() webhook.Verifier {
 }
 
 type swishCallbackPayload struct {
-	ID                       string  `json:"id"`
-	PayeePaymentReference    string  `json:"payeePaymentReference"`
-	PayerPaymentReference    string  `json:"payerPaymentReference"`
-	PaymentReference         string  `json:"paymentReference"`
-	OriginalPaymentReference string  `json:"originalPaymentReference"`
-	Status                   string  `json:"status"`
-	Amount                   float64 `json:"amount"`
-	Currency                 string  `json:"currency"`
-	ErrorCode                string  `json:"errorCode"`
-	ErrorMessage             string  `json:"errorMessage"`
+	ID                       string          `json:"id"`
+	PayeePaymentReference    string          `json:"payeePaymentReference"`
+	PayerPaymentReference    string          `json:"payerPaymentReference"`
+	PaymentReference         string          `json:"paymentReference"`
+	OriginalPaymentReference string          `json:"originalPaymentReference"`
+	Status                   string          `json:"status"`
+	Amount                   json.RawMessage `json:"amount"`
+	Currency                 string          `json:"currency"`
+	ErrorCode                string          `json:"errorCode"`
+	ErrorMessage             string          `json:"errorMessage"`
+}
+
+func parseSwishAmount(raw json.RawMessage, currency string) int64 {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0
+	}
+	s = strings.Trim(s, `"`)
+	if currency == "" {
+		currency = "SEK"
+	}
+	m, err := money.Parse(s, currency)
+	if err != nil {
+		return 0
+	}
+	return m.Amount
 }
 
 func (d *SwishDriver) ParseWebhook(ctx context.Context, ev *webhook.InboundEvent) (WebhookUpdate, error) {
@@ -386,10 +411,15 @@ func (d *SwishDriver) ParseWebhook(ctx context.Context, ev *webhook.InboundEvent
 
 	// Refund callback.
 	if cb.OriginalPaymentReference != "" {
+		claimedStatus := mapSwishRefundStatus(cb.Status)
 		if d.verifyCallbacksViaAPI {
 			var auth swishCallbackPayload
 			if _, err := d.doJSON(ctx, http.MethodGet, "/api/v2/refunds/"+url.PathEscape(cb.ID), "", nil, &auth); err != nil {
 				return WebhookUpdate{}, fmt.Errorf("payments/swish: verify refund callback via API: %w", err)
+			}
+			authStatus := mapSwishRefundStatus(auth.Status)
+			if claimedStatus != RefundStatusPending && authStatus == RefundStatusPending {
+				return WebhookUpdate{}, fmt.Errorf("payments/swish: refund callback status %q not yet confirmed by API (%q)", cb.Status, auth.Status)
 			}
 			cb = auth
 		}
@@ -402,6 +432,7 @@ func (d *SwishDriver) ParseWebhook(ctx context.Context, ev *webhook.InboundEvent
 			Refunds: []WebhookRefund{{
 				ProviderRefundID: cb.ID,
 				Status:           mapSwishRefundStatus(cb.Status),
+				Amount:           parseSwishAmount(cb.Amount, cb.Currency),
 				FailureMessage:   cb.ErrorMessage,
 			}},
 		}, nil
@@ -410,9 +441,13 @@ func (d *SwishDriver) ParseWebhook(ctx context.Context, ev *webhook.InboundEvent
 	// Payment callback: because Swish callbacks are not HMAC-signed, confirm
 	// authoritative status directly against Swish's GET endpoint over mTLS.
 	if d.verifyCallbacksViaAPI {
+		claimedStatus := mapSwishPaymentStatus(cb.Status)
 		pi, err := d.FetchIntent(ctx, cb.ID)
 		if err != nil {
 			return WebhookUpdate{}, fmt.Errorf("payments/swish: verify payment callback via API: %w", err)
+		}
+		if claimedStatus.IsTerminal() && !pi.Status.IsTerminal() {
+			return WebhookUpdate{}, fmt.Errorf("payments/swish: payment callback status %q not yet confirmed by API (%q)", cb.Status, pi.Status)
 		}
 		return WebhookUpdate{
 			ProviderIntentID:  cb.ID,
