@@ -37,13 +37,18 @@ func newManager() *scs.SessionManager {
 	return &manager
 }
 
+type stoppableStore interface {
+	StopCleanup()
+}
+
 // Stop ends the background work of a manager InitSession built. It is safe to
-// call more than once, and does nothing for a store it cannot stop safely.
+// call more than once, and is a no-op for stores without a cleanup goroutine
+// (such as Redis).
 func Stop(manager *scs.SessionManager) {
 	if manager == nil {
 		return
 	}
-	if store, ok := manager.Store.(*memoryStore); ok {
+	if store, ok := manager.Store.(stoppableStore); ok {
 		store.StopCleanup()
 	}
 }

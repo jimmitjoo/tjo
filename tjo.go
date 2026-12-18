@@ -617,8 +617,9 @@ func (g *Tjo) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	// Stop the in-memory session store's sweep. Nothing did, so an
-	// application that had been shut down kept one goroutine running.
+	// Stop the session store's cleanup sweep before closing the database pool.
+	// Nothing stopped it before, so an application that had been shut down kept
+	// one goroutine running.
 	if g.HTTP != nil {
 		session.Stop(g.HTTP.Session)
 	}

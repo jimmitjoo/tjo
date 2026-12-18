@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexedwards/scs/mysqlstore"
-	"github.com/alexedwards/scs/postgresstore"
 	"github.com/alexedwards/scs/redisstore"
 	"github.com/alexedwards/scs/v2"
 	"github.com/gomodule/redigo/redis"
@@ -140,13 +138,13 @@ func (g *Session) InitSecureSession(config SecureSessionConfig) (*scs.SessionMan
 		if g.DBPool == nil {
 			return nil, errors.New("database-backed sessions requested but no database pool is configured")
 		}
-		session.Store = mysqlstore.New(g.DBPool)
+		session.Store = newMySQLStore(g.DBPool, defaultSQLCleanupInterval)
 
 	case "postgres", "postgresql", "pgx":
 		if g.DBPool == nil {
 			return nil, errors.New("database-backed sessions requested but no database pool is configured")
 		}
-		session.Store = postgresstore.New(g.DBPool)
+		session.Store = newPostgresStore(g.DBPool, defaultSQLCleanupInterval)
 
 	case "cookie", "":
 		// In memory. Fine for a single process; session data does not survive

@@ -103,6 +103,7 @@ func TestSessionTypeVocabularyMatchesConfig(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			defer Stop(mgr)
 
 			if tt.wantMemory {
 				assert.NotNil(t, mgr.Store)
