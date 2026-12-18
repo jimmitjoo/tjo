@@ -36,6 +36,7 @@ type Dispatcher struct {
 	mu     sync.RWMutex
 	sync   map[reflect.Type][]func(context.Context, any) error
 	queued map[reflect.Type][]string // job types
+	names  map[string]bool           // queued listener names taken
 }
 
 // New returns a Dispatcher. jm runs queued listeners; it may be nil when there
@@ -45,11 +46,15 @@ func New(jm *jobs.JobManager) *Dispatcher {
 		jobs:   jm,
 		sync:   map[reflect.Type][]func(context.Context, any) error{},
 		queued: map[reflect.Type][]string{},
+		names:  map[string]bool{},
 	}
 }
 
 // Listen runs fn, in the dispatching goroutine, for every E dispatched.
 func Listen[E any](d *Dispatcher, fn func(ctx context.Context, e E) error) {
+	if fn == nil {
+		panic("events: Listen with a nil listener")
+	}
 	t := reflect.TypeFor[E]()
 	d.mu.Lock()
 	d.sync[t] = append(d.sync[t], func(ctx context.Context, e any) error { return fn(ctx, e.(E)) })
@@ -63,6 +68,20 @@ func Listen[E any](d *Dispatcher, fn func(ctx context.Context, e E) error) {
 func ListenQueued[E any](d *Dispatcher, name string, fn func(ctx context.Context, e E) error) {
 	if d.jobs == nil {
 		panic("events: ListenQueued needs a dispatcher made with a job manager")
+	}
+	if fn == nil {
+		panic("events: ListenQueued with a nil listener")
+	}
+	// The name is the job type: a second listener under it would replace the
+	// first one's handler and be enqueued twice.
+	d.mu.Lock()
+	taken := name == "" || d.names[name]
+	if !taken {
+		d.names[name] = true
+	}
+	d.mu.Unlock()
+	if taken {
+		panic(fmt.Sprintf("events: ListenQueued needs a unique, non-empty name, got %q", name))
 	}
 	jobType := "events." + name
 	d.jobs.RegisterHandlerFunc(jobType, func(ctx context.Context, job *jobs.Job) error {

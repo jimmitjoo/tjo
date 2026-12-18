@@ -75,7 +75,7 @@ func TestQueuedListenersNeedAJobManager(t *testing.T) {
 // transaction commits, and never when it rolls back.
 func TestQueuedListenersFollowTheTransaction(t *testing.T) {
 	app := tjotest.New(t)
-	d := events.New(app.Background.Jobs)
+	d := app.Events // as tjo.New wires it
 	var receipts atomic.Int32
 	var last atomic.Value
 	events.ListenQueued(d, "send-receipt", func(ctx context.Context, e OrderPaid) error {
@@ -123,5 +123,29 @@ func TestQueuedListenersFollowTheTransaction(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond) // the rolled-back one would have run by now
 	if receipts.Load() != 1 || last.Load() != "committed" {
 		t.Fatalf("receipts = %d, last = %v", receipts.Load(), last.Load())
+	}
+}
+
+// A queued listener's name is its job type. A second one under the same name
+// would replace the first handler and run twice, so both mistakes, an empty
+// name and a reused one, stop the application at start.
+func TestQueuedListenerNamesMustBeUniqueAndSet(t *testing.T) {
+	app := tjotest.New(t)
+	for name, register := range map[string]func(){
+		"empty": func() { events.ListenQueued(app.Events, "", func(context.Context, OrderPaid) error { return nil }) },
+		"duplicate": func() {
+			events.ListenQueued(app.Events, "receipt", func(context.Context, OrderPaid) error { return nil })
+			events.ListenQueued(app.Events, "receipt", func(context.Context, OrderShipped) error { return nil })
+		},
+		"nil listener": func() { events.Listen[OrderPaid](app.Events, nil) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: registered without complaint", name)
+				}
+			}()
+			register()
+		}()
 	}
 }
