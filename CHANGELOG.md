@@ -47,6 +47,14 @@ with temporary links arrived early from v0.21.
 
 ### Added
 
+- **Image pipeline (`#162`)**: opt-in `images` package that validates uploads
+  (byte and pixel decompression-bomb guards), stores originals through
+  `filesystems.FS`, produces resized, center-cropped, JPEG/PNG/WebP variants
+  as queued jobs via `jobs.JobManager` (pure-Go Catmull-Rom resampling and
+  RFC 9649 VP8L WebP encoding with zero new dependencies, plus optional
+  `images.CWebPEncoder` for lossy `cwebp`), and provides `images.Srcset` /
+  `images.TemplateFuncs` (`imgURL`, `imgSrcset`) for `render.Render.Funcs`.
+  See [docs/images.md](docs/images.md).
 - **Local disk, temporary links and an in-memory filesystem (`#161`, `#160`)**:
   `filesystems/localfs` stores files under a directory through `os.Root`, so
   no key leaves it, and serves signed temporary URLs from its own handler
