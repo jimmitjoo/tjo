@@ -7,6 +7,15 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-18
+
+### Fixed
+
+- **Generated readme**: the readme `tjo new` writes showed its logo from the
+  archived `tjo-bare` repository and told developers to put five framework
+  modules in `go.work`, which have been one module since v0.15.0. It now uses
+  the logo in the project's own `public/images` and `go work init . ../tjo`.
+
 ## [0.17.0] - 2026-12-18
 
 Views are standard `html/template`, and Jet is gone. Around that: every log
