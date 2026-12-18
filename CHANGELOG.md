@@ -22,6 +22,9 @@ major version is 0, breaking changes may land in a minor release.
   a demo catalogue and can be run again. The CI scaffold job builds, tests
   and smoke-tests the starter. Checkout, orders and payments come next; see
   docs/shop.md.
+- **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
+  so a stock form can show the number `SetStock` sets. Pre-filling such a form
+  with `Available` and saving it unchanged dropped what checkouts held.
 - **`env.inject.txt` for starter templates**: a starter can add the variables
   it reads to the generated `.env`. A variable `.env` already has is left as
   it is, and none is written twice.

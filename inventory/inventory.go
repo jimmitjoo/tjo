@@ -164,6 +164,19 @@ func (s *Store) Available(ctx context.Context, sku string) (int64, error) {
 	return n, err
 }
 
+// OnHand is how many of sku are on hand, reserved ones included: the count
+// SetStock sets, and the one a stock form should show for editing. Showing
+// Available there instead and saving it unchanged would drop what checkouts
+// hold. Zero for an unknown SKU.
+func (s *Store) OnHand(ctx context.Context, sku string) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT on_hand FROM tjo_inventory WHERE sku = ?`), sku).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return n, err
+}
+
 // Reserve reserves items for ref (an order or cart ID) until ttl has passed,
 // all or nothing, in a transaction of its own. Each call states the whole
 // cart: items already held are kept (a changed quantity reserves or gives
