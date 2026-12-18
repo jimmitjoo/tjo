@@ -26,7 +26,8 @@ major version is 0, breaking changes may land in a minor release.
   (`api.ValidationErrors` still answers 400). `app.RedirectWithErrors` sends a
   form back with 303, and the next render has `.Errors` and `.Old` on
   `TemplateData`; passwords, the CSRF token, files and values over 1 KB are
-  never flashed back.
+  never flashed back. Form strings are bound as sent (not trimmed), like JSON;
+  `required` trims only to decide whether a field is blank.
 
 ## [0.17.1] - 2026-12-18
 

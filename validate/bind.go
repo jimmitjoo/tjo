@@ -113,16 +113,21 @@ func decodeForm(ctx context.Context, r *http.Request, dst any) Errors {
 		name := ClientName(sf)
 		field := rv.Field(i)
 
-		if r.MultipartForm != nil {
-			if files := r.MultipartForm.File[name]; len(files) > 0 {
-				switch {
-				case sf.Type == fileHeaderType:
-					field.Set(reflect.ValueOf(files[0]))
-				case sf.Type.Kind() == reflect.Slice && sf.Type.Elem() == fileHeaderType:
-					field.Set(reflect.ValueOf(files))
+		// A file field only ever takes uploaded files. A text value under its
+		// name leaves it unset (and required says so) rather than reaching
+		// the string conversion.
+		isFile := sf.Type == fileHeaderType || (sf.Type.Kind() == reflect.Slice && sf.Type.Elem() == fileHeaderType)
+		if isFile {
+			if r.MultipartForm != nil {
+				if files := r.MultipartForm.File[name]; len(files) > 0 {
+					if sf.Type == fileHeaderType {
+						field.Set(reflect.ValueOf(files[0]))
+					} else {
+						field.Set(reflect.ValueOf(files))
+					}
 				}
-				continue
 			}
+			continue
 		}
 
 		values, sent := r.Form[name]
@@ -167,6 +172,12 @@ func setFromStrings(field reflect.Value, values []string) string {
 }
 
 func setOne(v reflect.Value, s string) string {
+	if v.Kind() == reflect.String {
+		// As sent, like JSON binding: trimming would change passwords and
+		// content. required trims on its own to decide blankness.
+		v.SetString(s)
+		return ""
+	}
 	s = strings.TrimSpace(s)
 	if v.Type() == timeType {
 		if s == "" {
@@ -180,8 +191,6 @@ func setOne(v reflect.Value, s string) string {
 		return ""
 	}
 	switch v.Kind() {
-	case reflect.String:
-		v.SetString(s)
 	case reflect.Bool:
 		switch strings.ToLower(s) {
 		case "", "0", "off", "false", "no":

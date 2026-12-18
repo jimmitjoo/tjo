@@ -20,7 +20,8 @@ const maxOldValue = 1024
 //	<input name="email" value="{{ index .Old "email" }}">
 //	{{ with index .Errors "email" }}<p class="error">{{ . }}</p>{{ end }}
 //
-// Passwords, the CSRF token, files and values over 1 KB are not flashed back.
+// Fields named like passwords, secrets or tokens, files and values over 1 KB
+// are not flashed back.
 func (g *Tjo) RedirectWithErrors(w http.ResponseWriter, r *http.Request, to string, errs validate.Errors) {
 	if g.HTTP != nil && g.HTTP.Session != nil {
 		ctx := r.Context()
@@ -40,7 +41,8 @@ func oldInput(r *http.Request) map[string]string {
 	old := map[string]string{}
 	for name, values := range r.PostForm {
 		lower := strings.ToLower(name)
-		if len(values) == 0 || strings.Contains(lower, "password") || strings.Contains(lower, "csrf") {
+		if len(values) == 0 || strings.Contains(lower, "password") || strings.Contains(lower, "csrf") ||
+			strings.Contains(lower, "secret") || strings.Contains(lower, "token") {
 			continue
 		}
 		if v := values[0]; len(v) <= maxOldValue {

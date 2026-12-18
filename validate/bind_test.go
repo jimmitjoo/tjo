@@ -85,3 +85,33 @@ func TestAFieldTaggedDashIsNotBound(t *testing.T) {
 		}
 	}
 }
+
+// A file field sent as plain text must not reach the string conversion, which
+// panics on a type it cannot set: input must never crash the handler.
+func TestAFileFieldSentAsTextIsMissingNotAPanic(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("title=x&count=1&photo=not-a-file"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	_, err := Bind[upload](New(), r)
+	errs, ok := err.(Errors)
+	if !ok || errs["photo"] == "" {
+		t.Fatalf("err = %v, want a required error on photo", err)
+	}
+}
+
+// Strings are bound as sent, the way JSON binds them. Trimming here changed
+// passwords at registration but not at login. required still trims to decide
+// blankness.
+func TestFormStringsAreNotTrimmed(t *testing.T) {
+	type in struct {
+		Password string `form:"password" validate:"required"`
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"password": {"  secret  "}}.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	got, err := Bind[in](New(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Password != "  secret  " {
+		t.Fatalf("password bound as %q", got.Password)
+	}
+}
