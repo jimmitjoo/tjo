@@ -240,19 +240,43 @@ type Event struct {
 	Refund         *Refund
 }
 
+// SetupFutureUsage values accepted by CreateIntentRequest.SetupFutureUsage.
+const (
+	SetupFutureUsageOffSession = "off_session"
+	SetupFutureUsageOnSession  = "on_session"
+)
+
+// CreateCustomerRequest configures Manager.CreateCustomer.
+type CreateCustomerRequest struct {
+	Email          string
+	Name           string
+	Reference      string
+	IdempotencyKey string
+	Metadata       map[string]string
+}
+
+// CustomerDriver is an optional Driver capability for providers that create
+// customer objects (such as Stripe Customers for saved payment methods and
+// off-session renewals).
+type CustomerDriver interface {
+	CreateCustomer(ctx context.Context, req CreateCustomerRequest) (string, error)
+}
+
 // CreateIntentRequest configures Manager.CreateIntent.
 type CreateIntentRequest struct {
-	Amount         money.Money
-	CaptureMode    CaptureMode // defaults to CaptureAutomatic
-	CustomerID     string
-	PayerPhone     string // optional payer phone number in E.164 / Swish format (e.g. "46701234567")
-	Reference      string
-	Description    string
-	MethodID       string // optional local SavedMethod.ID or provider method ID
-	IdempotencyKey string
-	ReturnURL      string
-	Lines          []LineItem
-	Metadata       map[string]string
+	Amount           money.Money
+	CaptureMode      CaptureMode // defaults to CaptureAutomatic
+	CustomerID       string
+	PayerPhone       string // optional payer phone number in E.164 / Swish format (e.g. "46701234567")
+	Reference        string
+	Description      string
+	MethodID         string // optional local SavedMethod.ID or provider method ID
+	SetupFutureUsage string // optional: SetupFutureUsageOffSession or SetupFutureUsageOnSession
+	OffSession       bool   // when true, confirms immediately off-session using CustomerID + MethodID
+	IdempotencyKey   string
+	ReturnURL        string
+	Lines            []LineItem
+	Metadata         map[string]string
 }
 
 // ConfirmRequest configures Manager.Confirm (for example, confirming a Stripe
@@ -264,6 +288,7 @@ type ConfirmRequest struct {
 	MethodID           string // optional local SavedMethod.ID or provider method ID
 	AuthorizationToken string // e.g. Klarna Payments authorization_token
 	ReturnURL          string
+	OffSession         bool // when true, confirms off-session (e.g. Stripe off_session=true)
 	IdempotencyKey     string
 	Amount             money.Money
 	CaptureMode        CaptureMode
@@ -333,6 +358,7 @@ type SaveMethodRequest struct {
 type ProviderIntent struct {
 	ProviderID            string
 	ProviderReference     string // optional provider settlement/bank reference (e.g. Swish paymentReference)
+	MethodID              string // optional provider payment method ID (e.g. Stripe pm_...)
 	Status                Status
 	CapturedAmount        int64           // minor units captured so far (0 if not yet captured)
 	RefundedAmount        *int64          // optional authoritative cumulative refunded minor units
@@ -377,6 +403,7 @@ type WebhookRefund struct {
 type WebhookUpdate struct {
 	ProviderIntentID    string
 	ProviderReference   string // optional provider settlement/bank reference (e.g. Swish paymentReference / originalPaymentReference)
+	MethodID            string // optional provider payment method ID (e.g. Stripe pm_...)
 	Status              Status // optional when update is refund-only
 	CapturedAmount      *int64 // optional minor units captured
 	FailureCode         string
@@ -503,6 +530,24 @@ func (m *Manager) emit(ctx context.Context, ev Event) {
 	}
 }
 
+// CreateCustomer creates a customer object at the named driver (for providers
+// implementing CustomerDriver, such as Stripe) and returns its provider ID.
+func (m *Manager) CreateCustomer(ctx context.Context, driverName string, req CreateCustomerRequest) (string, error) {
+	d, err := m.driver(driverName)
+	if err != nil {
+		return "", err
+	}
+	cd, ok := d.(CustomerDriver)
+	if !ok {
+		return "", fmt.Errorf("%w: driver %q does not support customer creation", ErrUnsupported, driverName)
+	}
+	driverReq := req
+	if driverReq.IdempotencyKey != "" {
+		driverReq.IdempotencyKey = "customer:" + driverReq.IdempotencyKey
+	}
+	return cd.CreateCustomer(ctx, driverReq)
+}
+
 // CreateIntent creates a payment intent with the named driver and persists it.
 // If req.IdempotencyKey matches an existing intent for the same provider and
 // parameters, the existing intent is returned without creating a duplicate.
@@ -522,6 +567,12 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 	}
 	if req.CaptureMode != CaptureAutomatic && req.CaptureMode != CaptureManual {
 		return nil, fmt.Errorf("%w: invalid capture mode %q", ErrInvalidState, req.CaptureMode)
+	}
+	if req.SetupFutureUsage != "" && req.SetupFutureUsage != SetupFutureUsageOffSession && req.SetupFutureUsage != SetupFutureUsageOnSession {
+		return nil, fmt.Errorf("%w: invalid setup_future_usage %q", ErrInvalidState, req.SetupFutureUsage)
+	}
+	if req.OffSession && (strings.TrimSpace(req.CustomerID) == "" || strings.TrimSpace(req.MethodID) == "") {
+		return nil, fmt.Errorf("%w: off-session payment requires CustomerID and MethodID", ErrInvalidState)
 	}
 	req.Amount.Currency = strings.ToUpper(strings.TrimSpace(req.Amount.Currency))
 
@@ -556,6 +607,11 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 		pi.Status = StatusPending
 	}
 
+	methodID := req.MethodID
+	if methodID == "" && pi.MethodID != "" {
+		methodID = pi.MethodID
+	}
+
 	now := m.clock()
 	intent := &Intent{
 		ID:                newID("pi"),
@@ -572,7 +628,7 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 		Status:            pi.Status,
 		ClientSecret:      pi.ClientSecret,
 		RedirectURL:       pi.RedirectURL,
-		MethodID:          req.MethodID,
+		MethodID:          methodID,
 		Description:       req.Description,
 		FailureCode:       pi.FailureCode,
 		FailureMessage:    pi.FailureMessage,
@@ -741,6 +797,12 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	if pi.RedirectURL != "" {
 		nextRedirect = pi.RedirectURL
 	}
+	nextMethodID := intent.MethodID
+	if pi.MethodID != "" {
+		nextMethodID = pi.MethodID
+	} else if req.MethodID != "" {
+		nextMethodID = req.MethodID
+	}
 
 	// Detach post-Confirm bookkeeping from caller cancellation so a placed or
 	// captured provider order cannot be dropped after the provider accepted it.
@@ -755,6 +817,7 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
 		    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
 		    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
+		    method_id = CASE WHEN ? <> '' THEN ? ELSE method_id END,
 		    redirect_url = ?,
 		    updated_at = ?
 		WHERE id = ? AND status NOT IN ('succeeded', 'canceled')`),
@@ -764,6 +827,7 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		nextRank, pi.FailureMessage,
 		nextRank, string(nextStatus),
 		nextCaptured, nextCaptured,
+		nextMethodID, nextMethodID,
 		nextRedirect, now, intent.ID,
 	)
 	if err != nil {
@@ -890,6 +954,7 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 	upd := WebhookUpdate{
 		ProviderIntentID:    intent.ProviderID,
 		ProviderReference:   pi.ProviderReference,
+		MethodID:            pi.MethodID,
 		Status:              pi.Status,
 		FailureCode:         pi.FailureCode,
 		FailureMessage:      pi.FailureMessage,
@@ -1498,6 +1563,14 @@ func (m *Manager) SaveMethod(ctx context.Context, driverName string, req SaveMet
 	if strings.TrimSpace(req.CustomerID) == "" {
 		return nil, errors.New("payments: SaveMethod requires CustomerID")
 	}
+	if strings.TrimSpace(req.ProviderMethodID) != "" {
+		if existing, lookupErr := m.getMethodByProviderID(ctx, driverName, req.ProviderMethodID); lookupErr == nil {
+			if existing.CustomerID != req.CustomerID {
+				return nil, fmt.Errorf("%w: payment method already belongs to another customer", ErrInvalidState)
+			}
+			return existing, nil
+		}
+	}
 	pm, err := d.SaveMethod(ctx, req)
 	if err != nil {
 		return nil, err
@@ -1826,6 +1899,7 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 	}
 
 	provRefChanged := upd.ProviderReference != "" && intent.ProviderReference == ""
+	methodChanged := upd.MethodID != "" && intent.MethodID != upd.MethodID
 
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1958,7 +2032,7 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		}
 	}
 
-	if statusChanged || capturedChanged || provRefChanged {
+	if statusChanged || capturedChanged || provRefChanged || methodChanged {
 		nextRank := statusRank(nextStatus)
 		// Enforce monotonic status rank in SQL as well as Go so racing workers
 		// can never move an intent backwards. failure_code/failure_message come
@@ -1966,6 +2040,7 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		_, err = tx.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_intents
 			SET provider_reference = CASE WHEN ? <> '' AND provider_reference = '' THEN ? ELSE provider_reference END,
+			    method_id = CASE WHEN ? <> '' THEN ? ELSE method_id END,
 			    failure_code = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_code ELSE ? END,
 			    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
 			    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
@@ -1973,6 +2048,7 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 			    updated_at = ?
 			WHERE id = ?`),
 			upd.ProviderReference, upd.ProviderReference,
+			upd.MethodID, upd.MethodID,
 			nextRank, nextFailCode,
 			nextRank, nextFailMsg,
 			nextRank, string(nextStatus),

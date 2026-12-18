@@ -82,6 +82,7 @@ type FakeDriver struct {
 
 	mu             sync.Mutex
 	seq            int
+	customers      map[string]string
 	intents        map[string]*fakeIntentState
 	refunds        map[string]ProviderRefund
 	methods        map[string]ProviderMethod
@@ -98,6 +99,7 @@ func NewFakeDriver(opts ...FakeOption) *FakeDriver {
 	d := &FakeDriver{
 		name:          "fake",
 		webhookSecret: "whsec_fake_" + hex.EncodeToString(raw[:]),
+		customers:     make(map[string]string),
 		intents:       make(map[string]*fakeIntentState),
 		refunds:       make(map[string]ProviderRefund),
 		methods:       make(map[string]ProviderMethod),
@@ -150,7 +152,23 @@ func (d *FakeDriver) SetIntentStatus(providerIntentID string, status Status, cap
 	}
 }
 
-func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, _ string) (ProviderIntent, error) {
+func (d *FakeDriver) CreateCustomer(_ context.Context, req CreateCustomerRequest) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if req.IdempotencyKey != "" {
+		if id, ok := d.customers[req.IdempotencyKey]; ok {
+			return id, nil
+		}
+	}
+	d.seq++
+	id := fmt.Sprintf("cus_fake_%d", d.seq)
+	if req.IdempotencyKey != "" {
+		d.customers[req.IdempotencyKey] = id
+	}
+	return id, nil
+}
+
+func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, providerMethodID string) (ProviderIntent, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.failNextCreate != nil {
@@ -163,7 +181,7 @@ func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, _ 
 	secret := fmt.Sprintf("%s_secret_%d", pid, d.seq)
 	status := StatusPending
 	var captured int64
-	if d.autoSucceed {
+	if d.autoSucceed || req.OffSession {
 		if req.CaptureMode == CaptureManual {
 			status = StatusAuthorized
 		} else {
@@ -181,6 +199,7 @@ func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, _ 
 	}
 	return ProviderIntent{
 		ProviderID:     pid,
+		MethodID:       providerMethodID,
 		Status:         status,
 		CapturedAmount: captured,
 		ClientSecret:   secret,

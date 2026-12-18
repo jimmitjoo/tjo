@@ -341,3 +341,188 @@ func TestStripeLiveTestMode(t *testing.T) {
 		t.Fatalf("live Cancel = %+v, %v", canceled, err)
 	}
 }
+
+func TestStripeCustomerSetupFutureUsageAndOffSession(t *testing.T) {
+	const webhookSecret = "whsec_test_offsession"
+
+	var (
+		mu              sync.Mutex
+		customerCalls   int
+		lastCustIdem    string
+		createForms     []map[string]string
+		confirmForms    []map[string]string
+		attachCalls     int
+		nextPI          int
+	)
+	stripeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/customers":
+			customerCalls++
+			lastCustIdem = r.Header.Get("Idempotency-Key")
+			_, _ = w.Write([]byte(`{"id":"cus_stripe_900"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
+			nextPI++
+			f := map[string]string{
+				"customer":           r.FormValue("customer"),
+				"payment_method":     r.FormValue("payment_method"),
+				"setup_future_usage": r.FormValue("setup_future_usage"),
+				"off_session":        r.FormValue("off_session"),
+				"confirm":            r.FormValue("confirm"),
+			}
+			createForms = append(createForms, f)
+			if f["off_session"] == "true" && f["confirm"] == "true" {
+				_, _ = fmt.Fprintf(w, `{"id":"pi_off_%d","status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_card_saved","client_secret":"pi_off_%d_sec"}`, nextPI, nextPI)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"pi_on_%d","status":"requires_payment_method","amount":4900,"amount_received":0,"currency":"usd","client_secret":"pi_on_%d_sec"}`, nextPI, nextPI)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/confirm"):
+			piID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/payment_intents/"), "/confirm")
+			confirmForms = append(confirmForms, map[string]string{
+				"payment_method": r.FormValue("payment_method"),
+				"off_session":    r.FormValue("off_session"),
+			})
+			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_card_saved"}`, piID)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_methods/pm_card_saved/attach":
+			attachCalls++
+			_, _ = w.Write([]byte(`{"id":"pm_card_saved","type":"card","card":{"brand":"visa","last4":"4242","exp_month":12,"exp_year":2030}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer stripeAPI.Close()
+
+	for _, eng := range testEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			mu.Lock()
+			customerCalls = 0
+			lastCustIdem = ""
+			createForms = nil
+			confirmForms = nil
+			attachCalls = 0
+			nextPI = 0
+			mu.Unlock()
+
+			db := eng.open(t)
+			mgr, err := payments.NewManager(db, eng.dialect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := mgr.Migrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			driver, err := payments.NewStripeDriver("sk_test_off",
+				payments.WithStripeBaseURL(stripeAPI.URL),
+				payments.WithStripeWebhookSecrets(webhookSecret),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.RegisterDriver(driver); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. CreateCustomer sends prefixed Idempotency-Key and returns cus_...
+			cusID, err := mgr.CreateCustomer(ctx, "stripe", payments.CreateCustomerRequest{
+				Name:           "Acme Inc",
+				Reference:      "team:1",
+				IdempotencyKey: "team:1",
+			})
+			if err != nil || cusID != "cus_stripe_900" {
+				t.Fatalf("CreateCustomer = (%q, %v), want cus_stripe_900", cusID, err)
+			}
+			if lastCustIdem != "customer:team:1" {
+				t.Fatalf("customer Idempotency-Key = %q, want customer:team:1", lastCustIdem)
+			}
+
+			// 2. Off-session CreateIntent without CustomerID or MethodID fails closed before HTTP.
+			if _, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount:     money.New(4900, "USD"),
+				OffSession: true,
+			}); err == nil {
+				t.Fatal("expected error for off-session CreateIntent without customer/method")
+			}
+
+			// 3. Initial on-session checkout sets setup_future_usage=off_session.
+			in1, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount:           money.New(4900, "USD"),
+				CustomerID:       cusID,
+				SetupFutureUsage: payments.SetupFutureUsageOffSession,
+				IdempotencyKey:   "initial-1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if createForms[0]["setup_future_usage"] != "off_session" || createForms[0]["customer"] != cusID {
+				t.Fatalf("initial CreateIntent form = %+v", createForms[0])
+			}
+
+			// 4. payment_intent.succeeded webhook records payment_method on Intent.MethodID.
+			payload := []byte(`{"id":"evt_pm_1","type":"payment_intent.succeeded","data":{"object":{"id":"pi_on_1","status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_card_saved"}}}`)
+			if err := mgr.ApplyWebhook(ctx, "stripe", &webhook.InboundEvent{Payload: payload}); err != nil {
+				t.Fatalf("ApplyWebhook: %v", err)
+			}
+			got1, err := mgr.GetIntent(ctx, in1.ID)
+			if err != nil || got1.MethodID != "pm_card_saved" {
+				t.Fatalf("Intent after webhook = %+v (err=%v), want MethodID=pm_card_saved", got1, err)
+			}
+
+			// 5. SaveMethod is idempotent and avoids redundant Stripe attach calls on repeat.
+			sm1, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{
+				CustomerID:       cusID,
+				ProviderMethodID: got1.MethodID,
+			})
+			if err != nil {
+				t.Fatalf("SaveMethod 1: %v", err)
+			}
+			sm2, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{
+				CustomerID:       cusID,
+				ProviderMethodID: got1.MethodID,
+			})
+			if err != nil || sm2.ID != sm1.ID || attachCalls != 1 {
+				t.Fatalf("SaveMethod repeat = (%+v, %v) attachCalls=%d, want same ID and 1 attach", sm2, err, attachCalls)
+			}
+
+			// 6. Off-session CreateIntent resolves local SavedMethod ID and sends off_session=true&confirm=true.
+			in2, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount:         money.New(4900, "USD"),
+				CustomerID:     cusID,
+				MethodID:       sm1.ID,
+				OffSession:     true,
+				IdempotencyKey: "renew-1",
+			})
+			if err != nil {
+				t.Fatalf("off-session CreateIntent: %v", err)
+			}
+			if in2.Status != payments.StatusSucceeded || in2.CapturedAmount.Amount != 4900 {
+				t.Fatalf("off-session intent = %+v, want succeeded/4900", in2)
+			}
+			if f := createForms[1]; f["off_session"] != "true" || f["confirm"] != "true" || f["payment_method"] != "pm_card_saved" || f["customer"] != cusID {
+				t.Fatalf("off-session form = %+v", f)
+			}
+
+			// 7. Confirm with OffSession: true forwards off_session=true.
+			in3, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount:         money.New(4900, "USD"),
+				CustomerID:     cusID,
+				IdempotencyKey: "confirm-off-1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mgr.Confirm(ctx, in3.ID, payments.ConfirmRequest{
+				MethodID:   sm1.ID,
+				OffSession: true,
+			}); err != nil {
+				t.Fatalf("Confirm off-session: %v", err)
+			}
+			if len(confirmForms) != 1 || confirmForms[0]["off_session"] != "true" || confirmForms[0]["payment_method"] != "pm_card_saved" {
+				t.Fatalf("confirmForms = %+v", confirmForms)
+			}
+		})
+	}
+}

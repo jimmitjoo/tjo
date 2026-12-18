@@ -155,13 +155,14 @@ func fromStripeAmount(stripeAmt int64, currency string) int64 {
 }
 
 type stripePaymentIntent struct {
-	ID               string `json:"id"`
-	Status           string `json:"status"`
-	Amount           int64  `json:"amount"`
-	AmountReceived   int64  `json:"amount_received"`
-	AmountCapturable int64  `json:"amount_capturable"`
-	Currency         string `json:"currency"`
-	ClientSecret     string `json:"client_secret"`
+	ID               string          `json:"id"`
+	Status           string          `json:"status"`
+	Amount           int64           `json:"amount"`
+	AmountReceived   int64           `json:"amount_received"`
+	AmountCapturable int64           `json:"amount_capturable"`
+	Currency         string          `json:"currency"`
+	ClientSecret     string          `json:"client_secret"`
+	PaymentMethod    json.RawMessage `json:"payment_method"`
 	LastPaymentError *struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -172,6 +173,29 @@ type stripePaymentIntent struct {
 		} `json:"redirect_to_url"`
 	} `json:"next_action"`
 	LatestCharge json.RawMessage `json:"latest_charge"`
+}
+
+func stripeIDField(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var id string
+		if err := json.Unmarshal(raw, &id); err == nil {
+			return strings.TrimSpace(id)
+		}
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &obj); err == nil {
+			return strings.TrimSpace(obj.ID)
+		}
+	}
+	return ""
 }
 
 type stripeRefund struct {
@@ -209,6 +233,34 @@ type stripePaymentMethod struct {
 	} `json:"card"`
 }
 
+// CreateCustomer creates a Stripe Customer (POST /v1/customers) and returns its
+// cus_... ID. Pass a stable IdempotencyKey so retries return the same customer.
+func (d *StripeDriver) CreateCustomer(ctx context.Context, req CreateCustomerRequest) (string, error) {
+	form := url.Values{}
+	if req.Email != "" {
+		form.Set("email", req.Email)
+	}
+	if req.Name != "" {
+		form.Set("name", req.Name)
+	}
+	if req.Reference != "" {
+		form.Set("metadata[reference]", req.Reference)
+	}
+	for k, v := range req.Metadata {
+		form.Set("metadata["+k+"]", v)
+	}
+	var cust struct {
+		ID string `json:"id"`
+	}
+	if err := d.doForm(ctx, http.MethodPost, "/v1/customers", form, req.IdempotencyKey, &cust); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(cust.ID) == "" {
+		return "", errors.New("payments/stripe: empty customer id in response")
+	}
+	return cust.ID, nil
+}
+
 func (d *StripeDriver) CreateIntent(ctx context.Context, req CreateIntentRequest, providerMethodID string) (ProviderIntent, error) {
 	stripeAmt, err := toStripeAmount(req.Amount)
 	if err != nil {
@@ -231,6 +283,13 @@ func (d *StripeDriver) CreateIntent(ctx context.Context, req CreateIntentRequest
 	if providerMethodID != "" {
 		form.Set("payment_method", providerMethodID)
 	}
+	if req.SetupFutureUsage != "" {
+		form.Set("setup_future_usage", req.SetupFutureUsage)
+	}
+	if req.OffSession {
+		form.Set("off_session", "true")
+		form.Set("confirm", "true")
+	}
 	if req.Reference != "" {
 		form.Set("metadata[reference]", req.Reference)
 	}
@@ -252,6 +311,9 @@ func (d *StripeDriver) Confirm(ctx context.Context, providerIntentID string, req
 	}
 	if req.ReturnURL != "" {
 		form.Set("return_url", req.ReturnURL)
+	}
+	if req.OffSession {
+		form.Set("off_session", "true")
 	}
 	var pi stripePaymentIntent
 	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "/confirm"
@@ -439,6 +501,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 		mapped := mapStripeIntent(pi)
 		upd := WebhookUpdate{
 			ProviderIntentID: mapped.ProviderID,
+			MethodID:         mapped.MethodID,
 			Status:           mapped.Status,
 			FailureCode:      mapped.FailureCode,
 			FailureMessage:   mapped.FailureMessage,
@@ -585,6 +648,7 @@ func (d *StripeDriver) doForm(ctx context.Context, method, path string, form url
 func mapStripeIntent(pi stripePaymentIntent) ProviderIntent {
 	out := ProviderIntent{
 		ProviderID:     pi.ID,
+		MethodID:       stripeIDField(pi.PaymentMethod),
 		Status:         mapStripeStatus(pi.Status),
 		CapturedAmount: fromStripeAmount(pi.AmountReceived, pi.Currency),
 		ClientSecret:   pi.ClientSecret,
