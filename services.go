@@ -98,6 +98,10 @@ type BackgroundService struct {
 	// database. Nil without one, because workflows need a queue that can park.
 	Workflows *jobs.Workflows
 
+	// Batches tracks job batches (progress and Then/Catch/Finally callbacks)
+	// in the same database as Queue. Nil without a database.
+	Batches *jobs.Batches
+
 	Scheduler *cron.Cron
 	// Mail and SMS send through the module that provides them. Without one
 	// they return ErrNoMailer and ErrNoSMSSender.

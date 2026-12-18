@@ -267,6 +267,43 @@ func (jm *JobManager) Enqueue(job *Job) error {
 	return nil
 }
 
+// ErrTxNotSupported is returned by EnqueueTx when the target queue cannot
+// enqueue inside a caller's SQL transaction (for example MemoryQueue).
+var ErrTxNotSupported = errors.New("jobs: queue does not support transactional enqueue; configure a database-backed SQLQueue")
+
+// EnqueueTx inserts job into tjo_jobs inside the caller's SQL transaction tx
+// (the outbox pattern, with no separate outbox table). If tx rolls back, the
+// job never runs; if tx commits, the job becomes visible to workers atomically
+// with the business data written in tx.
+//
+// Returns ErrTxNotSupported if the target queue does not implement TxEnqueuer.
+func (jm *JobManager) EnqueueTx(ctx context.Context, tx *sql.Tx, job *Job) error {
+	if tx == nil {
+		return errors.New("jobs: EnqueueTx requires a non-nil transaction")
+	}
+	if job == nil {
+		return errors.New("jobs: EnqueueTx requires a non-nil job")
+	}
+	if job.Queue == "" {
+		job.Queue = jm.config.DefaultQueue
+	}
+
+	queue := jm.queueManager.GetOrCreateQueue(job.Queue)
+
+	if jm.isWorkflow(job.Type) {
+		if _, ok := queue.(Parker); !ok {
+			return fmt.Errorf("%w: workflow %q on queue %q", ErrCannotPark, job.Type, job.Queue)
+		}
+	}
+
+	txq, ok := queue.(TxEnqueuer)
+	if !ok {
+		return fmt.Errorf("%w (queue %q)", ErrTxNotSupported, job.Queue)
+	}
+
+	return txq.PushTx(ctx, tx, job)
+}
+
 func (jm *JobManager) EnqueueIn(job *Job, delay time.Duration) error {
 	scheduledAt := time.Now().Add(delay)
 	job.WithScheduledAt(scheduledAt)

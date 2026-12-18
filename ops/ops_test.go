@@ -321,6 +321,39 @@ func TestCronStatusIsShown(t *testing.T) {
 	}
 }
 
+func TestBatchesAreShownInOpsDashboard(t *testing.T) {
+	db := testDB(t)
+	queue := testQueue(t, db)
+	batches := jobs.NewBatches(db, jobs.DialectSQLite, queue)
+	if err := batches.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := batches.New("export-500-orders").
+		Add(jobs.NewJob("export", "default", nil), jobs.NewJob("export", "default", nil)).
+		Dispatch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete one of the two jobs so progress reads 1 / 2 (50%).
+	j, err := queue.TryPop(context.Background(), "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Complete(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+
+	h := mount(t, Config{Queues: []*jobs.SQLQueue{queue}, Batches: batches}, admin.AllowAll)
+	body := get(t, h, "/p/ops").Body.String()
+
+	for _, want := range []string{"Job batches", "export-500-orders", "running", "1 / 2 (50%)"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("ops dashboard lacks %q", want)
+		}
+	}
+}
+
 func TestHealthIsShown(t *testing.T) {
 	db := testDB(t)
 	checker := database.NewHealthChecker(db, 2*time.Second)

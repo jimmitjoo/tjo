@@ -2,7 +2,9 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,11 +86,24 @@ type SQLQueue struct {
 	// before a restart, did.
 	sweepMu sync.Mutex
 	swept   time.Time
+
+	// batches tracks batch progress when jobs with BatchID complete or fail.
+	batches *Batches
+
+	// afterBatchCommit is a test hook invoked right after a batch settlement
+	// transaction commits, allowing tests to simulate a lost commit ack.
+	afterBatchCommit func(batchID string) error
 }
 
 // NewSQLQueue returns a queue backed by db. Call Migrate once before use.
 func NewSQLQueue(db *sql.DB, name string, dialect Dialect) *SQLQueue {
 	return &SQLQueue{db: db, name: name, dialect: dialect, LockTimeout: 5 * time.Minute}
+}
+
+// SetBatches attaches a batch tracker so Complete, Fail and abandoned-job
+// sweeps update tjo_job_batches and fire batch callbacks automatically.
+func (q *SQLQueue) SetBatches(b *Batches) {
+	q.batches = b
 }
 
 func (q *SQLQueue) Name() string { return q.name }
@@ -150,6 +165,9 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			locked_at    TIMESTAMPTZ,
 			locked_by    TEXT,
 			last_error   TEXT,
+			unique_key      TEXT,
+			unique_key_orig TEXT,
+			batch_id        TEXT,
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
 		)`
@@ -171,6 +189,9 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			locked_at    DATETIME(6) NULL,
 			locked_by    VARCHAR(191) NULL,
 			last_error   TEXT NULL,
+			unique_key      VARCHAR(191) NULL,
+			unique_key_orig VARCHAR(191) NULL,
+			batch_id        VARCHAR(191) NULL,
 			created_at   DATETIME(6) NOT NULL,
 			updated_at   DATETIME(6) NOT NULL
 		)`
@@ -188,9 +209,35 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			locked_at    DATETIME,
 			locked_by    TEXT,
 			last_error   TEXT,
+			unique_key      TEXT,
+			unique_key_orig TEXT,
+			batch_id        TEXT,
 			created_at   DATETIME NOT NULL,
 			updated_at   DATETIME NOT NULL
 		)`
+	}
+
+	var addUniqueCol, addUniqueOrigCol, addBatchCol, uniqueIdx, batchIdx string
+	switch q.dialect {
+	case DialectMySQL:
+		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key VARCHAR(191) NULL`
+		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig VARCHAR(191) NULL`
+		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id VARCHAR(191) NULL`
+		// MySQL and MariaDB have no partial unique indexes; NULLs are distinct,
+		// so clearing unique_key on terminal status (and in sweep for rows left
+		// by older binaries during a rolling deploy) keeps uniqueness active
+		// only while pending or running.
+		uniqueIdx = `CREATE UNIQUE INDEX ` + uniqueIndex + ` ON tjo_jobs (queue, unique_key)`
+		batchIdx = `CREATE INDEX ` + batchIndex + ` ON tjo_jobs (batch_id)`
+	default:
+		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key TEXT`
+		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig TEXT`
+		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id TEXT`
+		// Partial unique index on active statuses: even if an older binary during
+		// a rolling deploy marks a job completed or failed without clearing
+		// unique_key, the row drops out of the index immediately.
+		uniqueIdx = `CREATE UNIQUE INDEX ` + uniqueIndex + ` ON tjo_jobs (queue, unique_key) ` + activeUniquePredicate
+		batchIdx = `CREATE INDEX ` + batchIndex + ` ON tjo_jobs (batch_id) WHERE batch_id IS NOT NULL`
 	}
 
 	// The claim reads the waiting rows of one queue in priority and creation
@@ -208,7 +255,12 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 
 	if err := ensureSchema(ctx, q.db, q.dialect,
 		schemaObject{name: "tjo_jobs", ddl: table},
+		schemaObject{name: "unique_key", columnOn: "tjo_jobs", ddl: addUniqueCol},
+		schemaObject{name: "unique_key_orig", columnOn: "tjo_jobs", ddl: addUniqueOrigCol},
+		schemaObject{name: "batch_id", columnOn: "tjo_jobs", ddl: addBatchCol},
 		schemaObject{name: claimIndex, indexOn: "tjo_jobs", ddl: index},
+		schemaObject{name: uniqueIndex, indexOn: "tjo_jobs", required: true, ddl: uniqueIdx},
+		schemaObject{name: batchIndex, indexOn: "tjo_jobs", ddl: batchIdx},
 	); err != nil {
 		return err
 	}
@@ -242,13 +294,21 @@ const (
 
 	// legacyClaimIndex is the earlier ascending index replaced by claimIndex.
 	legacyClaimIndex = "tjo_jobs_claim"
+
+	// uniqueIndex enforces at most one active job per (queue, unique_key).
+	uniqueIndex = "tjo_jobs_unique_active"
+
+	// batchIndex accelerates batch-scoped job lookups.
+	batchIndex = "tjo_jobs_batch_id"
 )
 
-// schemaObject is a table or an index the queue needs, and how to make it.
+// schemaObject is a table, column or index the queue needs, and how to make it.
 type schemaObject struct {
-	name    string
-	indexOn string // the table, when this is an index
-	ddl     string
+	name     string
+	indexOn  string // the table, when this is an index
+	columnOn string // the table, when this is a column added via ALTER TABLE
+	required bool   // fail migration instead of warning if an index cannot be created
+	ddl      string
 }
 
 // ensureSchema creates the objects that do not exist, and runs no DDL at all
@@ -289,7 +349,7 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 			continue
 		}
 
-		if o.indexOn != "" {
+		if o.indexOn != "" && !o.required {
 			// The queue is correct without its index and slow without it, and
 			// an application that cannot start is worse than a slow one. So
 			// this is said loudly, on every start, and is not an error.
@@ -297,12 +357,12 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 				"index", o.name, "table", o.indexOn, "error", failed, "ddl", o.ddl)
 			continue
 		}
-		return fmt.Errorf("jobs: migrate: %w\nIf this role may not create tables, run this once as one that may:\n%s", failed, o.ddl)
+		return fmt.Errorf("jobs: migrate: %w\nIf this role may not alter the schema, run this once as one that may:\n%s", failed, o.ddl)
 	}
 	return nil
 }
 
-// schemaHas reports whether a table or an index exists, by reading the
+// schemaHas reports whether a table, column or index exists, by reading the
 // catalogue, which any role that can use the table may do.
 func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject) (bool, error) {
 	var (
@@ -310,6 +370,15 @@ func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject)
 		args  []any
 	)
 	switch {
+	case o.columnOn != "" && dialect == DialectPostgres:
+		query = `SELECT COUNT(*) FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped`
+		args = []any{o.columnOn, o.name}
+	case o.columnOn != "" && dialect == DialectMySQL:
+		query = `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`
+		args = []any{o.columnOn, o.name}
+	case o.columnOn != "":
+		query = `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`
+		args = []any{o.columnOn, o.name}
 	case dialect == DialectPostgres:
 		// Resolved along the search path, as the unqualified name in the DDL
 		// and in every query is.
@@ -334,9 +403,51 @@ func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject)
 	return n > 0, nil
 }
 
-const insertJob = `INSERT INTO tjo_jobs
-	(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, created_at, updated_at)
+// activeUniquePredicate is the partial unique index filter on PostgreSQL and
+// SQLite. Matching the exact same predicate in ON CONFLICT lets duplicates
+// resolve cleanly without aborting the caller's transaction while terminal rows
+// drop out of the index even when settled by an older binary.
+const activeUniquePredicate = `WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'retrying', 'scheduled')`
+
+const (
+	insertPlainJobCols = `(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, created_at, updated_at)
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+	insertFullJobCols = `(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, unique_key, unique_key_orig, batch_id, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+)
+
+// maxUniqueKeyLen matches the VARCHAR(191) index column width on MySQL/MariaDB.
+// Longer keys are SHA-256 hashed so two long keys sharing a 191-byte prefix
+// never truncate and falsely deduplicate each other.
+const maxUniqueKeyLen = 191
+
+func normalizeUniqueKey(key string) string {
+	if len(key) <= maxUniqueKeyLen {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func (q *SQLQueue) insertSQL(job *Job) string {
+	if job.UniqueKey == "" && job.BatchID == "" {
+		// Omit unique_key, unique_key_orig and batch_id when unused: they default
+		// to NULL on migrated tables and plain pushes continue working on
+		// pre-v0.19 tables during upgrades.
+		return q.rebind(`INSERT INTO tjo_jobs ` + insertPlainJobCols)
+	}
+	if job.UniqueKey == "" {
+		return q.rebind(`INSERT INTO tjo_jobs ` + insertFullJobCols)
+	}
+	if q.dialect == DialectMySQL {
+		// ON DUPLICATE KEY UPDATE id = id (not INSERT IGNORE) preserves errors
+		// like truncation and lets us verify PK vs unique_key collisions when
+		// RowsAffected == 0.
+		return `INSERT INTO tjo_jobs ` + insertFullJobCols + ` ON DUPLICATE KEY UPDATE id = id`
+	}
+	return q.rebind(`INSERT INTO tjo_jobs ` + insertFullJobCols + ` ON CONFLICT (queue, unique_key) ` + activeUniquePredicate + ` DO NOTHING`)
+}
 
 func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 	payload, err := json.Marshal(job.Payload)
@@ -364,11 +475,68 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 		scheduledAt = job.ScheduledAt.UTC()
 	}
 
+	if job.UniqueKey == "" && job.BatchID == "" {
+		return []any{
+			job.ID, q.name, job.Type, int(job.Priority), string(payload),
+			string(status), job.Attempts, job.MaxAttempts,
+			scheduledAt, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
+		}, nil
+	}
+
+	var uniqueKey any
+	if job.UniqueKey != "" {
+		uniqueKey = normalizeUniqueKey(job.UniqueKey)
+	}
+	var batchID any
+	if job.BatchID != "" {
+		batchID = job.BatchID
+	}
+
 	return []any{
 		job.ID, q.name, job.Type, int(job.Priority), string(payload),
 		string(status), job.Attempts, job.MaxAttempts,
-		scheduledAt, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
+		scheduledAt, uniqueKey, uniqueKey, batchID, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
 	}, nil
+}
+
+type sqlQueryExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (q *SQLQueue) pushExec(ctx context.Context, execer sqlQueryExecer, job *Job) error {
+	job.Deduplicated = false
+	args, err := q.insertArgs(job)
+	if err != nil {
+		return err
+	}
+	res, err := execer.ExecContext(ctx, q.insertSQL(job), args...)
+	if err != nil {
+		return err
+	}
+	if job.UniqueKey != "" {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if q.dialect == DialectMySQL {
+				// ON DUPLICATE KEY UPDATE id = id reports 0 rows for both a
+				// unique_key conflict and a primary-key id conflict. Check PK
+				// on this rare path so a duplicate ID surfaces as an error.
+				var exists int
+				err := execer.QueryRowContext(ctx, `SELECT 1 FROM tjo_jobs WHERE id = ?`, job.ID).Scan(&exists)
+				if err == nil {
+					return fmt.Errorf("jobs: duplicate job id %q", job.ID)
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			job.Deduplicated = true
+		}
+	}
+	return nil
 }
 
 // Push enqueues a job on its own connection.
@@ -376,22 +544,12 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 // Prefer PushTx whenever the job exists because of a database write. This is
 // for the cases where it genuinely does not.
 func (q *SQLQueue) Push(job *Job) error {
-	args, err := q.insertArgs(job)
-	if err != nil {
-		return err
-	}
-	_, err = q.db.Exec(q.rebind(insertJob), args...)
-	return err
+	return q.pushExec(context.Background(), q.db, job)
 }
 
 // PushTx enqueues a job inside the caller's transaction.
 func (q *SQLQueue) PushTx(ctx context.Context, tx *sql.Tx, job *Job) error {
-	args, err := q.insertArgs(job)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, q.rebind(insertJob), args...)
-	return err
+	return q.pushExec(ctx, tx, job)
 }
 
 // TryPop claims one job, or returns ErrNoJob.
@@ -559,13 +717,56 @@ func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
 	case err != nil:
 		return err
 	default:
+		// If a batch tracker is attached, fail any permanently abandoned batch
+		// jobs individually (fenced on status='running' AND locked_at < ?) so
+		// concurrent sweeps only report each abandoned job once.
+		if q.batches != nil {
+			rows, qerr := q.db.QueryContext(ctx, q.rebind(
+				`SELECT id, batch_id FROM tjo_jobs
+				 WHERE queue = ? AND status = 'running' AND locked_at < ?
+				   AND attempts >= max_attempts AND batch_id IS NOT NULL`),
+				q.name, cutoff)
+			if qerr != nil {
+				return qerr
+			}
+			type abandonedBatchJob struct{ id, batchID string }
+			var batchJobs []abandonedBatchJob
+			for rows.Next() {
+				var item abandonedBatchJob
+				if err := rows.Scan(&item.id, &item.batchID); err != nil {
+					rows.Close()
+					return err
+				}
+				batchJobs = append(batchJobs, item)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			for _, item := range batchJobs {
+				if err := q.settleAbandonedBatchJob(ctx, item.id, item.batchID, cutoff, now); err != nil {
+					return err
+				}
+			}
+		}
+
 		if _, err := q.db.ExecContext(ctx, q.rebind(
 			`UPDATE tjo_jobs SET
 				status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
 				last_error = CASE WHEN attempts >= max_attempts THEN ? ELSE last_error END,
+				unique_key = CASE WHEN attempts >= max_attempts THEN NULL ELSE unique_key END,
 				locked_at = NULL, locked_by = NULL, updated_at = ?
 			 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
 			abandoned, now, q.name, cutoff); err != nil {
+			return err
+		}
+	}
+
+	// On MySQL/MariaDB (which lack partial unique indexes), an older binary
+	// during a rolling deploy marks rows completed/failed without clearing
+	// unique_key. Guard with an indexed read on (queue, unique_key) so normal
+	// sweeps skip settled rows without taking unnecessary write locks.
+	if q.dialect == DialectMySQL {
+		if err := q.clearStaleUniqueKeysIfAny(ctx); err != nil {
 			return err
 		}
 	}
@@ -574,6 +775,23 @@ func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
 	// 'scheduled'). Check with an indexed read first so idle sweeps on SQLite
 	// do not take a write lock once the deploy is done.
 	_, err = q.normalizeLegacyStatusesIfAny(ctx)
+	return err
+}
+
+func (q *SQLQueue) clearStaleUniqueKeysIfAny(ctx context.Context) error {
+	var found int
+	err := q.db.QueryRowContext(ctx,
+		`SELECT 1 FROM tjo_jobs WHERE queue = ? AND unique_key IS NOT NULL AND status IN ('completed', 'failed') LIMIT 1`,
+		q.name).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx,
+		`UPDATE tjo_jobs SET unique_key = NULL WHERE queue = ? AND unique_key IS NOT NULL AND status IN ('completed', 'failed')`,
+		q.name)
 	return err
 }
 
@@ -646,7 +864,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.T
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx, q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
+		`SELECT id, type, payload, attempts, max_attempts, batch_id `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -691,7 +909,7 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time)
 		`UPDATE tjo_jobs
 		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
 		 WHERE id = (SELECT id `+nextJob+`)
-		 RETURNING id, type, payload, attempts, max_attempts`, now, token, now, q.name, now)
+		 RETURNING id, type, payload, attempts, max_attempts, batch_id`, now, token, now, q.name, now)
 
 	job, err := q.scanClaim(row)
 	if err != nil {
@@ -705,15 +923,23 @@ func (q *SQLQueue) scanClaim(row *sql.Row) (*Job, error) {
 	var (
 		id, jobType, payload string
 		attempts, maxAtt     int
+		batchID              sql.NullString
 	)
-	switch err := row.Scan(&id, &jobType, &payload, &attempts, &maxAtt); {
+	switch err := row.Scan(&id, &jobType, &payload, &attempts, &maxAtt, &batchID); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, ErrNoJob
 	case err != nil:
 		return nil, err
 	}
 
-	job := &Job{ID: id, Type: jobType, Queue: q.name, Attempts: attempts, MaxAttempts: maxAtt}
+	job := &Job{
+		ID:          id,
+		Type:        jobType,
+		Queue:       q.name,
+		Attempts:    attempts,
+		MaxAttempts: maxAtt,
+		BatchID:     batchID.String,
+	}
 	if err := json.Unmarshal([]byte(payload), &job.Payload); err != nil {
 		return nil, fmt.Errorf("jobs: payload of %s: %w", id, err)
 	}
@@ -826,8 +1052,12 @@ func (q *SQLQueue) Release(ctx context.Context, job *Job) error {
 
 // Complete marks a claimed job done. ErrLeaseLost if the claim is gone.
 func (q *SQLQueue) Complete(ctx context.Context, job *Job) error {
+	now := q.clock()
+	if q.batches != nil && job.BatchID != "" {
+		return q.settleBatchJob(ctx, job, false, nil, now)
+	}
 	return q.fenced(ctx, job,
-		`status = 'completed', locked_at = NULL, locked_by = NULL, updated_at = ?`, q.clock())
+		`status = 'completed', unique_key = NULL, locked_at = NULL, locked_by = NULL, updated_at = ?`, now)
 }
 
 // Fail records a failure, scheduling a retry while attempts remain and moving
@@ -840,8 +1070,11 @@ func (q *SQLQueue) Fail(ctx context.Context, job *Job, cause error) error {
 	now := q.clock()
 
 	if job.Attempts >= job.MaxAttempts {
+		if q.batches != nil && job.BatchID != "" {
+			return q.settleBatchJob(ctx, job, true, cause, now)
+		}
 		return q.fenced(ctx, job,
-			`status = 'failed', locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ?`,
+			`status = 'failed', unique_key = NULL, locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ?`,
 			cause.Error(), now)
 	}
 
@@ -854,6 +1087,126 @@ func (q *SQLQueue) Fail(ctx context.Context, job *Job, cause error) error {
 		`status = 'pending', locked_at = NULL, locked_by = NULL,
 		 scheduled_at = ?, last_error = ?, updated_at = ?`,
 		now.Add(backoff), cause.Error(), now)
+}
+
+func (q *SQLQueue) beginSettleTx(ctx context.Context) (*sql.Tx, error) {
+	if q.dialect == DialectSQLite {
+		return q.db.BeginTx(ctx, nil)
+	}
+	return q.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
+// settleBatchJob runs the fenced terminal job UPDATE, the batch counter update,
+// Catch/Finish claims, and any durable CatchJob/ThenJob/FinallyJob PushTx in
+// ONE SQL transaction. Retrying on transient DB errors is safe because the
+// fenced UPDATE applies at most once; in-process callbacks run after commit
+// under their own context so settleTimeout never cancels or sticks a batch.
+func (q *SQLQueue) settleBatchJob(ctx context.Context, job *Job, failed bool, cause error, now time.Time) error {
+	if job.lease == "" {
+		return ErrLeaseLost
+	}
+
+	var (
+		jobQuery string
+		jobArgs  []any
+	)
+	if failed {
+		jobQuery = q.rebind(`UPDATE tjo_jobs SET status = 'failed', unique_key = NULL, locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ? WHERE id = ? AND status = 'running' AND locked_by = ?`)
+		jobArgs = []any{cause.Error(), now, job.ID, job.lease}
+	} else {
+		jobQuery = q.rebind(`UPDATE tjo_jobs SET status = 'completed', unique_key = NULL, locked_at = NULL, locked_by = NULL, updated_at = ? WHERE id = ? AND status = 'running' AND locked_by = ?`)
+		jobArgs = []any{now, job.ID, job.lease}
+	}
+
+	var firstErr error
+	for try := 0; ; try++ {
+		plan, err := q.trySettleBatchTx(ctx, jobQuery, jobArgs, job.BatchID, failed, cause, now)
+		if err == nil {
+			q.batches.runInProcessHooks(plan)
+			return nil
+		}
+		if errors.Is(err, ErrLeaseLost) {
+			if firstErr != nil {
+				return fmt.Errorf("%w (an earlier try failed: %v)", ErrLeaseLost, firstErr)
+			}
+			return ErrLeaseLost
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if try == settleRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(10<<try) * time.Millisecond):
+		}
+	}
+}
+
+func (q *SQLQueue) trySettleBatchTx(ctx context.Context, jobQuery string, jobArgs []any, batchID string, failed bool, cause error, now time.Time) (batchSettlePlan, error) {
+	tx, err := q.beginSettleTx(ctx)
+	if err != nil {
+		return batchSettlePlan{}, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, jobQuery, jobArgs...)
+	if err != nil {
+		return batchSettlePlan{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return batchSettlePlan{}, err
+	}
+	if n == 0 {
+		return batchSettlePlan{}, ErrLeaseLost
+	}
+
+	plan, err := q.batches.settleInTx(ctx, tx, batchID, failed, cause, now)
+	if err != nil {
+		return batchSettlePlan{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		plan.cancelLocalCatch()
+		return batchSettlePlan{}, err
+	}
+	if q.afterBatchCommit != nil {
+		if err := q.afterBatchCommit(batchID); err != nil {
+			plan.cancelLocalCatch()
+			return batchSettlePlan{}, err
+		}
+	}
+	return plan, nil
+}
+
+func (q *SQLQueue) settleAbandonedBatchJob(ctx context.Context, jobID, batchID string, cutoff, now time.Time) error {
+	jobQuery := q.rebind(
+		`UPDATE tjo_jobs SET status = 'failed', last_error = ?, unique_key = NULL,
+		 locked_at = NULL, locked_by = NULL, updated_at = ?
+		 WHERE id = ? AND status = 'running' AND locked_at < ?`)
+	jobArgs := []any{abandoned, now, jobID, cutoff}
+
+	for try := 0; ; try++ {
+		plan, err := q.trySettleBatchTx(ctx, jobQuery, jobArgs, batchID, true, errors.New(abandoned), now)
+		if err == nil {
+			q.batches.runInProcessHooks(plan)
+			return nil
+		}
+		if errors.Is(err, ErrLeaseLost) {
+			return nil
+		}
+		if try == settleRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(10<<try) * time.Millisecond):
+		}
+	}
 }
 
 // Park suspends a claimed job until a later time, releasing the lock.
@@ -981,23 +1334,73 @@ func (q *SQLQueue) Recent(ctx context.Context, status JobStatus, limit int) ([]S
 	return out, rows.Err()
 }
 
-// Retry puts a failed job back in the queue, due now, with its attempts reset.
+// Retry puts a failed job back in the queue, due now, with its attempts reset
+// and its original unique_key restored.
+//
+// For a job belonging to a batch, Retry atomically re-increments pending_jobs
+// (and decrements failed_jobs) while the batch is still unfinished, and refuses
+// the retry if the batch has already finished.
 //
 // Only a failed job: retrying one that is running would let two workers hold
 // the same job, and the recovery path for a stalled worker is the lock timeout
 // rather than a button.
 func (q *SQLQueue) Retry(ctx context.Context, jobID string) error {
-	res, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'pending', attempts = 0, scheduled_at = ?, locked_at = NULL,
-		 locked_by = NULL, updated_at = ? WHERE id = ? AND status = 'failed'`),
-		q.clock(), q.clock(), jobID)
+	now := q.clock()
+	tx, err := q.beginSettleTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	selectQuery := `SELECT status, batch_id FROM tjo_jobs WHERE id = ?`
+	if q.dialect != DialectSQLite {
+		selectQuery += ` FOR UPDATE`
+	}
+	var (
+		status  string
+		batchID sql.NullString
+	)
+	if err := tx.QueryRowContext(ctx, q.rebind(selectQuery), jobID).Scan(&status, &batchID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("jobs: %s is not a failed job", jobID)
+		}
+		return err
+	}
+	if status != string(JobStatusFailed) {
+		return fmt.Errorf("jobs: %s is not a failed job", jobID)
+	}
+
+	if batchID.Valid && batchID.String != "" {
+		res, err := tx.ExecContext(ctx, q.rebind(
+			`UPDATE tjo_job_batches
+			 SET pending_jobs = pending_jobs + 1,
+			     failed_jobs = CASE WHEN failed_jobs > 0 THEN failed_jobs - 1 ELSE 0 END,
+			     updated_at = ?
+			 WHERE id = ? AND finished_at IS NULL`),
+			now, batchID.String)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("jobs: cannot retry %s: batch %s has already finished", jobID, batchID.String)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, q.rebind(
+		`UPDATE tjo_jobs
+		 SET status = 'pending', attempts = 0, unique_key = unique_key_orig,
+		     scheduled_at = ?, locked_at = NULL, locked_by = NULL, updated_at = ?
+		 WHERE id = ? AND status = 'failed'`),
+		now, now, jobID)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return fmt.Errorf("jobs: %s is not a failed job", jobID)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // Discard deletes a failed job.
@@ -1073,6 +1476,6 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 func (q *SQLQueue) Peek() (*Job, error) {
 	now := q.clock()
 	row := q.db.QueryRow(q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts `+nextJob), q.name, now)
+		`SELECT id, type, payload, attempts, max_attempts, batch_id `+nextJob), q.name, now)
 	return q.scanClaim(row)
 }

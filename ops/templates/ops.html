@@ -108,6 +108,26 @@
   {{end}}
 </div>
 
+{{if .Batches}}
+<div class="card">
+  <h3>{{.T "ops.job_batches"}}</h3>
+  <div class="scroll"><table>
+    <thead><tr><th>{{.T "ops.name"}}</th><th>{{.T "ops.status"}}</th><th>{{.T "ops.progress"}}</th><th>{{.T "ops.failed"}}</th><th>{{.T "ops.when"}}</th></tr></thead>
+    <tbody>
+      {{range .Batches}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td><strong>{{.Status}}</strong></td>
+        <td>{{.ProcessedJobs}} / {{.TotalJobs}} ({{.Progress}}%)</td>
+        <td>{{if .FailedJobs}}<strong>{{.FailedJobs}}</strong>{{else}}0{{end}}</td>
+        <td style="white-space:nowrap">{{$.Ago .CreatedAt}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table></div>
+</div>
+{{end}}
+
 {{if .FailedJobs}}
 <div class="card">
   <h3>{{.T "ops.failed_jobs"}}</h3>
