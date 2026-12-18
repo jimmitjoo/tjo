@@ -9,8 +9,11 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [0.16.0] - 2026-12-18
 
-One logging pipeline. Everything the framework and generated code logs goes
-through `LoggingService.Logger`, including the HTTP server's own errors.
+One logging pipeline for the application layer. The core, the HTTP server's
+own errors and all generated code log through `LoggingService.Logger`. Packages
+that have no access to it (jobs, websocket, render, security, database seeding)
+and the debug request logger still write plain lines through the standard
+`log` package; that is #135.
 
 ### Upgrading from v0.15.0
 
