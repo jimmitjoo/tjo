@@ -32,13 +32,6 @@ func TestMakeAuthGeneratedTestsRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goDirective := "go 1.26.0"
-	for _, line := range strings.Split(string(rootGoMod), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "go ") {
-			goDirective = strings.TrimSpace(line)
-			break
-		}
-	}
 
 	work := t.TempDir()
 	appDir := filepath.Join(work, "authdemo")
@@ -58,13 +51,11 @@ func TestMakeAuthGeneratedTestsRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Same minimal dependency set as saas_billing_test.go (already in root go.mod).
-	gomod := "module authdemo\n\n" + goDirective + "\n\n" +
-		"require (\n" +
-		"\tgithub.com/go-chi/chi/v5 v5.3.1\n" +
-		"\tgithub.com/jimmitjoo/tjo v0.0.0\n" +
-		"\tgithub.com/joho/godotenv v1.5.1\n" +
-		")\n\n" +
+	// Reuse the root go.mod's resolved dependency versions (swapping only the
+	// module path and replacing github.com/jimmitjoo/tjo with the local checkout)
+	// so every transitive requirement matches CI's module cache under GOPROXY=off.
+	gomod := strings.Replace(string(rootGoMod), "module github.com/jimmitjoo/tjo", "module authdemo", 1) +
+		"\nrequire github.com/jimmitjoo/tjo v0.0.0\n" +
 		"replace github.com/jimmitjoo/tjo => " + framework + "\n"
 	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte(gomod), 0o644); err != nil {
 		t.Fatal(err)
