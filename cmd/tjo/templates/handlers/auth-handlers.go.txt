@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"sync"
@@ -505,8 +506,8 @@ func (h *Handlers) PostResetPassword(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	if r.Form.Has("verify_password") && r.Form.Get("verify_password") != r.Form.Get("password") {
-		h.App.HTTP.Session.Put(ctx, "error", i18n.From(ctx).T("auth.reset_invalid"))
-		http.Redirect(w, r, "/forgot-password", http.StatusSeeOther)
+		h.App.HTTP.Session.Put(ctx, "error", i18n.From(ctx).T("auth.reset_password_mismatch"))
+		http.Redirect(w, r, "/reset-password?token="+url.QueryEscape(r.Form.Get("token")), http.StatusSeeOther)
 		return
 	}
 

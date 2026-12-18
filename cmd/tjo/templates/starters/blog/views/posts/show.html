@@ -15,7 +15,7 @@
 
         <footer class="mt-8 pt-8 border-t flex justify-between">
             <a href="/posts/{{.Data.Post.ID}}/edit" class="text-blue-500 hover:text-blue-700">Edit post</a>
-            <form action="/posts/{{.Data.Post.ID}}/delete" method="POST" class="inline">
+            <form action="/posts/{{.Data.Post.ID}}/delete" method="POST" class="inline" data-confirm="Delete this post?">
                 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
                 <button type="submit" class="text-red-500 hover:text-red-700">
                     Delete post
@@ -24,4 +24,5 @@
         </footer>
     </article>
 </div>
+<script src="/public/js/confirm.js" defer></script>
 {{end}}
