@@ -1,9 +1,13 @@
 package email
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	apimail "github.com/ainsleyclark/go-mail"
 )
 
 func TestMail_SendSMTPMessage(t *testing.T) {
@@ -214,5 +218,22 @@ func TestPrerenderedBodiesAreSentAsTheyAre(t *testing.T) {
 	text, err := mailer.buildPlainTextMessage(msg)
 	if err != nil || text != "Hi" {
 		t.Fatalf("text = %q, err = %v", text, err)
+	}
+}
+
+// Issue #224: the API drivers (mailgun, sparkpost, sendgrid) sent mail
+// without its attachments, because they were added to a copy of the
+// transmission.
+func TestAPIAttachmentsReachTheTransmission(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "invoice.pdf")
+	if err := os.WriteFile(f, []byte("%PDF-1.7"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tx := &apimail.Transmission{}
+	if err := (&Mail{}).addAPIAttachments(Message{Attachments: []string{f}}, tx); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.Attachments) != 1 || tx.Attachments[0].Filename != "invoice.pdf" || string(tx.Attachments[0].Bytes) != "%PDF-1.7" {
+		t.Fatalf("attachments = %+v", tx.Attachments)
 	}
 }

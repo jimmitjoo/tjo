@@ -117,7 +117,7 @@ func (m *Mail) SendUsingAPI(msg Message, transport string) error {
 	}
 
 	// add attachments
-	err = m.addAPIAttachments(msg, *tx)
+	err = m.addAPIAttachments(msg, tx)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,9 @@ func (m *Mail) SendUsingAPI(msg Message, transport string) error {
 	return nil
 }
 
-func (m *Mail) addAPIAttachments(msg Message, tx apimail.Transmission) error {
+// addAPIAttachments takes the transmission by pointer: given a copy, the
+// attachments never reached the one that is sent (#224).
+func (m *Mail) addAPIAttachments(msg Message, tx *apimail.Transmission) error {
 	if len(msg.Attachments) > 0 {
 		var attachments []apimail.Attachment
 
