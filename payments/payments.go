@@ -9,6 +9,7 @@ package payments
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -557,7 +558,12 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		req.MethodID = pmID
 	}
 	if req.IdempotencyKey == "" {
-		req.IdempotencyKey = "confirm:" + intent.ID + ":" + newID("att")
+		// Derive a deterministic key from intent + MethodID + AuthorizationToken
+		// so retrying the same Klarna authorization token or Stripe payment method
+		// after a timeout reuses the exact same key (preventing duplicate orders),
+		// while switching to a new payment method or token gets a fresh key.
+		sum := sha256.Sum256([]byte(intent.ID + "\x00" + req.MethodID + "\x00" + req.AuthorizationToken))
+		req.IdempotencyKey = "confirm:" + intent.ID + ":" + hex.EncodeToString(sum[:12])
 	} else {
 		req.IdempotencyKey = "confirm:" + intent.ID + ":" + req.IdempotencyKey
 	}
@@ -1274,7 +1280,8 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	var intent *Intent
 	if upd.ProviderIntentID != "" {
 		intent, err = m.GetIntentByProviderID(ctx, driverName, upd.ProviderIntentID)
-	} else {
+	}
+	if (intent == nil || errors.Is(err, ErrNotFound)) && upd.ProviderReference != "" {
 		intent, err = m.GetIntentByProviderReference(ctx, driverName, upd.ProviderReference)
 	}
 	if errors.Is(err, ErrNotFound) {

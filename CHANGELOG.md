@@ -9,6 +9,16 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Klarna and Swish payment drivers (`#168`)**: adds `payments.KlarnaDriver`
+  (Klarna Payments v1 sessions, `Confirm` with `authorization_token` placing
+  orders with per-line tax/discount amounts, Order Management v1 capture,
+  cancel, refund, and `FetchIntent` reconciliation, deterministic default
+  `Confirm` idempotency keys) and `payments.SwishDriver` (Swish Commerce v2
+  with mTLS via `WithSwishCertPEM`/`WithSwishTLSConfig`, `PayerPhone`,
+  `ProviderReference` bank reference tracking, API-verified callbacks over
+  mTLS GET, asynchronous refund rollback), plus a shared driver conformance
+  test suite covering `fake`, `stripe`, `klarna`, and `swish`. See
+  [docs/payments.md](docs/payments.md).
 - **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
   provider-neutral intents, server-side confirmation (`Confirm`),
   reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic

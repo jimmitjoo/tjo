@@ -649,6 +649,112 @@ func TestKlarnaSessionConfirmAndManualPartialCapture(t *testing.T) {
 	}
 }
 
+// Regression X4: Confirm's default Idempotency-Key must be deterministic on
+// (intent, MethodID, AuthorizationToken) so retrying Klarna Confirm with the
+// same authorization token after a timeout reuses the exact same key (preventing
+// duplicate Klarna orders), while a new token gets a fresh key.
+func TestKlarnaConfirmIdempotencyAndSwishRefFallback(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu   sync.Mutex
+		keys []string
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/payments/v1/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "ksess_x4", "client_token": "ctok_x4"})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/payments/v1/authorizations/"):
+			mu.Lock()
+			keys = append(keys, r.Header.Get("Klarna-Idempotency-Key"))
+			n := len(keys)
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "kord_x4", "fraud_status": "ACCEPTED"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+
+	db, _ := sql.Open("sqlite", ":memory:")
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	mgr, _ := payments.NewManager(db, jobs.DialectSQLite)
+	_ = mgr.Migrate(ctx)
+
+	kd, _ := payments.NewKlarnaDriver("u", "p",
+		payments.WithKlarnaBaseURL(api.URL),
+		payments.WithKlarnaHTTPClient(&http.Client{}),
+	)
+	_ = mgr.RegisterDriver(kd)
+
+	sess, err := mgr.CreateIntent(ctx, "klarna", payments.CreateIntentRequest{
+		Amount: money.New(10000, "SEK"),
+		Lines:  []payments.LineItem{{Name: "Item", Quantity: 1, UnitPrice: money.New(10000, "SEK"), Total: money.New(10000, "SEK")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First Confirm times out; retry with same AuthorizationToken must reuse the exact same key.
+	if _, err := mgr.Confirm(ctx, sess.ID, payments.ConfirmRequest{AuthorizationToken: "tok_same"}); err == nil {
+		t.Fatal("expected timeout error on first Confirm")
+	}
+	if _, err := mgr.Confirm(ctx, sess.ID, payments.ConfirmRequest{AuthorizationToken: "tok_same"}); err != nil {
+		t.Fatalf("retry Confirm failed: %v", err)
+	}
+	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+		t.Fatalf("Klarna-Idempotency-Key on retry = %v, want two identical non-empty keys", keys)
+	}
+
+	// Swish refund callback whose payerPaymentReference is an unrelated merchant
+	// reference must still match the intent via originalPaymentReference -> provider_reference.
+	swish, _ := payments.NewSwishDriver(payments.SwishConfig{
+		PayeeAlias:  "1231181189",
+		CallbackURL: "https://shop.example/webhooks/swish",
+	}, payments.WithSwishVerifyCallbacksViaAPI(false))
+	_ = mgr.RegisterDriver(swish)
+
+	swAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer swAPI.Close()
+	swish2, _ := payments.NewSwishDriver(payments.SwishConfig{
+		PayeeAlias:  "1231181189",
+		CallbackURL: "https://shop.example/webhooks/swish",
+		BaseURL:     swAPI.URL,
+	}, payments.WithSwishVerifyCallbacksViaAPI(false))
+	_ = mgr.RegisterDriver(swish2)
+
+	swIntent, err := mgr.CreateIntent(ctx, "swish", payments.CreateIntentRequest{Amount: money.New(5000, "SEK")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark paid with bank paymentReference.
+	if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{
+		EventType: "swish.payment.paid",
+		Payload:   []byte(fmt.Sprintf(`{"id":%q,"paymentReference":"BANK_ORIG_99","status":"PAID","amount":50.00,"currency":"SEK"}`, swIntent.ProviderID)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Refund callback from Swish Merchant Portal carries arbitrary payerPaymentReference,
+	// matching only by originalPaymentReference = BANK_ORIG_99.
+	if err := mgr.ApplyWebhook(ctx, "swish", &webhook.InboundEvent{
+		EventType: "swish.refund.paid",
+		Payload:   []byte(`{"id":"SWREF_PORTAL_1","originalPaymentReference":"BANK_ORIG_99","payerPaymentReference":"PORTAL-REF-1","status":"PAID","amount":20.50,"currency":"SEK"}`),
+	}); err != nil {
+		t.Fatalf("ApplyWebhook(portal refund via originalPaymentReference): %v", err)
+	}
+	cur, _ := mgr.GetIntent(ctx, swIntent.ID)
+	if cur.RefundedAmount.Amount != 2050 {
+		t.Fatalf("RefundedAmount = %d, want 2050", cur.RefundedAmount.Amount)
+	}
+}
+
 // SwishDriver completes a real mutual TLS handshake, verifies unsigned
 // callbacks against Swish's GET API (refusing a forged PAID body while the
 // server still reports CREATED), and rolls back refunded_amount on ERROR.

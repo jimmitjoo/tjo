@@ -354,7 +354,7 @@ func (d *SwishDriver) WebhookVerifier() webhook.Verifier {
 			return webhook.VerifiedEvent{}, webhook.ErrInvalidSignature
 		}
 		var cb swishCallbackPayload
-		if err := json.Unmarshal(body, &cb); err != nil || strings.TrimSpace(cb.ID) == "" {
+		if err := json.Unmarshal(body, &cb); err != nil || strings.TrimSpace(cb.ID) == "" || strings.TrimSpace(cb.Status) == "" {
 			return webhook.VerifiedEvent{}, webhook.ErrMissingEventID
 		}
 		kind := "swish.payment." + strings.ToLower(cb.Status)
