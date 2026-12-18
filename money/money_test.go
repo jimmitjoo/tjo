@@ -21,6 +21,11 @@ func TestParseIsExact(t *testing.T) {
 			t.Errorf("Parse(%q) = %v, %v; want %d", in, m.Amount, err, want)
 		}
 	}
+	for _, bad := range []string{"199.", "1.005", "", "-", ".5", "1.2.3", "1 000", "+5"} {
+		if _, err := money.Parse(bad, "SEK"); err == nil {
+			t.Errorf("Parse(%q) accepted", bad)
+		}
+	}
 	if _, err := money.Parse("1.005", "SEK"); err == nil {
 		t.Error("three decimals in SEK parsed: öre would be lost")
 	}
@@ -139,6 +144,7 @@ func TestFormatting(t *testing.T) {
 		{sek(123450), "de-DE", "1.234,50_SEK"},
 		{money.New(123450, "EUR"), "de_AT", "1.234,50_€"},
 		{money.New(123450, "EUR"), "", "€1,234.50"},
+		{sek(math.MinInt64), "sv", "−92_233_720_368_547_758,08_kr"},
 	} {
 		want := strings.ReplaceAll(c.want, "_", "\u00a0")
 		if got := c.m.Format(c.tag); got != want {
@@ -159,6 +165,26 @@ func TestJSONAndDatabaseRoundTrip(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"amount":1,"currency":"XXX"}`), &back); err == nil {
 		t.Fatal("an unknown currency decoded")
+	}
+
+	// What is written can be read back: the zero value included, and an
+	// unknown currency refused on the way in, not discovered on the way out.
+	var zero money.Money
+	if b, err := json.Marshal(zero); err != nil || json.Unmarshal(b, &back) != nil || back != zero {
+		t.Fatalf("zero value through JSON: %s, %v -> %v", b, err, back)
+	}
+	if v, err := zero.Value(); err != nil || v != nil {
+		t.Fatalf("zero value stored as %v, %v; want NULL", v, err)
+	}
+	back = sek(1)
+	if err := back.Scan(nil); err != nil || back != zero {
+		t.Fatalf("NULL scanned as %v, %v", back, err)
+	}
+	if _, err := money.New(100, "XXX").Value(); !errors.Is(err, money.ErrUnknownCurrency) {
+		t.Fatalf("an unknown currency stored: %v", err)
+	}
+	if _, err := json.Marshal(money.New(100, "XXX")); err == nil {
+		t.Fatal("an unknown currency encoded")
 	}
 
 	v, err := m.Value()

@@ -107,5 +107,7 @@ err := db.QueryRowContext(ctx, `SELECT price_amount, price_currency FROM product
 ```
 
 `money.Money` also implements `sql.Scanner` and `driver.Valuer` for one text
-column (`SEK:19950`), for a field that is only ever read back whole. For a
-nullable column, scan into `sql.Null[money.Money]`.
+column (`SEK:19950`), for a field that is only ever read back whole. The zero
+value is stored as NULL and NULL reads back as the zero value. An unknown
+currency is refused by `Value` and `MarshalJSON`, so nothing is written that
+cannot be read.

@@ -75,8 +75,8 @@ func Parse(s, code string) (Money, error) {
 	s = strings.ReplaceAll(strings.TrimSpace(s), ",", ".")
 	neg := strings.HasPrefix(s, "-")
 	s = strings.TrimPrefix(s, "-")
-	whole, frac, _ := strings.Cut(s, ".")
-	if whole == "" || len(frac) > c.digits || strings.ContainsAny(whole+frac, "+-.") {
+	whole, frac, dot := strings.Cut(s, ".")
+	if whole == "" || (dot && frac == "") || len(frac) > c.digits || strings.ContainsAny(whole+frac, "+-.") {
 		return Money{}, fmt.Errorf("money: %q is not an amount in %s", s, code)
 	}
 	frac += strings.Repeat("0", c.digits-len(frac))
@@ -249,12 +249,12 @@ func (m Money) Format(locale string) string {
 		c = currency{digits: 2, symbol: m.Currency}
 	}
 
-	abs := m.Amount
+	abs := uint64(m.Amount) // as uint64, so -MinInt64 does not overflow
 	sign := ""
-	if abs < 0 {
+	if m.Amount < 0 {
 		abs, sign = -abs, "\u2212" // a minus sign, not a hyphen
 	}
-	digits := strconv.FormatInt(abs, 10)
+	digits := strconv.FormatUint(abs, 10)
 	if len(digits) <= c.digits {
 		digits = strings.Repeat("0", c.digits-len(digits)+1) + digits
 	}
@@ -310,9 +310,22 @@ type jsonMoney struct {
 	Currency string `json:"currency"`
 }
 
-// MarshalJSON writes {"amount": minor units, "currency": code}.
+// MarshalJSON writes {"amount": minor units, "currency": code}. An unknown
+// currency is refused here, where it was made, rather than by the reader.
 func (m Money) MarshalJSON() ([]byte, error) {
+	if err := m.check(); err != nil {
+		return nil, err
+	}
 	return json.Marshal(jsonMoney{m.Amount, m.Currency})
+}
+
+// check refuses an unknown currency; the zero value is allowed, so that
+// everything written can be read back.
+func (m Money) check() error {
+	if _, ok := currencies[m.Currency]; !ok && m != (Money{}) {
+		return fmt.Errorf("%w: %q", ErrUnknownCurrency, m.Currency)
+	}
+	return nil
 }
 
 // UnmarshalJSON reads what MarshalJSON writes and refuses unknown currencies.
@@ -321,24 +334,34 @@ func (m *Money) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
 	}
-	if _, ok := currencies[j.Currency]; !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownCurrency, j.Currency)
+	v := Money{j.Amount, j.Currency}
+	if err := v.check(); err != nil {
+		return err
 	}
-	*m = Money{j.Amount, j.Currency}
+	*m = v
 	return nil
 }
 
 // Value stores m in one text column as "SEK:19950". Two columns (an integer
 // amount and a currency code) are better for sums and ranges in SQL; this is
-// for a single field that is only read back whole.
+// for a single field that is only read back whole. The zero value is NULL.
 func (m Money) Value() (driver.Value, error) {
+	if m == (Money{}) {
+		return nil, nil
+	}
+	if err := m.check(); err != nil {
+		return nil, err
+	}
 	return m.Currency + ":" + strconv.FormatInt(m.Amount, 10), nil
 }
 
-// Scan reads what Value stores.
+// Scan reads what Value stores; NULL is the zero value.
 func (m *Money) Scan(src any) error {
 	var s string
 	switch v := src.(type) {
+	case nil:
+		*m = Money{}
+		return nil
 	case string:
 		s = v
 	case []byte:
