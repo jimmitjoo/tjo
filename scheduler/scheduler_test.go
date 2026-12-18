@@ -265,8 +265,9 @@ func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
 		started := make(chan struct{}, 1)
 		release := make(chan struct{})
 
-		slowTask := func(context.Context) error {
-			runs.Add(1)
+		var lost atomic.Int32
+		slowTask := func(ctx context.Context) error {
+			n := runs.Add(1)
 			cur := running.Add(1)
 			for {
 				p := peak.Load()
@@ -276,18 +277,33 @@ func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
 			}
 			defer running.Add(-1)
 
+			// Only the first run waits. A run that slipped past the overlap
+			// guard returns at once, so the assertions below report it
+			// instead of the test hanging until its deadline.
+			if n > 1 {
+				return nil
+			}
 			select {
 			case started <- struct{}{}:
 			default:
 			}
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+				lost.Add(1)
+				<-release
+			}
 			return nil
 		}
 
-		// Short overlap TTL (120ms) so the task outlives it (260ms) and proves
-		// automatic lock extension keeps Instance B blocked until A finishes.
-		sA := New(WithCache(shared), WithOverlapTTL(120*time.Millisecond))
-		sB := New(WithCache(shared), WithOverlapTTL(120*time.Millisecond))
+		// The task outlives the overlap TTL by half again, so only automatic
+		// lock extension keeps Instance B out until A finishes. The TTL leaves
+		// each extension a round trip of tens of milliseconds to a real
+		// database on a loaded CI runner: at 120ms one slow extend lost the
+		// lock and the test hung.
+		const ttl = 600 * time.Millisecond
+		sA := New(WithCache(shared), WithOverlapTTL(ttl))
+		sB := New(WithCache(shared), WithOverlapTTL(ttl))
 
 		if err := sA.Add("reindex", "* * * * *", slowTask, WithoutOverlapping()); err != nil {
 			t.Fatal(err)
@@ -299,16 +315,22 @@ func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
 		t0 := time.Now().UTC()
 		var firstWG sync.WaitGroup
 		firstWG.Add(1)
+		firstDone := make(chan struct{})
 		go func() {
 			defer firstWG.Done()
+			defer close(firstDone)
 			sA.execute(context.Background(), sA.entries["reindex"], t0)
 		}()
 
-		<-started
+		select {
+		case <-started:
+		case <-firstDone:
+			t.Fatal("the first execution returned without running the task (overlap lock not acquired?)")
+		}
 
 		// While A is still running (even past overlapTTL), neither A nor B may
 		// start an overlapping run.
-		time.Sleep(180 * time.Millisecond)
+		time.Sleep(ttl * 3 / 2)
 		sA.execute(context.Background(), sA.entries["reindex"], t0.Add(time.Minute))
 		sB.execute(context.Background(), sB.entries["reindex"], t0.Add(time.Minute))
 
@@ -316,6 +338,11 @@ func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
 			close(release)
 			firstWG.Wait()
 			t.Fatalf("runs while first execution active = %d (peak %d), want 1", got, peak.Load())
+		}
+		if lost.Load() != 0 {
+			close(release)
+			firstWG.Wait()
+			t.Fatal("the first run's context was cancelled: its overlap lock was not extended")
 		}
 
 		// Let A finish; overlap lock must be released immediately so B can run next.
