@@ -249,7 +249,20 @@ func TestASettleRefusedOverALockIsTriedAgain(t *testing.T) {
 		settler, hold := impatient(t, q)
 
 		// Somebody else has the row locked, for longer than one try waits.
-		tx, err := q.db.BeginTx(ctx, nil)
+		holder, err := q.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.dialect == DialectSQLite {
+			// The holder's COMMIT needs SQLite's exclusive lock, which it
+			// cannot get while a retry of the settler holds a shared one, so
+			// without a busy timeout the holder failed instead (SQLITE_BUSY
+			// from Commit, seen on CI). The settler keeps no timeout.
+			if _, err := holder.ExecContext(ctx, `PRAGMA busy_timeout = 5000`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tx, err := holder.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,6 +279,14 @@ func TestASettleRefusedOverALockIsTriedAgain(t *testing.T) {
 			t.Errorf("Complete gave up on a lock that was released %s later: %v", hold, err)
 		}
 		if err := <-released; err != nil {
+			t.Fatal(err)
+		}
+		if q.dialect == DialectSQLite {
+			if _, err := holder.ExecContext(ctx, `PRAGMA busy_timeout = 0`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := holder.Close(); err != nil {
 			t.Fatal(err)
 		}
 		if status, _, _ := lockOf(t, q, job.ID); status != "completed" {
