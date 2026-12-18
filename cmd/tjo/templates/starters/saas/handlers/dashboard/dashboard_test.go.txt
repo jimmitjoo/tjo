@@ -95,12 +95,12 @@ func TestDashboardTeamRoutesRequireAuthAndMembership(t *testing.T) {
 	app, models, acme, _ := setupDashboardApp(t)
 	ctx := context.Background()
 
-	// 1. Unauthenticated requests must be redirected to /auth/login (HTML) or
+	// 1. Unauthenticated requests must be redirected to /login (HTML) or
 	// rejected with 401 (JSON) before looking up the team slug.
 	for _, path := range []string{"/dashboard", "/team/acme", "/team/acme/", "/team/acme/settings", "/team/nonexistent"} {
 		res := app.Get(path)
-		if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/auth/login" {
-			t.Fatalf("unauthenticated HTML GET %s = %d (Location=%q), want 303 -> /auth/login", path, res.Code, res.Header().Get("Location"))
+		if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/login" {
+			t.Fatalf("unauthenticated HTML GET %s = %d (Location=%q), want 303 -> /login", path, res.Code, res.Header().Get("Location"))
 		}
 		jres := getJSON(app, path)
 		if jres.Code != http.StatusUnauthorized {

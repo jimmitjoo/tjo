@@ -41,7 +41,7 @@ func (h *Handlers) requireUserID(w http.ResponseWriter, r *http.Request) (int, b
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		} else {
-			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
 		}
 		return 0, false
 	}

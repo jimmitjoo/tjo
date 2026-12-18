@@ -303,7 +303,7 @@ func (h *Handlers) resolveTeamAndUser(w http.ResponseWriter, r *http.Request) (*
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		} else {
-			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
 		}
 		return nil, 0, false
 	}
