@@ -38,7 +38,9 @@ const (
 //
 // A cancelled order can still become paid: a payment that succeeds after the
 // order was cancelled is money taken, so the order is revived if its stock
-// can be held again, and goes to review if it cannot.
+// can be held again, and goes to review if it cannot. A refunded order goes
+// to review when its refund fails after it had succeeded, which providers
+// allow (a closed card): the money did not go back.
 func OrderMachine(dialect jobs.Dialect) *statemachine.Machine[OrderStatus] {
 	return statemachine.New(statemachine.Config{
 		Entity: "order", Table: "orders", ID: "public_id", State: "status", Dialect: dialect,
@@ -48,6 +50,7 @@ func OrderMachine(dialect jobs.Dialect) *statemachine.Machine[OrderStatus] {
 		OrderFulfilled:   {OrderRefunded},
 		OrderCancelled:   {OrderPaid, OrderNeedsReview},
 		OrderNeedsReview: {OrderRefunded},
+		OrderRefunded:    {OrderNeedsReview},
 	})
 }
 
@@ -385,8 +388,9 @@ func (s *Shop) createIntent(ctx context.Context, o *Order) (*payments.Intent, er
 
 // attachIntent records the order's payment, once: a compare and set on the
 // empty column, the attempt it was made for, and the order still pending.
-// cancelUnsent sets the other way round, so of a payment being attached and
-// the order being cancelled without one, exactly one happens.
+// cancelUnsent moves the status first and then reads this column, in one
+// transaction, so of a payment being attached and the order being cancelled
+// without one, exactly one happens. Neither is judged by affected rows.
 func (s *Shop) attachIntent(ctx context.Context, o *Order, in *payments.Intent) error {
 	_, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_intent_id = ?, updated_at = ?
 		WHERE public_id = ? AND payment_intent_id = '' AND payment_attempt = ? AND status = ?`),
@@ -408,11 +412,20 @@ func (s *Shop) ApplyIntent(ctx context.Context, in *payments.Intent) error {
 		if err := s.settlePaid(ctx, pid, in); err != nil {
 			return err
 		}
-		refunded, err := s.refundedInFull(ctx, in)
-		if err != nil || !refunded {
+		// Refunds are judged on the payment as it is now: events can come
+		// late and out of order, and in may be an old picture of it.
+		now, err := s.Payments.GetIntent(ctx, in.ID)
+		if err != nil {
 			return err
 		}
-		return s.settleRefunded(ctx, pid)
+		refunded, err := s.refundedInFull(ctx, now)
+		if err != nil {
+			return err
+		}
+		if refunded {
+			return s.settleRefunded(ctx, pid)
+		}
+		return s.settleUnrefunded(ctx, pid, now)
 	case payments.StatusCanceled:
 		return s.settleCancelled(ctx, pid, in)
 	}
@@ -556,24 +569,29 @@ func (s *Shop) cancelLocally(ctx context.Context, o *Order) error {
 
 // cancelUnsent cancels a pending order that has no payment attached: its
 // payment, if the provider made one, was never shown to the customer, so
-// nobody can pay it. A compare and set on the empty payment column comes
-// first, in the same transaction, so a payment attached meanwhile (see
-// attachIntent) keeps the order; the caller looks again.
+// nobody can pay it.
+//
+// The status change comes first: it is the compare and set, and it locks
+// the row. Only then is the payment column read, in the same transaction
+// (read committed, see inTx, so it sees a payment attached before the lock),
+// and a payment attached meanwhile (see attachIntent, which needs the order
+// pending) rolls the cancel back; the caller looks again. The order is not
+// judged by an UPDATE's affected rows on a column that may not change:
+// MySQL counts changed rows, and an UPDATE writing the value a row already
+// has (updated_at, in whole seconds, in the same second) changes none.
 func (s *Shop) cancelUnsent(ctx context.Context, o *Order) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, s.q(`UPDATE orders SET updated_at = ?
-			WHERE public_id = ? AND status = ? AND payment_intent_id = ''`),
-			s.now().UTC(), o.PublicID, string(OrderPending))
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			if err == nil {
-				err = statemachine.ErrStale
-			}
-			return err
-		}
 		if err := s.orders.Transition(ctx, tx, o.PublicID, OrderPending, OrderCancelled); err != nil {
+			return err
+		}
+		var intent string
+		if err := tx.QueryRowContext(ctx, s.q(`SELECT payment_intent_id FROM orders WHERE public_id = ?`), o.PublicID).Scan(&intent); err != nil {
+			return err
+		}
+		if intent != "" {
+			return statemachine.ErrStale
+		}
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE orders SET updated_at = ? WHERE public_id = ?`), s.now().UTC(), o.PublicID); err != nil {
 			return err
 		}
 		if err := s.Inventory.ReleaseTx(ctx, tx, OrderReference(o.PublicID)); err != nil && !errors.Is(err, inventory.ErrNoReservation) {
@@ -626,6 +644,28 @@ func (s *Shop) settleRefunded(ctx context.Context, pid string) error {
 	}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		return s.orders.Transition(ctx, tx, pid, o.Status, OrderRefunded)
+	})
+	if errors.Is(err, statemachine.ErrStale) {
+		return nil
+	}
+	return err
+}
+
+// settleUnrefunded sends a refunded order whose refunds no longer cover the
+// payment to review: a refund that had succeeded failed afterwards. Its
+// stock is left as it is, as for any refund.
+func (s *Shop) settleUnrefunded(ctx context.Context, pid string, in *payments.Intent) error {
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil || o.Status != OrderRefunded || o.PaymentIntentID != in.ID {
+		return err
+	}
+	reason := fmt.Sprintf("a refund that had succeeded failed afterwards: %d of %d %s is refunded", in.RefundedAmount.Amount, in.CapturedAmount.Amount, in.Amount.Currency)
+	slog.WarnContext(ctx, "shop: order needs review", "order", pid, "reason", reason)
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.orders.Transition(ctx, tx, pid, OrderRefunded, OrderNeedsReview); err != nil {
+			return err
+		}
+		return s.setPayment(ctx, tx, pid, in.ID, reason)
 	})
 	if errors.Is(err, statemachine.ErrStale) {
 		return nil

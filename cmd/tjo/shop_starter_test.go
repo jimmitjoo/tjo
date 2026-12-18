@@ -476,6 +476,9 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestStripeARefusedRefundCanBeTriedAgain",
 				"--- PASS: TestStripeARefusedCancelKeepsTheHoldUntilStripeLetsGo",
 				"--- PASS: TestStripeTheLastUnitSellsOnce",
+				"--- PASS: TestStripeACancelInTheSameSecondAsTheLastWriteIsNotLost",
+				"--- PASS: TestStripeARefundThatFailsAfterSucceedingSendsTheOrderToReview",
+				"--- PASS: TestStripeASlowCreateRacingACancel",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

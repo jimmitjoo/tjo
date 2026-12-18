@@ -27,12 +27,15 @@ major version is 0, breaking changes may land in a minor release.
   order is priced by the server and holds its stock for 30 minutes in the
   same transaction; its pages answer only the session that placed it. It is
   paid with Stripe (`PAYMENTS_DRIVER=stripe`, which needs an absolute,
-  https `APP_URL`) or, with `DEBUG=true` only, a fake driver. A payment is
+  https `APP_URL` with at most a path) or, with `DEBUG=true` only, a fake driver. A payment is
   created under a stable idempotency key claimed on the order first, so an
   unclear answer from the provider is retried as the same request, and only
   while the order holds its stock; an order whose payment was never
   attached, and so never shown, is cancelled when its hold expires without
-  asking the provider. Webhooks at `/webhooks/<driver>` move orders through
+  asking the provider; that cancel is judged by its status change, which
+  locks the order before its payment is checked, so it holds on MySQL and
+  MariaDB, where an UPDATE writing the values a row already has reports no
+  row. Webhooks at `/webhooks/<driver>` move orders through
   a compare-and-set state machine: a success delivered twice pays once, a
   payment that does not match the order goes to `needs_review`, and a
   success after a cancel revives the order or sends it to review.
@@ -43,8 +46,10 @@ major version is 0, breaking changes may land in a minor release.
   Stripe's CSP, with its script in a file. The admin panel marks orders
   sent and refunds them: an order is refunded when its refund has
   succeeded, not while the provider still processes it, a refused or failed
-  refund can be tried again under a new attempt, and concurrent clicks make
-  one refund. The generated tests include a fault-injecting Stripe fake.
+  refund can be tried again under a new attempt, concurrent clicks make
+  one refund, and a refund that fails after it had succeeded sends the
+  order from `refunded` to `needs_review`. The docs list the Stripe
+  webhook events to subscribe to. The generated tests include a fault-injecting Stripe fake.
   CI's smoke test pays an order with the fake driver.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form

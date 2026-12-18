@@ -62,10 +62,14 @@ type stripeFake struct {
 	// Faults, each for the next n calls of its kind.
 	createLose   int // act, then answer 500
 	createDown   int // answer 503 without acting
+	createRefuse int // answer 400 without acting
 	cancelDown   int // answer 503 without acting
 	allDown      bool
 	refundStatus string // status of a new refund: "succeeded" (default) or "pending"
 	refundRefuse int    // answer the next n refunds 400 without acting
+	// createGate, when set, holds the next create before Stripe acts on it,
+	// after closing createEntered: a slow create.
+	createGate, createEntered chan struct{}
 }
 
 func newStripeFake(t *testing.T, now func() time.Time) *stripeFake {
@@ -127,6 +131,16 @@ func stripeErr(status int, typ, code, msg string) map[string]any {
 
 func (f *stripeFake) serve(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
+		f.mu.Lock()
+		gate, entered := f.createGate, f.createEntered
+		f.createGate, f.createEntered = nil, nil
+		f.mu.Unlock()
+		if gate != nil {
+			close(entered)
+			<-gate
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	path := r.URL.Path
@@ -150,6 +164,11 @@ func (f *stripeFake) serve(w http.ResponseWriter, r *http.Request) {
 	if kind == "create" && f.createDown > 0 {
 		f.createDown--
 		writeJSON(w, 503, stripeErr(503, "api_error", "", "down"))
+		return
+	}
+	if kind == "create" && f.createRefuse > 0 {
+		f.createRefuse--
+		writeJSON(w, 400, stripeErr(400, "invalid_request_error", "amount_too_small", "Amount must be at least 3,00 kr"))
 		return
 	}
 	if kind == "cancel" && f.cancelDown > 0 {

@@ -766,11 +766,20 @@ func TestPaymentsFromEnvFailsClosed(t *testing.T) {
 		"https://shop.example/": true,
 		"https://":              false,
 		"http://shop.example":   true,
+		// A base for return_url: a path is fine, anything after it is not.
+		"https://shop.example/shop/":       true,
+		"  HTTPS://SHOP.EXAMPLE  ":         true,
+		"https://shop.example/shop?ref=x":  false,
+		"https://shop.example#top":         false,
+		"https://user:pass@shop.example":   false,
+		"https:///nohost":                  false,
+		"//shop.example":                   false,
+		"javascript://shop.example/%0a(1)": false,
 	} {
 		stripe["APP_URL"] = appURL
 		_, _, prodErr := shop.PaymentsFromEnv(env(stripe), false)
 		_, _, debugErr := shop.PaymentsFromEnv(env(stripe), true)
-		wantProd := debugOK && strings.HasPrefix(appURL, "https://")
+		wantProd := debugOK && strings.HasPrefix(strings.ToLower(strings.TrimSpace(appURL)), "https://")
 		if (prodErr == nil) != wantProd || (debugErr == nil) != debugOK {
 			t.Errorf("APP_URL %q: without DEBUG %v, with DEBUG %v", appURL, prodErr, debugErr)
 		}

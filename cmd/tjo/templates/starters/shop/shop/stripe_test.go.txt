@@ -27,9 +27,20 @@ type stripeCheckout struct {
 
 func newStripeCheckout(t *testing.T) *stripeCheckout {
 	t.Helper()
-	clock := &testClock{t: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
-	s := newShopAt(t, clock.Now)
-	st := newStripeFake(t, clock.Now)
+	return newStripeCheckoutAt(t, &testClock{t: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}, false)
+}
+
+// newStripeCheckoutAt is newStripeCheckout on clock, or on the machine's
+// own clock when real is true: the database's timestamps then come from the
+// same seconds as the shop's writes, as in production.
+func newStripeCheckoutAt(t *testing.T, clock *testClock, real bool) *stripeCheckout {
+	t.Helper()
+	now := clock.Now
+	if real {
+		now = time.Now
+	}
+	s := newShopAt(t, now)
+	st := newStripeFake(t, now)
 	// A plain client: one 5xx is one unclear answer, not retried away.
 	d, err := payments.NewStripeDriver("sk_test_x", payments.WithStripeBaseURL(st.URL()),
 		payments.WithStripeWebhookSecrets("whsec_x"), payments.WithStripeHTTPClient(&http.Client{Timeout: 5 * time.Second}))
@@ -483,4 +494,113 @@ func TestStripeNotKnowingThePaymentKeepsTheOrder(t *testing.T) {
 		t.Errorf("cancel: %v, want ErrPaymentInFlight", err)
 	}
 	c.wantStatus(t, o, shop.OrderPending)
+}
+
+// On MySQL and MariaDB an UPDATE that writes the values a row already has
+// matches it but changes nothing, and the driver reports nothing changed.
+// Orders' updated_at is whole seconds, so a write in the same second as the
+// last one could be such an UPDATE. Cancelling an order just placed, or
+// whose create was just refused, must still cancel it. Real clock.
+func TestStripeACancelInTheSameSecondAsTheLastWriteIsNotLost(t *testing.T) {
+	c := newStripeCheckoutAt(t, &testClock{t: time.Now()}, true)
+	ctx := context.Background()
+	for i := range 10 {
+		o := c.place(t, 1)
+		if err := c.s.CancelOrder(ctx, o.PublicID); err != nil {
+			t.Errorf("cancel #%d right after placing: %v", i, err)
+		}
+		c.wantStatus(t, o, shop.OrderCancelled)
+
+		o = c.place(t, 1)
+		c.st.set(func(f *stripeFake) { f.createRefuse = 1 })
+		if _, err := c.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentRefused) {
+			t.Errorf("refused create #%d: %v, want ErrPaymentRefused", i, err)
+		}
+		c.wantStatus(t, o, shop.OrderCancelled)
+	}
+	if n := c.available(t); n != 3 {
+		t.Errorf("available %d, want 3: every order was cancelled", n)
+	}
+}
+
+// Stripe can fail a refund after it succeeded (a closed card). The order
+// was refunded; with the money not returned it goes to review, and can be
+// refunded again from there.
+func TestStripeARefundThatFailsAfterSucceedingSendsTheOrderToReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	for _, rf := range c.st.settleRefunds("failed") {
+		c.deliver(t, "charge.refund.updated", rf)
+	}
+	got := c.get(t, o.PublicID)
+	if got.Status != shop.OrderNeedsReview || got.ReviewReason == "" {
+		t.Fatalf("after the refund failed: %s (%q), want needs_review saying why", got.Status, got.ReviewReason)
+	}
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatalf("refunding again from review: %v", err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	if n := len(c.st.madeRefunds()); n != 2 {
+		t.Errorf("%d refunds at Stripe, want the failed one and the new one", n)
+	}
+}
+
+// A slow create racing a cancel, the sweep's after the hold or the
+// customer's: exactly one of attaching the payment and cancelling the order
+// wins, whichever order they finish in. Never a cancelled order with a live
+// payment attached, never stock lost.
+func TestStripeASlowCreateRacingACancel(t *testing.T) {
+	for _, who := range []string{"sweep", "customer"} {
+		c := newStripeCheckout(t)
+		ctx := context.Background()
+		v := addVariant(t, c.s, addProduct(t, c.s, "race-"+who, "standard", true), "RACE-"+who, 1000, 1000, true)
+		for i := range 25 {
+			o, err := c.s.PlaceOrder(ctx, shop.Cart{v: 1}, "kim@example.com", who+"-race-"+string(rune('a'+i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate, entered := make(chan struct{}), make(chan struct{})
+			c.st.set(func(f *stripeFake) { f.createGate, f.createEntered = gate, entered })
+			var startErr, cancelErr error
+			started, cancelled := make(chan struct{}), make(chan struct{})
+			go func() { defer close(started); _, startErr = c.s.StartPayment(ctx, o.PublicID) }()
+			<-entered
+			if who == "sweep" {
+				c.clock.Travel(shop.HoldFor + time.Second)
+			}
+			go func() {
+				defer close(cancelled)
+				if who == "sweep" {
+					_, cancelErr = c.s.SweepOrders(ctx)
+				} else {
+					cancelErr = c.s.CancelOrder(ctx, o.PublicID)
+				}
+			}()
+			if i%2 == 0 {
+				close(gate) // the create answers while the cancel runs
+				<-cancelled
+			} else {
+				<-cancelled // the cancel first, then the answer
+				close(gate)
+			}
+			<-started
+			got := c.get(t, o.PublicID)
+			if got.Status != shop.OrderCancelled {
+				t.Errorf("%s #%d: status %s (start %v, cancel %v), want cancelled", who, i, got.Status, startErr, cancelErr)
+			}
+			if got.PaymentIntentID != "" {
+				if pi := c.st.pi(c.providerID(t, got)); pi != nil && pi.Status != "canceled" {
+					t.Errorf("%s #%d: cancelled with a live payment attached", who, i)
+				}
+			}
+		}
+		if n, _ := c.s.Available(ctx, v); n != 1000 {
+			t.Errorf("%s: available %d of 1000 after every order was cancelled", who, n)
+		}
+	}
 }

@@ -91,7 +91,7 @@ store in production. Receipts by email come with the next part.
 | `fulfilled` | sent | `refunded` |
 | `cancelled` | not paid, stock back | `paid`, `needs_review` |
 | `needs_review` | paid, but not as the order says | `refunded` |
-| `refunded` | refunded in full | |
+| `refunded` | refunded in full | `needs_review` |
 
 Every move is a compare and set on the status (`statemachine`), recorded in
 `tjo_state_history`, so two events for one payment cannot both move an
@@ -125,7 +125,13 @@ reference there is `order:<public_id>`.
   a retry racing the sweep either attaches its payment to a pending order
   or finds the order cancelled, and then cancels that payment.
 - **Webhooks** arrive at `/webhooks/<driver>` (for Stripe, `/webhooks/stripe`:
-  point the endpoint there and set `STRIPE_WEBHOOK_SECRET`). They are
+  point the endpoint there and set `STRIPE_WEBHOOK_SECRET`, and subscribe it
+  to the events listed in [payments.md](payments.md): `payment_intent.*`
+  (succeeded, amount_capturable_updated, requires_action, processing,
+  payment_failed, canceled), `charge.refunded`, `charge.refund.updated`,
+  `refund.created`, `refund.updated` and `refund.failed`. Without the
+  refund events a refund Stripe answers as pending never settles, and the
+  order shows "refund pending" until the next click on Refund). They are
   verified, stored and applied by a job, which retries an event for a
   payment that is not stored yet. A success delivered twice pays once; a
   cancel after a success changes nothing. Once the payment is stored, the
@@ -169,8 +175,8 @@ reference there is `order:<public_id>`.
   Element). Its script is `/public/js/shop-pay.js`, so `script-src` has no
   `unsafe-inline` even there. Stripe returns the customer to the order page,
   whose `return_url` is built from `APP_URL`: with the Stripe driver the app
-  does not start unless `APP_URL` is an absolute URL, and https without
-  `DEBUG=true`. With checkout closed after orders were placed, their pay
+  does not start unless `APP_URL` is an absolute URL with at most a path
+  (no user, query or fragment), and https without `DEBUG=true`. With checkout closed after orders were placed, their pay
   page answers 503 and their order page still works.
 
 ### Admin
@@ -185,7 +191,9 @@ another. The order becomes `refunded` only when refunds that have
 succeeded cover what was paid: while the provider still processes one
 (Stripe can take days), the order keeps its status and the page says
 "refund pending". When the provider refuses the refund, or fails it later
-(a closed card, say), the order is still paid and can be refunded again:
+(a closed card, say), the order is still paid and can be refunded again;
+a refund that fails after it had succeeded moves a `refunded` order to
+`needs_review`, with the reason, and it can be refunded again from there:
 the next click claims a new attempt, with a new key, by a compare and set,
 so concurrent clicks still make one refund. Refunded stock is not put back:
 set it on the Stock page if the goods come back. Orders are read only in the
@@ -248,7 +256,7 @@ the variable empty, nobody gets in.
 | `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Outside `storage/media`, add it to `.gitignore` yourself. |
 | `PAYMENTS_DRIVER` | empty | `stripe`, or `fake` with `DEBUG=true`. Empty closes checkout. Anything else stops the app. |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` | empty | All three are needed with `PAYMENTS_DRIVER=stripe`, or the app stops. |
-| `APP_URL` | from `tjo new` | With `PAYMENTS_DRIVER=stripe`: the shop's absolute address, https unless `DEBUG=true`, or the app stops. Stripe sends customers back to it. |
+| `APP_URL` | from `tjo new` | With `PAYMENTS_DRIVER=stripe`: the shop's absolute address (a path is fine, no query, fragment or user), https unless `DEBUG=true`, or the app stops. Stripe sends customers back to it. |
 
 ## Tests
 
