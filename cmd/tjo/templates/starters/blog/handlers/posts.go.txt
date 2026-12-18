@@ -1,14 +1,41 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"${APP_NAME}/data"
 
+	"github.com/jimmitjoo/tjo/search"
 	"github.com/jimmitjoo/tjo/validate"
 )
+
+const postsSearchIndex = "posts"
+
+func (h *Handlers) postSearch(ctx context.Context) (*search.SQLDriver, error) {
+	drv, err := search.NewSQL(h.App.Data.DB.Pool, search.DialectForType(h.App.Config.Database.Type))
+	if err != nil {
+		return nil, err
+	}
+	if err := drv.Migrate(ctx); err != nil {
+		return nil, err
+	}
+	return drv, nil
+}
+
+func postDocument(p data.Post) search.Document {
+	return search.Document{
+		ID:    strconv.Itoa(p.ID),
+		Title: p.Title,
+		Body:  p.Content,
+		Attributes: map[string]string{
+			"slug": p.Slug,
+		},
+	}
+}
 
 // postForm is what the new and edit pages post. ID is not a form field: it
 // comes from the path and lets unique ignore the post being edited.
@@ -40,19 +67,51 @@ func (h *Handlers) bindPost(w http.ResponseWriter, r *http.Request, id int, agai
 	return form, true
 }
 
-// PostsIndex displays all posts
+// PostsIndex displays all posts, or full-text search matches when ?q= is set.
 func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
-	posts, err := h.Models.Posts.GetAll(r.Context())
-	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
-		h.App.Error500(w, r)
-		return
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	var (
+		posts []*data.Post
+		err   error
+	)
+	if query != "" {
+		drv, sErr := h.postSearch(r.Context())
+		if sErr != nil {
+			h.App.Logging.Logger.Error(sErr.Error())
+			h.App.Error500(w, r)
+			return
+		}
+		res, sErr := drv.Search(r.Context(), postsSearchIndex, search.Query{Text: query, Limit: 50})
+		if sErr != nil {
+			h.App.Logging.Logger.Error(sErr.Error())
+			h.App.Error500(w, r)
+			return
+		}
+		for _, hit := range res.Hits {
+			id, convErr := strconv.Atoi(hit.ID)
+			if convErr != nil {
+				continue
+			}
+			post, getErr := h.Models.Posts.Get(r.Context(), id)
+			if getErr == nil && post != nil {
+				posts = append(posts, post)
+			}
+		}
+	} else {
+		posts, err = h.Models.Posts.GetAll(r.Context())
+		if err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			h.App.Error500(w, r)
+			return
+		}
 	}
 
 	err = h.App.HTTP.Render.Page(w, r, "posts/index", struct {
 		Posts []*data.Post
+		Query string
 	}{
 		Posts: posts,
+		Query: query,
 	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
@@ -108,11 +167,17 @@ func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 		Content: form.Content,
 	}
 
-	_, err := h.Models.Posts.Insert(r.Context(), post)
+	id, err := h.Models.Posts.Insert(r.Context(), post)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
+	}
+	post.ID = id
+	if drv, err := h.postSearch(r.Context()); err == nil {
+		if err := drv.Index(r.Context(), postsSearchIndex, postDocument(post)); err != nil {
+			h.App.Logging.Logger.Warn("search: could not index new post", map[string]interface{}{"post_id": id, "error": err.Error()})
+		}
 	}
 
 	h.App.HTTP.Session.Put(r.Context(), "flash", "Post created successfully!")
@@ -171,6 +236,11 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 		h.App.Error500(w, r)
 		return
 	}
+	if drv, err := h.postSearch(r.Context()); err == nil {
+		if err := drv.Index(r.Context(), postsSearchIndex, postDocument(post)); err != nil {
+			h.App.Logging.Logger.Warn("search: could not reindex updated post", map[string]interface{}{"post_id": id, "error": err.Error()})
+		}
+	}
 
 	h.App.HTTP.Session.Put(r.Context(), "flash", "Post updated successfully!")
 	http.Redirect(w, r, "/posts", http.StatusSeeOther)
@@ -189,6 +259,11 @@ func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
+	}
+	if drv, err := h.postSearch(r.Context()); err == nil {
+		if err := drv.Delete(r.Context(), postsSearchIndex, strconv.Itoa(id)); err != nil {
+			h.App.Logging.Logger.Warn("search: could not delete post from index", map[string]interface{}{"post_id": id, "error": err.Error()})
+		}
 	}
 
 	h.App.HTTP.Session.Put(r.Context(), "flash", "Post deleted successfully!")

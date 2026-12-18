@@ -80,6 +80,19 @@ jobs:
           --health-timeout 5s
           --health-retries 20
 
+      meilisearch:
+        image: ${{ matrix.module == '.' && 'getmeili/meilisearch:v1.12' || '' }}
+        env:
+          MEILI_ENV: development
+          MEILI_MASTER_KEY: secret
+        ports:
+          - 7700:7700
+        options: >-
+          --health-cmd "curl -sf http://127.0.0.1:7700/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+
     steps:
       - uses: actions/checkout@v7
 
@@ -110,6 +123,8 @@ jobs:
           TJO_TEST_POSTGRES_DSN: ${{ matrix.module == '.' && 'postgres://tjo:secret@localhost:5432/tjotest?sslmode=disable' || '' }}
           TJO_TEST_MYSQL_DSN: ${{ matrix.module == '.' && 'root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC' || '' }}
           TJO_TEST_MARIADB_DSN: ${{ matrix.module == '.' && 'root:secret@tcp(127.0.0.1:3307)/tjotest?parseTime=true&loc=UTC' || '' }}
+          TJO_TEST_MEILISEARCH_URL: ${{ matrix.module == '.' && 'http://127.0.0.1:7700' || '' }}
+          TJO_TEST_MEILISEARCH_KEY: ${{ matrix.module == '.' && 'secret' || '' }}
         run: go test -short -race -timeout 5m ./...
 
   # Scorecard rates the repository against automated supply-chain checks and

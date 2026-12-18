@@ -13,6 +13,14 @@ major version is 0, breaking changes may land in a minor release.
   Postgres LISTEN/NOTIFY, Redis) and a `Relay` on `sse.Broker` and
   `websocket.Config`, so a broadcast on one app server reaches clients on the
   others, each once. See docs/realtime.md.
+- **Full-text search (`#163`)**: opt-in `search` package with a unified
+  `search.Driver` interface, a SQL driver (`search.NewSQL`: PostgreSQL
+  `tsvector` + GIN, SQLite FTS5, MySQL/MariaDB `FULLTEXT`, plus shared filters
+  and facets), a zero-SDK Meilisearch driver (`search.NewMeilisearch`), queued
+  event-driven indexing helpers (`search.IndexOnEvent`, `search.DeleteOnEvent`,
+  `search.Reindex`) integrated with `events.Dispatcher` and `jobs.Manager`,
+  searchable posts in the `blog` starter template (`GET /posts?q=...`), and
+  Meilisearch CI coverage. See [docs/search.md](docs/search.md).
 
 ## [0.20.0] - 2026-12-18
 

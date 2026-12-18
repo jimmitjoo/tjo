@@ -269,11 +269,15 @@ func applyStarterTemplate(template, appname string) error {
 				// Skip if database type doesn't match
 				isPostgres := (configuredDBType == "postgres" || configuredDBType == "postgresql" || configuredDBType == "pgx")
 				isMySQL := (configuredDBType == "mysql" || configuredDBType == "mariadb")
+				isSQLite := (configuredDBType == "sqlite" || configuredDBType == "sqlite3")
 
 				if dbType == "postgres" && !isPostgres {
 					return nil // skip this file
 				}
 				if dbType == "mysql" && !isMySQL {
+					return nil // skip this file
+				}
+				if dbType == "sqlite" && !isSQLite {
 					return nil // skip this file
 				}
 
