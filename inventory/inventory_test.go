@@ -396,3 +396,28 @@ func TestShrinkingCartAndPartialRelease(t *testing.T) {
 		}
 	})
 }
+
+// A cart larger than the sweep's batch is reserved and sold whole.
+func TestLargeCartIsCommittedWhole(t *testing.T) {
+	eachDB(t, func(t *testing.T, s *inventory.Store, _ *sql.DB) {
+		ctx := context.Background()
+		base := sku(t)
+		items := make([]inventory.Item, 1005)
+		for i := range items {
+			items[i] = inventory.Item{SKU: fmt.Sprintf("%s-%04d", base, i), Quantity: 1}
+			s.SetStock(ctx, items[i].SKU, 1)
+		}
+		ref := "large-" + base
+		for i := 0; i < 2; i++ {
+			if err := s.Reserve(ctx, ref, items, time.Minute); err != nil {
+				t.Fatalf("reserve %d: %v", i, err)
+			}
+		}
+		if err := s.Commit(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.Available(ctx, items[1004].SKU); got != 0 {
+			t.Fatalf("the last item is still available (%d): the cart was sold in part", got)
+		}
+	})
+}

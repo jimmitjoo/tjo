@@ -26,7 +26,9 @@ At checkout, reserve in the same transaction that writes the order, so they
 commit or roll back together:
 
 ```go
-tx, _ := db.BeginTx(ctx, nil)
+// READ COMMITTED: required on MySQL and MariaDB (see Per database), and
+// PostgreSQL's default anyway.
+tx, _ := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 defer tx.Rollback()
 err := store.ReserveTx(ctx, tx, order.ID, []inventory.Item{
 	{SKU: "shirt-m", Quantity: 1},
@@ -92,9 +94,11 @@ the one that flipped it touches stock. In practice:
   `Release` of a sold reservation is `ErrAlreadyCommitted`.
 
 `Reserve`, `Commit` and `Release` (without `Tx`) open their own
-transaction and retry it on a deadlock or serialization failure. A rolled-back
-attempt left nothing behind, so the retry gives the same result. In your own
-transaction, retry the whole transaction the same way.
+transaction and retry it on a deadlock, a serialization failure or
+`inventory.ErrConflict` (the same reference reserved twice at once). A
+rolled-back attempt left nothing behind, so the retry gives the same
+result. In your own transaction, retry the whole transaction on the same
+errors.
 
 ### Per database
 
@@ -144,7 +148,7 @@ orders.OnTransition(func(ctx context.Context, tx *sql.Tx, t statemachine.Transit
 A payment webhook then does all of it in one transaction:
 
 ```go
-tx, _ := db.BeginTx(ctx, nil)
+tx, _ := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 defer tx.Rollback()
 if err := orders.Transition(ctx, tx, orderID, Pending, Paid); err != nil {
 	return err // statemachine.ErrIllegal, statemachine.ErrStale, or a guard's error

@@ -186,7 +186,7 @@ func (s *Store) ReserveTx(ctx context.Context, tx *sql.Tx, ref string, items []I
 	if err != nil {
 		return err
 	}
-	have, err := s.lockReference(ctx, tx, `reference = ?`, ref)
+	have, err := s.lockReference(ctx, tx, `reference = ?`, 0, ref)
 	if err != nil {
 		return err
 	}
@@ -255,7 +255,10 @@ type row struct {
 // first statement is a write, so the transaction takes the write lock now
 // and waits for it, rather than failing with SQLITE_BUSY when it writes
 // after reading.
-func (s *Store) lockReference(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]row, error) {
+//
+// limit bounds a sweep's batch; a reference's own rows are read in full, so
+// a large cart is never committed in part.
+func (s *Store) lockReference(ctx context.Context, tx *sql.Tx, where string, limit int, args ...any) ([]row, error) {
 	lock := " FOR UPDATE"
 	if s.dialect == jobs.DialectSQLite {
 		lock = ""
@@ -265,7 +268,7 @@ func (s *Store) lockReference(ctx context.Context, tx *sql.Tx, where string, arg
 	}
 	rows, err := tx.QueryContext(ctx, s.rebind(
 		`SELECT reference, sku, quantity, state, expires_at FROM tjo_inventory_reservations WHERE `+where+
-			` ORDER BY reference, sku LIMIT 1000`+lock), args...)
+			` ORDER BY reference, sku`+limitClause(limit)+lock), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -281,10 +284,21 @@ func (s *Store) lockReference(ctx context.Context, tx *sql.Tx, where string, arg
 	return out, rows.Err()
 }
 
-// errConcurrent is a reservation row inserted by another transaction between
-// the lock and the insert: the same reference reserving twice at once. inTx
-// retries it, and the retry finds the row.
-var errConcurrent = errors.New("inventory: reference reserved concurrently")
+// ErrConflict is a reservation row inserted by another transaction between
+// the lock and the insert: the same reference reserving twice at once.
+// Reserve retries it, and the retry finds the row; a caller of ReserveTx
+// retries its own transaction, as for a deadlock.
+var ErrConflict = errors.New("inventory: reference reserved concurrently")
+
+// sweepBatch is how many expired rows one ReleaseExpired transaction takes.
+const sweepBatch = 1000
+
+func limitClause(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" LIMIT %d", n)
+}
 
 func (s *Store) insert(ctx context.Context, tx *sql.Tx, ref string, it Item, expires int64) error {
 	q := `INSERT INTO tjo_inventory_reservations (reference, sku, quantity, state, expires_at)
@@ -298,12 +312,12 @@ func (s *Store) insert(ctx context.Context, tx *sql.Tx, ref string, it Item, exp
 	n, err := affected(tx.ExecContext(ctx, s.rebind(q), ref, it.SKU, it.Quantity, expires))
 	if err != nil {
 		if strings.Contains(err.Error(), "Error 1062") {
-			return errConcurrent
+			return ErrConflict
 		}
 		return err
 	}
 	if n == 0 {
-		return errConcurrent
+		return ErrConflict
 	}
 	return nil
 }
@@ -381,7 +395,7 @@ func (s *Store) ReleaseTx(ctx context.Context, tx *sql.Tx, ref string) error {
 // payment, cancellation and the expiry sweep take turns, and each sees what
 // the one before it did.
 func (s *Store) settle(ctx context.Context, tx *sql.Tx, ref, final string) error {
-	rows, err := s.lockReference(ctx, tx, `reference = ?`, ref)
+	rows, err := s.lockReference(ctx, tx, `reference = ?`, 0, ref)
 	if err != nil {
 		return err
 	}
@@ -423,7 +437,7 @@ func (s *Store) ReleaseExpired(ctx context.Context) (int, error) {
 	for {
 		var batch int
 		err := s.inTx(ctx, func(tx *sql.Tx) error {
-			rows, err := s.lockReference(ctx, tx, `state = 'active' AND expires_at <= ?`, s.now().UnixMilli())
+			rows, err := s.lockReference(ctx, tx, `state = 'active' AND expires_at <= ?`, sweepBatch, s.now().UnixMilli())
 			if err != nil {
 				return err
 			}
@@ -441,7 +455,7 @@ func (s *Store) ReleaseExpired(ctx context.Context) (int, error) {
 			return total, err
 		}
 		total += batch
-		if batch < 1000 {
+		if batch < sweepBatch {
 			return total, nil
 		}
 	}
@@ -492,7 +506,7 @@ func (s *Store) txOptions() *sql.TxOptions {
 // retryable reports a deadlock or serialization failure, which a database
 // raises to break a cycle rather than because the work was wrong.
 func retryable(err error) bool {
-	if errors.Is(err, errConcurrent) {
+	if errors.Is(err, ErrConflict) {
 		return true
 	}
 	var st interface{ SQLState() string } // pgconn.PgError
