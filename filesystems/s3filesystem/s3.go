@@ -225,4 +225,7 @@ func (s *S3) TemporaryURL(ctx context.Context, key string, ttl time.Duration) (s
 	return req.URL, nil
 }
 
-var _ filesystems.FS = (*S3)(nil)
+var (
+	_ filesystems.FS            = (*S3)(nil)
+	_ filesystems.TemporaryURLs = (*S3)(nil)
+)

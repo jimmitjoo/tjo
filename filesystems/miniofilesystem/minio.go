@@ -2,12 +2,15 @@ package miniofilesystem
 
 import (
 	"context"
+	"errors"
 	"github.com/jimmitjoo/tjo/filesystems"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"log/slog"
+	"net/url"
 	"path"
 	"strings"
+	"time"
 )
 
 type MinioClientInterface interface {
@@ -129,3 +132,25 @@ func (m *Minio) Get(ctx context.Context, destination string, items ...string) er
 }
 
 var _ filesystems.FS = (*Minio)(nil)
+
+// presigner is the part of *minio.Client TemporaryURL needs. It is asserted
+// rather than added to MinioClientInterface, so test doubles written against
+// that interface keep compiling.
+type presigner interface {
+	PresignedGetObject(ctx context.Context, bucketName, objectName string, expires time.Duration, reqParams url.Values) (*url.URL, error)
+}
+
+// TemporaryURL returns a presigned GET for key, valid for ttl.
+func (m *Minio) TemporaryURL(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	p, ok := m.getCredentials().(presigner)
+	if !ok {
+		return "", errors.New("minio: this client cannot presign URLs")
+	}
+	u, err := p.PresignedGetObject(ctx, m.Bucket, key, ttl, nil)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
+var _ filesystems.TemporaryURLs = (*Minio)(nil)
