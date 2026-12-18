@@ -7,6 +7,16 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Logging in to an account that is not activated crashed (`#160`)**:
+  `auth.Authenticate` returned no account with `ErrNotActivated`, and the
+  generated login handler read the account's ID to resend the activation
+  link, so the right password on an inactive account was a nil-pointer panic
+  (a 500) instead of the "not activated" message and a new link. The account
+  now comes back with the error, which is returned only after the password
+  verified.
+
 ### Added
 
 - **The application's clock (`#207`)**: `tjo.Tjo.Clock`, set before `New`,
@@ -15,6 +25,10 @@ major version is 0, breaking changes may land in a minor release.
   are judged by it. tjotest gives each application a clock the test moves
   with `app.Travel(d)` and `app.Freeze(t)`, so expiry is tested through the
   router without waiting. See docs/testing.md.
+- **Generated authentication tests (`#160`)**: `tjo make auth` writes
+  `handlers/auth_test.go`, which registers, fails a registration and logs in
+  through the router with the project's migrations and the mail fake. They
+  run on SQLite projects and skip otherwise. They found the crash above.
 - **Idempotency-Key middleware (`#159`)**: `api.Idempotency` and
   `api.NewIdempotency` replay stored `2xx` and deterministic `4xx` (`400`,
   `404`, `422`) responses (excluding `Set-Cookie`, with

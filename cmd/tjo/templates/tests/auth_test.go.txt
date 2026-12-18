@@ -1,0 +1,108 @@
+package handlers
+
+// Written by tjo make auth. These run the authentication handlers through the
+// framework's router with this application's own migrations and views, and
+// fakes for mail. Change them as the handlers change; they are yours.
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"$APPURL$/data"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+// authApp builds the application with the auth routes mounted. tjotest's
+// database is SQLite, so the tests run when this project's migrations are
+// written for SQLite and are skipped otherwise.
+func authApp(t *testing.T) (*tjotest.App, *Handlers) {
+	t.Helper()
+	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "sqlite" {
+		t.Skip("the auth tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = os.DirFS("../migrations") })
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handlers{App: app.Tjo, Models: models}
+	r := app.Router()
+	r.Get("/register", h.UserRegister)
+	r.Post("/register", h.PostUserRegister)
+	r.Get("/login", h.UserLogin)
+	r.Post("/login", h.PostUserLogin)
+	return app, h
+}
+
+const strongPassword = "correct horse battery staple"
+
+func TestRegisteringSendsAnActivationLink(t *testing.T) {
+	app, _ := authApp(t)
+
+	res := app.Post("/register", url.Values{
+		"first_name": {"Ada"}, "last_name": {"Lovelace"}, "email": {"ada@example.com"},
+		"password": {strongPassword}, "verify_password": {strongPassword},
+	})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/login" {
+		t.Fatalf("POST /register = %d to %q", res.Code, res.Header().Get("Location"))
+	}
+	mails := app.Mails()
+	if len(mails) != 1 || mails[0].To != "ada@example.com" || !strings.Contains(mails[0].HTML, "activate-account") {
+		t.Fatalf("mails = %+v", mails)
+	}
+}
+
+func TestARegistrationWithErrorsComesBackWithThem(t *testing.T) {
+	app, _ := authApp(t)
+
+	res := app.Post("/register", url.Values{"first_name": {"Ada"}, "email": {"not-an-email"}, "password": {"short"}, "verify_password": {"short"}})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/register" {
+		t.Fatalf("POST /register = %d to %q", res.Code, res.Header().Get("Location"))
+	}
+	page := app.Get("/register").Body.String()
+	if !strings.Contains(page, `value="not-an-email"`) || strings.Contains(page, "short") {
+		t.Fatalf("the page did not come back with the old input (and only that):\n%s", page)
+	}
+	if len(app.Mails()) != 0 {
+		t.Fatal("a failed registration sent mail")
+	}
+}
+
+func TestLoggingIn(t *testing.T) {
+	app, h := authApp(t)
+	ctx := context.Background()
+	user, err := h.Models.Users.Create(ctx, data.User{FirstName: "Ada", LastName: "Lovelace", Email: "ada@example.com", Password: strongPassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	login := func(password string) *http.Response {
+		return app.Post("/login", url.Values{"email": {"ada@example.com"}, "password": {password}}).Result()
+	}
+
+	if res := login("wrong password"); res.Header.Get("Location") != "/login" {
+		t.Fatalf("a wrong password went to %q", res.Header.Get("Location"))
+	}
+
+	// Not activated yet: refused, and the activation link is sent again.
+	if res := login(strongPassword); res.Header.Get("Location") != "/login" {
+		t.Fatalf("an inactive account went to %q", res.Header.Get("Location"))
+	}
+	if len(app.Mails()) != 1 {
+		t.Fatalf("mails = %d, want the activation link again", len(app.Mails()))
+	}
+
+	if err := h.Models.Users.Activate(ctx, *user); err != nil {
+		t.Fatal(err)
+	}
+	if res := login(strongPassword); res.Header.Get("Location") != "/" {
+		t.Fatalf("an active account with the right password went to %q", res.Header.Get("Location"))
+	}
+}

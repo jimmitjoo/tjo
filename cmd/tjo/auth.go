@@ -152,6 +152,14 @@ func doAuth() error {
 		}
 	}
 
+	// Tests of the handlers just written, through the router with fakes. A
+	// project that already has the file keeps its own.
+	if testFile := filepath.Join(rootPath, "handlers", "auth_test.go"); !fileExists(testFile) {
+		if err = copyFileFromTemplate("templates/tests/auth_test.go.txt", testFile); err != nil {
+			return err
+		}
+	}
+
 	err = copyFileFromTemplate("templates/views/login.html", rootPath+"/views/login.html")
 	if err != nil {
 		return err

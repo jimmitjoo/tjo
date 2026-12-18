@@ -72,9 +72,10 @@ func Authenticate(ctx context.Context, store AccountStore, email, password strin
 	}
 
 	// Reached only with a correct password, so it tells an attacker nothing
-	// they did not already have.
+	// they did not already have. The account comes back with the error: the
+	// caller resends the activation link and needs to know whose it is.
 	if !account.Activated() {
-		return nil, ErrNotActivated
+		return account, ErrNotActivated
 	}
 
 	return account, nil
@@ -92,7 +93,9 @@ func Authenticate(ctx context.Context, store AccountStore, email, password strin
 func AuthenticateAndUpgrade(ctx context.Context, store AccountStore, email, password string, upgrade func(ctx context.Context, account Account, newHash []byte)) (Account, error) {
 	account, err := Authenticate(ctx, store, email, password)
 	if err != nil {
-		return nil, err
+		// account is non-nil only with ErrNotActivated, after a verified
+		// password.
+		return account, err
 	}
 
 	if upgrade != nil && NeedsRehash(account.PasswordHash()) {
