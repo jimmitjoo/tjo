@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/filesystems/localfs"
 	"github.com/jimmitjoo/tjo/filesystems/memfs"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/pdf"
@@ -361,6 +362,24 @@ func TestStoreAndAttachHelpers(t *testing.T) {
 		t.Fatal("stored PDF bytes did not match rendered bytes")
 	}
 
+	// Storing again to the same key must fail with ErrAlreadyExists (archived invoices are immutable).
+	if _, err := pdf.Store(ctx, fs, "invoices/2026", "REC-1", raw); !errors.Is(err, pdf.ErrAlreadyExists) {
+		t.Fatalf("duplicate Store(memfs) err = %v, want pdf.ErrAlreadyExists", err)
+	}
+
+	// Same immutability guarantee on localfs.
+	disk, err := localfs.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	if _, err := pdf.Store(ctx, disk, "invoices/2026", "REC-1", raw); err != nil {
+		t.Fatalf("Store(localfs) err = %v", err)
+	}
+	if _, err := pdf.Store(ctx, disk, "invoices/2026", "REC-1", raw); !errors.Is(err, pdf.ErrAlreadyExists) {
+		t.Fatalf("duplicate Store(localfs) err = %v, want pdf.ErrAlreadyExists", err)
+	}
+
 	// Path traversal is refused.
 	if _, err := pdf.Store(ctx, fs, "../escape", "a.pdf", raw); err == nil {
 		t.Fatal("expected error for traversal folder")
@@ -399,4 +418,120 @@ func TestPDFHasNoExternalBinaryOrThirdPartyPDFDeps(t *testing.T) {
 			t.Errorf("pdf directly imports third-party package %s", imp)
 		}
 	}
+}
+
+type pdfTextOp struct {
+	page int
+	x, y float64
+	size float64
+	text string
+}
+
+// extractPDFTextOps parses every BT ... Tf x y Td (...) Tj ET operation from
+// every page stream so tests can assert page bounds and non-overlap.
+func extractPDFTextOps(t *testing.T, raw []byte) []pdfTextOp {
+	t.Helper()
+	var ops []pdfTextOp
+	pos := 0
+	page := 0
+	for {
+		idx := bytes.Index(raw[pos:], []byte("stream\n"))
+		if idx < 0 {
+			break
+		}
+		page++
+		start := pos + idx + len("stream\n")
+		endRel := bytes.Index(raw[start:], []byte("\nendstream"))
+		if endRel < 0 {
+			t.Fatal("malformed PDF stream")
+		}
+		zr, err := zlib.NewReader(bytes.NewReader(raw[start : start+endRel]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos = start + endRel + len("\nendstream")
+
+		for _, line := range strings.Split(string(plain), "\n") {
+			if !strings.HasPrefix(line, "BT ") || !strings.Contains(line, " Td (") {
+				continue
+			}
+			var r, g, b, size, x, y float64
+			var font string
+			if _, err := fmt.Sscanf(line, "BT %f %f %f rg %s %f Tf %f %f Td", &r, &g, &b, &font, &size, &x, &y); err != nil {
+				continue
+			}
+			txt := strings.TrimSpace(decodePDFStrings([]byte(line)))
+			ops = append(ops, pdfTextOp{page: page, x: x, y: y, size: size, text: txt})
+		}
+	}
+	return ops
+}
+
+// Long buyer names, addresses, payment terms, seller footers, and multi-page
+// notes must wrap cleanly and stay inside A4 printable margins on every page.
+func TestLayoutNeverOverflowsOrOverlapsPageBounds(t *testing.T) {
+	longNotes := strings.Repeat("Detta är en mycket lång betalnings- och leveransanteckning med åäö som måste radbrytas över flera sidor utan att falla utanför marginalerna. ", 80)
+	raw, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:      "sv-SE",
+		Number:      "INV-2026-OVERFLOW-0001",
+		OrderNumber: "ORD-VERY-LONG-ORDER-REFERENCE-2026-99887766",
+		IssueDate:   time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		DueDate:     time.Date(2027, 1, 17, 0, 0, 0, 0, time.UTC),
+		Seller: pdf.Party{
+			Name:      "Nordiska Specialkaffe och Hantverksrosteri i Stockholm Aktiebolag",
+			Address:   []string{"Långa Industrigatan 123 B, Byggnad 4, Plan 5", "114 55 Stockholm, Sverige"},
+			OrgNumber: "559123-4567",
+			VATNumber: "SE559123456701",
+			Email:     "ekonomi-och-fakturering@nordiskaspecialkaffe.example",
+			Phone:     "+46 8 555 123 45",
+			Seat:      "Stockholm",
+			FSkatt:    true,
+		},
+		Buyer: pdf.Party{
+			Name:      "Svenska Aktiebolaget för Extremt Långa Företagsnamn och Logistiklösningar AB",
+			Address:   []string{"Att: Ekonomiavdelningen för leverantörsfakturor och mottagning", "Körsbärsallén 999, Lägenhet 1402, 411 03 Göteborg"},
+			OrgNumber: "556999-8877",
+			VATNumber: "SE556999887701",
+			Email:     "leverantorsfakturor.ekonomi@extremtlangtforetagsnamn.example",
+		},
+		Lines: []pdf.LineItem{
+			{Description: "Produkt med normalt namn", Quantity: "1", UnitPrice: sek(10000), VATBasisPts: 2500, Total: sek(10000)},
+		},
+		Subtotal: sek(10000),
+		VATTotal: sek(2500),
+		Total:    sek(12500),
+		Payment: pdf.PaymentInfo{
+			Bankgiro:  "5123-4567",
+			Reference: "202600428999111222",
+			Terms:     "30 dagar netto, dröjsmålsränta 8% plus gällande referensränta efter förfallodatum",
+		},
+		Notes: longNotes,
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice error = %v", err)
+	}
+
+	ops := extractPDFTextOps(t, raw)
+	if len(ops) == 0 {
+		t.Fatal("no text ops extracted")
+	}
+	for _, op := range ops {
+		if op.x < 47.0 {
+			t.Errorf("page %d: text %q starts past left margin (x=%.2f)", op.page, op.text, op.x)
+		}
+		if op.y < 24.0 || op.y > 815.0 {
+			t.Errorf("page %d: text %q falls outside vertical page bounds (y=%.2f)", op.page, op.text, op.y)
+		}
+		// Conservative rough width check so long unwrapped strings fail this test.
+		approxEnd := op.x + float64(len([]rune(op.text)))*op.size*0.48
+		if approxEnd > 575.0 {
+			t.Errorf("page %d: text %q overflows right margin (x=%.1f approxEnd=%.1f)", op.page, op.text, op.x, approxEnd)
+		}
+	}
+	validateWithExternalTools(t, raw, "INV-2026-OVERFLOW-0001")
 }

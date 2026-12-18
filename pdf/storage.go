@@ -13,7 +13,13 @@ import (
 	"github.com/jimmitjoo/tjo/filesystems"
 )
 
-// Store saves pdfBytes into fs under folder/<filename> and returns the stored key.
+// ErrAlreadyExists is returned by Store when the destination key already
+// exists in fs, preventing accidental overwrites of archived legal invoices.
+var ErrAlreadyExists = errors.New("pdf: document already exists")
+
+// Store saves pdfBytes into fs under folder/<filename> and returns the stored
+// key. It refuses to overwrite an existing document (returning ErrAlreadyExists)
+// so archived legal invoices remain immutable.
 func Store(ctx context.Context, fs filesystems.FS, folder, filename string, pdfBytes []byte) (string, error) {
 	if fs == nil {
 		return "", errors.New("pdf: Store requires a non-nil filesystems.FS")
@@ -30,6 +36,17 @@ func Store(ctx context.Context, fs filesystems.FS, folder, filename string, pdfB
 		return "", err
 	}
 
+	targetKey := path.Join(cleanFolder, cleanName)
+	existing, err := fs.List(ctx, targetKey)
+	if err != nil {
+		return "", fmt.Errorf("pdf: check existing %q: %w", targetKey, err)
+	}
+	for _, item := range existing {
+		if !item.IsDir && strings.TrimPrefix(item.Key, "/") == targetKey {
+			return "", fmt.Errorf("%w: %s", ErrAlreadyExists, targetKey)
+		}
+	}
+
 	tmpDir, err := os.MkdirTemp("", "tjo-pdf-store-*")
 	if err != nil {
 		return "", err
@@ -43,12 +60,16 @@ func Store(ctx context.Context, fs filesystems.FS, folder, filename string, pdfB
 	if err := fs.Put(ctx, localPath, cleanFolder); err != nil {
 		return "", err
 	}
-	return path.Join(cleanFolder, cleanName), nil
+	return targetKey, nil
 }
 
 // Attach writes pdfBytes to a private temporary file named filename and appends
-// it to msg.Attachments. Always defer the returned cleanup function after the
-// mail has been sent so temporary files are removed.
+// it to msg.Attachments. Call the returned cleanup function ONLY after the mail
+// has actually been sent: use defer cleanup() with synchronous app.SendMail,
+// not in an HTTP handler that pushes msg onto the asynchronous background mail
+// queue (otherwise the file is removed before the mail worker reads it). For
+// queued mail, render and attach inside the background job worker, or archive
+// with Store and fetch inside the worker.
 func Attach(msg *tjo.MailMessage, filename string, pdfBytes []byte) (cleanup func(), err error) {
 	if msg == nil {
 		return nil, errors.New("pdf: Attach requires a non-nil *tjo.MailMessage")

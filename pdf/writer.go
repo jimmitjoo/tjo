@@ -238,30 +238,31 @@ func pdfEscape(raw []byte) string {
 	return b.String()
 }
 
-// estimateTextWidth estimates rendered Helvetica width in points so right-aligned
-// currency columns and wrapped descriptions line up cleanly.
+// estimateTextWidth estimates rendered Helvetica width in points with a slight
+// conservative margin so wrapped lines never exceed their column bounds in any
+// PDF viewer.
 func estimateTextWidth(f fontID, size float64, text string) float64 {
 	var units float64
 	for _, r := range text {
 		switch r {
-		case ' ', '\u00A0', '\u202F', 'i', 'l', 'I', '!', '.', ',', ':', ';', '\'', '|':
-			units += 0.28
-		case 'f', 'j', 'r', 't', '(', ')', '-', '\u2212', '/', '[', ']':
-			units += 0.34
+		case ' ', '\u00A0', '\u202F', 'i', 'l', 'I', '!', '.', ',', ':', ';', '\'', '|', 'j':
+			units += 0.30
+		case 'f', 'r', 't', '(', ')', '-', '\u2212', '/', '[', ']':
+			units += 0.36
 		case 'm', 'w', 'M', 'W', 'Ö', 'Ä', 'Å', '€', '%', '@':
-			units += 0.78
+			units += 0.84
 		default:
 			if r >= 'A' && r <= 'Z' {
-				units += 0.67
+				units += 0.72
 			} else if r >= '0' && r <= '9' {
-				units += 0.56
+				units += 0.58
 			} else {
-				units += 0.53
+				units += 0.56
 			}
 		}
 	}
 	if f == fontBold {
-		units *= 1.05
+		units *= 1.07
 	}
 	return units * size
 }

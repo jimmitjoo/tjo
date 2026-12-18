@@ -163,7 +163,7 @@ func docLabels(locale string, isReceipt bool) labels {
 			totalVAT:      "Moms totalt",
 			totalToPay:    "Att betala",
 			totalPaid:     "Betalt belopp",
-			reverseCharge: "Omvänd skattskyldighet / Reverse charge",
+			reverseCharge: "Omvänd betalningsskyldighet / Reverse charge",
 			paymentInfo:   "Betalningsuppgifter",
 			reference:     "OCR / Referens",
 			terms:         "Betalningsvillkor",
@@ -395,57 +395,104 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	rightEdge := pageWidthPt - marginRight
 	contentWidth := rightEdge - marginLeft
 
+	// Compute wrapped legal footer up front so every page reserves exact space
+	// and body content never collides with the footer.
+	const (
+		pageLabelW  = 68.0
+		footerLineH = 10.5
+	)
+	footerTextMaxW := contentWidth - pageLabelW - 8.0
+	var footerLines []string
+	if l1 := buildSellerFooterLine1(b.seller); l1 != "" {
+		footerLines = append(footerLines, wrapText(fontRegular, 8, footerTextMaxW, l1)...)
+	}
+	if l2 := buildSellerFooterLine2(b.seller, lbl); l2 != "" {
+		footerLines = append(footerLines, wrapText(fontRegular, 8, footerTextMaxW, l2)...)
+	}
+	footerBandH := float64(max(1, len(footerLines)))*footerLineH + 14.0
+	bodyBottomY := marginBottom + footerBandH + 6.0
+
 	doc := newDocument(lbl.docTitle+" "+b.number, b.seller.Name)
 	y := pageHeightPt - marginTop
 
-	// Header: Title left, Seller name right
+	// Header: Title left, Seller name wrapped & right-aligned.
 	doc.drawText(fontBold, 22, marginLeft, y, lbl.docTitle)
-	doc.drawRightText(fontBold, 13, rightEdge, y+4, b.seller.Name)
-	y -= 18
-	if b.currency != "" {
-		doc.drawTextColor(fontRegular, 9, marginLeft, y, 0.42, 0.46, 0.52, b.currency)
+	titleW := estimateTextWidth(fontBold, 22, lbl.docTitle)
+	sellerMaxW := rightEdge - (marginLeft + titleW + 18.0)
+	if sellerMaxW < 180 {
+		sellerMaxW = 180
 	}
-	y -= 12
+	sellerLines := wrapText(fontBold, 13, sellerMaxW, b.seller.Name)
+	sy := y + 4
+	for _, sl := range sellerLines {
+		doc.drawRightText(fontBold, 13, rightEdge, sy, sl)
+		sy -= 15
+	}
+	leftHeaderY := y - 18
+	if b.currency != "" {
+		doc.drawTextColor(fontRegular, 9, marginLeft, leftHeaderY, 0.42, 0.46, 0.52, b.currency)
+		leftHeaderY -= 12
+	} else {
+		leftHeaderY -= 6
+	}
+	y = min(leftHeaderY, sy) - 6
 	doc.drawLine(marginLeft, y, rightEdge, y, 1.0, 0.82, 0.85, 0.89)
 	y -= 20
 
-	// Two-column metadata block: Buyer on left, Invoice/Receipt metadata on right.
+	// Two-column metadata block: Buyer wrapped on left, metadata wrapped on right.
 	metaStartY := y
+	metaLabelX := 348.0
+	buyerMaxW := metaLabelX - marginLeft - 16.0
+	metaColW := rightEdge - metaLabelX
+
 	leftY := metaStartY
+	drawBuyerWrapped := func(f fontID, size, lineStep float64, text string) {
+		for _, wl := range wrapText(f, size, buyerMaxW, text) {
+			doc.drawText(f, size, marginLeft, leftY, wl)
+			leftY -= lineStep
+		}
+	}
 	doc.drawTextColor(fontBold, 8.5, marginLeft, leftY, 0.42, 0.46, 0.52, strings.ToUpper(lbl.buyer))
 	leftY -= 14
 	if b.buyer.Name != "" {
-		doc.drawText(fontBold, 10.5, marginLeft, leftY, b.buyer.Name)
-		leftY -= 14
+		drawBuyerWrapped(fontBold, 10.5, 13.5, b.buyer.Name)
 	}
 	for _, line := range b.buyer.Address {
 		if strings.TrimSpace(line) != "" {
-			doc.drawText(fontRegular, 9.5, marginLeft, leftY, line)
-			leftY -= 13
+			drawBuyerWrapped(fontRegular, 9.5, 12.5, line)
 		}
 	}
 	if b.buyer.OrgNumber != "" {
-		doc.drawText(fontRegular, 9, marginLeft, leftY, lbl.orgNumber+": "+b.buyer.OrgNumber)
-		leftY -= 13
+		drawBuyerWrapped(fontRegular, 9, 12.5, lbl.orgNumber+": "+b.buyer.OrgNumber)
 	}
 	if b.buyer.VATNumber != "" {
-		doc.drawText(fontRegular, 9, marginLeft, leftY, lbl.vatNumber+": "+b.buyer.VATNumber)
-		leftY -= 13
+		drawBuyerWrapped(fontRegular, 9, 12.5, lbl.vatNumber+": "+b.buyer.VATNumber)
 	}
 	if b.buyer.Email != "" {
-		doc.drawText(fontRegular, 9, marginLeft, leftY, b.buyer.Email)
-		leftY -= 13
+		drawBuyerWrapped(fontRegular, 9, 12.5, b.buyer.Email)
 	}
 
 	rightY := metaStartY
-	metaLabelX := 355.0
 	drawMeta := func(k, v string) {
+		v = strings.TrimSpace(v)
 		if v == "" {
 			return
 		}
+		kw := estimateTextWidth(fontRegular, 9, k)
+		inlineMaxW := metaColW - kw - 8.0
+		if inlineMaxW >= 40 && estimateTextWidth(fontBold, 9.5, v) <= inlineMaxW {
+			doc.drawTextColor(fontRegular, 9, metaLabelX, rightY, 0.42, 0.46, 0.52, k)
+			doc.drawRightText(fontBold, 9.5, rightEdge, rightY, v)
+			rightY -= 14
+			return
+		}
 		doc.drawTextColor(fontRegular, 9, metaLabelX, rightY, 0.42, 0.46, 0.52, k)
-		doc.drawRightText(fontBold, 9.5, rightEdge, rightY, v)
-		rightY -= 14
+		rightY -= 12
+		for _, vl := range wrapText(fontBold, 9.5, metaColW, v) {
+			doc.drawRightText(fontBold, 9.5, rightEdge, rightY, vl)
+			rightY -= 12.5
+		}
+		rightY -= 2
 	}
 	drawMeta(lbl.number, b.number)
 	drawMeta(lbl.orderNumber, b.orderNumber)
@@ -472,11 +519,11 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 
 	// Table columns: Description | Qty | Unit price | VAT | Amount
 	colDesc := marginLeft
-	colQtyR := 325.0
-	colUnitR := 408.0
-	colVATR := 462.0
+	colQtyR := 296.0
+	colUnitR := 390.0
+	colVATR := 442.0
 	colAmtR := rightEdge
-	descMaxW := colQtyR - colDesc - 28.0
+	descMaxW := colQtyR - colDesc - 36.0
 
 	drawTableHeader := func() {
 		doc.fillRect(marginLeft, y-5, contentWidth, 20, 0.94, 0.95, 0.97)
@@ -489,7 +536,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	}
 
 	ensureSpace := func(needed float64, withTableHeader bool) {
-		if y-needed < marginBottom+34 {
+		if y-needed < bodyBottomY {
 			doc.addPage()
 			y = pageHeightPt - marginTop
 			if withTableHeader {
@@ -498,6 +545,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		}
 	}
 
+	ensureSpace(36, false)
 	drawTableHeader()
 
 	for _, item := range b.lines {
@@ -514,6 +562,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		}
 
 		for i, dl := range descLines {
+			ensureSpace(14, true)
 			doc.drawText(fontRegular, 9.5, colDesc+4, y, dl)
 			if i == 0 {
 				doc.drawRightText(fontRegular, 9.5, colQtyR, y, item.Quantity)
@@ -542,9 +591,9 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		doc.drawTextColor(fontBold, 8.5, marginLeft, vatY, 0.42, 0.46, 0.52, strings.ToUpper(lbl.vatSummary))
 		vatY -= 14
 		doc.drawText(fontBold, 8.5, marginLeft, vatY, lbl.vatRate)
-		doc.drawRightText(fontBold, 8.5, 175, vatY, lbl.net)
+		doc.drawRightText(fontBold, 8.5, 166, vatY, lbl.net)
 		doc.drawRightText(fontBold, 8.5, 240, vatY, lbl.vat)
-		doc.drawRightText(fontBold, 8.5, 308, vatY, lbl.gross)
+		doc.drawRightText(fontBold, 8.5, 316, vatY, lbl.gross)
 		vatY -= 13
 		for _, vl := range b.vatBreakdown {
 			rateText := vl.Rate
@@ -552,16 +601,16 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 				rateText = formatBasisPoints(vl.BasisPts, b.locale)
 			}
 			doc.drawText(fontRegular, 8.5, marginLeft, vatY, rateText)
-			doc.drawRightText(fontRegular, 8.5, 175, vatY, formatMoneyOpt(vl.Net, b.locale))
+			doc.drawRightText(fontRegular, 8.5, 166, vatY, formatMoneyOpt(vl.Net, b.locale))
 			doc.drawRightText(fontRegular, 8.5, 240, vatY, formatMoneyOpt(vl.VAT, b.locale))
-			doc.drawRightText(fontRegular, 8.5, 308, vatY, formatMoneyOpt(vl.Gross, b.locale))
+			doc.drawRightText(fontRegular, 8.5, 316, vatY, formatMoneyOpt(vl.Gross, b.locale))
 			vatY -= 13
 		}
 	}
 
 	// Right side: Subtotal, Total VAT, Grand Total
 	totY := summaryTopY
-	totLabelX := 355.0
+	totLabelX := 342.0
 	if s := formatMoneyOpt(b.subtotal, b.locale); s != "" {
 		doc.drawText(fontRegular, 9.5, totLabelX, totY, lbl.subtotal)
 		doc.drawRightText(fontRegular, 9.5, rightEdge, totY, s)
@@ -585,25 +634,27 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	y = min(vatY, totY) - 8
 
 	if b.reverseCharge {
-		doc.drawText(fontBold, 9.5, marginLeft, y, lbl.reverseCharge)
-		y -= 16
+		ensureSpace(18, false)
+		for _, rl := range wrapText(fontBold, 9.5, contentWidth, lbl.reverseCharge) {
+			ensureSpace(14, false)
+			doc.drawText(fontBold, 9.5, marginLeft, y, rl)
+			y -= 14
+		}
+		y -= 4
 	}
 
 	if b.notes != "" {
 		noteLines := wrapText(fontRegular, 9, contentWidth, b.notes)
-		ensureSpace(float64(len(noteLines))*13+16, false)
 		for _, nl := range noteLines {
+			ensureSpace(14, false)
 			doc.drawText(fontRegular, 9, marginLeft, y, nl)
 			y -= 13
 		}
 		y -= 8
 	}
 
-	// Payment instructions + Seller legal footer on final page
-	footerHeight := 72.0
-	ensureSpace(footerHeight, false)
-
 	if !b.isReceipt && hasPaymentInfo(b.payment) {
+		ensureSpace(42, false)
 		doc.drawLine(marginLeft, y, rightEdge, y, 0.6, 0.85, 0.87, 0.90)
 		y -= 14
 		doc.drawTextColor(fontBold, 8.5, marginLeft, y, 0.42, 0.46, 0.52, strings.ToUpper(lbl.paymentInfo))
@@ -628,30 +679,24 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 			parts = append(parts, lbl.reference+": "+b.payment.Reference)
 		}
 		for _, pl := range wrapText(fontRegular, 9, contentWidth, strings.Join(parts, "   ")) {
+			ensureSpace(14, false)
 			doc.drawText(fontRegular, 9, marginLeft, y, pl)
 			y -= 13
 		}
 	}
 
-	// Draw legal seller footer and page numbers on every page.
+	// Draw wrapped legal seller footer and page numbers on every page.
 	totalPages := len(doc.pages)
-	sellerLine1 := buildSellerFooterLine1(b.seller)
-	sellerLine2 := buildSellerFooterLine2(b.seller, lbl)
+	footerTopY := marginBottom + footerBandH - 12.0
 	for idx, pBuf := range doc.pages {
 		doc.current = pBuf
-		fy := marginBottom - 10
-		doc.drawLine(marginLeft, fy+22, rightEdge, fy+22, 0.5, 0.85, 0.87, 0.90)
-		if sellerLine1 != "" {
-			doc.drawTextColor(fontRegular, 8, marginLeft, fy+10, 0.42, 0.46, 0.52, sellerLine1)
+		doc.drawLine(marginLeft, footerTopY+10, rightEdge, footerTopY+10, 0.5, 0.85, 0.87, 0.90)
+		fy := footerTopY
+		for _, fl := range footerLines {
+			doc.drawTextColor(fontRegular, 8, marginLeft, fy, 0.42, 0.46, 0.52, fl)
+			fy -= footerLineH
 		}
-		if sellerLine2 != "" {
-			doc.drawTextColor(fontRegular, 8, marginLeft, fy-1, 0.42, 0.46, 0.52, sellerLine2)
-		}
-		pageY := fy + 10
-		if estimateTextWidth(fontRegular, 8, sellerLine1) > contentWidth-70 {
-			pageY = fy - 12
-		}
-		doc.drawRightTextColor(fontRegular, 8, rightEdge, pageY, 0.42, 0.46, 0.52,
+		doc.drawRightTextColor(fontRegular, 8, rightEdge, footerTopY, 0.42, 0.46, 0.52,
 			fmt.Sprintf("%s %d / %d", lbl.page, idx+1, totalPages))
 	}
 
