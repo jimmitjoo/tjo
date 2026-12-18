@@ -1,6 +1,7 @@
 package email
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -182,5 +183,22 @@ func TestListenForMailStopsOnClose(t *testing.T) {
 	// the zero-value message it kept receiving.
 	if n := len(m.Results); n > 0 {
 		t.Errorf("ListenForMail produced %d results from a closed channel", n)
+	}
+}
+
+// A name is user input. Rendered with text/template it went into the HTML
+// mail as markup, so a sign-up named <img src=x onerror=...> put that tag in
+// the welcome mail. The HTML part is escaped like any page.
+func TestTheHTMLPartEscapesItsData(t *testing.T) {
+	msg := Message{Template: "test", Data: map[string]string{
+		"Name":    `<img src=x onerror="alert(1)">`,
+		"Message": `<a href="https://evil.example">click</a>`,
+	}}
+	html, err := mailer.buildHTMLMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(html, "<img") || strings.Contains(html, `<a href="https://evil`) {
+		t.Fatalf("user data was rendered as markup:\n%s", html)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"path/filepath"
+	htmltemplate "html/template"
 	"text/template"
 	"time"
 
@@ -216,7 +217,9 @@ func (m *Mail) buildHTMLMessage(msg Message) (string, error) {
 
 	templateToRender := fmt.Sprintf("%s/%s.html.tmpl", m.Templates, msg.Template)
 
-	t, err := template.New("email-html").ParseFiles(templateToRender)
+	// html/template, not text/template: the data is often user input (a name,
+	// an address), and the HTML part is a web page in a mail client.
+	t, err := htmltemplate.New("email-html").ParseFiles(templateToRender)
 	if err != nil {
 		return "", err
 	}
