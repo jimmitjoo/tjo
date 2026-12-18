@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jimmitjoo/tjo/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -970,4 +971,108 @@ func TestSplitStringByDelimiter(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// TestUpdateEnvDatabaseSetsDatabaseName guards issue #136: choosing a database
+// at the `tjo make auth` prompt updated DATABASE_TYPE in .env but left
+// DATABASE_NAME empty, so SQLite failed to open the database file on boot or
+// migrate. Running updateEnvDatabase against the skeleton's .env.example must
+// populate DATABASE_NAME when empty, preserve it when already set, and
+// promptForDatabase must reload cfg so doMigrate uses the real database path.
+func TestUpdateEnvDatabaseSetsDatabaseName(t *testing.T) {
+	skeletonEnv, err := skeletonFS.ReadFile("skeleton/.env.example")
+	require.NoError(t, err)
+
+	readEnvValue := func(t *testing.T, envPath, key string) string {
+		t.Helper()
+		b, err := os.ReadFile(envPath)
+		require.NoError(t, err)
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, key+"=") {
+				return strings.TrimSpace(strings.TrimPrefix(line, key+"="))
+			}
+		}
+		return ""
+	}
+
+	for _, dbType := range []string{"sqlite", "postgres", "mysql", "mariadb"} {
+		t.Run("from go.mod module name ("+dbType+")", func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), skeletonEnv, 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module github.com/acme/DemoApp\n\ngo 1.26.0\n"), 0o644))
+
+			origCfg := cfg
+			cfg = &core.CLIConfig{RootPath: dir}
+			t.Cleanup(func() { cfg = origCfg })
+
+			require.NoError(t, updateEnvDatabase(dbType))
+			assert.Equal(t, dbType, readEnvValue(t, filepath.Join(dir, ".env"), "DATABASE_TYPE"))
+			assert.Equal(t, "demoapp", readEnvValue(t, filepath.Join(dir, ".env"), "DATABASE_NAME"))
+		})
+	}
+
+	t.Run("falls back to directory name without go.mod", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "MyShop")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), skeletonEnv, 0o644))
+
+		origCfg := cfg
+		cfg = &core.CLIConfig{RootPath: dir}
+		t.Cleanup(func() { cfg = origCfg })
+
+		require.NoError(t, updateEnvDatabase("sqlite"))
+		assert.Equal(t, "myshop", readEnvValue(t, filepath.Join(dir, ".env"), "DATABASE_NAME"))
+	})
+
+	t.Run("preserves existing DATABASE_NAME", func(t *testing.T) {
+		dir := t.TempDir()
+		customEnv := strings.Replace(string(skeletonEnv), "DATABASE_NAME=", "DATABASE_NAME=custom_db", 1)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(customEnv), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n"), 0o644))
+
+		origCfg := cfg
+		cfg = &core.CLIConfig{RootPath: dir}
+		t.Cleanup(func() { cfg = origCfg })
+
+		require.NoError(t, updateEnvDatabase("sqlite"))
+		assert.Equal(t, "custom_db", readEnvValue(t, filepath.Join(dir, ".env"), "DATABASE_NAME"))
+	})
+
+	t.Run("promptForDatabase reloads cfg so getDSN uses the new sqlite file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "demo")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), skeletonEnv, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n"), 0o644))
+
+		t.Chdir(dir)
+		// Isolate env vars mutated by godotenv.Overload.
+		for _, k := range []string{"DATABASE_TYPE", "DATABASE_NAME", "DATABASE_HOST", "DATABASE_PORT", "DATABASE_USER", "DATABASE_PASS", "DATABASE_SSL_MODE"} {
+			t.Setenv(k, "")
+		}
+
+		loaded, err := core.LoadCLIConfig()
+		require.NoError(t, err)
+		origCfg := cfg
+		cfg = loaded
+		t.Cleanup(func() { cfg = origCfg })
+
+		rPipe, wPipe, err := os.Pipe()
+		require.NoError(t, err)
+		_, err = wPipe.WriteString("4\n")
+		require.NoError(t, err)
+		require.NoError(t, wPipe.Close())
+
+		origStdin := os.Stdin
+		os.Stdin = rPipe
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = rPipe.Close()
+		})
+
+		dbType, err := promptForDatabase()
+		require.NoError(t, err)
+		assert.Equal(t, "sqlite", dbType)
+		assert.Equal(t, "demo", cfg.Config.Database.Name)
+		assert.Equal(t, "sqlite://"+filepath.Join(dir, "data", "demo"), getDSN())
+	})
 }
