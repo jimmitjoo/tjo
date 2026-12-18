@@ -50,10 +50,10 @@ func (refusal) Permanent() bool { return true }
 type testDriver struct {
 	*payments.FakeDriver
 
-	mu          sync.Mutex
-	byKey       map[string]payments.ProviderIntent
-	createKeys  []string
-	calls       map[string]int
+	mu           sync.Mutex
+	byKey        map[string]payments.ProviderIntent
+	createKeys   []string
+	calls        map[string]int
 	loseNext     bool   // act, then answer providerError
 	failNext     error  // answer this without acting
 	cancelError  error  // every cancel answers this, until cleared

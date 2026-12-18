@@ -22,8 +22,24 @@ major version is 0, breaking changes may land in a minor release.
   a demo catalogue and can be run again. The generated `shop` package's
   tests run on SQLite, and on PostgreSQL, MySQL or MariaDB with
   `SHOP_TEST_DSN`. The CI scaffold job builds, tests and smoke-tests the
-  starter. Checkout, orders and payments come next; see
-  docs/shop.md.
+  starter.
+- **Shop starter, part two (#177)**: checkout, orders and payments. An
+  order is priced by the server and holds its stock for 30 minutes in the
+  same transaction; its pages answer only the session that placed it. It is
+  paid with Stripe (`PAYMENTS_DRIVER=stripe`) or, with `DEBUG=true` only, a
+  fake driver. A payment is created under a stable idempotency key claimed
+  on the order first, so an unclear answer from the provider is retried as
+  the same request and never charges twice. Webhooks at
+  `/webhooks/<driver>` move orders through a compare-and-set state machine:
+  a success delivered twice pays once, a payment that does not match the
+  order goes to `needs_review`, and a success after a cancel revives the
+  order or sends it to review. Cancelling waits for the provider to confirm
+  (409 otherwise, and the stock stays held); a sweep every minute syncs
+  expired orders, cancels them or renews the hold of a payment in flight,
+  and releases expired holds. Page views never call the provider. The pay
+  page alone gets Stripe's CSP, with its script in a file. The admin panel
+  marks orders sent and refunds them, once per order however often it is
+  clicked. CI's smoke test pays an order with the fake driver.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form
   with `Available` and saving it unchanged dropped what checkouts held.

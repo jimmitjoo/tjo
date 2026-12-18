@@ -1,0 +1,37 @@
+{{define "browserTitle"}}Pay for your order{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main">
+    <h1>Pay {{.Data.Total}}</h1>
+    {{with .Data}}
+    {{if .Uncertain}}
+    <p>The payment provider did not answer when we started your payment. Trying again cannot charge you twice.</p>
+    <form method="post" action="/orders/{{.ID}}/pay">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <button type="submit">Try again</button>
+    </form>
+    {{else if eq .Driver "stripe"}}
+    <form id="shop-pay-form" class="shop-pay" data-client-secret="{{.ClientSecret}}" data-publishable-key="{{.PublishableKey}}" data-return-url="{{.ReturnURL}}">
+        <div id="shop-payment-element"></div>
+        <p id="shop-payment-error" class="shop-warning" role="alert" hidden></p>
+        <button id="shop-payment-submit" type="submit">Pay {{.Total}}</button>
+    </form>
+    {{else if eq .Driver "fake"}}
+    <p class="shop-note">PAYMENTS_DRIVER is fake: no money moves. This button pays the order as a customer would at the provider.</p>
+    <form method="post" action="/orders/{{.ID}}/fake-pay">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <button type="submit">Pay with the fake provider</button>
+    </form>
+    {{end}}
+    <p><a href="/orders/{{.ID}}">Back to the order</a></p>
+    {{end}}
+</main>
+{{end}}
+
+{{define "js"}}{{if eq .Data.Driver "stripe"}}
+<script src="https://js.stripe.com/v3/"></script>
+<script src="/public/js/shop-pay.js" defer></script>
+{{end}}{{end}}

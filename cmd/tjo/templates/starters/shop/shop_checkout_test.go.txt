@@ -1,0 +1,321 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/security"
+	"github.com/jimmitjoo/tjo/tjotest"
+)
+
+// The checkout, through the application's own routes, paid with the fake
+// driver: what the customer's browser does, and nothing more.
+
+func newCheckoutApp(t *testing.T) (*tjotest.App, *application, fixture, *payments.FakeDriver) {
+	t.Helper()
+	app, a := newShopAppWith(t, "fake", true)
+	fake, ok := a.Shop.Driver().(*payments.FakeDriver)
+	if !ok {
+		t.Fatalf("the shop's driver is %T, want the fake", a.Shop.Driver())
+	}
+	return app, a, addFixture(t, a.Shop), fake
+}
+
+var checkoutKeyField = regexp.MustCompile(`name="checkout_key" value="([0-9a-f]+)"`)
+
+// checkout fills the cart with two blue mugs and places the order, with a
+// posted price the shop must ignore. It returns the order's id.
+func checkout(t *testing.T, app *tjotest.App, f fixture) string {
+	t.Helper()
+	app.Post("/cart/items", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "quantity": {"2"}})
+	page := app.Get("/checkout")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "250,00") {
+		t.Fatalf("GET /checkout = %d:\n%s", page.Code, page.Body.String())
+	}
+	m := checkoutKeyField.FindStringSubmatch(page.Body.String())
+	if m == nil {
+		t.Fatal("the checkout form has no key")
+	}
+	res := app.Post("/checkout", url.Values{
+		"email": {"kim@example.com"}, "checkout_key": {m[1]},
+		"total_minor": {"1"}, "price_minor": {"1"},
+	})
+	loc := res.Header().Get("Location")
+	pid, ok := strings.CutSuffix(strings.TrimPrefix(loc, "/orders/"), "/pay")
+	if res.Code != http.StatusSeeOther || !ok || len(pid) != 32 {
+		t.Fatalf("POST /checkout = %d to %q, want 303 to the pay page", res.Code, loc)
+	}
+	return pid
+}
+
+func orderStatus(t *testing.T, a *application, pid string) shop.OrderStatus {
+	t.Helper()
+	o, err := a.Shop.OrderByPublicID(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o.Status
+}
+
+func TestCheckoutToPaidWithTheFakeDriver(t *testing.T) {
+	app, a, f, _ := newCheckoutApp(t)
+	ctx := context.Background()
+	pid := checkout(t, app, f)
+
+	o, err := a.Shop.OrderByPublicID(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.TotalMinor != 25000 || o.Status != shop.OrderPending || o.PaymentIntentID == "" {
+		t.Fatalf("order = %+v, want 250,00 pending with a payment", o)
+	}
+	if got := cartOf(t, app); len(got) != 0 {
+		t.Errorf("the cart still holds %v after the order", got)
+	}
+
+	pay := app.Get("/orders/" + pid + "/pay")
+	if pay.Code != http.StatusOK || !strings.Contains(pay.Body.String(), "/orders/"+pid+"/fake-pay") {
+		t.Fatalf("GET pay page = %d:\n%s", pay.Code, pay.Body.String())
+	}
+	res := app.Post("/orders/"+pid+"/fake-pay", url.Values{})
+	if res.Code != http.StatusSeeOther {
+		t.Fatalf("POST fake-pay = %d", res.Code)
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPaid {
+		t.Fatalf("status = %s, want paid", got)
+	}
+	if page := app.Get("/orders/" + pid).Body.String(); !strings.Contains(page, "Paid. Thank you") {
+		t.Errorf("the order page does not say it is paid:\n%s", page)
+	}
+	if n, _ := a.Shop.Inventory.OnHand(ctx, shop.StockKey(f.mugBlue)); n != 1 {
+		t.Errorf("blue mugs on hand = %d, want 3 - 2 sold", n)
+	}
+	// The pay page of a paid order goes to the order.
+	if res := app.Get("/orders/" + pid + "/pay"); res.Code != http.StatusSeeOther {
+		t.Errorf("pay page of a paid order = %d, want 303", res.Code)
+	}
+}
+
+// A form submitted twice places one order: the second submit's key was
+// rotated away by the first.
+func TestASubmittedTwiceCheckoutPlacesOneOrder(t *testing.T) {
+	app, a, f, _ := newCheckoutApp(t)
+	app.Post("/cart/items", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}})
+	key := checkoutKeyField.FindStringSubmatch(app.Get("/checkout").Body.String())[1]
+	form := url.Values{"email": {"kim@example.com"}, "checkout_key": {key}}
+	first := app.Post("/checkout", form)
+	second := app.Post("/checkout", form)
+	if first.Code != http.StatusSeeOther || second.Header().Get("Location") != "/checkout" {
+		t.Errorf("submits = %d, then %d to %q", first.Code, second.Code, second.Header().Get("Location"))
+	}
+	if n, _ := a.Shop.Table("orders").Count(context.Background()); n != 1 {
+		t.Errorf("%d orders, want 1", n)
+	}
+}
+
+// Point 9: Stripe's policy is the pay page's alone, and the page has no
+// inline script under it.
+func TestOnlyThePayPageAllowsStripe(t *testing.T) {
+	app, _, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
+	for _, path := range []string{"/checkout", "/orders/" + pid, "/cart"} {
+		if csp := app.Get(path).Header().Get("Content-Security-Policy"); strings.Contains(csp, "stripe") || strings.Contains(csp, "unsafe-inline") {
+			t.Errorf("GET %s CSP = %q, want the strict policy", path, csp)
+		}
+	}
+	res := app.Get("/orders/" + pid + "/pay")
+	csp := res.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self' https://js.stripe.com") || !strings.Contains(csp, "frame-src https://js.stripe.com") {
+		t.Errorf("pay page CSP = %q, want Stripe's", csp)
+	}
+	if script, _, _ := strings.Cut(csp[strings.Index(csp, "script-src"):], ";"); strings.Contains(script, "unsafe") {
+		t.Errorf("pay page script-src = %q, want no unsafe source", script)
+	}
+	body := res.Body.String()
+	if regexp.MustCompile(`<script(\s[^>]*)?>\s*[^<\s]`).MatchString(body) || strings.Contains(body, " onclick=") {
+		t.Error("the pay page has inline script")
+	}
+}
+
+// Point 7: an order is the session's that placed it. Another session gets
+// 404 on every page and action, as if it did not exist.
+func TestOrdersAreOnlyTheSessionsThatPlacedThem(t *testing.T) {
+	app, a, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
+	if res := app.Post("/__test/forget-orders", url.Values{}); res.Code != http.StatusNoContent {
+		t.Fatal(res.Code)
+	}
+	for _, path := range []string{"/orders/" + pid, "/orders/" + pid + "/pay"} {
+		if res := app.Get(path); res.Code != http.StatusNotFound {
+			t.Errorf("GET %s from another session = %d, want 404", path, res.Code)
+		}
+	}
+	for _, path := range []string{"/orders/" + pid + "/pay", "/orders/" + pid + "/cancel", "/orders/" + pid + "/fake-pay"} {
+		if res := app.Post(path, url.Values{}); res.Code != http.StatusNotFound {
+			t.Errorf("POST %s from another session = %d, want 404", path, res.Code)
+		}
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPending {
+		t.Errorf("another session moved the order to %s", got)
+	}
+}
+
+// Point 3: page views read the shop's own records. A payment that went
+// through at the provider is not seen by reloading the order; its webhook
+// makes the order paid.
+func TestPageViewsNeverAskTheProviderAndTheWebhookPays(t *testing.T) {
+	app, a, f, fake := newCheckoutApp(t)
+	ctx := context.Background()
+	if err := app.Background.Jobs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := checkout(t, app, f)
+	o, _ := a.Shop.OrderByPublicID(ctx, pid)
+	in, err := a.Shop.Payments.GetIntent(ctx, o.PaymentIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.SetIntentStatus(in.ProviderID, payments.StatusSucceeded, 25000)
+
+	for range 3 {
+		for _, path := range []string{"/orders/" + pid, "/orders/" + pid + "/pay", "/checkout", "/cart"} {
+			if res := app.Get(path); res.Code >= 500 {
+				t.Fatalf("GET %s = %d", path, res.Code)
+			}
+		}
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPending {
+		t.Fatalf("a page view synced the order to %s", got)
+	}
+	if list, _ := a.Shop.Payments.ListIntentsByReference(ctx, shop.OrderReference(pid)); len(list) != 1 {
+		t.Fatalf("%d payments for the order after page views, want 1", len(list))
+	}
+
+	captured := int64(25000)
+	req, err := fake.NewWebhookRequest("/webhooks/fake", "evt_1", "payment_intent.succeeded",
+		payments.FakeWebhookPayload{ProviderIntentID: in.ProviderID, Status: payments.StatusSucceeded, CapturedAmount: &captured}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := app.Do(req); res.Code >= 300 {
+		t.Fatalf("POST /webhooks/fake = %d: %s", res.Code, res.Body.String())
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for orderStatus(t, a, pid) != shop.OrderPaid {
+		if time.Now().After(deadline) {
+			t.Fatal("the webhook did not make the order paid")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// An unsigned one is refused.
+	forged, _ := http.NewRequest(http.MethodPost, "/webhooks/fake", strings.NewReader(`{"provider_intent_id":"x","status":"succeeded"}`))
+	if res := app.Do(forged); res.Code < 400 {
+		t.Errorf("an unsigned webhook = %d, want refused", res.Code)
+	}
+}
+
+// Point 5: a cancel the provider does not confirm is 409, and the order
+// keeps its stock until the provider does.
+func TestCancelIsRefusedWhileTheProviderWillNotConfirm(t *testing.T) {
+	app, a, f, fake := newCheckoutApp(t)
+	ctx := context.Background()
+	pid := checkout(t, app, f)
+
+	fake.SetNextCancelError(errors.New("payment_intent_unexpected_state: processing"))
+	res := app.Post("/orders/"+pid+"/cancel", url.Values{})
+	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "still being processed") {
+		t.Fatalf("cancel refused by the provider = %d:\n%s", res.Code, res.Body.String())
+	}
+	if n, _ := a.Shop.Available(ctx, f.mugBlue); n != 1 {
+		t.Errorf("blue mugs available = %d, want the 2 still held", n)
+	}
+	if res := app.Post("/orders/"+pid+"/cancel", url.Values{}); res.Code != http.StatusSeeOther {
+		t.Fatalf("cancel = %d, want 303", res.Code)
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderCancelled {
+		t.Errorf("status = %s, want cancelled", got)
+	}
+	if n, _ := a.Shop.Available(ctx, f.mugBlue); n != 3 {
+		t.Errorf("blue mugs available = %d, want 3", n)
+	}
+}
+
+// Point 8: the fake driver, which pays any order at a button press, does
+// not start without DEBUG.
+func TestTheFakeDriverNeedsDebug(t *testing.T) {
+	requireSQLiteProject(t)
+	t.Setenv("SHOP_MEDIA_DIR", t.TempDir())
+	t.Setenv("PAYMENTS_DRIVER", "fake")
+	app := tjotest.New(t)
+	app.HTTP.Security = security.ProductionSecurityConfig()
+	s, err := shopRoutes(app.Tjo, app.Router())
+	if err == nil {
+		_ = s.Close()
+		t.Fatal("the shop started with the fake driver and DEBUG=false")
+	}
+	if !strings.Contains(err.Error(), "DEBUG") {
+		t.Errorf("error = %v, want it to name DEBUG", err)
+	}
+}
+
+// Point 6: the admin marks orders sent and refunds them, once however often
+// the button is pressed; orders themselves are read only.
+func TestAdminFulfilsAndRefundsOrders(t *testing.T) {
+	app, a, f, _ := newCheckoutApp(t)
+	ctx := context.Background()
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/fake-pay", url.Values{})
+
+	act := func(do string) {
+		t.Helper()
+		res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {do}})
+		if res.Code != http.StatusSeeOther {
+			t.Fatalf("%s = %d", do, res.Code)
+		}
+	}
+	login(t, app, testAdminID+1)
+	if res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"refund"}}); res.Code != http.StatusForbidden {
+		t.Errorf("not an admin refunding: %d, want 403", res.Code)
+	}
+
+	login(t, app, testAdminID)
+	page := app.Get("/admin/p/order-actions")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), pid) {
+		t.Fatalf("order actions page = %d", page.Code)
+	}
+	act("fulfil")
+	if got := orderStatus(t, a, pid); got != shop.OrderFulfilled {
+		t.Fatalf("status = %s, want fulfilled", got)
+	}
+	act("refund")
+	act("refund")
+	if got := orderStatus(t, a, pid); got != shop.OrderRefunded {
+		t.Fatalf("status = %s, want refunded", got)
+	}
+	o, _ := a.Shop.OrderByPublicID(ctx, pid)
+	if refunds, _ := a.Shop.Payments.ListRefunds(ctx, o.PaymentIntentID); len(refunds) != 1 {
+		t.Errorf("%d refunds, want 1", len(refunds))
+	}
+
+	if res := app.Get(fmt.Sprintf("/admin/r/orders/%d", o.ID)); res.Code != http.StatusOK {
+		t.Errorf("order in the panel = %d", res.Code)
+	}
+	if res := app.Post(fmt.Sprintf("/admin/r/orders/%d/edit", o.ID), url.Values{"status": {"pending"}}); res.Code < 400 {
+		t.Errorf("editing an order in the panel = %d, want refused", res.Code)
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderRefunded {
+		t.Errorf("the panel edited the order to %s", got)
+	}
+}

@@ -608,7 +608,7 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 	addFromTemplates("templates/starters/saas/views/billing/invoices.html", "billing/invoices.html")
 	addFromTemplates("templates/starters/saas/views/dashboard/index.html", "dashboard/index.html")
 	addFromTemplates("templates/starters/shop/views/partials/shop.html", "partials/shop.html")
-	for _, name := range []string{"index.html", "products.html", "product.html", "cart.html"} {
+	for _, name := range []string{"index.html", "products.html", "product.html", "cart.html", "checkout.html", "order.html", "pay.html"} {
 		addFromTemplates("templates/starters/shop/views/shop/"+name, "shop/"+name)
 	}
 
@@ -1013,7 +1013,37 @@ func shopViewCases() []struct {
 		Removed     int
 		MaxQuantity int
 		Empty       bool
+
+		CheckoutOpen bool
 	}
+	type checkout struct {
+		Lines      []line
+		VAT, Gross string
+		Rates      []rate
+		Key        string
+	}
+	type orderLine struct {
+		Name, Variant, UnitPrice, Total string
+		Quantity                        int64
+	}
+	type order struct {
+		ID, Status, Email, Total, VAT string
+		Lines                         []orderLine
+		Pending, Paid, Cancelled      bool
+		Review                        bool
+		Error                         string
+	}
+	type pay struct {
+		ID, Total                                       string
+		Uncertain                                       bool
+		Driver, ClientSecret, PublishableKey, ReturnURL string
+	}
+	blue := line{VariantID: 1, Slug: "mug", Name: "Stoneware mug", Variant: "Blue", UnitPrice: "229,00 kr", Total: "458,00 kr", Quantity: 2, Available: 3, InStock: true}
+	placed := order{ID: "0123456789abcdef0123456789abcdef", Status: "pending", Email: "kim@example.com", Total: "458,00 kr", VAT: "91,60 kr",
+		Lines: []orderLine{{Name: "Stoneware mug", Variant: "Blue", UnitPrice: "229,00 kr", Total: "458,00 kr", Quantity: 2}}}
+	pending, paid := placed, placed
+	pending.Pending, pending.Error = true, "The payment is still being processed."
+	paid.Paid = true
 
 	mug := card{Slug: "mug", Name: "Stoneware mug", ImageURL: "/media/_v/products/mug.png/thumb.webp", FromPrice: "229,00 kr"}
 	return []struct {
@@ -1036,6 +1066,13 @@ func shopViewCases() []struct {
 			Gross: "458,00 kr", VAT: "91,60 kr", Rates: []rate{{Percent: "25 %", VAT: "91,60 kr"}}, MaxQuantity: 99,
 		}, "Only 1 left"},
 		{"shop/cart", cart{Empty: true}, "Your cart is empty"},
+		{"shop/cart", cart{Lines: []line{blue}, Gross: "458,00 kr", CheckoutOpen: true}, `href="/checkout"`},
+		{"shop/checkout", checkout{Lines: []line{blue}, Gross: "458,00 kr", VAT: "91,60 kr", Rates: []rate{{Percent: "25 %", VAT: "91,60 kr"}}, Key: "abc123"}, `name="checkout_key" value="abc123"`},
+		{"shop/order", pending, `action="/orders/0123456789abcdef0123456789abcdef/cancel"`},
+		{"shop/order", paid, "Paid. Thank you"},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "stripe", ClientSecret: "pi_1_secret_2", PublishableKey: "pk_test_1", ReturnURL: "https://shop.example/orders/" + placed.ID}, `src="/public/js/shop-pay.js"`},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "fake"}, `action="/orders/0123456789abcdef0123456789abcdef/fake-pay"`},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Uncertain: true}, "Trying again cannot charge you twice"},
 	}
 }
 

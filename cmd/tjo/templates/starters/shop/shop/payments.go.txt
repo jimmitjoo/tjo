@@ -74,12 +74,16 @@ func (s *Shop) EnablePayments(ctx context.Context, driver payments.Driver) error
 	}
 	s.Payments = mgr
 	s.driver = driver.Name()
+	s.payDriver = driver
 	return nil
 }
 
 // PaymentDriver is the name of the driver new orders are paid with, or ""
 // when checkout is closed.
 func (s *Shop) PaymentDriver() string { return s.driver }
+
+// Driver is the payment driver itself, or nil when checkout is closed.
+func (s *Shop) Driver() payments.Driver { return s.payDriver }
 
 // onPaymentEvent applies a payment event, from a webhook, a sync or a call
 // of our own, to its order. It cannot return an error to the Manager, so a

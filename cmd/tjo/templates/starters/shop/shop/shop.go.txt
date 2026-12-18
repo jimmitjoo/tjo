@@ -192,6 +192,7 @@ type Shop struct {
 	searcher    *search.SQLDriver
 	orders      *statemachine.Machine[OrderStatus]
 	driver      string
+	payDriver   payments.Driver
 	now         func() time.Time
 }
 

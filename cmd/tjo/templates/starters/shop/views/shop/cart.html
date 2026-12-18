@@ -49,6 +49,7 @@
             {{range .Rates}}<tr class="shop-vat"><th scope="row" colspan="3">VAT {{.Percent}}</th><td>{{.VAT}}</td></tr>{{end}}
         </tfoot>
     </table>
+    {{if .CheckoutOpen}}<p class="shop-checkout-link"><a href="/checkout">Go to checkout</a></p>{{end}}
     {{end}}
     {{end}}
 </main>

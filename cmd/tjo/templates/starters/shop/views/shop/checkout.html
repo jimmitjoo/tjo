@@ -1,0 +1,40 @@
+{{define "browserTitle"}}Checkout{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main">
+    <h1>Checkout</h1>
+    {{with .Data}}
+    <table class="shop-cart">
+        <thead>
+            <tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">Quantity</th><th scope="col">Total</th></tr>
+        </thead>
+        <tbody>
+            {{range .Lines}}
+            <tr>
+                <td>{{.Name}} <span class="shop-cart-variant">{{.Variant}}</span></td>
+                <td>{{.UnitPrice}}</td>
+                <td>{{.Quantity}}</td>
+                <td>{{.Total}}</td>
+            </tr>
+            {{end}}
+        </tbody>
+        <tfoot>
+            <tr><th scope="row" colspan="3">Total including VAT</th><td>{{.Gross}}</td></tr>
+            {{range .Rates}}<tr class="shop-vat"><th scope="row" colspan="3">VAT {{.Percent}}</th><td>{{.VAT}}</td></tr>{{end}}
+        </tfoot>
+    </table>
+    <form class="shop-checkout" method="post" action="/checkout">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="checkout_key" value="{{.Key}}">
+        <label for="shop-email">Email for the receipt</label>
+        <input id="shop-email" type="email" name="email" required maxlength="255" autocomplete="email">
+        <p class="shop-note">Placing the order holds the items for 30 minutes while you pay.</p>
+        <button type="submit">Place order and pay</button>
+    </form>
+    <p><a href="/cart">Back to the cart</a></p>
+    {{end}}
+</main>
+{{end}}
