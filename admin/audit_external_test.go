@@ -148,9 +148,12 @@ func TestAuditMigrateTriesAgainWhenTheSchemaIsBrieflyLocked(t *testing.T) {
 		_ = conn.Close()
 		close(released)
 	}()
+	// Registered after holder.Close, so it runs first: the holder's
+	// connection is released before the database is closed, even when the
+	// test fails.
+	t.Cleanup(func() { <-released })
 
 	if err := NewAudit(db, "sqlite").Migrate(ctx); err != nil {
 		t.Fatalf("Migrate while the schema was briefly locked: %v", err)
 	}
-	<-released
 }

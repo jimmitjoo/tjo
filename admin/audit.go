@@ -171,6 +171,11 @@ func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
 		}
 		return nil
 	}
+	// The last create may have lost to another instance that committed the
+	// object a moment later: look once more before giving up.
+	if exists, err := a.schemaHas(ctx, name, indexOn); err == nil && exists {
+		return nil
+	}
 	return last
 }
 
