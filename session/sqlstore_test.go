@@ -1,8 +1,12 @@
 package session
 
 import (
+	"bytes"
 	"database/sql"
+	"log/slog"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +140,53 @@ func TestSQLStoreSweepDeletesExpiredAndStops(t *testing.T) {
 	}
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestSQLStoreSweepLogsError verifies that sweep errors are reported via slog
+// rather than dropped silently, so a broken schema or missing grant is visible.
+func TestSQLStoreSweepLogsError(t *testing.T) {
+	var logs lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	store := newSQLStore(nil, db, "DELETE FROM missing_sessions_table", 5*time.Millisecond)
+	defer store.StopCleanup()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "session: could not delete expired sessions") {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected sweep failure to be logged via slog.Warn, got %q", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("expected WARN level, got %q", logs.String())
+	}
+}
+
 // TestSQLStoreIntegration exercises Commit, Find, Delete, All, expired cleanup,
 // and Stop against real PostgreSQL and MySQL instances when their test DSNs are
 // configured (as in CI).
@@ -221,12 +272,12 @@ func TestSQLStoreIntegration(t *testing.T) {
 			}
 
 			// Trigger the cleanup query directly so we do not wait 5 minutes.
-			cleaner, ok := mgr.Store.(interface{ deleteExpired() error })
+			store, ok := mgr.Store.(*sqlStore)
 			if !ok {
-				t.Fatalf("store %T does not expose deleteExpired", mgr.Store)
+				t.Fatalf("store has type %T, want *sqlStore", mgr.Store)
 			}
-			if err := cleaner.deleteExpired(); err != nil {
-				t.Fatalf("deleteExpired: %v", err)
+			if _, err := db.Exec(store.deleteSQL); err != nil {
+				t.Fatalf("delete expired sessions: %v", err)
 			}
 
 			var count int

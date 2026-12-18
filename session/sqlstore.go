@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -74,16 +75,13 @@ func (s *sqlStore) sweep(ctx context.Context, interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			_, _ = s.db.ExecContext(ctx, s.deleteSQL)
+			if _, err := s.db.ExecContext(ctx, s.deleteSQL); err != nil && ctx.Err() == nil {
+				slog.Warn("session: could not delete expired sessions", "error", err)
+			}
 		case <-ctx.Done():
 			return
 		}
 	}
-}
-
-func (s *sqlStore) deleteExpired() error {
-	_, err := s.db.Exec(s.deleteSQL)
-	return err
 }
 
 // StopCleanup cancels the cleanup sweep and waits for its goroutine to exit.
