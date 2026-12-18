@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -102,6 +103,12 @@ type TemplateData struct {
 	Error      string // One-time error message (from session)
 	Flash      string // One-time flash message (from session)
 
+	// Errors and Old are a failed form's field messages and submitted values,
+	// set once after tjo's RedirectWithErrors. Indexing a missing field gives
+	// "", so templates can use {{ index .Old "email" }} unconditionally.
+	Errors map[string]string
+	Old    map[string]string
+
 	// Data holds the typed page-specific value passed by the handler.
 	Data any
 }
@@ -121,6 +128,8 @@ func (g *Render) defaultData(td *TemplateData, r *http.Request) *TemplateData {
 		}
 		td.Error = g.Session.PopString(r.Context(), "error")
 		td.Flash = g.Session.PopString(r.Context(), "flash")
+		td.Errors = popJSONMap(g.Session, r, SessionErrorsKey)
+		td.Old = popJSONMap(g.Session, r, SessionOldKey)
 	}
 
 	printer := i18n.From(r.Context())
@@ -128,6 +137,24 @@ func (g *Render) defaultData(td *TemplateData, r *http.Request) *TemplateData {
 	td.Dir = string(printer.Dir())
 
 	return td
+}
+
+// Session keys RedirectWithErrors writes and the next render reads.
+const (
+	SessionErrorsKey = "_errors"
+	SessionOldKey    = "_old"
+)
+
+func popJSONMap(s *scs.SessionManager, r *http.Request, key string) map[string]string {
+	raw := s.PopString(r.Context(), key)
+	if raw == "" {
+		return nil
+	}
+	var m map[string]string
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return nil
+	}
+	return m
 }
 
 // Page renders an HTML template view with typed page data.

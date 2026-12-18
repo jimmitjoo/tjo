@@ -22,6 +22,7 @@ import (
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/render"
 	"github.com/jimmitjoo/tjo/session"
+	"github.com/jimmitjoo/tjo/validate"
 	"github.com/joho/godotenv"
 	"github.com/robfig/cron/v3"
 )
@@ -51,6 +52,11 @@ type Tjo struct {
 	HTTP       *HTTPService
 	Data       *DataService
 	Background *BackgroundService
+
+	// Validate checks request structs against their validate tags, and has
+	// the database for unique and exists when one is configured. See
+	// validate.Bind and RedirectWithErrors.
+	Validate *validate.Validator
 
 	// Modules (opt-in components)
 	Modules *ModuleRegistry
@@ -257,6 +263,12 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	}
 
 	g.createRenderer()
+
+	if g.Data.DB.Pool != nil {
+		g.Validate = validate.New(validate.WithDB(g.Data.DB.Pool, g.Config.Database.Type))
+	} else {
+		g.Validate = validate.New()
+	}
 
 	// Mail and SMS until a module provides them: an error on send rather
 	// than a nil interface or a silent drop.
