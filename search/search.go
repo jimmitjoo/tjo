@@ -9,11 +9,17 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
-	defaultSearchLimit = 20
-	maxSearchLimit     = 100
+	defaultSearchLimit   = 20
+	maxSearchLimit       = 100
+	maxSearchOffset      = 1000
+	maxDocIDLength       = 191 // satisfies both Meilisearch (511) and MySQL VARCHAR(191)
+	maxAttrValueBytes    = 191 // matches MySQL VARCHAR(191) facet index column
+	maxTotalFilterValues = 200 // prevents hitting SQLite's bind variable limit
 )
 
 var (
@@ -21,21 +27,24 @@ var (
 	// characters outside [a-zA-Z0-9_-].
 	ErrInvalidIndex = errors.New("search: invalid index name")
 
-	// ErrInvalidDocument is returned when a document is missing its ID or has
-	// an invalid attribute key.
+	// ErrInvalidDocument is returned when a document has an invalid ID,
+	// invalid attribute key, or oversized attribute value.
 	ErrInvalidDocument = errors.New("search: invalid document")
 
 	// ErrInvalidFilterKey is returned when a filter or facet key contains
 	// characters outside [a-zA-Z0-9_-].
 	ErrInvalidFilterKey = errors.New("search: invalid filter or facet key")
+
+	// ErrInvalidQuery is returned when a query exceeds Offset or filter limits.
+	ErrInvalidQuery = errors.New("search: invalid query")
 )
 
 // Document is a searchable record stored in an index.
 type Document struct {
-	ID         string            // stable document identifier within the index
+	ID         string            // stable document identifier matching [a-zA-Z0-9_-]{1,191}
 	Title      string            // primary heading, weighted higher than Body where supported
 	Body       string            // main searchable text
-	Attributes map[string]string // exact-match filterable and facetable attributes
+	Attributes map[string]string // exact-match filterable and facetable attributes (values <= 191 bytes)
 }
 
 // Query describes a full-text search request.
@@ -45,7 +54,8 @@ type Query struct {
 	Text string
 
 	// Filters restricts results by attribute values: keys are AND-combined and
-	// values within a key are OR-combined.
+	// values within a key are OR-combined. Total filter values across all keys
+	// must not exceed 200.
 	Filters map[string][]string
 
 	// Facets lists attribute keys whose value counts should be returned in
@@ -55,7 +65,7 @@ type Query struct {
 	// Limit caps returned hits (default 20, maximum 100).
 	Limit int
 
-	// Offset skips the first Offset hits for pagination.
+	// Offset skips the first Offset hits for pagination (0..1000).
 	Offset int
 }
 
@@ -96,16 +106,32 @@ func validateAttrKey(key string) error {
 	return nil
 }
 
-func validateDocument(doc Document) error {
-	if strings.TrimSpace(doc.ID) == "" {
-		return fmt.Errorf("%w: ID cannot be empty", ErrInvalidDocument)
+func validateDocumentID(id string) error {
+	if !isSafeIdent(id, maxDocIDLength) {
+		return fmt.Errorf("%w: ID %q must match [a-zA-Z0-9_-]{1,%d}", ErrInvalidDocument, id, maxDocIDLength)
 	}
-	for k := range doc.Attributes {
+	return nil
+}
+
+func validateDocument(doc Document) error {
+	if err := validateDocumentID(doc.ID); err != nil {
+		return err
+	}
+	for k, v := range doc.Attributes {
 		if err := validateAttrKey(k); err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidDocument, err)
 		}
+		if len(v) > maxAttrValueBytes {
+			return fmt.Errorf("%w: attribute %q value exceeds %d bytes", ErrInvalidDocument, k, maxAttrValueBytes)
+		}
 	}
 	return nil
+}
+
+func normalizeDocument(doc Document) Document {
+	doc.Title = norm.NFC.String(doc.Title)
+	doc.Body = norm.NFC.String(doc.Body)
+	return doc
 }
 
 func validateQuery(q Query) (Query, error) {
@@ -115,12 +141,17 @@ func validateQuery(q Query) (Query, error) {
 	if q.Limit > maxSearchLimit {
 		q.Limit = maxSearchLimit
 	}
-	if q.Offset < 0 {
-		q.Offset = 0
+	if q.Offset < 0 || q.Offset > maxSearchOffset {
+		return q, fmt.Errorf("%w: offset %d must be between 0 and %d", ErrInvalidQuery, q.Offset, maxSearchOffset)
 	}
-	for k := range q.Filters {
+	totalFilterVals := 0
+	for k, vals := range q.Filters {
 		if err := validateAttrKey(k); err != nil {
 			return q, err
+		}
+		totalFilterVals += len(vals)
+		if totalFilterVals > maxTotalFilterValues {
+			return q, fmt.Errorf("%w: filter value count exceeds %d", ErrInvalidQuery, maxTotalFilterValues)
 		}
 	}
 	for _, f := range q.Facets {
@@ -144,9 +175,11 @@ func isSafeIdent(s string, maxLen int) bool {
 	return true
 }
 
-// tokenizeQuery splits arbitrary user text into safe alphanumeric search terms
-// so punctuation and driver-specific operators cannot trigger query syntax errors.
+// tokenizeQuery normalizes text to Unicode NFC and splits it into safe
+// alphanumeric search terms so decomposed accents ("naïve"), punctuation, and
+// driver-specific operators behave consistently across all drivers.
 func tokenizeQuery(text string) []string {
+	text = norm.NFC.String(text)
 	var tokens []string
 	var cur strings.Builder
 	flush := func() {

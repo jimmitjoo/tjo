@@ -11,7 +11,7 @@ it.
 
 | Driver | Constructor | Full-text engine | Filters & facets |
 |---|---|---|---|
-| SQL | `search.NewSQL(db, dialect)` | PostgreSQL `tsvector` + GIN, SQLite FTS5, MySQL/MariaDB `FULLTEXT` | Yes (`tjo_search_facets`) |
+| SQL | `search.NewSQL(db, dialect)` | PostgreSQL `tsvector` + GIN (`plainto_tsquery`), SQLite FTS5, MySQL/MariaDB `FULLTEXT` | Yes (`tjo_search_facets`) |
 | Meilisearch | `search.NewMeilisearch(baseURL, apiKey)` | Meilisearch REST API (stdlib `net/http`, no SDK dependency) | Yes (`attributes.<key>`) |
 
 ### Database driver
@@ -30,13 +30,16 @@ if err := drv.Migrate(ctx); err != nil {
 ```
 
 - `Migrate` checks the database catalogue first, so PostgreSQL rows-only roles
-  and concurrent startups succeed cleanly once the tables exist.
+  and concurrent startups succeed cleanly once the tables exist. Call `Migrate`
+  once at startup, not on every request.
 - On PostgreSQL, `WithPostgresConfig("english")` (or `"swedish"`, etc.) sets
-  the text search configuration used by `to_tsvector` and
-  `websearch_to_tsquery`. The default is `"simple"`, which works consistently
-  across languages without language-specific stemming.
-- On MySQL and MariaDB, InnoDB `FULLTEXT` uses `innodb_ft_min_token_size`
-  (default 3 characters).
+  the text search configuration used by `to_tsvector` and `plainto_tsquery`.
+  The default is `"simple"`, which works consistently across languages without
+  language-specific stemming.
+- On MySQL and MariaDB, InnoDB `FULLTEXT` ignores tokens shorter than
+  `innodb_ft_min_token_size` (default 3 characters) and InnoDB stopwords;
+  `SQLDriver` drops those from boolean queries when longer non-stopword terms
+  are present so queries such as `"the postgres guide"` still match.
 
 ### Meilisearch driver
 
@@ -55,7 +58,7 @@ drv, err := search.NewMeilisearch(
   Filterable attributes are merged with any attributes already registered on
   the server.
 
-## Indexing and searching
+## Indexing, validation and searching
 
 ```go
 err := drv.Index(ctx, "products", search.Document{
@@ -80,54 +83,57 @@ res, err := drv.Search(ctx, "products", search.Query{
 })
 ```
 
+- All drivers enforce the same validation upfront: index names and attribute
+  keys match `[a-zA-Z0-9_-]{1,64}`, document IDs match `[a-zA-Z0-9_-]{1,191}`,
+  attribute values are at most 191 bytes, `Offset` is bounded to `0..1000`, and
+  a query accepts at most 200 total filter values.
+- Text is normalized to Unicode NFC before indexing and tokenizing so composed
+  and decomposed accents (`"naïve"`) match consistently across all drivers.
 - Empty `Query.Text` returns all documents matching `Filters` with facet counts
   and pagination (`Limit`, `Offset`, `Result.Total`).
-- User queries are tokenized safely so punctuation and driver syntax characters
-  (`-`, `:`, `"`, `*`, `+`) never cause query syntax errors.
 
 ## Queued event-driven indexing
 
-Hook model changes to search indexing through `events.Dispatcher` and
-`jobs.JobManager` using `search.IndexOnEvent` and `search.DeleteOnEvent`:
+Carry **only the model ID** in domain events and reload the current row inside
+`toDoc`. That prevents retried jobs from resurrecting deleted models or
+overwriting newer edits with stale snapshots. Returning `(Document{ID: id},
+false, nil)` removes the document from the index when a model is deleted or
+transitions from published to draft:
 
 ```go
-type ProductSaved struct {
-    ID        string
-    Title     string
-    Body      string
-    Category  string
-    Published bool
-}
-
-type ProductDeleted struct {
+type ProductChanged struct {
     ID string
 }
 
-search.IndexOnEvent(bus, "search.products.index", drv, "products",
-    func(ctx context.Context, e ProductSaved) (search.Document, bool, error) {
-        if !e.Published {
-            return search.Document{}, false, nil
+search.IndexOnEvent(bus, "search.products.sync", drv, "products",
+    func(ctx context.Context, e ProductChanged) (search.Document, bool, error) {
+        p, err := models.Products.Find(ctx, e.ID)
+        if errors.Is(err, sql.ErrNoRows) || !p.Published {
+            // Returning ok=false with ID removes unpublished/deleted items.
+            return search.Document{ID: e.ID}, false, nil
+        }
+        if err != nil {
+            return search.Document{}, false, err
         }
         return search.Document{
-            ID:         e.ID,
-            Title:      e.Title,
-            Body:       e.Body,
-            Attributes: map[string]string{"category": e.Category},
+            ID:         p.ID,
+            Title:      p.Title,
+            Body:       p.Description,
+            Attributes: map[string]string{"category": p.Category},
         }, true, nil
     },
 )
 
-search.DeleteOnEvent(bus, "search.products.delete", drv, "products",
-    func(ctx context.Context, e ProductDeleted) (string, error) {
-        return e.ID, nil
-    },
-)
-
 // Dispatch inside the model write transaction so rolled-back writes are never indexed:
-_ = events.DispatchTx(ctx, tx, bus, ProductSaved{...})
+_ = events.DispatchTx(ctx, tx, bus, ProductChanged{ID: product.ID})
 ```
+
+To backfill existing records after enabling search or switching drivers, call
+`search.Reindex(ctx, drv, "products", docs)`.
 
 ## Blog starter
 
-Projects created with `tjo new myapp -t blog` index posts on create, update and
-delete and serve full-text search at `GET /posts?q=...` through `search.NewSQL`.
+Projects created with `tjo new myapp -t blog` migrate the search index once at
+startup (`InitPostSearch`), queue post indexing and deletion via `app.Events`
+and `search.IndexOnEvent` (`PostChanged{ID}`), provide `ReindexPosts(ctx)` for
+backfilling existing posts, and serve full-text search at `GET /posts?q=...`.

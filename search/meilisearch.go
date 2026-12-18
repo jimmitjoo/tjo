@@ -138,10 +138,11 @@ func (m *Meilisearch) Index(ctx context.Context, index string, docs ...Document)
 
 	payload := make([]meiliDoc, len(docs))
 	newKeys := map[string]bool{}
-	for i, doc := range docs {
-		if err := validateDocument(doc); err != nil {
+	for i, rawDoc := range docs {
+		if err := validateDocument(rawDoc); err != nil {
 			return err
 		}
+		doc := normalizeDocument(rawDoc)
 		payload[i] = meiliDoc{
 			ID:         doc.ID,
 			Title:      doc.Title,
@@ -419,7 +420,7 @@ func (m *Meilisearch) Search(ctx context.Context, index string, q Query) (*Resul
 	err = m.doJSON(ctx, http.MethodPost,
 		"/indexes/"+url.PathEscape(index)+"/search",
 		reqBody, &raw)
-	if isMeiliIndexNotFound(err) {
+	if isMeiliIndexNotFound(err) || isMeiliUnindexedFilter(err) {
 		return &Result{Hits: []Hit{}, Facets: emptyFacets(q.Facets)}, nil
 	}
 	if err != nil {
@@ -506,6 +507,11 @@ func (e *meiliHTTPError) Error() string {
 func isMeiliIndexNotFound(err error) bool {
 	var he *meiliHTTPError
 	return errors.As(err, &he) && (he.Code == "index_not_found" || he.Status == http.StatusNotFound)
+}
+
+func isMeiliUnindexedFilter(err error) bool {
+	var he *meiliHTTPError
+	return errors.As(err, &he) && (he.Code == "invalid_search_filter" || he.Code == "invalid_search_facets")
 }
 
 func (m *Meilisearch) doJSON(ctx context.Context, method, path string, in, out any) error {

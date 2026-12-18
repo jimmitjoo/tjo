@@ -305,7 +305,8 @@ func (d *SQLDriver) Index(ctx context.Context, index string, docs ...Document) e
 	defer tx.Rollback()
 
 	now := d.clock()
-	for _, doc := range docs {
+	for _, rawDoc := range docs {
+		doc := normalizeDocument(rawDoc)
 		attrs := doc.Attributes
 		if attrs == nil {
 			attrs = map[string]string{}
@@ -567,12 +568,12 @@ func (d *SQLDriver) buildSearchClauses(index, trimmed string, tokens []string, f
 	if trimmed != "" {
 		switch d.dialect {
 		case jobs.DialectPostgres:
-			// Use the sanitized tokens joined with spaces so websearch_to_tsquery
-			// stays consistent with FTS5 and MySQL boolean mode across special chars.
+			// Use plainto_tsquery (not websearch_to_tsquery) so words like "or"
+			// are treated as plain terms ANDed together, matching SQLite and MySQL.
 			qText := strings.Join(tokens, " ")
-			whereParts = append(whereParts, "d.tsv @@ websearch_to_tsquery(?::regconfig, ?)")
+			whereParts = append(whereParts, "d.tsv @@ plainto_tsquery(?::regconfig, ?)")
 			whereArgs = append(whereArgs, d.pgConfig, qText)
-			scoreExpr = "ts_rank(d.tsv, websearch_to_tsquery(?::regconfig, ?))"
+			scoreExpr = "ts_rank(d.tsv, plainto_tsquery(?::regconfig, ?))"
 			scoreArgs = []any{d.pgConfig, qText}
 		case jobs.DialectMySQL:
 			boolQuery := mysqlBooleanQuery(tokens)
@@ -622,7 +623,28 @@ func sqliteFTS5Query(tokens []string) string {
 	return strings.Join(quoted, " ")
 }
 
+// innodbStopwords are the default MySQL/MariaDB InnoDB FULLTEXT stopwords.
+// Requiring them with "+" in boolean mode empties results even when the other
+// terms match, so mysqlBooleanQuery drops them when stronger terms are present.
+var innodbStopwords = map[string]bool{
+	"a": true, "about": true, "an": true, "are": true, "as": true, "at": true,
+	"be": true, "by": true, "com": true, "de": true, "en": true, "for": true,
+	"from": true, "how": true, "i": true, "in": true, "is": true, "it": true,
+	"la": true, "of": true, "on": true, "or": true, "that": true, "the": true,
+	"this": true, "to": true, "was": true, "what": true, "when": true,
+	"where": true, "who": true, "will": true, "with": true, "und": true, "www": true,
+}
+
 func mysqlBooleanQuery(tokens []string) string {
+	var strong []string
+	for _, tok := range tokens {
+		if len([]rune(tok)) >= 3 && !innodbStopwords[tok] {
+			strong = append(strong, "+"+tok)
+		}
+	}
+	if len(strong) > 0 {
+		return strings.Join(strong, " ")
+	}
 	terms := make([]string, len(tokens))
 	for i, tok := range tokens {
 		terms[i] = "+" + tok

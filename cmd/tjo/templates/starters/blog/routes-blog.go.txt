@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
+
 	"${APP_NAME}/handlers"
 
 	"github.com/go-chi/chi/v5"
 )
 
-// blogRoutes adds blog-specific routes
+// blogRoutes adds blog-specific routes and initializes queued post search once at startup.
 func blogRoutes(mux *chi.Mux, h *handlers.Handlers) {
+	if err := h.InitPostSearch(context.Background()); err != nil {
+		h.App.Logging.Logger.Error("search: could not initialize post search", map[string]interface{}{"error": err.Error()})
+	}
+
 	// Blog posts
 	mux.Get("/posts", h.PostsIndex)
 	mux.Get("/posts/new", h.PostsNew)

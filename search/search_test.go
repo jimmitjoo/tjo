@@ -174,7 +174,7 @@ func TestDriverContract(t *testing.T) {
 			search.Document{
 				ID:    "doc-1",
 				Title: "Postgres Fulltext Indexing",
-				Body:  "Practical guide to tsvector indexes and fast search queries.",
+				Body:  "Practical guide to the tsvector indexes and fast search queries.",
 				Attributes: map[string]string{
 					"category": "database",
 					"status":   "published",
@@ -201,7 +201,7 @@ func TestDriverContract(t *testing.T) {
 			search.Document{
 				ID:    "doc-4",
 				Title: "Frontend Asset Bundling",
-				Body:  "Shipping Tailwind CSS templates without runtime build steps.",
+				Body:  "Shipping Tailwind CSS templates without naïve runtime build steps.",
 				Attributes: map[string]string{
 					"category": "frontend",
 					"status":   "published",
@@ -258,13 +258,36 @@ func TestDriverContract(t *testing.T) {
 			}
 		}
 
-		// 3. Multi-word query requires all words.
+		// 3. Multi-word query requires all words; bare "or" is a literal word
+		// (not boolean OR on Postgres), stopwords do not break MySQL, and
+		// decomposed Unicode accents match composed NFC text.
 		multi, err := drv.Search(ctx, idx, search.Query{Text: "webhooks postgres"})
 		if err != nil {
 			t.Fatalf("multi-word Search error = %v", err)
 		}
 		if multi.Total != 1 || len(multi.Hits) != 1 || multi.Hits[0].ID != "doc-2" {
 			t.Fatalf("multi-word Search = %+v, want only doc-2", multi.Hits)
+		}
+		orQuery, err := drv.Search(ctx, idx, search.Query{Text: "postgres or frontend"})
+		if err != nil {
+			t.Fatalf("or-word Search error = %v", err)
+		}
+		if orQuery.Total != 0 {
+			t.Fatalf("Search('postgres or frontend') matched %d docs, want 0 (bare 'or' must not act as OR)", orQuery.Total)
+		}
+		stopQuery, err := drv.Search(ctx, idx, search.Query{Text: "the postgres"})
+		if err != nil {
+			t.Fatalf("stopword Search error = %v", err)
+		}
+		if stopQuery.Total == 0 {
+			t.Fatalf("Search('the postgres') returned 0 hits, want matches")
+		}
+		nfcQuery, err := drv.Search(ctx, idx, search.Query{Text: "nai\u0308ve"})
+		if err != nil {
+			t.Fatalf("NFC Search error = %v", err)
+		}
+		if nfcQuery.Total != 1 || len(nfcQuery.Hits) != 1 || nfcQuery.Hits[0].ID != "doc-4" {
+			t.Fatalf("Search(decomposed naive) = %+v, want doc-4", nfcQuery.Hits)
 		}
 
 		// 4. Empty text with filter returns matching documents and supports pagination.
@@ -341,15 +364,34 @@ func TestDriverContract(t *testing.T) {
 			t.Fatalf("deleted doc-2 still matched: %+v", afterDelete.Hits)
 		}
 
-		// 8. Validation guards invalid index names, empty IDs, and bad filter keys.
+		// 8. Validation guards invalid index names, doc IDs, attribute lengths,
+		// filter keys, offset caps, and filter value limits consistently across all drivers.
 		if err := drv.Index(ctx, "../bad", search.Document{ID: "1"}); !errors.Is(err, search.ErrInvalidIndex) {
 			t.Errorf("invalid index = %v, want ErrInvalidIndex", err)
 		}
-		if err := drv.Index(ctx, idx, search.Document{ID: ""}); !errors.Is(err, search.ErrInvalidDocument) {
-			t.Errorf("empty doc ID = %v, want ErrInvalidDocument", err)
+		for _, badID := range []string{"", "post:1", "has space", strings.Repeat("a", 192)} {
+			if err := drv.Index(ctx, idx, search.Document{ID: badID}); !errors.Is(err, search.ErrInvalidDocument) {
+				t.Errorf("bad doc ID %q = %v, want ErrInvalidDocument", badID, err)
+			}
+		}
+		if err := drv.Index(ctx, idx, search.Document{
+			ID:         "ok-id",
+			Attributes: map[string]string{"category": strings.Repeat("x", 192)},
+		}); !errors.Is(err, search.ErrInvalidDocument) {
+			t.Errorf("oversized attribute value = %v, want ErrInvalidDocument", err)
 		}
 		if _, err := drv.Search(ctx, idx, search.Query{Filters: map[string][]string{"bad key": {"x"}}}); !errors.Is(err, search.ErrInvalidFilterKey) {
 			t.Errorf("invalid filter key = %v, want ErrInvalidFilterKey", err)
+		}
+		if _, err := drv.Search(ctx, idx, search.Query{Offset: 1001}); !errors.Is(err, search.ErrInvalidQuery) {
+			t.Errorf("offset 1001 = %v, want ErrInvalidQuery", err)
+		}
+		tooMany := make([]string, 201)
+		for i := range tooMany {
+			tooMany[i] = fmt.Sprintf("v%d", i)
+		}
+		if _, err := drv.Search(ctx, idx, search.Query{Filters: map[string][]string{"category": tooMany}}); !errors.Is(err, search.ErrInvalidQuery) {
+			t.Errorf("201 filter values = %v, want ErrInvalidQuery", err)
 		}
 	})
 }
@@ -416,6 +458,17 @@ func TestMeilisearchHTTPContract(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Errorf("decode search: %v", err)
 			}
+			// Simulate Meilisearch returning 400 invalid_search_filter for an
+			// attribute that was never indexed on any document.
+			if rawFilters, ok := req["filter"].([]any); ok && len(rawFilters) > 0 {
+				if g0, ok := rawFilters[0].([]any); ok && len(g0) > 0 {
+					if s, _ := g0[0].(string); strings.Contains(s, "attributes.unindexed_key") {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"message":"Attribute attributes.unindexed_key is not filterable","code":"invalid_search_filter"}`))
+						return
+					}
+				}
+			}
 			mu.Lock()
 			gotSearchReq = req
 			mu.Unlock()
@@ -441,6 +494,12 @@ func TestMeilisearchHTTPContract(t *testing.T) {
 	missing, err := drv.Search(ctx, "missing", search.Query{Text: "anything"})
 	if err != nil || missing.Total != 0 {
 		t.Fatalf("missing index Search = (%+v, %v), want empty", missing, err)
+	}
+
+	// Filtering on an attribute that was never indexed returns empty Result, not 500.
+	unindexed, err := drv.Search(ctx, "products", search.Query{Filters: map[string][]string{"unindexed_key": {"val"}}})
+	if err != nil || unindexed.Total != 0 {
+		t.Fatalf("unindexed filter Search = (%+v, %v), want empty", unindexed, err)
 	}
 
 	if err := drv.Index(ctx, "products", search.Document{
@@ -486,8 +545,10 @@ func TestMeilisearchHTTPContract(t *testing.T) {
 	}
 }
 
-// Indexing hooked to model changes through events runs asynchronously on the
-// job queue and respects transaction rollbacks via events.DispatchTx.
+// Indexing hooked to model changes through ID-only events reloads current DB
+// state asynchronously on the job queue, respects transaction rollbacks via
+// events.DispatchTx, removes drafts when unpublished, and never resurrects
+// deleted rows on retry.
 func TestEventDrivenQueuedIndexing(t *testing.T) {
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", ":memory:")
@@ -496,6 +557,10 @@ func TestEventDrivenQueuedIndexing(t *testing.T) {
 	}
 	db.SetMaxOpenConns(1)
 	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE articles (id TEXT PRIMARY KEY, title TEXT, body TEXT, published INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
 
 	q := jobs.NewSQLQueue(db, "default", jobs.DialectSQLite)
 	if err := q.Migrate(ctx); err != nil {
@@ -515,29 +580,25 @@ func TestEventDrivenQueuedIndexing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	type ArticleSaved struct {
-		ID        string
-		Title     string
-		Body      string
-		Published bool
-	}
-	type ArticleDeleted struct {
+	type ArticleChanged struct {
 		ID string
 	}
 
 	bus := events.New(jm)
-	search.IndexOnEvent(bus, "search.articles.index", drv, "articles", func(ctx context.Context, e ArticleSaved) (search.Document, bool, error) {
-		if !e.Published {
-			return search.Document{}, false, nil
+	search.IndexOnEvent(bus, "search.articles.sync", drv, "articles", func(ctx context.Context, e ArticleChanged) (search.Document, bool, error) {
+		var (
+			title, body string
+			published   int
+		)
+		err := db.QueryRowContext(ctx, `SELECT title, body, published FROM articles WHERE id = ?`, e.ID).Scan(&title, &body, &published)
+		if errors.Is(err, sql.ErrNoRows) || published == 0 {
+			// Returning ok=false with ID removes unpublished or deleted records.
+			return search.Document{ID: e.ID}, false, nil
 		}
-		return search.Document{
-			ID:    e.ID,
-			Title: e.Title,
-			Body:  e.Body,
-		}, true, nil
-	})
-	search.DeleteOnEvent(bus, "search.articles.delete", drv, "articles", func(ctx context.Context, e ArticleDeleted) (string, error) {
-		return e.ID, nil
+		if err != nil {
+			return search.Document{}, false, err
+		}
+		return search.Document{ID: e.ID, Title: title, Body: body}, true, nil
 	})
 
 	// 1. Rolled-back transaction must NOT enqueue indexing.
@@ -545,28 +606,25 @@ func TestEventDrivenQueuedIndexing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := events.DispatchTx(ctx, tx, bus, ArticleSaved{
-		ID: "rolled-back", Title: "Ghost Article", Body: "Never committed", Published: true,
-	}); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO articles VALUES ('rolled-back', 'Ghost Article', 'Never committed', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.DispatchTx(ctx, tx, bus, ArticleChanged{ID: "rolled-back"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 
-	// 2. Committed transaction enqueues indexing, and draft is ignored by toDoc.
+	// 2. Committed transaction enqueues indexing for published article.
 	tx2, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := events.DispatchTx(ctx, tx2, bus, ArticleSaved{
-		ID: "art-1", Title: "Queued Search Indexing", Body: "Driven by domain events.", Published: true,
-	}); err != nil {
+	if _, err := tx2.ExecContext(ctx, `INSERT INTO articles VALUES ('art-1', 'Queued Search Indexing', 'Driven by domain events.', 1)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := events.DispatchTx(ctx, tx2, bus, ArticleSaved{
-		ID: "art-draft", Title: "Unpublished Queued Draft", Body: "Should not appear.", Published: false,
-	}); err != nil {
+	if err := events.DispatchTx(ctx, tx2, bus, ArticleChanged{ID: "art-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx2.Commit(); err != nil {
@@ -587,20 +645,52 @@ func TestEventDrivenQueuedIndexing(t *testing.T) {
 		return err == nil && res.Total == 1 && res.Hits[0].ID == "art-1"
 	})
 
-	// Rolled-back and draft articles must not exist in index.
-	ghost, err := drv.Search(ctx, "articles", search.Query{Text: "ghost"})
-	if err != nil || ghost.Total != 0 {
-		t.Fatalf("rolled-back article appeared in search: %+v, err=%v", ghost, err)
-	}
-
-	// 3. Delete event removes art-1 asynchronously.
-	if err := events.Dispatch(ctx, bus, ArticleDeleted{ID: "art-1"}); err != nil {
+	// 3. Unpublishing art-1 (published -> draft) removes it from search!
+	if _, err := db.ExecContext(ctx, `UPDATE articles SET published = 0 WHERE id = 'art-1'`); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "art-1 deleted via queued event", func() bool {
+	if err := events.Dispatch(ctx, bus, ArticleChanged{ID: "art-1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "unpublished art-1 removed from search", func() bool {
 		res, err := drv.Search(ctx, "articles", search.Query{Text: "queued"})
 		return err == nil && res.Total == 0
 	})
+
+	// 4. Re-publish, index, then delete row from DB and dispatch ArticleChanged:
+	// a delayed/retried change event after deletion removes instead of resurrecting.
+	if _, err := db.ExecContext(ctx, `UPDATE articles SET published = 1 WHERE id = 'art-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.Dispatch(ctx, bus, ArticleChanged{ID: "art-1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "republished art-1 indexed", func() bool {
+		res, err := drv.Search(ctx, "articles", search.Query{Text: "queued"})
+		return err == nil && res.Total == 1
+	})
+	if _, err := db.ExecContext(ctx, `DELETE FROM articles WHERE id = 'art-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.Dispatch(ctx, bus, ArticleChanged{ID: "art-1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "deleted art-1 removed without resurrection", func() bool {
+		res, err := drv.Search(ctx, "articles", search.Query{Text: "queued"})
+		return err == nil && res.Total == 0
+	})
+
+	// 5. Reindex backfills documents in batches.
+	if err := search.Reindex(ctx, drv, "articles", []search.Document{
+		{ID: "bf-1", Title: "Backfilled Alpha", Body: "First backfilled doc."},
+		{ID: "bf-2", Title: "Backfilled Beta", Body: "Second backfilled doc."},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bf, err := drv.Search(ctx, "articles", search.Query{Text: "backfilled"})
+	if err != nil || bf.Total != 2 {
+		t.Fatalf("Reindex search = (%+v, %v), want 2 hits", bf, err)
+	}
 }
 
 func TestSQLMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {

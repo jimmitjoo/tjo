@@ -2,28 +2,111 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"${APP_NAME}/data"
 
+	"github.com/jimmitjoo/tjo/events"
 	"github.com/jimmitjoo/tjo/search"
 	"github.com/jimmitjoo/tjo/validate"
 )
 
 const postsSearchIndex = "posts"
 
-func (h *Handlers) postSearch(ctx context.Context) (*search.SQLDriver, error) {
-	drv, err := search.NewSQL(h.App.Data.DB.Pool, search.DialectForType(h.App.Config.Database.Type))
+// PostChanged carries only the post ID so the queued indexer reloads the
+// latest row from the database and deletes it from the index if removed.
+type PostChanged struct {
+	ID int
+}
+
+var (
+	postSearchMu      sync.Mutex
+	postSearchDrivers = map[*sql.DB]*search.SQLDriver{}
+)
+
+// InitPostSearch migrates the search tables once at startup and registers the
+// queued event listener that keeps the posts index in sync.
+func (h *Handlers) InitPostSearch(ctx context.Context) error {
+	if h.App == nil || h.App.Data.DB.Pool == nil {
+		return nil
+	}
+	db := h.App.Data.DB.Pool
+
+	postSearchMu.Lock()
+	if _, ok := postSearchDrivers[db]; ok {
+		postSearchMu.Unlock()
+		return nil
+	}
+	postSearchMu.Unlock()
+
+	drv, err := search.NewSQL(db, search.DialectForType(h.App.Config.Database.Type))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := drv.Migrate(ctx); err != nil {
-		return nil, err
+		return err
+	}
+
+	postSearchMu.Lock()
+	if _, exists := postSearchDrivers[db]; !exists {
+		postSearchDrivers[db] = drv
+		if h.App.Events != nil && h.App.Background.Jobs != nil {
+			search.IndexOnEvent(h.App.Events, "blog.posts.sync", drv, postsSearchIndex,
+				func(ctx context.Context, e PostChanged) (search.Document, bool, error) {
+					post, err := h.Models.Posts.Get(ctx, e.ID)
+					if errors.Is(err, sql.ErrNoRows) || post == nil {
+						return search.Document{ID: strconv.Itoa(e.ID)}, false, nil
+					}
+					if err != nil {
+						return search.Document{}, false, err
+					}
+					return postDocument(*post), true, nil
+				},
+			)
+		}
+	}
+	postSearchMu.Unlock()
+	return nil
+}
+
+func (h *Handlers) postSearchDriver() (*search.SQLDriver, error) {
+	if h.App == nil || h.App.Data.DB.Pool == nil {
+		return nil, errors.New("search: database not configured")
+	}
+	postSearchMu.Lock()
+	drv := postSearchDrivers[h.App.Data.DB.Pool]
+	postSearchMu.Unlock()
+	if drv == nil {
+		if err := h.InitPostSearch(context.Background()); err != nil {
+			return nil, err
+		}
+		postSearchMu.Lock()
+		drv = postSearchDrivers[h.App.Data.DB.Pool]
+		postSearchMu.Unlock()
 	}
 	return drv, nil
+}
+
+// ReindexPosts backfills all existing posts into the search index.
+func (h *Handlers) ReindexPosts(ctx context.Context) error {
+	drv, err := h.postSearchDriver()
+	if err != nil {
+		return err
+	}
+	posts, err := h.Models.Posts.GetAll(ctx)
+	if err != nil {
+		return err
+	}
+	docs := make([]search.Document, 0, len(posts))
+	for _, p := range posts {
+		docs = append(docs, postDocument(*p))
+	}
+	return search.Reindex(ctx, drv, postsSearchIndex, docs)
 }
 
 func postDocument(p data.Post) search.Document {
@@ -75,7 +158,7 @@ func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
 		err   error
 	)
 	if query != "" {
-		drv, sErr := h.postSearch(r.Context())
+		drv, sErr := h.postSearchDriver()
 		if sErr != nil {
 			h.App.Logging.Logger.Error(sErr.Error())
 			h.App.Error500(w, r)
@@ -154,7 +237,7 @@ func (h *Handlers) PostsNew(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// PostsCreate creates a new post
+// PostsCreate creates a new post and queues search indexing via events.
 func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 	form, ok := h.bindPost(w, r, 0, "/posts/new")
 	if !ok {
@@ -173,10 +256,9 @@ func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 		h.App.Error500(w, r)
 		return
 	}
-	post.ID = id
-	if drv, err := h.postSearch(r.Context()); err == nil {
-		if err := drv.Index(r.Context(), postsSearchIndex, postDocument(post)); err != nil {
-			h.App.Logging.Logger.Warn("search: could not index new post", map[string]interface{}{"post_id": id, "error": err.Error()})
+	if h.App.Events != nil {
+		if err := events.Dispatch(r.Context(), h.App.Events, PostChanged{ID: id}); err != nil {
+			h.App.Logging.Logger.Warn("search: could not enqueue post index job", map[string]interface{}{"post_id": id, "error": err.Error()})
 		}
 	}
 
@@ -210,7 +292,7 @@ func (h *Handlers) PostsEdit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// PostsUpdate updates an existing post
+// PostsUpdate updates an existing post and queues search reindexing via events.
 func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
@@ -236,9 +318,9 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 		h.App.Error500(w, r)
 		return
 	}
-	if drv, err := h.postSearch(r.Context()); err == nil {
-		if err := drv.Index(r.Context(), postsSearchIndex, postDocument(post)); err != nil {
-			h.App.Logging.Logger.Warn("search: could not reindex updated post", map[string]interface{}{"post_id": id, "error": err.Error()})
+	if h.App.Events != nil {
+		if err := events.Dispatch(r.Context(), h.App.Events, PostChanged{ID: id}); err != nil {
+			h.App.Logging.Logger.Warn("search: could not enqueue post reindex job", map[string]interface{}{"post_id": id, "error": err.Error()})
 		}
 	}
 
@@ -246,7 +328,7 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/posts", http.StatusSeeOther)
 }
 
-// PostsDelete deletes a post
+// PostsDelete deletes a post and queues search index removal via events.
 func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
@@ -260,9 +342,9 @@ func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 		h.App.Error500(w, r)
 		return
 	}
-	if drv, err := h.postSearch(r.Context()); err == nil {
-		if err := drv.Delete(r.Context(), postsSearchIndex, strconv.Itoa(id)); err != nil {
-			h.App.Logging.Logger.Warn("search: could not delete post from index", map[string]interface{}{"post_id": id, "error": err.Error()})
+	if h.App.Events != nil {
+		if err := events.Dispatch(r.Context(), h.App.Events, PostChanged{ID: id}); err != nil {
+			h.App.Logging.Logger.Warn("search: could not enqueue post delete job", map[string]interface{}{"post_id": id, "error": err.Error()})
 		}
 	}
 
