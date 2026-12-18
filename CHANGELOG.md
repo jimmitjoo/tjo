@@ -42,6 +42,17 @@ major version is 0, breaking changes may land in a minor release.
   `Reconcile` so total-only providers keep `refunded_amount` accurate. Swish
   (`trackedRefundDriver`) retains its own settle-window and proof-of-absence
   path.
+- **Payments: total-only `charge.refunded` after failed refunds (`#231`)**:
+  when a total-only `charge.refunded` webhook arrives for an intent with a
+  prior failed or canceled provider refund, or when a refund transitions to
+  failed or canceled after an earlier total-only refund snapshot,
+  `payments.Manager.ApplyWebhook` now queries `FetchIntent` to obtain the
+  provider's per-refund list so out-of-band (dashboard) refunds are recorded
+  accurately without resurrecting stale failed refunds. Transient
+  `FetchIntent` failures return an error for webhook retry; permanent errors
+  (such as 403/404 on restricted Stripe keys without PaymentIntent read
+  access) log a warning and fall back to the local total path instead of
+  dropping the webhook.
 
 ### Security
 
