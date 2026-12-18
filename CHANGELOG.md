@@ -7,6 +7,28 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-18
+
+Background work at scale: scheduled tasks that run once across instances,
+jobs that are unique, batched or enqueued inside a transaction, events with
+listeners that only act after commit, notifications over several channels,
+and mail templates compiled into the binary.
+
+### Upgrading from v0.18.x
+
+1. `go get github.com/jimmitjoo/tjo@v0.19.0` and
+   `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.19.0`. Nothing has to
+   change: the new tables and columns (`tjo_job_batches`, the unique key on
+   `tjo_jobs`, the scheduler's state) are created at start.
+2. **Rolling deploy:** drain workers from before v0.19.0 before dispatching job
+   batches, because they do not update batch counters (#152).
+3. **Optional:** move mail templates from `email/` to `views/mail/` so they are
+   embedded in the binary (docs/mail.md), and mount the previews in
+   `routes.go` with `a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())`.
+   Move cron jobs that must run on one instance from `Background.ScheduleCron`
+   (local time, every instance) to `app.Schedule` (UTC, `OnOneInstance`), see
+   docs/scheduling.md.
+
 ### Added
 
 - **Events and listeners (`#153`)**: package `events` and `app.Events`.
