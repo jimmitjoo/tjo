@@ -1,0 +1,19 @@
+package listeners
+
+import (
+	"context"
+
+	"$APPURL$/events"
+)
+
+// On$NAME$ reacts to events.$NAME$. Register it once at start, for instance in
+// bootstrap.go, either to run in the request or as a job:
+//
+//	tjoevents.Listen(app.Events, listeners.On$NAME$)
+//	tjoevents.ListenQueued(app.Events, "on-$KEBAB$", listeners.On$NAME$)
+//
+// (tjoevents is github.com/jimmitjoo/tjo/events, imported under that name
+// beside this application's own events package.)
+func On$NAME$(ctx context.Context, e events.$NAME$) error {
+	return nil
+}

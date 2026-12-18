@@ -9,6 +9,12 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Events and listeners (`#153`)**: package `events` and `app.Events`.
+  `Listen` runs a typed listener in the request, `ListenQueued` as a job;
+  `Dispatch` runs every listener and joins their errors (a panic is an
+  error), and `DispatchTx` enqueues queued listeners in the caller's
+  transaction so they run only after it commits. `tjo make event` and
+  `tjo make listener` generate both sides. See docs/events.md.
 - **Notifications (`#154`)**: package `notify` sends one notification over
   mail (through `app.SendMail`), SMS, the database (`tjo_notifications`, with
   `Unread` and `MarkRead`) and a webhook. `Send` delivers now; `Queue` makes

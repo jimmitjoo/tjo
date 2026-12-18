@@ -19,6 +19,7 @@ import (
 	"github.com/gomodule/redigo/redis"
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/config"
+	"github.com/jimmitjoo/tjo/events"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/render"
@@ -64,6 +65,10 @@ type Tjo struct {
 	// WithoutOverlapping, job queue dispatch and missed-run recovery. Backed by
 	// Data.Cache (when it implements cache.Locker) and Background.Jobs.
 	Schedule *scheduler.Scheduler
+
+	// Events dispatches events to their listeners; queued listeners run on
+	// Background.Jobs. See the events package.
+	Events *events.Dispatcher
 
 	// Modules (opt-in components)
 	Modules *ModuleRegistry
@@ -279,6 +284,8 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	}
 
 	g.createRenderer()
+
+	g.Events = events.New(g.Background.Jobs)
 
 	if g.Data.DB.Pool != nil {
 		g.Validate = validate.New(validate.WithDB(g.Data.DB.Pool, g.Config.Database.Type))

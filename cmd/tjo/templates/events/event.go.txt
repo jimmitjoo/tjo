@@ -1,0 +1,9 @@
+package events
+
+// $NAME$ is dispatched when ... Its fields are what listeners need, exported
+// so a queued listener can receive it as JSON:
+//
+//	tjoevents.Dispatch(ctx, app.Events, events.$NAME${...})
+//	tjoevents.DispatchTx(ctx, tx, app.Events, events.$NAME${...}) // queued listeners only after commit
+type $NAME$ struct {
+}
