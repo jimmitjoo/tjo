@@ -2550,4 +2550,105 @@ func TestOffSessionRenewalInvariantCoversI1I3I5I6I7(t *testing.T) {
 			t.Fatalf("J1: active intent %s is refunded (%d)", activeIn.ID, activeIn.RefundedAmount.Amount)
 		}
 	})
+
+	t.Run("J8_staging_processing_renewal_does_not_overwrite_open_checkout", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, models, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		loginAs(t, app, 1)
+		_, out := subscribeJSON(t, app, "pro", "j8-init")
+		in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_j8_init","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_j8"}}}`,
+			in1.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_j8_init")
+
+		var checkoutID string
+		stripeSrv.mu.Lock()
+		stripeSrv.offSessionMode = "processing"
+		stripeSrv.onOffSession = func() {
+			stripeSrv.mu.Lock()
+			stripeSrv.onOffSession = nil
+			stripeSrv.mu.Unlock()
+			_, starterOut := subscribeJSON(t, app, "starter", "j8-open-starter")
+			checkoutID, _ = starterOut["intent_id"].(string)
+		}
+		stripeSrv.mu.Unlock()
+
+		app.Travel(32 * 24 * time.Hour)
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("ExpireOverdue: %v", err)
+		}
+		if checkoutID == "" {
+			t.Fatal("expected open starter checkout intent ID")
+		}
+		starterIn, err := h.Payments.GetIntent(ctx, checkoutID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_j8_starter","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":1900,"amount_received":1900,"currency":"usd","payment_method":"pm_j8"}}}`,
+			starterIn.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_j8_starter")
+
+		sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+		if sub.Status != string(data.SubStatusActive) || sub.PlanID != "starter" || sub.ActiveIntentID != checkoutID {
+			t.Fatalf("J8: open Starter checkout was lost after renewal staging: sub=%+v, want active starter with active_intent_id=%s", sub, checkoutID)
+		}
+	})
+
+	t.Run("J7b_refunded_pending_renewal_clears_and_never_wedges_team", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, models, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		loginAs(t, app, 1)
+		_, out := subscribeJSON(t, app, "pro", "j7b-init")
+		in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_j7b_init","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_j7b"}}}`,
+			in1.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_j7b_init")
+
+		stripeSrv.mu.Lock()
+		stripeSrv.offSessionMode = "processing"
+		stripeSrv.mu.Unlock()
+		app.Travel(32 * 24 * time.Hour)
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("ExpireOverdue: %v", err)
+		}
+		sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+		renID := sub.PendingIntentID
+		ren, _ := h.Payments.GetIntent(ctx, renID)
+
+		// Simulate a refunded renewal left staged as pending_intent_id.
+		if _, err := app.Data.DB.Pool.ExecContext(ctx, `UPDATE subscriptions SET pending_intent_id = 'pi_competing' WHERE id = ?`, sub.ID); err != nil {
+			t.Fatal(err)
+		}
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_j7b_settled","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_j7b"}}}`,
+			ren.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_j7b_settled")
+		if _, err := app.Data.DB.Pool.ExecContext(ctx, `UPDATE subscriptions SET pending_intent_id = ? WHERE id = ?`, renID, sub.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Sweep must clear the refunded pending_intent_id and Cancel/Free must succeed.
+		app.Travel(time.Hour)
+		_, _ = h.ExpireOverdue(ctx)
+		if code := cancelJSON(t, app); code != http.StatusOK {
+			t.Fatalf("J7b: cancel wedged with %d, want 200", code)
+		}
+		sub, _ = models.Subscriptions.GetByTeam(ctx, team.ID)
+		if sub.PendingIntentID != "" {
+			t.Fatalf("J7b: refunded pending_intent_id not cleared: %+v", sub)
+		}
+	})
 }
