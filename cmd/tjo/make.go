@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/gertd/go-pluralize"
 	"github.com/iancoleman/strcase"
 	"github.com/jimmitjoo/tjo/core"
+	"github.com/joho/godotenv"
 )
 
 // promptForDatabase asks the user to select a database if none is configured
@@ -56,6 +58,20 @@ func promptForDatabase() (string, error) {
 		color.Yellow("Warning: Could not update .env file: %v", err)
 	} else {
 		color.Green("Updated .env with DATABASE_TYPE=%s", dbType)
+		// Fill only empty process env vars from .env so subsequent steps in
+		// this command (such as doAuth's doMigrate) see the new DATABASE_TYPE
+		// and DATABASE_NAME without clobbering shell-exported values like
+		// DATABASE_PASS or DATABASE_HOST.
+		if vals, err := godotenv.Read(filepath.Join(getRootPath(), ".env")); err == nil {
+			for k, v := range vals {
+				if os.Getenv(k) == "" && v != "" {
+					_ = os.Setenv(k, v)
+				}
+			}
+		}
+		if reloaded, err := core.LoadCLIConfig(); err == nil {
+			cfg = reloaded
+		}
 	}
 
 	// Update cfg so subsequent operations use the new db type
@@ -66,10 +82,36 @@ func promptForDatabase() (string, error) {
 	return dbType, nil
 }
 
-// updateEnvDatabase updates the DATABASE_TYPE in the .env file
+// defaultDatabaseName derives the default database name from go.mod's module
+// path (last path segment, matching `tjo new`) or falls back to the directory
+// name when go.mod is absent.
+func defaultDatabaseName(rootPath string) string {
+	if data, err := os.ReadFile(filepath.Join(rootPath, "go.mod")); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "module ") {
+				mod := strings.TrimSpace(strings.TrimPrefix(line, "module "))
+				mod = strings.Trim(mod, `"`)
+				if idx := strings.LastIndex(mod, "/"); idx >= 0 {
+					mod = mod[idx+1:]
+				}
+				if mod != "" {
+					return strings.ToLower(mod)
+				}
+			}
+		}
+	}
+
+	abs, err := filepath.Abs(rootPath)
+	if err != nil {
+		return strings.ToLower(filepath.Base(rootPath))
+	}
+	return strings.ToLower(filepath.Base(abs))
+}
+
+// updateEnvDatabase updates the database settings in the .env file.
 func updateEnvDatabase(dbType string) error {
 	rootPath := getRootPath()
-	envFile := rootPath + "/.env"
+	envFile := filepath.Join(rootPath, ".env")
 
 	content, err := os.ReadFile(envFile)
 	if err != nil {
@@ -78,6 +120,8 @@ func updateEnvDatabase(dbType string) error {
 
 	lines := strings.Split(string(content), "\n")
 	updated := false
+	hasName := false
+	dbName := defaultDatabaseName(rootPath)
 
 	dbConfigs := map[string]struct {
 		host    string
@@ -96,6 +140,11 @@ func updateEnvDatabase(dbType string) error {
 		if strings.HasPrefix(line, "DATABASE_TYPE=") {
 			lines[i] = "DATABASE_TYPE=" + dbType
 			updated = true
+		} else if strings.HasPrefix(line, "DATABASE_NAME=") {
+			hasName = true
+			if strings.TrimSpace(strings.TrimPrefix(line, "DATABASE_NAME=")) == "" && dbName != "" {
+				lines[i] = "DATABASE_NAME=" + dbName
+			}
 		} else if strings.HasPrefix(line, "DATABASE_HOST=") && config.host != "" {
 			lines[i] = "DATABASE_HOST=" + config.host
 		} else if strings.HasPrefix(line, "DATABASE_PORT=") && config.port != "" {
@@ -107,6 +156,9 @@ func updateEnvDatabase(dbType string) error {
 
 	if !updated {
 		return errors.New(".env file does not contain DATABASE_TYPE")
+	}
+	if !hasName && dbName != "" {
+		lines = append(lines, "DATABASE_NAME="+dbName)
 	}
 
 	return os.WriteFile(envFile, []byte(strings.Join(lines, "\n")), 0644)

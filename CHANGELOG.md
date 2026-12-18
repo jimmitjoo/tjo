@@ -7,6 +7,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tjo make auth` database prompt leaves `DATABASE_NAME` empty (`#136`)**:
+  selecting a database at the interactive prompt now populates `DATABASE_NAME`
+  from `go.mod`'s module name (or directory name) when empty, matching
+  `tjo new -d`, and reloads `.env` into the CLI config so the subsequent auth
+  migration runs against the configured database rather than an empty path.
+
 ## [0.16.0] - 2026-12-18
 
 One logging pipeline for the application layer. The core, the HTTP server's
