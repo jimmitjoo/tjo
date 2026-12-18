@@ -9,6 +9,11 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Notifications (`#154`)**: package `notify` sends one notification over
+  mail (through `app.SendMail`), SMS, the database (`tjo_notifications`, with
+  `Unread` and `MarkRead`) and a webhook. `Send` delivers now; `Queue` makes
+  one job per channel so a failing channel is retried alone. Text is rendered
+  in the recipient's locale. See docs/notifications.md.
 - **Mail templates in the views (`#155`)**: `app.SendMail(ctx, msg)` renders
   `views/mail/<Template>.html` (with `views/mail/layout.html`) and the optional
   `.txt`, escapes the HTML part, and sends through the configured mailer.
