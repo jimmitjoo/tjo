@@ -610,15 +610,25 @@ func TestRetryAfterDeclineResubscribeAfterCancelAnd3DSRedirect(t *testing.T) {
 	}
 	waitUntil(t, "free team returns to free after failed payment", func() bool {
 		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
-		return err == nil && s.Status == string(data.SubStatusFree) && s.PendingIntentID == ""
+		return err == nil && s.Status == string(data.SubStatusFree) && s.PendingIntentID == id1
 	})
 
-	// 2. Retrying Subscribe immediately creates a NEW intent instead of 409 forever.
+	// 2. Retrying Subscribe cancels the old failed intent at Stripe and creates a NEW intent.
 	code2, out2 := subscribeJSON(t, app, "pro", "")
 	if code2 != http.StatusOK || out2["intent_id"] == id1 {
 		t.Fatalf("retry subscribe after decline = %d %v, want 200 with new intent", code2, out2)
 	}
 	id2 := out2["intent_id"].(string)
+
+	// External return_url must be rejected (same-origin relative paths only).
+	badRet := httptest.NewRequest(http.MethodPost, "/team/acme/billing/confirm",
+		strings.NewReader(fmt.Sprintf(`{"intent_id":%q,"payment_method_id":"pm_card_visa","return_url":"https://evil.example/steal"}`, id2)))
+	badRet.Header.Set("Content-Type", "application/json")
+	badRet.Header.Set("Accept", "application/json")
+	badRet.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if res := app.Do(badRet); res.Code != http.StatusBadRequest {
+		t.Fatalf("external return_url = %d, want 400", res.Code)
+	}
 
 	// 3. HTML Confirm with 3DS next_action follows RedirectURL with 303.
 	stripeSrv.mu.Lock()
@@ -763,4 +773,177 @@ func TestSubscriptionExpiryTransitionsToPastDueAndResubscribeRestores(t *testing
 		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
 		return err == nil && s.Status == string(data.SubStatusActive) && s.IsProAt(app.Now())
 	})
+}
+
+// Regression (Blocker 7): checkout page sets Stripe CSP (script-src, frame-src,
+// connect-src) and loads /public/js/billing-checkout.js with no inline script.
+func TestCheckoutPageSetsStripeCSPAndNoInlineScript(t *testing.T) {
+	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_csp_check")
+	stripeSrv := newFakeStripeServer(t)
+	app, _, _, _ := setupBillingApp(t, stripeSrv)
+	loginAs(t, app, 1)
+
+	res := app.Post("/team/acme/billing/subscribe/pro", url.Values{"idempotency_key": {"csp-key-1"}})
+	if res.Code != http.StatusOK {
+		t.Fatalf("HTML subscribe/pro = %d: %s", res.Code, res.Body.String())
+	}
+	csp := res.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"script-src 'self' https://js.stripe.com",
+		"frame-src 'self' https://js.stripe.com https://hooks.stripe.com",
+		"connect-src 'self' https://api.stripe.com",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("checkout CSP missing %q: %q", want, csp)
+		}
+	}
+	body := res.Body.String()
+	if !strings.Contains(body, `src="https://js.stripe.com/v3/"`) || !strings.Contains(body, `src="/public/js/billing-checkout.js"`) {
+		t.Errorf("checkout HTML missing external Stripe/checkout scripts:\n%s", body)
+	}
+	if strings.Contains(body, "<script>") {
+		t.Errorf("checkout HTML must not contain inline <script> blocks:\n%s", body)
+	}
+}
+
+// Regression (Blocker A): an abandoned never-confirmed checkout (Stripe
+// requires_payment_method -> local StatusPending) is canceled at Stripe rather
+// than locking cancel and plan switches with 409 forever.
+func TestAbandonedCheckoutCanBeCanceledAndSwitched(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+	loginAs(t, app, 1)
+
+	// Activate Pro first.
+	code, out := subscribeJSON(t, app, "pro", "ab-act")
+	if code != http.StatusOK {
+		t.Fatalf("subscribe = %d", code)
+	}
+	in, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+	okPayload := []byte(fmt.Sprintf(`{"id":"evt_ab_ok","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, in.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, okPayload); res.Code != http.StatusAccepted {
+		t.Fatalf("webhook = %d", res.Code)
+	}
+	waitUntil(t, "pro active", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.IsProAt(app.Now())
+	})
+
+	// Open Starter checkout and abandon it without confirming.
+	code2, _ := subscribeJSON(t, app, "starter", "ab-abandon")
+	if code2 != http.StatusOK {
+		t.Fatalf("open abandoned starter checkout = %d", code2)
+	}
+	app.Travel(7 * 24 * time.Hour)
+
+	// Cancel must call Stripe cancel and succeed (200), not 409!
+	if c := cancelJSON(t, app); c != http.StatusOK {
+		t.Fatalf("cancel after abandoned checkout = %d, want 200", c)
+	}
+	_, _, cancels, _, _ := stripeSrv.counts()
+	if cancels != 1 {
+		t.Fatalf("Stripe cancel calls = %d, want 1", cancels)
+	}
+}
+
+// Regression (Blocker B): after payment_failed, retrying on the SAME Stripe
+// PaymentIntent (second card in Payment Element) must still activate the plan.
+func TestDeclineThenRetrySameIntentActivatesPlan(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+	loginAs(t, app, 1)
+
+	code, out := subscribeJSON(t, app, "pro", "same-intent-retry")
+	if code != http.StatusOK {
+		t.Fatalf("subscribe = %d", code)
+	}
+	id := out["intent_id"].(string)
+	in, _ := h.Payments.GetIntent(ctx, id)
+
+	failPayload := []byte(fmt.Sprintf(`{"id":"evt_sir_fail","type":"payment_intent.payment_failed","data":{"object":{"id":%q,"status":"requires_payment_method","amount":4900,"amount_received":0,"currency":"usd"}}}`, in.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, failPayload); res.Code != http.StatusAccepted {
+		t.Fatalf("fail webhook = %d", res.Code)
+	}
+	waitUntil(t, "free after decline", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.Status == string(data.SubStatusFree) && s.PendingIntentID == id
+	})
+
+	// Second card on the same PaymentIntent succeeds -> Pro MUST activate!
+	okPayload := []byte(fmt.Sprintf(`{"id":"evt_sir_ok","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, in.ProviderID))
+	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, okPayload); res.Code != http.StatusAccepted {
+		t.Fatalf("ok webhook = %d", res.Code)
+	}
+	waitUntil(t, "pro activated on same-intent retry", func() bool {
+		s, err := models.Subscriptions.GetByTeam(ctx, team.ID)
+		return err == nil && s.IsProAt(app.Now())
+	})
+}
+
+// Regression (Should-fix C): SyncPendingActivations must continue healing
+// subsequent teams even when an earlier row fails.
+func TestSyncPendingActivationsContinuesPastRowError(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team1 := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+
+	// Create a second team owned by user 1.
+	if _, err := models.Teams.Insert(ctx, data.Team{Name: "Beta LLC", Slug: "beta", OwnerID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	team2, _ := models.Teams.GetBySlug(ctx, "beta")
+	loginAs(t, app, 1)
+
+	// Stage Pro checkout on both teams.
+	_, out1 := subscribeJSON(t, app, "pro", "sync-t1")
+	id1 := out1["intent_id"].(string)
+	in1, _ := h.Payments.GetIntent(ctx, id1)
+
+	r2 := httptest.NewRequest(http.MethodPost, "/team/beta/billing/subscribe/pro", nil)
+	r2.Header.Set("Accept", "application/json")
+	r2.Header.Set("X-CSRF-Token", app.CSRFToken())
+	r2.Header.Set("Idempotency-Key", "sync-t2")
+	res2 := app.Do(r2)
+	if res2.Code != http.StatusOK {
+		t.Fatalf("beta subscribe = %d", res2.Code)
+	}
+	var out2 map[string]any
+	_ = json.Unmarshal(res2.Body.Bytes(), &out2)
+	id2 := out2["intent_id"].(string)
+	in2, _ := h.Payments.GetIntent(ctx, id2)
+
+	// Block all subscription activations temporarily so both intents succeed while subscriptions stay pending.
+	db := app.Data.DB.Pool
+	if _, err := db.Exec(`CREATE TRIGGER block_both BEFORE UPDATE ON subscriptions WHEN NEW.status = 'active' BEGIN SELECT RAISE(ABORT, 'db fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for i, provID := range []string{in1.ProviderID, in2.ProviderID} {
+		p := []byte(fmt.Sprintf(`{"id":"evt_sync_c_%d","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, i, provID))
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, p)
+	}
+	waitUntil(t, "both intents succeeded", func() bool {
+		a, _ := h.Payments.GetIntent(ctx, id1)
+		b, _ := h.Payments.GetIntent(ctx, id2)
+		return a != nil && a.Status == payments.StatusSucceeded && b != nil && b.Status == payments.StatusSucceeded
+	})
+	_, _ = db.Exec(`DROP TRIGGER block_both`)
+
+	// Now fail ONLY team1's row; SyncPendingActivations must still heal team2!
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER block_t1 BEFORE UPDATE ON subscriptions WHEN NEW.team_id = %d AND NEW.status = 'active' BEGIN SELECT RAISE(ABORT, 'team1 fault'); END`, team1.ID)); err != nil {
+		t.Fatal(err)
+	}
+	healed, err := h.SyncPendingActivations(ctx)
+	_, _ = db.Exec(`DROP TRIGGER block_t1`)
+	if err == nil {
+		t.Fatal("expected error for team1 fault")
+	}
+	if healed != 1 {
+		t.Fatalf("healed = %d, want 1 (team2 must heal despite team1 error)", healed)
+	}
+	s2, _ := models.Subscriptions.GetByTeam(ctx, team2.ID)
+	if !s2.IsProAt(app.Now()) {
+		t.Fatalf("team2 was not healed: %+v", s2)
+	}
 }

@@ -36,6 +36,30 @@ var (
 	ErrPaymentInFlight = errors.New("billing: a payment is currently processing; wait for it to finish before changing or canceling your plan")
 )
 
+// StripeCheckoutCSP is the Content-Security-Policy applied to billing checkout
+// routes so Stripe.js and the Payment Element can load without relaxing CSP on
+// the rest of the application. Checkout logic lives in /public/js/billing-checkout.js
+// so script-src requires no 'unsafe-inline'.
+const StripeCheckoutCSP = "default-src 'self'; " +
+	"script-src 'self' https://js.stripe.com; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: https:; " +
+	"font-src 'self' data:; " +
+	"frame-src 'self' https://js.stripe.com https://hooks.stripe.com; " +
+	"connect-src 'self' https://api.stripe.com; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'none'; " +
+	"base-uri 'self'"
+
+// CheckoutCSPMiddleware overrides the response Content-Security-Policy header
+// on billing routes so Stripe.js Payment Element and 3DS frames are permitted.
+func CheckoutCSPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", StripeCheckoutCSP)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Option configures NewHandlers.
 type Option func(*config)
 
@@ -645,6 +669,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Security-Policy", StripeCheckoutCSP)
 	err = h.App.HTTP.Render.Page(w, r, "billing/checkout", struct {
 		Team           *data.Team
 		Plan           data.Plan
@@ -700,6 +725,15 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.App.HTTP.Session.Put(ctx, "error", "Payment method is required")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+	if returnURL != "" && (!strings.HasPrefix(returnURL, "/") || strings.HasPrefix(returnURL, "//")) {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "return_url must be a relative same-origin path"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Invalid return URL")
 		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 		return
 	}
@@ -830,22 +864,30 @@ func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 // SyncPendingActivations sweeps subscriptions that still hold a staged
 // pending_intent_id and applies any terminal payment outcome (succeeded or
 // failed) whose earlier OnEvent callback failed due to a transient DB error.
+// Per-row errors are logged and accumulated without aborting subsequent teams.
 func (h *Handlers) SyncPendingActivations(ctx context.Context) (int, error) {
 	pending, err := h.Models.Subscriptions.ListPendingIntents(ctx)
 	if err != nil {
 		return 0, err
 	}
 	healed := 0
+	var errs []error
 	for _, sub := range pending {
 		ok, err := h.syncTeamPendingIntent(ctx, sub)
 		if err != nil {
-			return healed, err
+			if errors.Is(err, statemachine.ErrStale) {
+				// Benign concurrent race with a webhook or another sweep.
+				continue
+			}
+			h.logError("billing: sync pending intent", err)
+			errs = append(errs, err)
+			continue
 		}
 		if ok {
 			healed++
 		}
 	}
-	return healed, nil
+	return healed, errors.Join(errs...)
 }
 
 func (h *Handlers) syncTeamPendingIntent(ctx context.Context, sub *data.Subscription) (bool, error) {
@@ -863,10 +905,8 @@ func (h *Handlers) syncTeamPendingIntent(ctx context.Context, sub *data.Subscrip
 		}
 		return true, nil
 	case payments.StatusFailed:
-		if err := h.failPendingIntent(ctx, intent); err != nil {
-			return false, err
-		}
-		return true, nil
+		changed, err := h.failPendingIntent(ctx, intent)
+		return changed, err
 	default:
 		return false, nil
 	}
@@ -933,7 +973,7 @@ func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
 			return
 		}
 		if ev.Intent.Status == payments.StatusFailed && ev.PreviousStatus != payments.StatusFailed {
-			if err := h.failPendingIntent(ctx, ev.Intent); err != nil {
+			if _, err := h.failPendingIntent(ctx, ev.Intent); err != nil {
 				h.logError("billing: fail pending intent", err)
 			}
 			return
@@ -991,44 +1031,57 @@ func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.I
 	return tx.Commit()
 }
 
-func (h *Handlers) failPendingIntent(ctx context.Context, intent *payments.Intent) error {
+func (h *Handlers) failPendingIntent(ctx context.Context, intent *payments.Intent) (bool, error) {
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	now := h.now()
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 
 	curStatus := data.SubscriptionStatus(sub.Status)
+	var transitioned bool
 	switch {
 	case curStatus == data.SubStatusPending && sub.PlanID == "free":
 		// A free team whose first upgrade payment failed returns to free,
 		// not past_due.
 		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusFree); err != nil {
-			return err
+			return false, err
 		}
+		transitioned = true
 	case curStatus == data.SubStatusPending || curStatus == data.SubStatusTrialing ||
 		(curStatus == data.SubStatusActive && (sub.CurrentPeriodEnd == nil || !now.Before(sub.CurrentPeriodEnd.UTC()))):
 		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusPastDue); err != nil {
-			return err
+			return false, err
 		}
+		transitioned = true
 	}
+	if !transitioned {
+		return false, nil
+	}
+	// Keep pending_plan_id and pending_intent_id attached because Stripe leaves
+	// a PaymentIntent payable (requires_payment_method) after payment_failed so
+	// the buyer can enter another card in the same Payment Element. They are
+	// cleared only once the intent succeeds or is explicitly canceled at Stripe.
 	if _, err := tx.ExecContext(ctx, h.rebind(`
 		UPDATE subscriptions
-		SET pending_plan_id = '', pending_intent_id = '', updated_at = ?
+		SET updated_at = ?
 		WHERE id = ? AND pending_intent_id = ?`),
 		now, sub.ID, intent.ID,
 	); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Handlers) cancelOnFullRefund(ctx context.Context, intent *payments.Intent) {
@@ -1090,9 +1143,11 @@ func (h *Handlers) ensureSubscription(ctx context.Context, teamID int) (*data.Su
 }
 
 // cancelPendingIntentBeforeChange ensures any staged pending_intent_id is
-// cleanly canceled at Stripe before clearing it locally. If the payment is
-// already processing or Stripe refuses cancellation, it returns
-// ErrPaymentInFlight so the customer is never charged without plan activation.
+// cleanly canceled at Stripe before clearing it locally. Because Stripe maps
+// requires_payment_method, requires_confirmation, and processing to
+// StatusPending (and keeps failed intents payable for retries), we always ask
+// Stripe to cancel non-canceled intents and treat only Stripe's refusal (for
+// example a processing or already-succeeded intent) as ErrPaymentInFlight.
 func (h *Handlers) cancelPendingIntentBeforeChange(ctx context.Context, sub *data.Subscription) error {
 	if sub == nil || sub.PendingIntentID == "" {
 		return nil
@@ -1102,14 +1157,10 @@ func (h *Handlers) cancelPendingIntentBeforeChange(ctx context.Context, sub *dat
 		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 	}
 	switch oldIntent.Status {
-	case payments.StatusCanceled, payments.StatusFailed:
+	case payments.StatusCanceled:
 		return nil
 	case payments.StatusSucceeded:
 		_ = h.activatePendingIntent(ctx, oldIntent)
-		return ErrPaymentInFlight
-	case payments.StatusPending:
-		// Stripe maps "processing" PaymentIntents to StatusPending and refuses
-		// cancellation; keep pending_intent_id intact until it settles.
 		return ErrPaymentInFlight
 	default:
 		if _, err := h.Payments.Cancel(ctx, sub.PendingIntentID); err != nil {

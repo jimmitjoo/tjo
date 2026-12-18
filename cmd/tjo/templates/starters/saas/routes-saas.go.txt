@@ -33,8 +33,11 @@ func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.
 			app.Logging.Logger.Warn("SaaS billing disabled: set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET to enable billing", map[string]any{
 				"error": err.Error(),
 			})
+			// Exempt /webhooks/stripe even in disabled mode so webhook callers
+			// receive 503 Service Unavailable rather than a 403 CSRF error.
+			app.ExemptCSRF("/webhooks/stripe")
 			disabled := func(w http.ResponseWriter, r *http.Request) {
-				http.Error(w, "Billing is not configured: set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET", http.StatusServiceUnavailable)
+				http.Error(w, "Billing is currently unavailable", http.StatusServiceUnavailable)
 			}
 			mux.Post("/webhooks/stripe", disabled)
 			mux.Route("/team/{team}", func(r chi.Router) {
@@ -59,12 +62,15 @@ func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.
 		r.Get("/", dashboardHandlers.TeamDashboard)
 		r.Get("/settings", dashboardHandlers.Settings)
 
-		// Billing routes
-		r.Get("/billing", billingHandlers.Plans)
-		r.Post("/billing/subscribe/{plan}", billingHandlers.Subscribe)
-		r.Post("/billing/confirm", billingHandlers.Confirm)
-		r.Post("/billing/cancel", billingHandlers.Cancel)
-		r.Get("/billing/invoices", billingHandlers.Invoices)
+		// Billing routes (with Stripe Payment Element CSP on checkout responses)
+		r.Group(func(br chi.Router) {
+			br.Use(billing.CheckoutCSPMiddleware)
+			br.Get("/billing", billingHandlers.Plans)
+			br.Post("/billing/subscribe/{plan}", billingHandlers.Subscribe)
+			br.Post("/billing/confirm", billingHandlers.Confirm)
+			br.Post("/billing/cancel", billingHandlers.Cancel)
+			br.Get("/billing/invoices", billingHandlers.Invoices)
+		})
 	})
 
 	return billingHandlers, nil

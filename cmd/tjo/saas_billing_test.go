@@ -105,6 +105,9 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 	if !foundUp {
 		t.Fatalf("expected sqlite create_saas_tables up migration in %v", migEntries)
 	}
+	if _, err := os.Stat(filepath.Join(appDir, "public", "js", "billing-checkout.js")); err != nil {
+		t.Fatalf("expected external Stripe checkout script public/js/billing-checkout.js: %v", err)
+	}
 
 	runGo := func(args ...string) {
 		t.Helper()
