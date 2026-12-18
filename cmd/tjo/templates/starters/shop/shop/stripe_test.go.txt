@@ -381,10 +381,10 @@ func TestStripeAFailureThenASuccessPays(t *testing.T) {
 	c.wantStatus(t, o, shop.OrderPaid)
 }
 
-// Stripe will not cancel a payment that is processing. The order keeps its
-// hold. Stripe also answers a cancel sent again with the same key with the
-// same refusal for 24 hours (#264), so the sweep renews the hold until then,
-// and cancels the order once Stripe lets the payment go.
+// Stripe will not cancel a payment that is processing: the order keeps its
+// hold. Each cancel is sent with a fresh key (#264), so once the payment
+// fails at the bank the next sweep cancels the order, rather than meeting
+// Stripe's cached refusal for a day.
 func TestStripeARefusedCancelKeepsTheHoldUntilStripeLetsGo(t *testing.T) {
 	c := newStripeCheckout(t)
 	ctx := context.Background()
@@ -393,23 +393,30 @@ func TestStripeARefusedCancelKeepsTheHoldUntilStripeLetsGo(t *testing.T) {
 	if err := c.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentInFlight) {
 		t.Fatalf("cancel: %v, want ErrPaymentInFlight", err)
 	}
-	// It fails at the bank, and the customer walks away.
-	c.st.setStatus(c.providerID(t, o), "requires_payment_method", 0)
+	c.wantStatus(t, o, shop.OrderPending)
+
+	// Still processing when the hold runs out: the sweep renews it.
 	c.clock.Travel(shop.HoldFor + time.Minute)
 	if res, err := c.s.SweepOrders(ctx); err != nil || res.Renewed != 1 {
-		t.Fatalf("sweep with the refusal still cached: %+v, %v; want the hold renewed", res, err)
+		t.Fatalf("sweep while processing: %+v, %v; want the hold renewed", res, err)
 	}
 	c.wantStatus(t, o, shop.OrderPending)
 	if n := c.available(t); n != 2 {
 		t.Errorf("available %d, want 2: the hold is kept", n)
 	}
-	c.clock.Travel(24 * time.Hour)
+
+	// It fails at the bank, and the customer walks away.
+	c.st.setStatus(c.providerID(t, o), "requires_payment_method", 0)
+	c.clock.Travel(shop.HoldFor + time.Minute)
 	if res, err := c.s.SweepOrders(ctx); err != nil || res.Cancelled != 1 {
-		t.Fatalf("sweep a day later: %+v, %v; want the order cancelled", res, err)
+		t.Fatalf("sweep once Stripe lets go: %+v, %v; want the order cancelled", res, err)
 	}
 	c.wantStatus(t, o, shop.OrderCancelled)
 	if pi := c.st.pi(c.providerID(t, o)); pi.Status != "canceled" {
 		t.Errorf("Stripe's payment is %s, want canceled", pi.Status)
+	}
+	if n := c.available(t); n != 3 {
+		t.Errorf("available %d, want 3: the stock is back", n)
 	}
 }
 

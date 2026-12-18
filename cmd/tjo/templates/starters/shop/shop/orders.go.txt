@@ -728,11 +728,10 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 		return ErrAlreadyPaid
 	}
 	if in.Status != payments.StatusCanceled {
-		// Until #264 is fixed the Manager sends one key for every cancel of
-		// a payment, and Stripe answers it with its first answer for 24
-		// hours: a refusal while the payment was processing is repeated
-		// that long. The order and its hold are kept meanwhile, which is
-		// safe: the payment may still go through.
+		// A refusal (the payment is being processed) keeps the order and
+		// its hold, which is safe: the payment may still go through. Each
+		// cancel goes out with a fresh key (#264), so the next try, by the
+		// customer or the sweep, asks Stripe again.
 		if in, err = s.Payments.Cancel(ctx, o.PaymentIntentID); err != nil {
 			return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 		}

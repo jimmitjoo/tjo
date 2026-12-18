@@ -154,12 +154,9 @@ reference there is `order:<public_id>`.
   cancel it, and cancels the order only when the provider confirms. A
   payment the provider will not cancel (it is being processed), or a
   provider that does not answer, gives 409 and keeps the order and its
-  stock. One that went through makes the order paid. The `payments`
-  Manager sends one idempotency key for every cancel of a payment (#264),
-  and Stripe answers a key with its first answer for 24 hours, so a cancel
-  refused while the payment was processing is refused again for a day even
-  if the payment failed meanwhile: the order stays pending and holds its
-  stock until then, which is safe, and is cancelled by the sweep after.
+  stock. One that went through makes the order paid. Each cancel is sent
+  with a fresh idempotency key (#264), so once a processing payment fails
+  the next sweep cancels the order and releases its stock.
 - **The sweep** runs every minute (`app.Schedule`). For each pending order
   past its hold it does what cancelling does; when the provider will not
   cancel, or does not answer, the payment may be in flight and the hold is
