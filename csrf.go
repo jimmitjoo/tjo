@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -172,7 +174,35 @@ func (g *Tjo) CSRF(next http.Handler) http.Handler {
 			// ParseForm consumes the body. Doing it here means a handler that
 			// calls it again sees the parsed values rather than an empty form,
 			// which is how the sanitised-output bug in #22 presented.
-			_ = r.ParseForm()
+			//
+			// For multipart bodies ParseForm leaves r.PostForm empty but
+			// non-nil, so PostFormValue would never parse the body and every
+			// upload form was refused (#241). Parse it here instead. Memory
+			// use is bounded by csrfMultipartMemory (larger files spill to
+			// temporary files) and the body size by the MaxRequestBytes layer
+			// mounted ahead of this middleware. A streaming handler that reads
+			// r.MultipartReader itself must send the token in X-CSRF-Token.
+			var err error
+			if isMultipartForm(r) {
+				parsedHere := r.MultipartForm == nil
+				err = r.ParseMultipartForm(csrfMultipartMemory)
+				// net/http only removes spilled files for the request it
+				// created, and this is a copy (SessionLoad calls
+				// WithContext), so remove them here once the handler is done.
+				// A form an earlier layer parsed is that layer's to remove.
+				if form := r.MultipartForm; parsedHere && form != nil {
+					defer func() { _ = form.RemoveAll() }()
+				}
+			} else {
+				err = r.ParseForm()
+			}
+			// A chunked body over the size cap is only discovered here. Say
+			// so, as RequestSizeMiddleware does for a known Content-Length,
+			// rather than blaming the token.
+			if maxErr := (*http.MaxBytesError)(nil); errors.As(err, &maxErr) {
+				http.Error(cw, "Request too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			submitted = r.PostFormValue(csrfFormField)
 		}
 
@@ -185,6 +215,17 @@ func (g *Tjo) CSRF(next http.Handler) http.Handler {
 		next.ServeHTTP(cw, r)
 		cw.writeCSRFHeader()
 	})
+}
+
+// csrfMultipartMemory is how much of a multipart body is held in memory while
+// reading the token; the rest spills to temporary files. It matches net/http's
+// default for FormFile. A variable only so tests can force a spill.
+var csrfMultipartMemory int64 = 32 << 20
+
+// isMultipartForm reports whether r carries a multipart/form-data body.
+func isMultipartForm(r *http.Request) bool {
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && mt == "multipart/form-data"
 }
 
 // ExemptCSRF exempts exact request paths (such as inbound webhook receivers

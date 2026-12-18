@@ -7,6 +7,18 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **CSRF on `multipart/form-data` forms (#241)**: the CSRF middleware now reads
+  the `csrf_token` field from multipart bodies. Before, every multipart form
+  POST (any file upload form, and admin panel forms with a file field) was
+  refused with 403 unless the token was sent in the `X-CSRF-Token` header.
+  Temporary files spilled while parsing are removed when the request ends,
+  and a chunked form body over the size cap now gets 413 rather than a CSRF
+  403.
+  A handler that streams the body itself with `r.MultipartReader` must still
+  send the token in `X-CSRF-Token`.
+
 ## [0.22.0] - 2026-12-18
 
 Commerce: VAT, stock reservation with order states, payments with Stripe,
