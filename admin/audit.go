@@ -116,15 +116,60 @@ func (a *Audit) Migrate(ctx context.Context) error {
 		)`
 	}
 
-	if _, err := a.db.ExecContext(ctx, ddl); err != nil {
-		return fmt.Errorf("admin: migrate audit: %w", err)
+	// Look first, create when missing, and look again when the create fails:
+	// several instances starting at once all migrate, and on PostgreSQL even
+	// CREATE TABLE IF NOT EXISTS can lose that race (duplicate pg_type), while
+	// MySQL has no CREATE INDEX IF NOT EXISTS at all.
+	index := a.table + "_record"
+	objects := []struct{ name, indexOn, ddl string }{
+		{name: a.table, ddl: ddl},
+		// The trail is read by record ("what happened to this row") far more
+		// often than by anything else.
+		{name: index, indexOn: a.table, ddl: `CREATE INDEX ` + index + ` ON ` + a.table + ` (resource, record_id)`},
 	}
+	for _, o := range objects {
+		exists, err := a.schemaHas(ctx, o.name, o.indexOn)
+		if err != nil {
+			return fmt.Errorf("admin: migrate audit: looking for %s: %w", o.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, failed := a.db.ExecContext(ctx, o.ddl); failed != nil {
+			if exists, err := a.schemaHas(ctx, o.name, o.indexOn); err == nil && exists {
+				continue
+			}
+			return fmt.Errorf("admin: migrate audit: %w", failed)
+		}
+	}
+	return nil
+}
 
-	// The trail is read by record ("what happened to this row") far more often
-	// than by anything else.
-	_, err := a.db.ExecContext(ctx,
-		`CREATE INDEX IF NOT EXISTS `+a.table+`_record ON `+a.table+` (resource, record_id)`)
-	return err
+// schemaHas reports whether the table, or with indexOn set the index on that
+// table, exists.
+func (a *Audit) schemaHas(ctx context.Context, name, indexOn string) (bool, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case a.driver == "postgres":
+		query, args = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, []any{name}
+	case a.driver == "mysql" && indexOn != "":
+		query = `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`
+		args = []any{indexOn, name}
+	case a.driver == "mysql":
+		query, args = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, []any{name}
+	case indexOn != "":
+		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, []any{name}
+	default:
+		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, []any{name}
+	}
+	var n int
+	if err := a.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // Record writes an entry.

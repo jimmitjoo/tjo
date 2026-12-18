@@ -9,6 +9,13 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Admin audit trail on MySQL, and at concurrent starts**: `Audit.Migrate`
+  ran `CREATE INDEX IF NOT EXISTS`, which MySQL does not have, so it failed on
+  MySQL every time (after creating the table) and an application that
+  migrates the trail at start could not start there. It also failed when
+  several instances migrated at once, on PostgreSQL, MySQL and MariaDB. It now
+  looks for the table and the index first, creates what is missing, and looks
+  again when a create loses the race.
 - **CSRF on `multipart/form-data` forms (#241)**: the CSRF middleware now reads
   the `csrf_token` field from multipart bodies. Before, every multipart form
   POST (any file upload form, and admin panel forms with a file field) was
