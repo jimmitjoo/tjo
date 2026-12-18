@@ -165,11 +165,13 @@
         <td style="white-space:nowrap">{{$.Ago .UpdatedAt}}</td>
         <td class="actions">
           <form method="POST" style="display:inline">
+            {{with $.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
             <input type="hidden" name="queue" value="{{.Queue}}">
             <input type="hidden" name="job" value="{{.ID}}">
             <button class="btn btn-sm" type="submit" name="action" value="retry">{{$.T "ops.retry"}}</button>
           </form>
           <form method="POST" style="display:inline" onsubmit="return confirm('{{$.T "ops.discard_confirm"}}')">
+            {{with $.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
             <input type="hidden" name="queue" value="{{.Queue}}">
             <input type="hidden" name="job" value="{{.ID}}">
             <button class="btn btn-sm btn-danger" type="submit" name="action" value="discard">{{$.T "ops.discard"}}</button>

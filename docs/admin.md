@@ -14,6 +14,9 @@ panel := admin.New(admin.Config{
     DB:         app.Data.DB.Pool,
     Driver:     app.Config.Database.Type,
     Authorizer: rules,          // see below; there is no permissive default
+    CSRFToken: func(r *http.Request) string {
+        return tjo.CSRFToken(app.HTTP.Session, r)
+    },
 })
 panel.Register(admin.Resource{Model: data.User{}, Table: "users"})
 
@@ -23,6 +26,13 @@ mux.Handle("/admin/", http.StripPrefix("/admin", panel.Handler("/admin")))
 That is a list with search, per-column filters, sorting and pagination, and a
 form with an input per column. Field types, labels and which columns are
 searchable are read off the struct.
+
+`CSRFToken` is what lets the panel's forms through tjo's CSRF middleware:
+every POST form it renders, and the ops dashboard's retry and discard forms,
+carries the token as a hidden `csrf_token` field. Mounted on the app's
+router without it, every create, update, delete and bulk action is refused
+with 403. A panel served outside that middleware can leave it out; it still
+refuses cross-origin writes on its own.
 
 ## It will not serve without an authorizer
 
@@ -184,6 +194,16 @@ panel.AddPage(admin.Page{
 
 `Body` returns HTML the panel wraps in its own chrome. `Content` is inserted
 without escaping, so a page rendering user input must escape it.
+
+A page with its own POST form renders the token with `admin.CSRFField(ctx)`,
+which is empty when the panel has no `CSRFToken`:
+
+```go
+Body: func(ctx admin.Context) (admin.Content, error) {
+    return `<form method="POST">` + admin.CSRFField(ctx) +
+        `<button name="month" value="2026-12">Regenerate</button></form>`, nil
+},
+```
 
 ## The ops dashboard
 

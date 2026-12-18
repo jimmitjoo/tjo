@@ -69,7 +69,9 @@ atomicity requirements are what a hand-written version gets wrong.
 ## admin
 
 ```go
-panel := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: rules})
+panel := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: rules,
+    // Without this, tjo's CSRF middleware refuses every admin write.
+    CSRFToken: func(r *http.Request) string { return tjo.CSRFToken(app.HTTP.Session, r) }})
 panel.Register(admin.Resource{Model: User{}, Table: "users"})
 mux.Handle("/admin/", http.StripPrefix("/admin", panel.Handler("/admin")))
 ```

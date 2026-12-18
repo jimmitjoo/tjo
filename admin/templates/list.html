@@ -43,6 +43,7 @@
 
   {{if .Rows}}
   <form method="POST" action="{{.BaseURL}}/bulk" id="bulk">
+{{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
     <div class="scroll">
       <table>
         <thead>

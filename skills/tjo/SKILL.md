@@ -72,7 +72,9 @@ here twice.
 ## The admin panel and the ops dashboard
 
 ```go
-panel := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: rules})
+panel := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: rules,
+    // Without this, tjo's CSRF middleware refuses every admin write.
+    CSRFToken: func(r *http.Request) string { return tjo.CSRFToken(app.HTTP.Session, r) }})
 panel.Register(admin.Resource{Model: User{}, Table: "users"})
 panel.AddPage(ops.Page(ops.Config{Recorder: recorder, Queues: queues}))
 mux.Handle("/admin/", http.StripPrefix("/admin", panel.Handler("/admin")))

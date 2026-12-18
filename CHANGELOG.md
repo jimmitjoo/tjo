@@ -18,6 +18,14 @@ major version is 0, breaking changes may land in a minor release.
   403.
   A handler that streams the body itself with `r.MultipartReader` must still
   send the token in `X-CSRF-Token`.
+- **Admin panel writes behind tjo's CSRF middleware (#242)**: the panel's
+  forms carried no CSRF token. Mounted on an app's router, every admin
+  create, update, delete and bulk action was refused with 403, and so were the
+  ops dashboard's retry and discard buttons. Set the new
+  `admin.Config.CSRFToken` to `func(r *http.Request) string { return
+  tjo.CSRFToken(app.HTTP.Session, r) }` and every POST form carries it as a
+  hidden `csrf_token` field. Custom pages render it with
+  `admin.CSRFField(ctx)`.
 
 ## [0.22.0] - 2026-12-18
 

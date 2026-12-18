@@ -10,6 +10,7 @@
 {{with index .Problems ""}}<div class="note">{{.}}</div>{{end}}
 
 <form method="POST" action="{{.Action}}" {{if .HasFiles}}enctype="multipart/form-data"{{end}}>
+{{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
   <div class="card">
     <div class="fields">
       {{range .Inputs}}
@@ -105,6 +106,7 @@
 
 {{if .CanDelete}}
 <form method="POST" action="{{.Action}}/delete" onsubmit="return confirm('{{.T "admin.delete_confirm" "resource" (.Singular .Resource)}}')">
+{{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
   <div class="card"><div class="bar">
     <button class="btn btn-danger" type="submit">{{.T "admin.delete_this" "resource" (.Singular .Resource)}}</button>
     <span class="count">{{.T "admin.permanent"}}</span>

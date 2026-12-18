@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -518,5 +519,43 @@ func TestWebhookDeliveriesAreShownInOpsDashboardWithoutSecrets(t *testing.T) {
 	}
 	if strings.Contains(body, "ops_query_secret") || strings.Contains(body, "SECRET_PATH") {
 		t.Fatalf("ops page leaked URL path or query token!")
+	}
+}
+
+// The retry and discard forms carry the panel's CSRF token, or a panel behind
+// tjo's CSRF middleware refuses them (#242).
+func TestFailedJobFormsCarryTheCSRFToken(t *testing.T) {
+	db := testDB(t)
+	queue := testQueue(t, db)
+	ctx := context.Background()
+
+	job := jobs.NewJob("boom", "default", nil)
+	job.MaxAttempts = 1
+	if err := queue.Push(job); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := queue.TryPop(ctx, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Fail(ctx, claimed, errors.New("boom")); err != nil {
+		t.Fatal(err)
+	}
+
+	panel := admin.New(admin.Config{
+		Authorizer: admin.AllowAll, Title: "Ops Test",
+		CSRFToken: func(*http.Request) string { return "tok-ops" },
+	})
+	panel.AddPage(Page(Config{Queues: []*jobs.SQLQueue{queue}}))
+	body := get(t, panel.Handler("/_admin"), "/p/ops").Body.String()
+
+	forms := regexp.MustCompile(`(?is)<form method="POST".*?</form>`).FindAllString(body, -1)
+	if len(forms) != 2 {
+		t.Fatalf("%d POST forms rendered, want 2 (retry and discard)", len(forms))
+	}
+	for _, f := range forms {
+		if !strings.Contains(f, `name="csrf_token" value="tok-ops"`) {
+			t.Errorf("a failed-job form has no CSRF token:\n%s", f)
+		}
 	}
 }

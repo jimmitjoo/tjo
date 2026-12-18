@@ -200,6 +200,7 @@ type dashboard struct {
 
 	Window            string
 	Profiler          bool
+	CSRF              string
 	Errors            []ErrorGroup
 	Requests          []Timing
 	Queries           []Timing
@@ -280,7 +281,7 @@ func render(ctx admin.Context, cfg Config) (admin.Content, error) {
 	}
 
 	printer := i18n.From(ctx)
-	data := dashboard{p: printer, Notes: map[string]string{}, Profiler: cfg.Profiler}
+	data := dashboard{p: printer, Notes: map[string]string{}, Profiler: cfg.Profiler, CSRF: admin.CSRFToken(ctx)}
 
 	// Errors, slow requests, slow queries.
 	if cfg.Recorder == nil {
