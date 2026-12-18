@@ -468,11 +468,12 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			// Exceed lockTTL so the lock must be extended to stay held. The TTL
-			// is 400ms, not a few tens: the renewer gives up a sixth of the TTL
-			// before expiry, and a database round trip on a loaded CI runner
-			// (MySQL especially) can take longer than 60ms.
+			// is 1.2s, so each renewal has 600ms before the renewer gives up (a
+			// sixth of the TTL before expiry). With 400ms that budget was 200ms,
+			// and a stalled CI runner exceeded it on SQLite and MySQL at once
+			// (#232).
 			select {
-			case <-time.After(900 * time.Millisecond):
+			case <-time.After(2400 * time.Millisecond):
 			case <-r.Context().Done():
 				t.Errorf("handler context cancelled unexpectedly: %v", context.Cause(r.Context()))
 				w.WriteHeader(http.StatusInternalServerError)
@@ -480,7 +481,7 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"slow":true}`))
-		}, WithIdempotencyLockTTL(400*time.Millisecond), WithIdempotencyConcurrentWait(0))
+		}, WithIdempotencyLockTTL(1200*time.Millisecond), WithIdempotencyConcurrentWait(0))
 
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
@@ -492,7 +493,7 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 
 		// Wait past the initial lockTTL: the lock must still be held, so the
 		// duplicate gets 409.
-		time.Sleep(550 * time.Millisecond)
+		time.Sleep(1500 * time.Millisecond)
 		reqDup := authPost("/orders", `{}`, "slow-1", "alice")
 		recDup := httptest.NewRecorder()
 		r.ServeHTTP(recDup, reqDup)
@@ -1029,18 +1030,25 @@ func TestIdempotencyRenewsFromWhenTheLockWasTaken(t *testing.T) {
 	if err := sc.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// The lock lives 300ms; the read after it is taken costs 220ms, so a
-	// renewal timed from after that read (220 + 100ms) comes too late.
-	store := &slowRecheck{SQLCache: sc, delay: 220 * time.Millisecond}
+	// The lock lives 3.6s and renewals come every 1.2s. The read after the
+	// lock is taken costs 2.5s, so a renewal timed from after that read
+	// (2.5 + 1.2 = 3.7s) comes after the lock expired. Timed from when the
+	// lock was taken, the first renewal is due at once and has until 3.0s
+	// (the renewer gives up a sixth of the TTL early): 500ms of slack. With
+	// a 300ms TTL that slack was 30ms, which a loaded CI runner exceeded
+	// (#232). A stall only makes the old timing's renewal later, so the
+	// detection side needs no slack. The handler runs to 4.0s, past 3.7s,
+	// so the old timing would cancel it.
+	store := &slowRecheck{SQLCache: sc, delay: 2500 * time.Millisecond}
 
 	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(1500 * time.Millisecond):
 		case <-r.Context().Done():
 			t.Errorf("handler cancelled: %v", context.Cause(r.Context()))
 		}
 		w.WriteHeader(http.StatusCreated)
-	}, WithIdempotencyLockTTL(300*time.Millisecond), WithIdempotencyConcurrentWait(0))
+	}, WithIdempotencyLockTTL(3600*time.Millisecond), WithIdempotencyConcurrentWait(0))
 
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, authPost("/orders", `{}`, "slow-recheck", "alice"))
