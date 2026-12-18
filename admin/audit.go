@@ -128,21 +128,50 @@ func (a *Audit) Migrate(ctx context.Context) error {
 		{name: index, indexOn: a.table, ddl: `CREATE INDEX ` + index + ` ON ` + a.table + ` (resource, record_id)`},
 	}
 	for _, o := range objects {
-		exists, err := a.schemaHas(ctx, o.name, o.indexOn)
-		if err != nil {
-			return fmt.Errorf("admin: migrate audit: looking for %s: %w", o.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, failed := a.db.ExecContext(ctx, o.ddl); failed != nil {
-			if exists, err := a.schemaHas(ctx, o.name, o.indexOn); err == nil && exists {
-				continue
-			}
-			return fmt.Errorf("admin: migrate audit: %w", failed)
+		if err := a.ensure(ctx, o.name, o.indexOn, o.ddl); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// migrateAttempts bounds how often Migrate looks and creates again when a
+// look or a create fails for a passing reason: another instance's DDL
+// holding a lock (MySQL's 1213 deadlock or metadata lock wait, SQLite's
+// busy database). The waits add up to well under two seconds.
+const migrateAttempts = 5
+
+// ensure makes one table or index exist: it looks, creates what is missing,
+// and when either fails looks and tries again a few times, because the
+// object another instance is creating at the same moment may not be visible
+// yet when the first look-again runs.
+func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
+	var last error
+	wait := 50 * time.Millisecond
+	for attempt := 1; attempt <= migrateAttempts; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("admin: migrate audit: %w", ctx.Err())
+			case <-time.After(wait):
+			}
+			wait *= 2
+		}
+		exists, err := a.schemaHas(ctx, name, indexOn)
+		if err != nil {
+			last = fmt.Errorf("admin: migrate audit: looking for %s: %w", name, err)
+			continue
+		}
+		if exists {
+			return nil
+		}
+		if _, err := a.db.ExecContext(ctx, ddl); err != nil {
+			last = fmt.Errorf("admin: migrate audit: %w", err)
+			continue
+		}
+		return nil
+	}
+	return last
 }
 
 // schemaHas reports whether the table, or with indexOn set the index on that
