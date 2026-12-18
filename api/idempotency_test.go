@@ -467,9 +467,12 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 		var calls atomic.Int32
 		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
-			// Exceed lockTTL (120ms) so the lock must be extended to stay held.
+			// Exceed lockTTL so the lock must be extended to stay held. The TTL
+			// is 400ms, not a few tens: the renewer gives up a sixth of the TTL
+			// before expiry, and a database round trip on a loaded CI runner
+			// (MySQL especially) can take longer than 60ms.
 			select {
-			case <-time.After(260 * time.Millisecond):
+			case <-time.After(900 * time.Millisecond):
 			case <-r.Context().Done():
 				t.Errorf("handler context cancelled unexpectedly: %v", context.Cause(r.Context()))
 				w.WriteHeader(http.StatusInternalServerError)
@@ -477,7 +480,7 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"slow":true}`))
-		}, WithIdempotencyLockTTL(120*time.Millisecond), WithIdempotencyConcurrentWait(0))
+		}, WithIdempotencyLockTTL(400*time.Millisecond), WithIdempotencyConcurrentWait(0))
 
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
@@ -487,8 +490,9 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 			done <- rec
 		}()
 
-		// Wait past initial lockTTL (120ms): lock must still be held so duplicate gets 409.
-		time.Sleep(170 * time.Millisecond)
+		// Wait past the initial lockTTL: the lock must still be held, so the
+		// duplicate gets 409.
+		time.Sleep(550 * time.Millisecond)
 		reqDup := authPost("/orders", `{}`, "slow-1", "alice")
 		recDup := httptest.NewRecorder()
 		r.ServeHTTP(recDup, reqDup)
