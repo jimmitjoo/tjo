@@ -1,0 +1,60 @@
+# Notifications
+
+One notification, several channels: mail, SMS, the database (for an in-app
+list) and a webhook.
+
+```go
+type OrderShipped struct {
+	OrderID string `json:"order_id"`
+}
+
+func (o OrderShipped) Channels(to notify.Recipient) []string {
+	return []string{notify.Mail, notify.Database}
+}
+
+func (o OrderShipped) ToMail(ctx context.Context, to notify.Recipient) tjo.MailMessage {
+	return tjo.MailMessage{To: to.Email, Subject: "Your order is on its way", Template: "order-shipped", Data: o}
+}
+
+func (o OrderShipped) ToDatabase(ctx context.Context, to notify.Recipient) map[string]any {
+	return map[string]any{"order_id": o.OrderID}
+}
+```
+
+```go
+n := notify.New(app)
+n.Migrate(ctx)                       // the database channel's table, once at start
+notify.Register[OrderShipped](n)     // needed for Queue
+
+to := notify.Recipient{ID: user.ID, Email: user.Email, Phone: user.Phone, Locale: user.Locale}
+err := n.Send(ctx, to, OrderShipped{OrderID: "42"})   // now
+err = n.Queue(ctx, to, OrderShipped{OrderID: "42"})   // as jobs
+```
+
+| Channel | Method | Goes through |
+|---|---|---|
+| `notify.Mail` | `ToMail(ctx, to) tjo.MailMessage` | `app.SendMail` (views/mail, see mail.md) |
+| `notify.SMS` | `ToSMS(ctx, to) string` | the SMS module |
+| `notify.Database` | `ToDatabase(ctx, to) map[string]any` | the `tjo_notifications` table |
+| `notify.Webhook` | `ToWebhook(ctx, to) (url string, body any)` | a JSON POST; non-2xx is a failure |
+
+A channel the notification names without its method is an error. `Channels`
+gets the recipient, so a notification can skip SMS for someone without a
+phone number.
+
+**Queued**, each channel is its own job: a webhook that is down is retried on
+its own, and the mail that already went out is not sent again. The
+notification is JSON-encoded into the job, so its fields must be exported and
+the type registered with `notify.Register` in every process that runs
+workers.
+
+**Language.** Text is rendered with the recipient's `Locale`, so `t` in the
+mail template and `i18n.From(ctx)` in `ToSMS` speak the recipient's language,
+not the language of the request that caused the notification.
+
+**In-app list.** `n.Unread(ctx, recipientID)` returns the unread ones, newest
+first; `n.MarkRead(ctx, recipientID, id)` marks one read, and only the
+recipient's own.
+
+Signed webhook delivery with a delivery log is #158; until then the webhook
+channel is a plain POST with a ten-second timeout.
