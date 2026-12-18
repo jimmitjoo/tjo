@@ -61,7 +61,9 @@ major version is 0, breaking changes may land in a minor release.
   forms submit cleanly under the framework's production `script-src 'self'`
   CSP. The 2FA views (`2fa-challenge.html`, `2fa-setup.html`,
   `2fa-disable.html`) use HTML `autofocus` instead of inline `<script>`, and
-  blog/SaaS starter delete/cancel forms drop inline `onclick` handlers.
+  all seven auth views now reference `/public/images/tjo-logo.webp` (matching
+  the skeleton asset instead of the missing `.png`). Blog and SaaS starter
+  delete/cancel forms drop inline `onclick` handlers.
   `PostResetPassword` also verifies `verify_password` server-side. Existing
   apps keep their generated views: patch them by replacing
   `<a href="javascript:void(0)" onclick="val()">` with `<button type="submit">`,

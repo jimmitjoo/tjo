@@ -695,6 +695,7 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 	reInlineHandler := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
 	reJSURL := regexp.MustCompile(`(?i)javascript:`)
 	reSubmitControl := regexp.MustCompile(`(?is)<(?:button|input)\b[^>]*\btype\s*=\s*"submit"`)
+	rePublicAsset := regexp.MustCompile(`(?i)\b(?:src|href)\s*=\s*"/public/([^"?#]+)"`)
 
 	authFormViews := map[string]bool{
 		"login":          true,
@@ -733,6 +734,14 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			}
 			if m := reJSURL.FindString(body); m != "" {
 				t.Errorf("Page(%q) contains javascript: URL blocked by production CSP: %q", tc.view, m)
+			}
+			for _, m := range rePublicAsset.FindAllStringSubmatch(body, -1) {
+				rel := m[1]
+				if _, err := fs.Stat(skeletonFS, "skeleton/public/"+rel); err != nil {
+					if _, err2 := fs.Stat(templateFS, "templates/starters/saas/public/"+rel); err2 != nil {
+						t.Errorf("Page(%q) references /public/%s which does not exist in skeleton/public or starter public assets", tc.view, rel)
+					}
+				}
 			}
 			if authFormViews[tc.view] {
 				if !reSubmitControl.MatchString(body) {
