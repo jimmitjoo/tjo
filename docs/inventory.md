@@ -38,16 +38,25 @@ if errors.As(err, &short) {
 }
 ```
 
-A reservation is all or nothing: one short item reserves nothing. Reserving
-the same items for the same reference again is a no-op, so a double click
-or a retry holds stock once.
+A reservation is all or nothing. On a `*ShortError`, or any other error, roll
+the transaction back: the items before the short one were reserved in it.
+
+Each call states the whole cart for that reference:
+- Calling again with the same items is a no-op, so a double click or a
+  retry holds stock once.
+- A changed quantity reserves or gives back the difference.
+- An item left out is given back.
+- Every held item's expiry is renewed together. A customer back at checkout
+  with one more item does not leave the first ones to expire while the order
+  is paid for.
 
 **How it cannot oversell.** Each item is one conditional update,
 `UPDATE tjo_inventory SET reserved = reserved + n WHERE sku = ? AND on_hand - reserved >= n`.
-The database row lock decides who gets the last item. Nothing is read
-first and decided in Go. A `CHECK (reserved >= 0 AND reserved <= on_hand)`
-is the backstop. Items are reserved in SKU order, so two carts with the
-same items never lock them in opposite orders and deadlock. The tests run
+The database row lock decides who gets the last item. A
+`CHECK (reserved >= 0 AND reserved <= on_hand)` is the backstop. Every path
+locks the reference's reservation rows first, in (reference, SKU) order, and
+stock rows after them in SKU order. A consistent order keeps lock cycles
+rare. The ones a database still breaks are retried (see below). The tests run
 50 concurrent checkouts for 10 items and sell exactly 10 on all four
 databases.
 
@@ -75,10 +84,10 @@ the one that flipped it touches stock. In practice:
   the scheduler was down: `Commit` succeeds. The stock was still held, so
   nothing is oversold, and a sweep after a restart leaves a committed row
   alone.
-- **Paid after the sweep released it:** `Commit` returns
-  `inventory.ErrReservationReleased`. The stock went back and may be sold.
-  Refund, or reserve again (the same reference may reserve again once it is
-  released).
+- **Paid after the sweep released it,** or after part of the cart was
+  released: `Commit` returns `inventory.ErrReservationReleased` and commits
+  nothing. The stock went back and may be sold. Refund, or reserve again
+  (the same reference may reserve again once it is released).
 - **A redelivered payment webhook:** a second `Commit` is a no-op.
   `Release` of a sold reservation is `ErrAlreadyCommitted`.
 
@@ -91,9 +100,13 @@ transaction, retry the whole transaction the same way.
 
 - **PostgreSQL:** the default READ COMMITTED isolation is what this is
   written for. Under SERIALIZABLE, retry on `40001`.
-- **MySQL and MariaDB:** reads inside these transactions are locking reads,
-  because MariaDB 11 refuses by default to update a row that changed after
-  the transaction's first plain read (error 1020).
+- **MySQL and MariaDB:** the package's own transactions run at READ
+  COMMITTED. Under the default REPEATABLE READ, locking a reference that has
+  no rows yet takes a gap lock, and concurrent checkouts inserting into the
+  same gap deadlock in a cycle no retry escapes. MariaDB 11 also refuses
+  updates to rows changed since the transaction's snapshot (error 1020).
+  Open your own transaction for `ReserveTx` the same way:
+  `db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})`.
 - **SQLite:** open the database with WAL and a `busy_timeout`, and make
   `ReserveTx` the first write in the transaction, or open transactions with
   `_txlock=immediate`. A transaction that reads first and writes later gets

@@ -165,17 +165,19 @@ func (s *Store) Available(ctx context.Context, sku string) (int64, error) {
 }
 
 // Reserve reserves items for ref (an order or cart ID) until ttl has passed,
-// all or nothing, in a transaction of its own. Reserving the same items for
-// the same ref again is a no-op, so a retried checkout holds stock once.
+// all or nothing, in a transaction of its own. Each call states the whole
+// cart: items already held are kept (a changed quantity reserves or gives
+// back the difference) and their expiry renewed with the rest, items no
+// longer in the cart are released, and calling again with the same items is
+// a no-op, so a retried checkout holds stock once.
 func (s *Store) Reserve(ctx context.Context, ref string, items []Item, ttl time.Duration) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error { return s.ReserveTx(ctx, tx, ref, items, ttl) })
 }
 
 // ReserveTx is Reserve inside the caller's transaction, so the order and its
-// reservation commit or roll back together. On SQLite, make this the first
-// write of the transaction or open it with _txlock=immediate: a transaction
-// that reads first and writes later fails at once with SQLITE_BUSY under
-// contention instead of waiting.
+// reservation commit or roll back together. On any error, including a
+// *ShortError, roll the transaction back: items before the short one were
+// reserved in it.
 func (s *Store) ReserveTx(ctx context.Context, tx *sql.Tx, ref string, items []Item, ttl time.Duration) error {
 	if err := checkKey("reference", ref); err != nil {
 		return err
@@ -184,71 +186,175 @@ func (s *Store) ReserveTx(ctx context.Context, tx *sql.Tx, ref string, items []I
 	if err != nil {
 		return err
 	}
+	have, err := s.lockReference(ctx, tx, `reference = ?`, ref)
+	if err != nil {
+		return err
+	}
 	expires := s.now().Add(ttl).UnixMilli()
-	for _, it := range items { // in SKU order, so two carts never lock rows in opposite orders
-		held, err := s.hold(ctx, tx, ref, it, expires)
-		if err != nil || held {
-			if err != nil {
+	held := map[string]row{}
+	for _, r := range have {
+		held[r.SKU] = r
+	}
+
+	delta := map[string]int64{} // stock to reserve (+) or give back (-), per SKU
+	for _, it := range items {
+		r, ok := held[it.SKU]
+		delete(held, it.SKU)
+		switch {
+		case !ok:
+			if err := s.insert(ctx, tx, ref, it, expires); err != nil {
 				return err
 			}
-			continue
+			delta[it.SKU] += it.Quantity
+		case r.state == "released":
+			if err := s.setRow(ctx, tx, ref, it.SKU, "active", it.Quantity, expires); err != nil {
+				return err
+			}
+			delta[it.SKU] += it.Quantity
+		case r.state == "active":
+			// Held already: renew, so every item of this cart expires
+			// together and none is swept while the rest is paid for, and
+			// reserve or give back the difference if the quantity changed.
+			if err := s.setRow(ctx, tx, ref, it.SKU, "active", it.Quantity, expires); err != nil {
+				return err
+			}
+			delta[it.SKU] += it.Quantity - r.Quantity
+		default:
+			return fmt.Errorf("%w: %q", ErrAlreadyCommitted, ref)
 		}
-		res, err := tx.ExecContext(ctx, s.rebind(
-			`UPDATE tjo_inventory SET reserved = reserved + ? WHERE sku = ? AND on_hand - reserved >= ?`),
-			it.Quantity, it.SKU, it.Quantity)
-		if err != nil {
+	}
+	// Rows of an earlier cart that this one leaves out are removed (their
+	// stock given back if held), so the reference's rows are this cart and
+	// nothing else: Commit can then refuse a cart part of which went back.
+	for _, r := range held {
+		if r.state == "committed" {
+			return fmt.Errorf("%w: %q", ErrAlreadyCommitted, ref)
+		}
+		if r.state == "active" {
+			delta[r.SKU] -= r.Quantity
+		}
+		if _, err := tx.ExecContext(ctx, s.rebind(
+			`DELETE FROM tjo_inventory_reservations WHERE reference = ? AND sku = ?`), ref, r.SKU); err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n == 0 {
-			return &ShortError{SKU: it.SKU}
+	}
+	return s.adjust(ctx, tx, delta, false)
+}
+
+// row is a reservation row as locked.
+type row struct {
+	Item
+	reference, state string
+	expires          int64
+}
+
+// lockReference locks and reads the reservation rows matching where, in
+// (reference, sku) order. Every path takes reservation rows in that order
+// and stock rows after them in SKU order, which keeps lock cycles rare;
+// the ones the database still breaks are retried by inTx. On SQLite the
+// first statement is a write, so the transaction takes the write lock now
+// and waits for it, rather than failing with SQLITE_BUSY when it writes
+// after reading.
+func (s *Store) lockReference(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]row, error) {
+	lock := " FOR UPDATE"
+	if s.dialect == jobs.DialectSQLite {
+		lock = ""
+		if _, err := tx.ExecContext(ctx, `UPDATE tjo_inventory SET on_hand = on_hand WHERE 1 = 0`); err != nil {
+			return nil, err
 		}
+	}
+	rows, err := tx.QueryContext(ctx, s.rebind(
+		`SELECT reference, sku, quantity, state, expires_at FROM tjo_inventory_reservations WHERE `+where+
+			` ORDER BY reference, sku LIMIT 1000`+lock), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.reference, &r.SKU, &r.Quantity, &r.state, &r.expires); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// errConcurrent is a reservation row inserted by another transaction between
+// the lock and the insert: the same reference reserving twice at once. inTx
+// retries it, and the retry finds the row.
+var errConcurrent = errors.New("inventory: reference reserved concurrently")
+
+func (s *Store) insert(ctx context.Context, tx *sql.Tx, ref string, it Item, expires int64) error {
+	q := `INSERT INTO tjo_inventory_reservations (reference, sku, quantity, state, expires_at)
+		VALUES (?, ?, ?, 'active', ?)`
+	if s.dialect != jobs.DialectMySQL {
+		q += ` ON CONFLICT (reference, sku) DO NOTHING`
+	}
+	// MySQL gets a plain INSERT: with clientFoundRows an ON DUPLICATE KEY
+	// no-op still reports a row, and a duplicate key there (1062) fails only
+	// the statement, not the transaction.
+	n, err := affected(tx.ExecContext(ctx, s.rebind(q), ref, it.SKU, it.Quantity, expires))
+	if err != nil {
+		if strings.Contains(err.Error(), "Error 1062") {
+			return errConcurrent
+		}
+		return err
+	}
+	if n == 0 {
+		return errConcurrent
 	}
 	return nil
 }
 
-// hold writes the reservation row for one item, first in the transaction
-// (see ReserveTx). It reports true when ref already held exactly this, so the
-// stock must not be counted again.
-func (s *Store) hold(ctx context.Context, tx *sql.Tx, ref string, it Item, expires int64) (bool, error) {
-	q := `INSERT INTO tjo_inventory_reservations (reference, sku, quantity, state, expires_at)
-		VALUES (?, ?, ?, 'active', ?) ON CONFLICT (reference, sku) DO NOTHING`
-	if s.dialect == jobs.DialectMySQL {
-		// No change on a duplicate, so RowsAffected is 0 there.
-		q = `INSERT INTO tjo_inventory_reservations (reference, sku, quantity, state, expires_at)
-			VALUES (?, ?, ?, 'active', ?) ON DUPLICATE KEY UPDATE reference = reference`
+func (s *Store) setRow(ctx context.Context, tx *sql.Tx, ref, sku, state string, qty, expires int64) error {
+	_, err := tx.ExecContext(ctx, s.rebind(
+		`UPDATE tjo_inventory_reservations SET state = ?, quantity = ?, expires_at = ? WHERE reference = ? AND sku = ?`),
+		state, qty, expires, ref, sku)
+	return err
+}
+
+// adjust changes stock one SKU at a time in SKU order: reserved by delta,
+// and on hand too when sold. A reservation is a conditional update, so the
+// database refuses it when the stock is not there.
+func (s *Store) adjust(ctx context.Context, tx *sql.Tx, delta map[string]int64, sold bool) error {
+	skus := make([]string, 0, len(delta))
+	for k, d := range delta {
+		if d != 0 {
+			skus = append(skus, k)
+		}
 	}
-	if n, err := affected(tx.ExecContext(ctx, s.rebind(q), ref, it.SKU, it.Quantity, expires)); err != nil || n == 1 {
-		return false, err
+	sort.Strings(skus)
+	for _, k := range skus {
+		d := delta[k]
+		var q string
+		var args []any
+		switch {
+		case d > 0:
+			q, args = `UPDATE tjo_inventory SET reserved = reserved + ? WHERE sku = ? AND on_hand - reserved >= ?`, []any{d, k, d}
+		case sold:
+			q, args = `UPDATE tjo_inventory SET on_hand = on_hand - ?, reserved = reserved - ? WHERE sku = ?`, []any{-d, -d, k}
+		default:
+			q, args = `UPDATE tjo_inventory SET reserved = reserved - ? WHERE sku = ?`, []any{-d, k}
+		}
+		n, err := affected(tx.ExecContext(ctx, s.rebind(q), args...))
+		if err != nil {
+			return err
+		}
+		if n == 0 && d > 0 {
+			return &ShortError{SKU: k}
+		}
 	}
-	// The row exists. A released one (cancelled, expired) is taken up again,
-	// so an abandoned cart can check out later under the same reference.
-	if n, err := affected(tx.ExecContext(ctx, s.rebind(
-		`UPDATE tjo_inventory_reservations SET state = 'active', quantity = ?, expires_at = ?
-		 WHERE reference = ? AND sku = ? AND state = 'released'`),
-		it.Quantity, expires, ref, it.SKU)); err != nil || n == 1 {
-		return false, err
-	}
-	var qty int64
-	var state string
-	if err := tx.QueryRowContext(ctx, s.rebind(
-		`SELECT quantity, state FROM tjo_inventory_reservations WHERE reference = ? AND sku = ?`+s.lockingRead()),
-		ref, it.SKU).Scan(&qty, &state); err != nil {
-		return false, err
-	}
-	if state == "active" && qty == it.Quantity {
-		return true, nil
-	}
-	return false, fmt.Errorf("inventory: %q already holds %d of %s (%s)", ref, qty, it.SKU, state)
+	return nil
 }
 
 // Commit sells what ref reserved: on hand and reserved both go down. It
 // succeeds while the reservation is active, even past its expiry if
 // ReleaseExpired has not run (the stock is still held, so nothing is
 // oversold), and again for a reservation already committed, so a redelivered
-// payment webhook is harmless. ErrReservationReleased means the stock went
-// back before payment arrived.
+// payment webhook is harmless. ErrReservationReleased means some or all of
+// the stock went back before payment arrived, and nothing was committed.
 func (s *Store) Commit(ctx context.Context, ref string) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error { return s.CommitTx(ctx, tx, ref) })
 }
@@ -271,123 +377,74 @@ func (s *Store) ReleaseTx(ctx context.Context, tx *sql.Tx, ref string) error {
 }
 
 // settle moves ref's active rows to final ("committed" or "released") and
-// adjusts stock for exactly those rows. Whoever flips a row from active
-// first (payment, cancellation or the expiry sweep) is the one that touches
-// stock; the others find it no longer active.
+// adjusts stock for exactly those rows. The rows are locked first, so
+// payment, cancellation and the expiry sweep take turns, and each sees what
+// the one before it did.
 func (s *Store) settle(ctx context.Context, tx *sql.Tx, ref, final string) error {
-	n, err := affected(tx.ExecContext(ctx, s.rebind(
-		`UPDATE tjo_inventory_reservations SET state = 'settling' WHERE reference = ? AND state = 'active'`), ref))
+	rows, err := s.lockReference(ctx, tx, `reference = ?`, ref)
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		return s.alreadySettled(ctx, tx, ref, final)
-	}
-	if err := s.applySettling(ctx, tx, `reference = ? AND state = 'settling'`, []any{ref}, final == "committed"); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, s.rebind(
-		`UPDATE tjo_inventory_reservations SET state = ? WHERE reference = ? AND state = 'settling'`), final, ref)
-	return err
-}
-
-// alreadySettled explains why ref had nothing active.
-func (s *Store) alreadySettled(ctx context.Context, tx *sql.Tx, ref, final string) error {
-	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT state FROM tjo_inventory_reservations WHERE reference = ?`+s.lockingRead()), ref)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	seen := map[string]bool{}
-	for rows.Next() {
-		var st string
-		if err := rows.Scan(&st); err != nil {
-			return err
-		}
-		seen[st] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
+	for _, r := range rows {
+		seen[r.state] = true
 	}
 	switch {
-	case len(seen) == 0:
+	case len(rows) == 0:
 		return fmt.Errorf("%w for %q", ErrNoReservation, ref)
-	case final == "released" && seen["committed"]:
-		// Partly sold (an earlier cart released, a later one sold): what
-		// was sold must not be reported as put back.
-		return fmt.Errorf("%w: %q", ErrAlreadyCommitted, ref)
-	case seen[final]:
-		return nil // done before: a retry
-	case final == "committed":
+	case final == "committed" && seen["released"]:
+		// Part of the cart went back (expired or cancelled) and may be
+		// sold to someone else: selling the rest as the whole order would
+		// oversell what went back.
 		return fmt.Errorf("%w: %q", ErrReservationReleased, ref)
-	default:
+	case final == "released" && seen["committed"]:
 		return fmt.Errorf("%w: %q", ErrAlreadyCommitted, ref)
 	}
-}
-
-// applySettling adjusts stock for the rows in the transient states where
-// matches, one SKU at a time in SKU order: every path locks stock rows in
-// the same order, so none deadlocks against another.
-func (s *Store) applySettling(ctx context.Context, tx *sql.Tx, where string, args []any, sold bool) error {
-	rows, err := tx.QueryContext(ctx, s.rebind(
-		`SELECT sku, SUM(quantity) FROM tjo_inventory_reservations WHERE `+where+` GROUP BY sku ORDER BY sku`+s.lockingRead()), args...)
-	if err != nil {
-		return err
-	}
-	var items []Item
-	for rows.Next() {
-		var it Item
-		if err := rows.Scan(&it.SKU, &it.Quantity); err != nil {
-			rows.Close()
+	delta := map[string]int64{}
+	for _, r := range rows {
+		if r.state != "active" {
+			continue
+		}
+		if err := s.setRow(ctx, tx, ref, r.SKU, final, r.Quantity, r.expires); err != nil {
 			return err
 		}
-		items = append(items, it)
+		delta[r.SKU] -= r.Quantity
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	q := `UPDATE tjo_inventory SET reserved = reserved - ? WHERE sku = ?`
-	if sold {
-		q = `UPDATE tjo_inventory SET on_hand = on_hand - ?, reserved = reserved - ? WHERE sku = ?`
-	}
-	for _, it := range items {
-		a := []any{it.Quantity, it.SKU}
-		if sold {
-			a = []any{it.Quantity, it.Quantity, it.SKU}
-		}
-		if _, err := tx.ExecContext(ctx, s.rebind(q), a...); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.adjust(ctx, tx, delta, final == "committed") // nothing active: a retry, done before
 }
 
 // ReleaseExpired returns the stock of every active reservation past its
 // expiry and reports how many rows it released. Run it every minute from the
 // scheduler. A reservation paid for while the sweep was not running is
-// committed, not active, so a sweep after downtime leaves it alone.
+// committed, not active, so a sweep after downtime leaves it alone. Rows are
+// released a thousand per transaction.
 func (s *Store) ReleaseExpired(ctx context.Context) (int, error) {
-	var released int
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		n, err := affected(tx.ExecContext(ctx, s.rebind(
-			`UPDATE tjo_inventory_reservations SET state = 'expiring' WHERE state = 'active' AND expires_at <= ?`),
-			s.now().UnixMilli()))
-		if err != nil || n == 0 {
-			released = 0
-			return err
+	total := 0
+	for {
+		var batch int
+		err := s.inTx(ctx, func(tx *sql.Tx) error {
+			rows, err := s.lockReference(ctx, tx, `state = 'active' AND expires_at <= ?`, s.now().UnixMilli())
+			if err != nil {
+				return err
+			}
+			delta := map[string]int64{}
+			for _, r := range rows {
+				if err := s.setRow(ctx, tx, r.reference, r.SKU, "released", r.Quantity, r.expires); err != nil {
+					return err
+				}
+				delta[r.SKU] -= r.Quantity
+			}
+			batch = len(rows)
+			return s.adjust(ctx, tx, delta, false)
+		})
+		if err != nil {
+			return total, err
 		}
-		if err := s.applySettling(ctx, tx, `state = 'expiring'`, nil, false); err != nil {
-			return err
+		total += batch
+		if batch < 1000 {
+			return total, nil
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE tjo_inventory_reservations SET state = 'released' WHERE state = 'expiring'`); err != nil {
-			return err
-		}
-		released = int(n)
-		return nil
-	})
-	return released, err
+	}
 }
 
 // inTx runs fn in a transaction, retrying a deadlock or serialization
@@ -397,7 +454,7 @@ func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
 		var tx *sql.Tx
-		if tx, err = s.db.BeginTx(ctx, nil); err != nil {
+		if tx, err = s.db.BeginTx(ctx, s.txOptions()); err != nil {
 			return err
 		}
 		if err = fn(tx); err == nil {
@@ -419,9 +476,25 @@ func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return err
 }
 
+// txOptions is READ COMMITTED on MySQL and MariaDB. Under their default
+// REPEATABLE READ, locking a reference that has no rows yet takes a gap lock,
+// and concurrent checkouts inserting into the same gap deadlock each other in
+// a cycle no retry escapes; MariaDB 11 also refuses updates to rows changed
+// since the transaction's snapshot. PostgreSQL reads committed by default and
+// SQLite has one writer, so they keep their defaults.
+func (s *Store) txOptions() *sql.TxOptions {
+	if s.dialect == jobs.DialectMySQL {
+		return &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	return nil
+}
+
 // retryable reports a deadlock or serialization failure, which a database
 // raises to break a cycle rather than because the work was wrong.
 func retryable(err error) bool {
+	if errors.Is(err, errConcurrent) {
+		return true
+	}
 	var st interface{ SQLState() string } // pgconn.PgError
 	if errors.As(err, &st) {
 		code := st.SQLState()
@@ -460,19 +533,6 @@ func checkKey(what, v string) error {
 		return fmt.Errorf("inventory: %s must be 1 to 191 bytes", what)
 	}
 	return nil
-}
-
-// lockingRead makes a read inside a writing transaction a locking one on
-// MySQL and MariaDB. A plain read there fixes the transaction's snapshot, and
-// MariaDB 11 (innodb_snapshot_isolation) then refuses to update a stock row
-// another checkout changed since (error 1020), which under contention is most
-// of them. A locking read takes no snapshot. PostgreSQL reads committed data
-// per statement, and SQLite holds the write lock already.
-func (s *Store) lockingRead() string {
-	if s.dialect == jobs.DialectMySQL {
-		return " FOR UPDATE"
-	}
-	return ""
 }
 
 func affected(res sql.Result, err error) (int64, error) {

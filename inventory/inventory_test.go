@@ -43,8 +43,15 @@ func eachDB(t *testing.T, fn func(t *testing.T, s *inventory.Store, db *sql.DB))
 	}
 	for _, env := range []string{"TJO_TEST_MYSQL_DSN", "TJO_TEST_MARIADB_DSN"} {
 		if dsn := os.Getenv(env); dsn != "" {
-			t.Run(strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(env, "TJO_TEST_"), "_DSN")), func(t *testing.T) {
+			name := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(env, "TJO_TEST_"), "_DSN"))
+			t.Run(name, func(t *testing.T) {
 				run(t, open(t, "mysql", ownMySQL(t, dsn)), jobs.DialectMySQL, fn)
+			})
+			// clientFoundRows changes what RowsAffected reports for a no-op.
+			t.Run(name+"-foundrows", func(t *testing.T) {
+				cfg, _ := mysqldriver.ParseDSN(ownMySQL(t, dsn))
+				cfg.ClientFoundRows = true
+				run(t, open(t, "mysql", cfg.FormatDSN()), jobs.DialectMySQL, fn)
 			})
 		}
 	}
@@ -205,8 +212,17 @@ func TestReserveIsIdempotentPerReference(t *testing.T) {
 		if got, _ := s.Available(ctx, item); got != 6 {
 			t.Fatalf("available = %d after three identical reserves, want 6", got)
 		}
-		if err := s.Reserve(ctx, "retry-"+item, []inventory.Item{{SKU: item, Quantity: 5}}, time.Minute); err == nil {
-			t.Fatal("the same reference with another quantity was accepted")
+		// A changed quantity reserves or gives back the difference.
+		for _, c := range []struct{ qty, avail int64 }{{5, 5}, {2, 8}, {10, 0}} {
+			if err := s.Reserve(ctx, "retry-"+item, []inventory.Item{{SKU: item, Quantity: c.qty}}, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.Available(ctx, item); got != c.avail {
+				t.Fatalf("available = %d after changing to %d, want %d", got, c.qty, c.avail)
+			}
+		}
+		if err := s.Reserve(ctx, "retry-"+item, []inventory.Item{{SKU: item, Quantity: 11}}, time.Minute); !errors.Is(err, inventory.ErrInsufficientStock) {
+			t.Fatalf("raising past the stock: %v", err)
 		}
 	})
 }
@@ -320,6 +336,63 @@ func TestReviewEdgeCases(t *testing.T) {
 		}
 		if err := s.Reserve(ctx, strings.ToUpper(ref), []inventory.Item{{SKU: upper, Quantity: 1}}, time.Minute); err != nil {
 			t.Errorf("a reference differing only in case: %v", err)
+		}
+	})
+}
+
+// From the second review of #225: a customer back at checkout with one more
+// item must not leave the first items to expire while the order is paid for.
+func TestReservingAgainRenewsTheWholeCart(t *testing.T) {
+	eachDB(t, func(t *testing.T, s *inventory.Store, _ *sql.DB) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		s.SetClock(func() time.Time { return now })
+		a, b, c := sku(t)+"-a", sku(t)+"-b", sku(t)+"-c"
+		for _, k := range []string{a, b, c} {
+			s.SetStock(ctx, k, 1)
+		}
+		ref := "renew-" + a
+		if err := s.Reserve(ctx, ref, []inventory.Item{{SKU: a, Quantity: 1}, {SKU: b, Quantity: 1}}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(50 * time.Second)
+		if err := s.Reserve(ctx, ref, []inventory.Item{{SKU: a, Quantity: 1}, {SKU: b, Quantity: 1}, {SKU: c, Quantity: 1}}, 15*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(2 * time.Minute)
+		if n, err := s.ReleaseExpired(ctx); err != nil || n != 0 {
+			t.Fatalf("swept %d, %v: the renewed cart expired", n, err)
+		}
+		if err := s.Reserve(ctx, "other-"+a, []inventory.Item{{SKU: a, Quantity: 1}}, time.Minute); !errors.Is(err, inventory.ErrInsufficientStock) {
+			t.Fatalf("someone else got a held item: %v", err)
+		}
+		if err := s.Commit(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A cart that loses an item gives its stock back; a cart part of which went
+// back is not committed as a whole.
+func TestShrinkingCartAndPartialRelease(t *testing.T) {
+	eachDB(t, func(t *testing.T, s *inventory.Store, _ *sql.DB) {
+		ctx := context.Background()
+		a, b := sku(t)+"-a", sku(t)+"-b"
+		s.SetStock(ctx, a, 1)
+		s.SetStock(ctx, b, 1)
+		ref := "shrink-" + a
+		s.Reserve(ctx, ref, []inventory.Item{{SKU: a, Quantity: 1}, {SKU: b, Quantity: 1}}, time.Minute)
+		if err := s.Reserve(ctx, ref, []inventory.Item{{SKU: a, Quantity: 1}}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.Available(ctx, b); got != 1 {
+			t.Fatalf("%s available = %d after leaving the cart", b, got)
+		}
+		if err := s.Commit(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.Available(ctx, a); got != 0 {
+			t.Fatalf("%s available = %d after selling it", a, got)
 		}
 	})
 }
