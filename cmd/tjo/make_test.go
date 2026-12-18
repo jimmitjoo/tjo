@@ -263,9 +263,9 @@ func TestMakeModel(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name        string
-		modelName   string
-		expectError bool
+		name         string
+		modelName    string
+		expectError  bool
 		checkContent []string
 	}{
 		{
@@ -382,14 +382,14 @@ func TestMakeMigration(t *testing.T) {
 					// Find the created migration files
 					upFiles, _ := filepath.Glob("migrations/*" + tt.migrationName + ".up.sql")
 					downFiles, _ := filepath.Glob("migrations/*" + tt.migrationName + ".down.sql")
-					
+
 					if len(upFiles) > 0 {
 						t.Logf("Created up migration: %s", upFiles[0])
 					}
 					if len(downFiles) > 0 {
 						t.Logf("Created down migration: %s", downFiles[0])
 					}
-					
+
 					// Clean up
 					for _, f := range upFiles {
 						os.Remove(f)
@@ -427,10 +427,10 @@ func TestMakeMail(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name        string
-		mailName    string
-		expectError bool
-		checkFiles  []string
+		name         string
+		mailName     string
+		expectError  bool
+		checkFiles   []string
 		checkContent []string
 	}{
 		{
@@ -486,12 +486,12 @@ func TestMakeMail(t *testing.T) {
 func TestMakeAuth(t *testing.T) {
 	// This test validates that doMake properly handles the "auth" subcommand
 	// without actually creating files (which would fail due to missing templates)
-	
+
 	t.Run("auth subcommand handling", func(t *testing.T) {
 		// Test that the subcommand is recognized and routed properly
 		// We expect this to error in test environment due to missing templates
 		err := doMake("auth", "")
-		
+
 		// In test environment, this should error due to missing template files
 		// which is expected behavior
 		if err == nil {
@@ -499,7 +499,7 @@ func TestMakeAuth(t *testing.T) {
 		} else {
 			t.Logf("Auth command failed as expected in test environment: %v", err)
 		}
-		
+
 		// The test passes either way since we're just testing command routing
 		assert.True(t, true, "Auth subcommand was properly handled")
 	})
@@ -508,12 +508,12 @@ func TestMakeAuth(t *testing.T) {
 func TestMakeSession(t *testing.T) {
 	// This test validates that doMake properly handles the "session" subcommand
 	// without actually creating files (which would fail due to missing templates)
-	
+
 	t.Run("session subcommand handling", func(t *testing.T) {
 		// Test that the subcommand is recognized and routed properly
 		// We expect this to error in test environment due to missing templates
 		err := doMake("session", "")
-		
+
 		// In test environment, this should error due to missing template files
 		// which is expected behavior
 		if err == nil {
@@ -521,7 +521,7 @@ func TestMakeSession(t *testing.T) {
 		} else {
 			t.Logf("Session command failed as expected in test environment: %v", err)
 		}
-		
+
 		// The test passes either way since we're just testing command routing
 		assert.True(t, true, "Session subcommand was properly handled")
 	})
@@ -563,7 +563,7 @@ func TestAPIControllerGeneration(t *testing.T) {
 		// Verify content
 		content, err := os.ReadFile(controllerFile)
 		require.NoError(t, err)
-		
+
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "ProductController")
 		assert.Contains(t, contentStr, "products") // Route prefix
@@ -610,7 +610,7 @@ func TestResourceControllerGeneration(t *testing.T) {
 		// Verify content
 		content, err := os.ReadFile(controllerFile)
 		require.NoError(t, err)
-		
+
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "UserIndex")
 		assert.Contains(t, contentStr, "UserShow")
@@ -656,7 +656,7 @@ func TestMiddlewareGeneration(t *testing.T) {
 		// Verify content
 		content, err := os.ReadFile(middlewareFile)
 		require.NoError(t, err)
-		
+
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "func Authentication(next http.Handler)")
 		assert.Contains(t, contentStr, "AuthenticationConfig")
@@ -673,7 +673,7 @@ func TestMiddlewareGeneration(t *testing.T) {
 		// Verify CORS-specific content
 		content, err := os.ReadFile(middlewareFile)
 		require.NoError(t, err)
-		
+
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "Access-Control-Allow-Origin")
 		assert.Contains(t, contentStr, "CORSConfig")
@@ -723,7 +723,7 @@ func TestDockerGeneration(t *testing.T) {
 		// Verify Dockerfile content
 		dockerfileContent, err := os.ReadFile("Dockerfile")
 		require.NoError(t, err)
-		
+
 		dockerfileStr := string(dockerfileContent)
 		assert.Contains(t, dockerfileStr, "FROM golang:")
 		assert.Contains(t, dockerfileStr, "COPY go.mod go.sum")
@@ -784,7 +784,7 @@ func TestDeployGeneration(t *testing.T) {
 		// Verify GitHub Actions workflow content
 		workflowContent, err := os.ReadFile(".github/workflows/deploy.yml")
 		require.NoError(t, err)
-		
+
 		workflowStr := string(workflowContent)
 		assert.Contains(t, workflowStr, "name: Deploy")
 		assert.Contains(t, workflowStr, "on:")
@@ -824,7 +824,7 @@ func TestTestFileGeneration(t *testing.T) {
 		// Verify content
 		content, err := os.ReadFile(testFile)
 		require.NoError(t, err)
-		
+
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "func TestMyHandler")
 		assert.Contains(t, contentStr, "testing")
@@ -871,14 +871,14 @@ func convertToVariableName(s string) string {
 	if s == "" {
 		return ""
 	}
-	
+
 	// Replace hyphens and underscores with spaces
 	for i := 0; i < len(s); i++ {
 		if s[i] == '-' || s[i] == '_' {
 			s = s[:i] + " " + s[i+1:]
 		}
 	}
-	
+
 	// Capitalize first letter of each word
 	result := ""
 	capitalize := true
@@ -898,7 +898,7 @@ func convertToVariableName(s string) string {
 			}
 		}
 	}
-	
+
 	return result
 }
 

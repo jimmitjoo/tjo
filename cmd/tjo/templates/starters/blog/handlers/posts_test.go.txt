@@ -1,0 +1,112 @@
+package handlers
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"${APP_NAME}/data"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+func blogApp(t *testing.T) (*tjotest.App, *Handlers) {
+	t.Helper()
+	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the blog search test runs on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = os.DirFS("../migrations") })
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handlers{App: app.Tjo, Models: models}
+	if err := h.InitPostSearch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Background.Jobs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = app.Background.Jobs.Shutdown(ctx)
+	})
+
+	r := app.Router()
+	r.Get("/posts", h.PostsIndex)
+	r.Post("/posts", h.PostsCreate)
+	r.Post("/posts/{id}", h.PostsUpdate)
+	r.Post("/posts/{id}/delete", h.PostsDelete)
+	return app, h
+}
+
+func waitUntilSearch(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestBlogPostsAreSearchable(t *testing.T) {
+	app, h := blogApp(t)
+
+	// Pre-existing post inserted directly into the database is backfilled by ReindexPosts.
+	if _, err := h.Models.Posts.Insert(context.Background(), data.Post{
+		Title: "Backfilled Legacy Post", Slug: "legacy-post", Content: "Indexed by ReindexPosts.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ReindexPosts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if page := app.Get("/posts?q=backfilled").Body.String(); !strings.Contains(page, "Backfilled Legacy Post") {
+		t.Fatalf("ReindexPosts did not index pre-existing post:\n%s", page)
+	}
+
+	// Posts created through the router are indexed asynchronously via the job queue.
+	for _, p := range []url.Values{
+		{"title": {"Postgres Indexing Guide"}, "slug": {"postgres-guide"}, "content": {"Full-text search with tsvector and GIN indexes."}},
+		{"title": {"Tailwind Layout Notes"}, "slug": {"tailwind-notes"}, "content": {"Grid layouts and responsive cards."}},
+	} {
+		res := app.Post("/posts", p)
+		if res.Code != http.StatusSeeOther {
+			t.Fatalf("POST /posts = %d, want 303", res.Code)
+		}
+	}
+
+	waitUntilSearch(t, "queued post indexing", func() bool {
+		page := app.Get("/posts?q=tsvector").Body.String()
+		return strings.Contains(page, "Postgres Indexing Guide") && !strings.Contains(page, "Tailwind Layout Notes")
+	})
+
+	// Updating reindexes the new terms and removes the old ones asynchronously.
+	if res := app.Post("/posts/2", url.Values{
+		"title": {"Meilisearch Setup"}, "slug": {"postgres-guide"}, "content": {"Fast typo-tolerant search engine."},
+	}); res.Code != http.StatusSeeOther {
+		t.Fatalf("POST /posts/2 = %d, want 303", res.Code)
+	}
+	waitUntilSearch(t, "queued post reindexing", func() bool {
+		return strings.Contains(app.Get("/posts?q=meilisearch").Body.String(), "Meilisearch Setup") &&
+			!strings.Contains(app.Get("/posts?q=tsvector").Body.String(), "Meilisearch Setup")
+	})
+
+	// Deleting removes the post from the search index asynchronously.
+	if res := app.Post("/posts/2/delete", url.Values{}); res.Code != http.StatusSeeOther {
+		t.Fatalf("POST /posts/2/delete = %d, want 303", res.Code)
+	}
+	waitUntilSearch(t, "queued post deletion", func() bool {
+		return !strings.Contains(app.Get("/posts?q=meilisearch").Body.String(), "Meilisearch Setup")
+	})
+}

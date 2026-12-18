@@ -2,12 +2,25 @@
 
 {{define "pageContent"}}
 <div class="container mx-auto px-4 py-8">
-    <div class="flex justify-between items-center mb-8">
+    <div class="flex justify-between items-center mb-6">
         <h1 class="text-3xl font-bold">Blog Posts</h1>
         <a href="/posts/new" class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">
             New Post
         </a>
     </div>
+
+    <form action="/posts" method="GET" class="flex gap-2 mb-8">
+        <input type="search" name="q" value="{{.Data.Query}}" placeholder="Search posts..."
+               class="flex-1 border border-gray-300 rounded px-3 py-2">
+        <button type="submit" class="bg-gray-800 hover:bg-gray-900 text-white font-semibold px-4 py-2 rounded">
+            Search
+        </button>
+        {{if .Data.Query}}
+        <a href="/posts" class="border border-gray-300 text-gray-700 hover:bg-gray-100 px-4 py-2 rounded">
+            Clear
+        </a>
+        {{end}}
+    </form>
 
     <div class="grid gap-6">
         {{range .Data.Posts}}

@@ -36,22 +36,22 @@ func TestDoMigrate(t *testing.T) {
 
 	// Create test migration files
 	timestamp := time.Now().Format("20060102150405")
-	
+
 	upMigration := `-- Test migration up
 CREATE TABLE IF NOT EXISTS test_table (
     id SERIAL PRIMARY KEY,
     name VARCHAR(255)
 );`
-	
+
 	downMigration := `-- Test migration down
 DROP TABLE IF EXISTS test_table;`
 
 	upFile := filepath.Join("migrations", timestamp+"_create_test_table.up.sql")
 	downFile := filepath.Join("migrations", timestamp+"_create_test_table.down.sql")
-	
+
 	err = os.WriteFile(upFile, []byte(upMigration), 0644)
 	require.NoError(t, err)
-	
+
 	err = os.WriteFile(downFile, []byte(downMigration), 0644)
 	require.NoError(t, err)
 
@@ -143,7 +143,7 @@ func TestMigrationHelpers(t *testing.T) {
 			{"up", "up"},
 			{"down", "down"},
 			{"reset", "reset"},
-			{"", "up"}, // default
+			{"", "up"},        // default
 			{"invalid", "up"}, // default for invalid
 		}
 
@@ -153,7 +153,7 @@ func TestMigrationHelpers(t *testing.T) {
 			if direction == "" {
 				direction = "up"
 			}
-			
+
 			switch direction {
 			case "up", "down", "reset":
 				// Valid directions
@@ -189,7 +189,7 @@ func TestMigrationHelpers(t *testing.T) {
 					assert.NoError(t, err)
 				}
 			}
-			
+
 			if !tt.expectError && tt.input != "" {
 				result, _ := parseSteps(tt.input)
 				assert.Equal(t, tt.expected, result)
@@ -202,27 +202,27 @@ func parseSteps(s string) (int, error) {
 	if s == "" {
 		return 0, nil
 	}
-	
+
 	steps := 0
 	negative := false
-	
+
 	for i, r := range s {
 		if i == 0 && r == '-' {
 			negative = true
 			continue
 		}
-		
+
 		if r < '0' || r > '9' {
 			return 0, os.ErrInvalid
 		}
-		
+
 		steps = steps*10 + int(r-'0')
 	}
-	
+
 	if negative {
 		steps = -steps
 	}
-	
+
 	return steps, nil
 }
 
@@ -250,10 +250,10 @@ func TestMigrationFiles(t *testing.T) {
 	for _, m := range migrations {
 		upFile := filepath.Join(migrationsDir, m.timestamp+"_"+m.name+".up.sql")
 		downFile := filepath.Join(migrationsDir, m.timestamp+"_"+m.name+".down.sql")
-		
+
 		err = os.WriteFile(upFile, []byte("-- UP migration"), 0644)
 		require.NoError(t, err)
-		
+
 		err = os.WriteFile(downFile, []byte("-- DOWN migration"), 0644)
 		require.NoError(t, err)
 	}
@@ -270,7 +270,7 @@ func TestMigrationFiles(t *testing.T) {
 	// Test sorting migration files (they should be in chronological order)
 	upFiles, err := filepath.Glob(filepath.Join(migrationsDir, "*.up.sql"))
 	require.NoError(t, err)
-	
+
 	for i := 0; i < len(upFiles)-1; i++ {
 		assert.True(t, upFiles[i] < upFiles[i+1], "Migration files should be sorted chronologically")
 	}
@@ -319,14 +319,14 @@ func TestMigrationValidation(t *testing.T) {
 			// Check if filename matches migration pattern
 			isUp := len(tt.filename) > 7 && tt.filename[len(tt.filename)-7:] == ".up.sql"
 			isDown := len(tt.filename) > 9 && tt.filename[len(tt.filename)-9:] == ".down.sql"
-			
+
 			hasTimestamp := len(tt.filename) >= 14
 			for i := 0; i < 14 && hasTimestamp; i++ {
 				if tt.filename[i] < '0' || tt.filename[i] > '9' {
 					hasTimestamp = false
 				}
 			}
-			
+
 			isValid := (isUp || isDown) && hasTimestamp
 			assert.Equal(t, tt.isValid, isValid, "Migration filename validation failed for %s", tt.filename)
 		})
@@ -462,10 +462,10 @@ func TestMigrationRollback(t *testing.T) {
 	for _, m := range migrations {
 		upFile := filepath.Join(migrationsDir, m.timestamp+"_"+m.name+".up.sql")
 		downFile := filepath.Join(migrationsDir, m.timestamp+"_"+m.name+".down.sql")
-		
+
 		err = os.WriteFile(upFile, []byte(m.upSQL), 0644)
 		require.NoError(t, err)
-		
+
 		err = os.WriteFile(downFile, []byte(m.downSQL), 0644)
 		require.NoError(t, err)
 	}
@@ -481,7 +481,7 @@ func TestMigrationRollback(t *testing.T) {
 		j := len(downFiles) - 1 - i
 		downFiles[i], downFiles[j] = downFiles[j], downFiles[i]
 	}
-	
+
 	// Verify reverse order
 	for i := 0; i < len(downFiles)-1; i++ {
 		assert.True(t, downFiles[i] > downFiles[i+1], "Rollback files should be in reverse chronological order")
