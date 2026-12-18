@@ -42,13 +42,18 @@ the next page render, once. In the template:
 {{ with index .Errors "email" }}<p class="error" role="alert">{{ . }}</p>{{ end }}
 ```
 
-Passwords, the CSRF token, files and values over 1 KB are never flashed back:
+Fields named like passwords, secrets or tokens, files and values over 1 KB are
+never flashed back:
 a cookie session holds about 4 KB in all. On an edit page, prefer what was
 typed after a failed submit and the stored value otherwise:
 
 ```html
 <input name="title" value="{{ if .Errors }}{{ index .Old "title" }}{{ else }}{{ .Data.Post.Title }}{{ end }}">
+<textarea name="content">{{ with index .Old "content" }}{{ . }}{{ else }}{{ .Data.Post.Content }}{{ end }}</textarea>
 ```
+
+The textarea falls back to the stored content because a long value is not
+flashed: an error on another field must not empty it.
 
 ## APIs
 
