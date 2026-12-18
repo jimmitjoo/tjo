@@ -73,6 +73,9 @@ type Tjo struct {
 	// Modules (opt-in components)
 	Modules *ModuleRegistry
 
+	csrfExemptMu    sync.RWMutex
+	csrfExemptPaths map[string]bool
+
 	// Views and Migrations are where templates and migrations are read from.
 	// Set them before New to compile both into the binary:
 	//
