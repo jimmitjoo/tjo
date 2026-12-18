@@ -7,6 +7,18 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **Mail templates in the views (`#155`)**: `app.SendMail(ctx, msg)` renders
+  `views/mail/<Template>.html` (with `views/mail/layout.html`) and the optional
+  `.txt`, escapes the HTML part, and sends through the configured mailer.
+  `app.RenderMail` renders without sending, `MailMessage` gains `HTML` and
+  `Text`, and the email module sends rendered bodies as they are. In debug,
+  `app.MailPreviews()` (mounted at `/_mail` by the skeleton) lists and renders
+  the samples registered with `app.MailPreview`. `tjo make mail` and
+  `tjo make auth` write their templates to `views/mail/`, so mail is compiled
+  into the binary with the pages. See docs/mail.md.
+
 ## [0.18.1] - 2026-12-18
 
 Upgrade with `go get github.com/jimmitjoo/tjo@v0.18.1`. Applications that
@@ -21,7 +33,6 @@ use the email module should take it.
   a message) passed it through to recipients the same way. The HTML part is
   now rendered with `html/template`. Templates that print trusted HTML on
   purpose must pass it as `template.HTML`.
-
 ## [0.18.0] - 2026-12-18
 
 Requests and permissions, the first release on the road to v1.0: declarative

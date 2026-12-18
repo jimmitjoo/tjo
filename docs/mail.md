@@ -1,0 +1,64 @@
+# Mail
+
+A mail is a function that returns a `tjo.MailMessage` naming its template,
+and its templates live with the other views, so they are compiled into the
+binary:
+
+```go
+func ReceiptMail(o Order) tjo.MailMessage {
+	return tjo.MailMessage{
+		To:       o.Email,
+		Subject:  "Your receipt",
+		Template: "receipt",
+		Data:     o,
+	}
+}
+
+err := app.SendMail(ctx, ReceiptMail(order))
+```
+
+```
+views/mail/layout.html    {{define "layout"}}<html>...{{template "content" .}}...</html>{{end}}
+views/mail/receipt.html   {{define "content"}}<p>Hi {{ .Data.Name }}</p>{{end}}
+views/mail/receipt.txt    Hi {{ .Data.Name }}
+```
+
+`tjo make mail Receipt` writes the two templates, and the layout if the
+project has none.
+
+The HTML part is rendered with `html/template`, so the data is escaped like on
+any page; the text part with `text/template`. Both get:
+
+| Field | |
+|---|---|
+| `.Subject` | the message's subject |
+| `.AppName` | `APP_NAME` |
+| `.URL` | the application's URL, for absolute links |
+| `.Data` | the message's `Data` |
+
+and `t` and `n` translate in the language on `ctx`. The `.txt` view is
+optional; the `.html` view is required, and a missing one is an error before
+anything is sent. The email module inlines the CSS of the HTML part.
+
+## Previews
+
+In debug, `/_mail` lists the samples registered with `MailPreview` and renders
+each one's HTML part:
+
+```go
+app.MailPreview("receipt", func(ctx context.Context) tjo.MailMessage {
+	return ReceiptMail(Order{Email: "preview@example.com", Name: "Ada", Total: "199 kr"})
+})
+```
+
+The skeleton mounts it (`a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())`).
+Outside debug every path under it answers 404.
+
+## Before v0.19.0
+
+Templates in `email/*.html.tmpl` and `*.plain.tmpl`, sent with
+`app.Background.Mail.Send` and a `Template` name, keep working: the email
+module still renders those from its templates directory when a message has no
+rendered `HTML`. They are read from disk at send time, so a binary deployed
+without that directory cannot send them; moving them to `views/mail` fixes
+that.

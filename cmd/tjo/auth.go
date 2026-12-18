@@ -142,24 +142,14 @@ func doAuth() error {
 		return err
 	}
 
-	err = copyFileFromTemplate("templates/email/welcome.html.tmpl", rootPath+"/email/welcome.html.tmpl")
-	if err != nil {
+	mailDir := filepath.Join(rootPath, "views", "mail")
+	if err = ensureMailLayout(mailDir); err != nil {
 		return err
 	}
-
-	err = copyFileFromTemplate("templates/email/welcome.plain.tmpl", rootPath+"/email/welcome.plain.tmpl")
-	if err != nil {
-		return err
-	}
-
-	err = copyFileFromTemplate("templates/email/password-reset.html.tmpl", rootPath+"/email/password-reset.html.tmpl")
-	if err != nil {
-		return err
-	}
-
-	err = copyFileFromTemplate("templates/email/password-reset.plain.tmpl", rootPath+"/email/password-reset.plain.tmpl")
-	if err != nil {
-		return err
+	for _, name := range []string{"welcome.html", "welcome.txt", "password-reset.html", "password-reset.txt"} {
+		if err = copyFileFromTemplate("templates/mail/"+name, filepath.Join(mailDir, name)); err != nil {
+			return err
+		}
 	}
 
 	err = copyFileFromTemplate("templates/views/login.html", rootPath+"/views/login.html")

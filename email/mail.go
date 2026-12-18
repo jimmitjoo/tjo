@@ -214,6 +214,9 @@ func (m *Mail) getEncryption(encryption string) mail.Encryption {
 }
 
 func (m *Mail) buildHTMLMessage(msg Message) (string, error) {
+	if msg.HTML != "" {
+		return m.inlineCSS(msg.HTML)
+	}
 
 	templateToRender := fmt.Sprintf("%s/%s.html.tmpl", m.Templates, msg.Template)
 
@@ -239,6 +242,9 @@ func (m *Mail) buildHTMLMessage(msg Message) (string, error) {
 }
 
 func (m *Mail) buildPlainTextMessage(msg Message) (string, error) {
+	if msg.HTML != "" || msg.Text != "" {
+		return msg.Text, nil // rendered by app.SendMail
+	}
 	templateToRender := fmt.Sprintf("%s/%s.plain.tmpl", m.Templates, msg.Template)
 
 	t, err := template.New("email-html").ParseFiles(templateToRender)

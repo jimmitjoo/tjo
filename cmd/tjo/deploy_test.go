@@ -189,8 +189,9 @@ func TestDeployLeavesEmbeddedDirectoriesBehind(t *testing.T) {
 	})
 }
 
-// TestMakeMailCreatesItsFolder: tjo make mail writes into email/, which
-// tjo.New used to create on boot and no longer does (issue #95). The first
+// TestMakeMailCreatesItsFolder: tjo make mail writes into views/mail/ (until
+// v0.19.0 into email/, which tjo.New used to create on boot and no longer
+// does, issue #95). The first
 // fix put the MkdirAll in copyDataToFile and tested that helper, while mail
 // goes through copyFileFromTemplate, so the command still failed in every
 // project. This runs the command.
@@ -200,10 +201,10 @@ func TestMakeMailCreatesItsFolder(t *testing.T) {
 	t.Cleanup(func() { cfg = previous })
 
 	if err := doMake("mail", "Welcome"); err != nil {
-		t.Fatalf("tjo make mail in a project without email/: %v", err)
+		t.Fatalf("tjo make mail in a project without views/mail/: %v", err)
 	}
-	for _, name := range []string{"welcome.html.tmpl", "welcome.plain.tmpl"} {
-		if _, err := os.Stat(filepath.Join(cfg.RootPath, "email", name)); err != nil {
+	for _, name := range []string{"welcome.html", "welcome.txt", "layout.html"} {
+		if _, err := os.Stat(filepath.Join(cfg.RootPath, "views", "mail", name)); err != nil {
 			t.Error(err)
 		}
 	}

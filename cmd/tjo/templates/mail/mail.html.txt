@@ -1,0 +1,4 @@
+{{define "content"}}
+<p>Hello,</p>
+<p>{{ .Data }}</p>
+{{end}}

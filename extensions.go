@@ -24,6 +24,12 @@ type MailMessage struct {
 	Template    string
 	Attachments []string
 	Data        any
+
+	// HTML and Text are the rendered bodies. SendMail fills them from the
+	// views (mail/<Template>.html and .txt); a Mailer sends them as they are
+	// instead of rendering Template itself.
+	HTML string
+	Text string
 }
 
 // Mailer sends email. The email module is one: app.New(root, email.NewModule()).

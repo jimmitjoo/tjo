@@ -1,0 +1,6 @@
+{{define "content"}}
+<p>Welcome!</p>
+<p>Please click below to activate your account. The link expires in 60 minutes.</p>
+<p><a href="{{ .Data.Link }}" style="display:inline-block;background:#4f46e5;color:#ffffff;padding:10px 16px;border-radius:6px;text-decoration:none;">Activate your account</a></p>
+<p>Or copy this link into your browser:<br>{{ .Data.Link }}</p>
+{{end}}
