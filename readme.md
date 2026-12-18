@@ -42,7 +42,7 @@ macOS binaries are unsigned, so Gatekeeper will ask before the first run.
 - Server-Sent Events - Streaming, and broadcast of rendered fragments to subscribed clients
 - File Storage - S3 and MinIO filesystem integrations
 - SMS Integration - Multiple SMS provider support
-- Template Engine - Jet template engine for dynamic views
+- Templates - standard `html/template` views with layouts, partials and typed page data
 - Logging & Metrics - Structured logging with health monitoring
 - OpenTelemetry - Distributed tracing and observability
 - LLM Integration - Chat, tools, structured output and embeddings over the first-party SDKs ([docs](docs/modules.md#llm-module))
