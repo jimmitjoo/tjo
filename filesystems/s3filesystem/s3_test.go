@@ -392,11 +392,20 @@ type fakeS3 struct {
 	mu      sync.Mutex
 	lists   int
 	deleted []string
+	put     []string // object keys uploaded
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if r.Method == http.MethodPut {
+		// Path style: /<bucket>/<key>
+		f.put = append(f.put, strings.TrimPrefix(r.URL.Path, "/test-bucket/"))
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"etag"`)
+		return
+	}
 
 	if _, ok := r.URL.Query()["delete"]; ok && r.Method == http.MethodPost {
 		var req struct {
@@ -455,5 +464,40 @@ func TestDeleteRemovesOnlyWhatItIsGiven(t *testing.T) {
 				t.Errorf("listed the bucket %d times and deleted %q; an empty list must delete nothing", fake.lists, fake.deleted)
 			}
 		})
+	}
+}
+
+// Put stores a file under folder/<its base name>, as MinIO and the local disk
+// do. It used the local path as the key, so uploading /tmp/upload123/photo.jpg
+// to "avatars" stored "/tmp/upload123/photo.jpg" and ignored the folder.
+func TestPutStoresUnderTheFolder(t *testing.T) {
+	fake := &fakeS3{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	s := &S3{Key: "k", Secret: "s", Region: "us-east-1", Endpoint: server.URL, Bucket: "test-bucket"}
+
+	local := filepath.Join(t.TempDir(), "photo.jpg")
+	if err := os.WriteFile(local, []byte("jpg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(context.Background(), local, "avatars/42"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.put) != 1 || fake.put[0] != "avatars/42/photo.jpg" {
+		t.Fatalf("uploaded as %q, want avatars/42/photo.jpg", fake.put)
+	}
+}
+
+// A temporary URL is a presigned GET for the key, valid for ttl.
+func TestTemporaryURLIsPresigned(t *testing.T) {
+	s := &S3{Key: "k", Secret: "s", Region: "eu-north-1", Endpoint: "https://s3.example.com", Bucket: "shop"}
+	link, err := s.TemporaryURL(context.Background(), "invoices/2026/receipt.pdf", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"invoices/2026/receipt.pdf", "X-Amz-Expires=3600", "X-Amz-Signature="} {
+		if !strings.Contains(link, want) {
+			t.Errorf("%s lacks %s", link, want)
+		}
 	}
 }
