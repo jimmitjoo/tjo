@@ -14,7 +14,7 @@ Root module, importable individually.
 | `cache` | Redis and Badger caches |
 | `sse` | server-sent events, and topic broadcast to subscribed streams |
 | `security` | throttling, security headers, validation, CSRF configuration |
-| `render` | Jet and html/template rendering |
+| `render` | html/template rendering with typed page data |
 | `filesystems` | local, S3 and MinIO |
 | `urlsigner` | signed URLs |
 | `api` | REST helpers, versioning, rate limiting |

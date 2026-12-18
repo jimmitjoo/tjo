@@ -48,7 +48,7 @@ myapp/
 ├── handlers/            # HTTP handlers
 ├── data/                # Models
 ├── middleware/          # Middleware
-├── views/               # Jet templates, compiled into the binary
+├── views/               # html/template views, compiled into the binary
 ├── public/              # Static assets
 ├── migrations/          # DB migrations, compiled into the binary
 ├── .env.example         # Config template

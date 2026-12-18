@@ -7,6 +7,36 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+
+Views are standard `html/template`, and Jet is gone. Around that: every log
+line is structured, the SQL job queue claims from an index instead of sorting
+its backlog, and the 2023 compatibility shims are removed.
+
+### Upgrading from v0.16.0
+
+In this order. Each step names the section below with the details.
+
+1. **Framework and CLI together.**
+   `go get github.com/jimmitjoo/tjo@v0.17.0` and
+   `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.17.0`. A v0.16.0 CLI
+   generates the old five-argument `Render.Page` call, and a v0.17.0 CLI
+   refuses to generate into a project still on an older framework.
+2. **Views (`#111`).** Convert every `.jet` view to `.html` and every
+   `Render.Page(w, r, view, vars, data)` to `Render.Page(w, r, view, data)`,
+   following [docs/migrating-from-jet.md](docs/migrating-from-jet.md). A `.jet`
+   file left behind fails with an error that names it. Output is escaped unless
+   it is a `template.HTML`, so content that used `| raw` now shows its markup.
+3. **Removed shims (`#109`).** `NoSurf` becomes `CSRF`, `BuildDSN()` becomes
+   `Config.Database.DSN(RootPath)`, the `Tjo` helper methods become the `core`
+   functions, and every `filesystems.FS` call takes a context first; `Delete`
+   returns an error.
+4. **Job queue index (`#123`).** Nothing to do on a small table. On a large
+   `tjo_jobs`, create `tjo_jobs_claim_order` before deploying, and drop
+   `tjo_jobs_claim` once every instance runs v0.17.0 (see Changed).
+5. **Logging (`#135`).** If the application set the standard `log` package's
+   output itself, configure `LoggingService.Logger` instead.
+
 ### Breaking Changes
 
 - **`html/template` replaces Jet (`#111`)**: removed
