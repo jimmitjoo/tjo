@@ -7,6 +7,25 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **Shop starter, part one (#177)**: `tjo new myshop -t shop` generates a
+  shop with a catalogue of products and variants, search over published
+  products, product images re-encoded to WebP variants by the image pipeline
+  and served from `/media` (variants only), a session cart that prices,
+  taxes and checks stock from the database every time it is shown, and an
+  admin panel at `/admin` for products, variants, stock and the search
+  index. Prices are minor units including VAT; stock lives only in the
+  `inventory` tables under `variant-<id>`. The panel admits only the users in
+  `SHOP_ADMIN_USER_IDS`, refuses deletes, and gets its own CSP for its inline
+  styles while the storefront keeps the strict one. `./myshop seed` creates
+  a demo catalogue and can be run again. The CI scaffold job builds, tests
+  and smoke-tests the starter. Checkout, orders and payments come next; see
+  docs/shop.md.
+- **`env.inject.txt` for starter templates**: a starter can add the variables
+  it reads to the generated `.env`. A variable `.env` already has is left as
+  it is, and none is written twice.
+
 ### Fixed
 
 - **Admin audit trail on MySQL, and at concurrent starts**: `Audit.Migrate`

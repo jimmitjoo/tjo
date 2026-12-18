@@ -86,6 +86,7 @@ tjo new myapp                      # Default template
 tjo new myapp -t blog              # Blog starter
 tjo new myapp -t api               # API-only starter
 tjo new myapp -t saas              # SaaS starter with billing
+tjo new myapp -t shop              # Shop with catalogue, cart and admin
 ```
 
 | Template | Description |
@@ -94,6 +95,7 @@ tjo new myapp -t saas              # SaaS starter with billing
 | `blog` | Blog with posts, categories, and comments |
 | `api` | REST API with versioning and JWT auth |
 | `saas` | SaaS with Stripe billing and subscriptions |
+| `shop` | Shop with catalogue, search, images, cart and admin (checkout next) |
 
 ### Running Your Application
 
