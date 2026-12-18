@@ -691,6 +691,21 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		}{{Slug: "acme", Name: "Acme", CreatedAt: now}}}, "Acme"},
 	}
 
+	reScriptTag := regexp.MustCompile(`(?is)<script\b[^>]*>`)
+	reInlineHandler := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+	reJSURL := regexp.MustCompile(`(?i)javascript:`)
+	reSubmitControl := regexp.MustCompile(`(?is)<(?:button|input)\b[^>]*\btype\s*=\s*"submit"`)
+
+	authFormViews := map[string]bool{
+		"login":          true,
+		"register":       true,
+		"forgot":         true,
+		"reset-password": true,
+		"2fa-setup":      true,
+		"2fa-challenge":  true,
+		"2fa-disable":    true,
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.view, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -704,6 +719,31 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			}
 			if !strings.Contains(body, tc.wantContain) {
 				t.Errorf("Page(%q) missing %q", tc.view, tc.wantContain)
+			}
+			// Regression (#246): production CSP sends script-src 'self', so
+			// embedded views must not rely on inline <script> blocks, inline
+			// on*= event attributes, or javascript: URLs.
+			for _, tag := range reScriptTag.FindAllString(body, -1) {
+				if !strings.Contains(strings.ToLower(tag), "src=") {
+					t.Errorf("Page(%q) contains inline <script> blocked by production CSP: %q", tc.view, tag)
+				}
+			}
+			if m := reInlineHandler.FindString(body); m != "" {
+				t.Errorf("Page(%q) contains inline event handler blocked by production CSP: %q", tc.view, m)
+			}
+			if m := reJSURL.FindString(body); m != "" {
+				t.Errorf("Page(%q) contains javascript: URL blocked by production CSP: %q", tc.view, m)
+			}
+			if authFormViews[tc.view] {
+				if !reSubmitControl.MatchString(body) {
+					t.Errorf("Page(%q) is missing a native submit button (<button type=\"submit\">)", tc.view)
+				}
+				if !strings.Contains(body, `name="csrf_token"`) {
+					t.Errorf("Page(%q) is missing hidden csrf_token field", tc.view)
+				}
+				if strings.Contains(strings.ToLower(body), "novalidate") {
+					t.Errorf("Page(%q) uses novalidate, disabling native HTML5 validation", tc.view)
+				}
 			}
 		})
 	}

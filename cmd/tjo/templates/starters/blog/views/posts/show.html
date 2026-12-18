@@ -17,7 +17,7 @@
             <a href="/posts/{{.Data.Post.ID}}/edit" class="text-blue-500 hover:text-blue-700">Edit post</a>
             <form action="/posts/{{.Data.Post.ID}}/delete" method="POST" class="inline">
                 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-                <button type="submit" class="text-red-500 hover:text-red-700" onclick="return confirm('Are you sure you want to delete this post?')">
+                <button type="submit" class="text-red-500 hover:text-red-700">
                     Delete post
                 </button>
             </form>
