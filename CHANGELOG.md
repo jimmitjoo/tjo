@@ -7,6 +7,29 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-18
+
+Integrations and testing: an HTTP client that retries safely, inbound and
+outbound webhooks with signatures and replay protection, Idempotency-Key for
+APIs, and tests that can fake time, run in parallel, build rows with
+factories and assert on jobs, events, mail and files. Local disk storage
+with temporary links arrived early from v0.21.
+
+### Upgrading from v0.19.x
+
+1. `go get github.com/jimmitjoo/tjo@v0.20.0` and
+   `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.20.0`.
+2. **S3 keys (`#161`).** `S3.Put(fileName, folder)` now stores
+   `folder/<base name>`; before, the key was the local path of the upload.
+   Objects already stored keep their keys, so code that looks files up by the
+   old key needs to know both until they are moved.
+3. **`auth.Authenticate` (`#160`).** With `ErrNotActivated` it now also
+   returns the account. Code that treated a non-nil account as success must
+   check the error first (the generated handler does).
+4. **Optional.** Run `tjo make auth` in a new project to get the generated
+   authentication tests, or copy `handlers/auth_test.go` from one. Mount
+   webhook receivers with `app.ExemptCSRF(path)`.
+
 ### Added
 
 - **Local disk, temporary links and an in-memory filesystem (`#161`, `#160`)**:
@@ -16,26 +39,6 @@ major version is 0, breaking changes may land in a minor release.
   presigned `TemporaryURL`s, and all three implement
   `filesystems.TemporaryURLs`. `filesystems/memfs` is a test filesystem whose
   contents can be read back. See docs/filesystems.md.
-
-### Changed
-
-- **S3 keys follow the folder (`#161`)**: `S3.Put(fileName, folder)` stores
-  `folder/<base name>`, as MinIO and the local disk do. It used the local path
-  of the upload as the key and ignored the folder; objects stored that way
-  keep their old keys.
-
-### Fixed
-
-- **Logging in to an account that is not activated crashed (`#160`)**:
-  `auth.Authenticate` returned no account with `ErrNotActivated`, and the
-  generated login handler read the account's ID to resend the activation
-  link, so the right password on an inactive account was a nil-pointer panic
-  (a 500) instead of the "not activated" message and a new link. The account
-  now comes back with the error, which is returned only after the password
-  verified.
-
-### Added
-
 - **The application's clock (`#207`)**: `tjo.Tjo.Clock`, set before `New`,
   is the time source request contexts carry (package `clock`:
   `clock.Now(ctx)`), and the SQL cache and job queue read it. Reset tokens
@@ -104,6 +107,23 @@ major version is 0, breaking changes may land in a minor release.
   (never a plain POST), `Retry-After` honoured, and a debug log with
   credentials redacted. `httpclient.NewFake()` records requests and answers
   only the ones it was set up for. See docs/http-client.md.
+
+### Changed
+
+- **S3 keys follow the folder (`#161`)**: `S3.Put(fileName, folder)` stores
+  `folder/<base name>`, as MinIO and the local disk do. It used the local path
+  of the upload as the key and ignored the folder; objects stored that way
+  keep their old keys.
+
+### Fixed
+
+- **Logging in to an account that is not activated crashed (`#160`)**:
+  `auth.Authenticate` returned no account with `ErrNotActivated`, and the
+  generated login handler read the account's ID to resend the activation
+  link, so the right password on an inactive account was a nil-pointer panic
+  (a 500) instead of the "not activated" message and a new link. The account
+  now comes back with the error, which is returned only after the password
+  verified.
 
 ## [0.19.0] - 2026-12-18
 
