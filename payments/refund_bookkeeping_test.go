@@ -960,3 +960,50 @@ func TestBookkeeping_FetchIntentErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+// Regression (#231 R9): a dashboard refund first counted in
+// reported_refunded_amount via a total-only charge.refunded(300) and later
+// seen as failed via charge.refund.updated(failed) must still drain its 300
+// out of reported_refunded_amount so RefundedAmount returns to 0 and a
+// legitimate full 1000 refund is allowed.
+func TestBookkeeping_DashboardRefundCountedInBucketThenFailsDrainsBucket(t *testing.T) {
+	for _, code := range []int{0, 404} {
+		t.Run(fmt.Sprintf("get_%d", code), func(t *testing.T) {
+			forAllEngines(t, func(t *testing.T, eng testEngine) {
+				var getCode atomic.Int32
+				getCode.Store(int32(code))
+				e := newBookkeepingEnv(t, eng, nil, func(e *bookkeepingEnv) {
+					e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+						bkWriteJSON(w, 200, bkRefundObj(fmt.Sprintf("re_%d", n), 1000, "succeeded", e.piID))
+					}
+					e.onGet = func(w http.ResponseWriter, r *http.Request) {
+						if c := int(getCode.Load()); c != 0 {
+							bkWriteJSON(w, c, map[string]any{"error": map[string]any{"type": "api_error", "code": "resource_missing", "message": "stub"}})
+							return
+						}
+						bkWriteJSON(w, 200, map[string]any{
+							"id": e.piID, "status": "succeeded", "amount": 1000, "amount_received": 1000, "currency": "sek",
+							"latest_charge": map[string]any{
+								"payment_intent": e.piID, "currency": "sek", "amount_refunded": 0,
+								"refunds": map[string]any{"data": []any{bkRefundObj("re_D", 300, "failed", e.piID)}},
+							},
+						})
+					}
+				})
+				ctx := context.Background()
+
+				e.mustHook("charge.refunded", map[string]any{"payment_intent": e.piID, "amount_refunded": 300, "currency": "sek"})
+				if got := e.refunded(); got != 300 {
+					t.Fatalf("after dashboard total-only: RefundedAmount = %d, want 300", got)
+				}
+				e.mustHook("charge.refund.updated", bkRefundObj("re_D", 300, "failed", e.piID))
+				if got := e.refunded(); got != 0 {
+					t.Fatalf("RefundedAmount = %d, want 0 after dashboard refund failed", got)
+				}
+				if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-full-r9"}); err != nil {
+					t.Fatalf("legitimate full refund refused: %v", err)
+				}
+			})
+		})
+	}
+}

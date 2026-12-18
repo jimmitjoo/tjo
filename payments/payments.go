@@ -1681,7 +1681,14 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	return m.applyUpdate(ctx, intent, upd)
 }
 
+type refundListProvider interface {
+	supportsRefundList() bool
+}
+
 func (m *Manager) fetchIntentForRefundDisambiguation(ctx context.Context, d Driver, intent *Intent) (ProviderIntent, bool, error) {
+	if rlp, ok := d.(refundListProvider); !ok || !rlp.supportsRefundList() {
+		return ProviderIntent{}, false, nil
+	}
 	var (
 		pi       ProviderIntent
 		fetchErr error
@@ -1904,9 +1911,7 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 			if n, _ := insRes.RowsAffected(); n > 0 {
 				updatedRefund = rec
 				refundsTouched = true
-				if rec.Status == RefundStatusPending || rec.Status == RefundStatusSucceeded {
-					newlyInsertedRefunded += rec.Amount.Amount
-				}
+				newlyInsertedRefunded += rec.Amount.Amount
 			}
 		} else if rErr == nil {
 			// Narrowly permit failed -> succeeded ONLY when a per-refund,
