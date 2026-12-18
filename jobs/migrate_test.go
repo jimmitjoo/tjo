@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -32,7 +33,7 @@ func migrateAll(db *sql.DB, dialect Dialect) error {
 
 func hasClaimIndex(t *testing.T, q *SQLQueue) bool {
 	t.Helper()
-	found, err := schemaHas(context.Background(), q.db, q.dialect, schemaObject{name: "tjo_jobs_claim", indexOn: "tjo_jobs"})
+	found, err := schemaHas(context.Background(), q.db, q.dialect, schemaObject{name: claimIndex, indexOn: "tjo_jobs"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +181,7 @@ func TestStartsAsARoleThatMayNotChangeTheSchema(t *testing.T) {
 
 		// With the index gone as well, it still starts: slower, said in the
 		// log, and not down.
-		drop := `DROP INDEX tjo_jobs_claim`
+		drop := `DROP INDEX ` + claimIndex
 		if q.dialect == DialectMySQL {
 			drop += ` ON tjo_jobs`
 		}
@@ -232,7 +233,7 @@ func TestATableFromBeforeTheIndexGetsIt(t *testing.T) {
 			)`); err != nil {
 				t.Fatal(err)
 			}
-		} else if _, err := q.db.Exec(`DROP INDEX tjo_jobs_claim`); err != nil {
+		} else if _, err := q.db.Exec(`DROP INDEX ` + claimIndex); err != nil {
 			t.Fatal(err)
 		}
 		if hasClaimIndex(t, q) {
@@ -269,6 +270,180 @@ func TestATableFromBeforeTheIndexGetsIt(t *testing.T) {
 		}
 		if err := q.Complete(ctx, job); err != nil {
 			t.Errorf("Complete: %v", err)
+		}
+	})
+}
+
+// Upgrading from v0.15/v0.16 adds tjo_jobs_claim_order alongside the old
+// ascending tjo_jobs_claim index (kept so rolling-deploy old instances do not
+// rebuild it), folds legacy waiting statuses ('retrying', 'scheduled') into
+// 'pending' without losing retry counts or priority order, and still claims
+// without sorting even while both indexes are present.
+func TestUpgradingFromLegacyClaimIndexAndStatuses(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+
+		drop := `DROP INDEX ` + claimIndex
+		if q.dialect == DialectMySQL {
+			drop += ` ON tjo_jobs`
+		}
+		if _, err := q.db.Exec(drop); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.db.Exec(`CREATE INDEX ` + legacyClaimIndex + ` ON tjo_jobs (queue, status, priority, created_at)`); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now().UTC()
+		past := now.Add(-time.Minute)
+		future := now.Add(time.Hour)
+
+		insert := q.rebind(`INSERT INTO tjo_jobs
+			(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, last_error, created_at, updated_at)
+			VALUES (?, ?, 'work', ?, '{}', ?, ?, 3, ?, ?, ?, ?)`)
+
+		for _, row := range []struct {
+			id       string
+			priority int
+			status   string
+			attempts int
+			sched    any
+			lastErr  any
+		}{
+			{"low-pending", 0, "pending", 0, nil, nil},
+			{"med-scheduled", 1, "scheduled", 0, past, nil},
+			{"high-retrying", 2, "retrying", 1, past, "transient"},
+			{"future-retrying", 3, "retrying", 1, future, "wait"},
+		} {
+			if _, err := q.db.Exec(insert, row.id, q.name, row.priority, row.status, row.attempts, row.sched, row.lastErr, now, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := q.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate: %v", err)
+		}
+
+		if !hasClaimIndex(t, q) {
+			t.Fatalf("Migrate did not create %s", claimIndex)
+		}
+		hasOld, err := schemaHas(ctx, q.db, q.dialect, schemaObject{name: legacyClaimIndex, indexOn: "tjo_jobs"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasOld {
+			t.Errorf("Migrate dropped %s; keeping it avoids rebuilds by older instances during a rolling deploy", legacyClaimIndex)
+		}
+
+		if got := q.CountByStatus(JobStatusRetrying); got != 2 {
+			t.Errorf("CountByStatus(retrying) = %d, want 2", got)
+		}
+		if got := q.CountByStatus(JobStatusPending); got != 2 {
+			t.Errorf("CountByStatus(pending) = %d, want 2", got)
+		}
+		if got := q.Size(); got != 4 {
+			t.Errorf("Size() = %d, want 4", got)
+		}
+
+		for _, want := range []string{"high-retrying", "med-scheduled", "low-pending"} {
+			got, err := q.TryPop(ctx, "w1")
+			if err != nil {
+				t.Fatalf("TryPop (want %s): %v", want, err)
+			}
+			if got.ID != want {
+				t.Fatalf("claimed %s, want %s", got.ID, want)
+			}
+		}
+		if got, err := q.TryPop(ctx, "w1"); err != ErrNoJob {
+			t.Fatalf("future retrying row was claimed early: %v, %v", got, err)
+		}
+	})
+}
+
+// A rows-only role starting against an un-upgraded v0.15/v0.16 table must
+// still start, leave the old index intact when it cannot create the new one,
+// and claim rows left at legacy waiting statuses.
+func TestRowsOnlyRoleOnUnupgradedTableStartsAndClaimsLegacyRows(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
+		t.Cleanup(func() { dropSchema(t, q.db) })
+		if err := migrateAll(q.db, q.dialect); err != nil {
+			t.Fatal(err)
+		}
+
+		drop := `DROP INDEX ` + claimIndex
+		if q.dialect == DialectMySQL {
+			drop += ` ON tjo_jobs`
+		}
+		if _, err := q.db.Exec(drop); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.db.Exec(`CREATE INDEX ` + legacyClaimIndex + ` ON tjo_jobs (queue, status, priority, created_at)`); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now().UTC()
+		if _, err := q.db.Exec(q.rebind(
+			`INSERT INTO tjo_jobs (id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, last_error, created_at, updated_at)
+			 VALUES ('legacy-1', 'default', 'work', 1, '{}', 'retrying', 1, 3, ?, 'old', ?, ?)`),
+			now.Add(-time.Minute), now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		app := asRowsOnlyRole(t, q)
+		queue := NewSQLQueue(app, "default", q.dialect)
+		if err := queue.Migrate(ctx); err != nil {
+			t.Fatalf("rows-only Migrate on un-upgraded table failed: %v", err)
+		}
+
+		hasOld, err := schemaHas(ctx, q.db, q.dialect, schemaObject{name: legacyClaimIndex, indexOn: "tjo_jobs"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasOld {
+			t.Errorf("rows-only Migrate dropped %s without creating %s", legacyClaimIndex, claimIndex)
+		}
+
+		got, err := queue.TryPop(ctx, "w1")
+		if err != nil {
+			t.Fatalf("TryPop on legacy retrying row: %v", err)
+		}
+		if got.ID != "legacy-1" {
+			t.Errorf("claimed %s, want legacy-1", got.ID)
+		}
+	})
+}
+
+// On a large table, a slow index build can exhaust setupSQLQueue's startup
+// context before the legacy-status fold runs. Migrate must treat the fold as
+// best effort so the app still starts, leaving sweep and the empty-claim
+// fallback to fold legacy rows.
+func TestMigrateSucceedsWhenStatusFoldFails(t *testing.T) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		now := time.Now().UTC()
+		if _, err := q.db.Exec(q.rebind(
+			`INSERT INTO tjo_jobs (id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, last_error, created_at, updated_at)
+			 VALUES ('fold-fail-1', ?, 'work', 1, '{}', 'retrying', 1, 3, ?, 'old', ?, ?)`),
+			q.name, now.Add(-time.Minute), now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		q.beforeFold = cancel
+		defer func() { q.beforeFold = nil }()
+
+		if err := q.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate failed when legacy status fold failed: %v", err)
+		}
+
+		// The legacy row is still claimable on normal operation via sweep.
+		got, err := q.TryPop(context.Background(), "w1")
+		if err != nil {
+			t.Fatalf("TryPop after skipped fold: %v", err)
+		}
+		if got.ID != "fold-fail-1" {
+			t.Errorf("claimed %s, want fold-fail-1", got.ID)
 		}
 	})
 }

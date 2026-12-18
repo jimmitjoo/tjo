@@ -7,6 +7,27 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Changed
+
+- **SQL job queue claims in index order without sorting (`#123`)**: `SQLQueue`
+  now stores all waiting jobs (including retries scheduled by `Fail`) at a
+  single claimable status (`pending`), paired with a descending claim index
+  `tjo_jobs_claim_order (queue, status, priority DESC, created_at ASC)`.
+  Claims no longer sort the waiting backlog on SQLite, PostgreSQL or MySQL,
+  eliminating InnoDB's filesort row locks under concurrent workers. `Migrate`
+  creates the new index and folds legacy `retrying` and `scheduled` rows into
+  `pending` on a best-effort basis; `sweep` and the empty-claim fallback fold
+  rows written by older binaries during a rolling deploy while preserving
+  `CountByStatus` and `Recent` reporting for `JobStatusRetrying`.
+  - **Upgrading large tables**: on a large `tjo_jobs` table, build the index
+    ahead of deploying (`CREATE INDEX CONCURRENTLY tjo_jobs_claim_order ON
+    tjo_jobs (queue, status, priority DESC, created_at ASC)` on PostgreSQL) so
+    startup finds it already there and does not block inserts during `Migrate`.
+  - **Cleaning up the old index**: `tjo_jobs_claim` is left in place in this
+    release so older instances starting during a rolling deploy do not rebuild
+    it. Drop it by hand (`DROP INDEX tjo_jobs_claim`, or `DROP INDEX
+    tjo_jobs_claim ON tjo_jobs` on MySQL) once every instance runs v0.17.0.
+
 ### Fixed
 
 - **Every log line is structured (`#135`)**: the app makes its `Logger` the

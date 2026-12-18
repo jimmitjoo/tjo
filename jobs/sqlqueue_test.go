@@ -772,3 +772,127 @@ func TestSettlingTwiceIsSettlingOnce(t *testing.T) {
 		}
 	})
 }
+
+// During a rolling deploy, old and new binaries share the same tjo_jobs table:
+//   - an old binary still writes 'retrying' (from Fail) or 'scheduled', which
+//     the new binary must claim even between periodic sweeps;
+//   - the new binary writes 'pending' for retries and parked jobs, which the
+//     old binary's IN ('pending', 'retrying', 'scheduled') claim must see.
+func TestRollingDeployOldAndNewBinariesCoexist(t *testing.T) {
+	t.Run("new binary claims legacy rows written after sweep", func(t *testing.T) {
+		eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+			ctx := context.Background()
+
+			// Run one TryPop so q.swept is fresh and sweepIfDue will skip.
+			if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
+				t.Fatalf("empty queue TryPop = %v, want ErrNoJob", err)
+			}
+
+			now := time.Now().UTC()
+			past := now.Add(-time.Minute)
+			insert := q.rebind(`INSERT INTO tjo_jobs
+				(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, last_error, created_at, updated_at)
+				VALUES (?, ?, 'work', ?, '{}', ?, ?, 3, ?, ?, ?, ?)`)
+			if _, err := q.db.Exec(insert, "old-retrying", q.name, 2, "retrying", 1, past, "from old binary", now, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.db.Exec(insert, "old-scheduled", q.name, 1, "scheduled", 0, past, nil, now, now); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := q.CountByStatus(JobStatusRetrying); got != 1 {
+				t.Errorf("CountByStatus(retrying) = %d, want 1", got)
+			}
+			if got := q.Size(); got != 2 {
+				t.Errorf("Size() = %d, want 2", got)
+			}
+
+			for _, want := range []string{"old-retrying", "old-scheduled"} {
+				got, err := q.TryPop(ctx, "w1")
+				if err != nil {
+					t.Fatalf("TryPop (want %s): %v", want, err)
+				}
+				if got.ID != want {
+					t.Fatalf("claimed %s, want %s", got.ID, want)
+				}
+			}
+		})
+	})
+
+	t.Run("old binary query sees retries and parked jobs written by new binary", func(t *testing.T) {
+		eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+			ctx := context.Background()
+
+			failedJob := NewJob("work", "default", nil)
+			failedJob.Priority = PriorityHigh
+			if err := q.Push(failedJob); err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := q.TryPop(ctx, "new-w1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Fail(ctx, claimed, errors.New("transient")); err != nil {
+				t.Fatal(err)
+			}
+
+			parkedJob := NewJob("work", "default", nil)
+			parkedJob.Priority = PriorityNormal
+			if err := q.Push(parkedJob); err != nil {
+				t.Fatal(err)
+			}
+			claimedPark, err := q.TryPop(ctx, "new-w1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Park(ctx, claimedPark, time.Now().UTC().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := q.CountByStatus(JobStatusRetrying); got != 1 {
+				t.Errorf("CountByStatus(retrying) = %d, want 1", got)
+			}
+			if got := q.CountByStatus(JobStatusPending); got != 1 {
+				t.Errorf("CountByStatus(pending) = %d, want 1", got)
+			}
+			if got := q.Size(); got != 2 {
+				t.Errorf("Size() = %d, want 2", got)
+			}
+
+			recent, err := q.Recent(ctx, JobStatusRetrying, 10)
+			if err != nil {
+				t.Fatalf("Recent(retrying): %v", err)
+			}
+			if len(recent) != 1 || recent[0].ID != failedJob.ID || recent[0].Status != JobStatusRetrying || recent[0].LastError != "transient" {
+				t.Errorf("Recent(retrying) = %+v, want [%s retrying transient]", recent, failedJob.ID)
+			}
+
+			// Make both due and run the v0.16 claim SELECT.
+			if _, err := q.db.Exec(q.rebind(`UPDATE tjo_jobs SET scheduled_at = ?`), time.Now().UTC().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := q.db.QueryContext(ctx, q.rebind(
+				`SELECT id FROM tjo_jobs
+				 WHERE queue = ? AND status IN ('pending', 'retrying', 'scheduled')
+				   AND (scheduled_at IS NULL OR scheduled_at <= ?)
+				 ORDER BY priority DESC, created_at ASC`),
+				q.name, time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+
+			var got []string
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, id)
+			}
+			if len(got) != 2 || got[0] != failedJob.ID || got[1] != parkedJob.ID {
+				t.Fatalf("v0.16 claim query saw %v, want [%s %s]", got, failedJob.ID, parkedJob.ID)
+			}
+		})
+	})
+}
