@@ -112,3 +112,62 @@ _ = app.Schedule.Add("prune-inbound-webhooks", "0 3 * * *", func(ctx context.Con
   table exists.
 - Provider event IDs longer than 191 bytes are SHA-256 hashed before indexing
   so MySQL/MariaDB never truncate and collide distinct IDs.
+
+## Outbound webhooks
+
+`webhook.Outbound` delivers signed events to subscriber endpoints via the job
+queue, retries transient failures with exponential backoff, automatically
+disables endpoints after repeated failures, and records a delivery log
+(response status code and body excerpt) visible in the ops dashboard.
+
+```go
+out, err := webhook.NewOutbound(app.Data.DB.Pool, dialect, app.Background.Jobs)
+if err != nil {
+    return err
+}
+if err := out.Migrate(ctx); err != nil {
+    return err
+}
+
+secret, _ := webhook.GenerateSecret()
+_, err = out.CreateEndpoint(ctx, webhook.EndpointInput{
+    SubscriberID: tenantID,
+    URL:          "https://hooks.partner.example/tjo",
+    Secret:       secret,
+    Events:       []string{"order.paid", "order.shipped"},
+})
+
+// Dispatch inside the same transaction as your domain write:
+_, err = out.DispatchTx(ctx, tx, tenantID, "order.paid", map[string]any{"order_id": id})
+```
+
+### Delivery signing and retries
+
+- Every delivery signs `<delivery_id>.<unix_seconds>.<raw_body>` using
+  `webhook.Sign` and sends `X-Tjo-Webhook-Id`, `X-Tjo-Event` and
+  `X-Tjo-Signature`, so any receiver using `webhook.HMACVerifier(secret)`
+  verifies it out of the box.
+- Each retry signs with a fresh timestamp while preserving the same
+  `X-Tjo-Webhook-Id`, so retries pass the receiver's 5-minute replay tolerance
+  and still deduplicate cleanly if an earlier attempt timed out after
+  processing.
+- Consecutive failures increment `consecutive_failures` on the endpoint; once
+  `WithDisableAfterFailures` (default 5) is reached, the endpoint is disabled
+  automatically. Any `2xx` response resets `consecutive_failures` to 0 so a
+  recovering endpoint delivers its queued backlog without losing events. Call
+  `EnableEndpoint` after the subscriber fixes their receiver.
+
+### Ops visibility and SSRF defenses
+
+- Wire `ops.Config{Webhooks: out}` to display the **Webhook deliveries** card
+  in the ops dashboard (event, endpoint URL, status, HTTP status, attempts,
+  response/error excerpt, timestamp; signing secrets are never rendered).
+- By default, outbound endpoints require `https://`, reject URL userinfo,
+  reject loopback/private/link-local addresses (both at registration and during
+  DNS resolution), and never follow HTTP redirects. Use
+  `WithAllowInsecureHTTP()` / `WithAllowPrivateURLs()` only in local
+  development or tests, and `WithOutboundHTTPClient(httpclient.New(httpclient.WithTransport(fake), httpclient.WithRetries(0)))`
+  with `httpclient.NewFake()` in unit tests.
+- Schedule `out.PruneDeliveries(ctx, 30*24*time.Hour)` to remove old
+  `delivered` and `disabled` log rows while keeping `pending` and `failed`
+  deliveries for investigation.

@@ -48,6 +48,7 @@ import (
 	"github.com/jimmitjoo/tjo/database"
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/webhook"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -82,6 +83,10 @@ type Config struct {
 
 	// Batches shows recent job batches and their progress.
 	Batches *jobs.Batches
+
+	// Webhooks shows recent outbound webhook deliveries (status, HTTP code,
+	// attempts and response/error excerpt; secrets are never displayed).
+	Webhooks *webhook.Outbound
 
 	// Health is the database health check.
 	Health *database.HealthChecker
@@ -193,19 +198,20 @@ func Page(cfg Config) admin.Page {
 type dashboard struct {
 	p *i18n.Printer
 
-	Window     string
-	Profiler   bool
-	Errors     []ErrorGroup
-	Requests   []Timing
-	Queries    []Timing
-	Queues     []queuePanel
-	Batches    []jobs.Batch
-	Stuck      []stuckWorkflow
-	Cron       []CronRun
-	Health     *database.HealthStatus
-	HealthErr  string
-	Notes      map[string]string
-	FailedJobs []failedJob
+	Window            string
+	Profiler          bool
+	Errors            []ErrorGroup
+	Requests          []Timing
+	Queries           []Timing
+	Queues            []queuePanel
+	Batches           []jobs.Batch
+	WebhookDeliveries []webhook.Delivery
+	Stuck             []stuckWorkflow
+	Cron              []CronRun
+	Health            *database.HealthStatus
+	HealthErr         string
+	Notes             map[string]string
+	FailedJobs        []failedJob
 }
 
 // T, N and Ago are the template's access to the request's language.
@@ -342,6 +348,13 @@ func render(ctx admin.Context, cfg Config) (admin.Content, error) {
 	if cfg.Batches != nil {
 		if recent, err := cfg.Batches.Recent(ctx, rows); err == nil {
 			data.Batches = recent
+		}
+	}
+
+	// Outbound webhook deliveries.
+	if cfg.Webhooks != nil {
+		if recent, err := cfg.Webhooks.RecentDeliveries(ctx, rows); err == nil {
+			data.WebhookDeliveries = recent
 		}
 	}
 

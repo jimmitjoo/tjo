@@ -29,6 +29,16 @@ major version is 0, breaking changes may land in a minor release.
   `handlers/auth_test.go`, which registers, fails a registration and logs in
   through the router with the project's migrations and the mail fake. They
   run on SQLite projects and skip otherwise. They found the crash above.
+- **Outbound webhooks (`#158`)**: `webhook.Outbound` manages subscriber
+  endpoints and queues signed deliveries through `jobs.Manager` (or atomically
+  in a database transaction via `DispatchTx`) with exponential-backoff retries,
+  fresh per-attempt `webhook.Sign` timestamps (`X-Tjo-Signature`),
+  automatic endpoint disabling after consecutive failures (`DisableAfter`),
+  secret rotation (`RotateSecret`), SSRF defenses (HTTPS by default, blocking
+  loopback/private/link-local hosts at registration and dial time, no
+  redirects), delivery log pruning (`PruneDeliveries`), and an optional
+  **Webhook deliveries** panel in `ops.Config.Webhooks` that never exposes
+  signing secrets. See [docs/webhooks.md](docs/webhooks.md).
 - **Idempotency-Key middleware (`#159`)**: `api.Idempotency` and
   `api.NewIdempotency` replay stored `2xx` and deterministic `4xx` (`400`,
   `404`, `422`) responses (excluding `Set-Cookie`, with
