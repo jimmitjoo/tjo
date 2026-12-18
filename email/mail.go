@@ -184,7 +184,10 @@ func (m *Mail) SendSMTPMessage(msg Message) error {
 	email := mail.NewMSG()
 	email.SetFrom(msg.From).AddTo(msg.To).SetSubject(msg.Subject)
 	email.SetBody(mail.TextHTML, formattedMessage)
-	email.AddAlternative(mail.TextPlain, plainTextMessage)
+	// A mail rendered without a .txt view has no text part to offer.
+	if plainTextMessage != "" {
+		email.AddAlternative(mail.TextPlain, plainTextMessage)
+	}
 
 	if len(msg.Attachments) > 0 {
 		for _, attachment := range msg.Attachments {

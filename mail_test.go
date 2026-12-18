@@ -95,3 +95,15 @@ func TestMailPreviewsAreAbsentOutsideDebug(t *testing.T) {
 		t.Fatalf("preview outside debug = %d", res.Code)
 	}
 }
+
+// A template in a subfolder renders without a layout too: the parsed template
+// is named by its file, not by its path.
+func TestAMailInASubfolderWithoutALayout(t *testing.T) {
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Views = fstest.MapFS{"mail/orders/shipped.html": {Data: []byte(`<p>Shipped {{ .Data }}</p>`)}}
+	})
+	msg, err := app.RenderMail(context.Background(), tjo.MailMessage{Template: "orders/shipped", Data: "#42"})
+	if err != nil || msg.HTML != "<p>Shipped #42</p>" {
+		t.Fatalf("HTML = %q, err = %v", msg.HTML, err)
+	}
+}

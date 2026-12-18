@@ -8,6 +8,7 @@ import (
 	htmltemplate "html/template"
 	"io/fs"
 	"net/http"
+	"path"
 	"sort"
 	"sync"
 	texttemplate "text/template"
@@ -72,7 +73,7 @@ func (g *Tjo) RenderMail(ctx context.Context, msg MailMessage) (MailMessage, err
 	if err != nil {
 		return msg, fmt.Errorf("tjo: mail template %q: %w", msg.Template, err)
 	}
-	name := msg.Template + ".html"
+	name := path.Base(page) // ParseFS names a template by its file
 	if layout {
 		name = "layout"
 	}
