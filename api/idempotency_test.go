@@ -1031,13 +1031,15 @@ func TestIdempotencyRenewsFromWhenTheLockWasTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The lock lives 3.6s and renewals come every 1.2s. The read after the
-	// lock is taken costs 2.7s, so a renewal timed from after that read
-	// (2.7 + 1.2 = 3.9s) comes after the lock expired. Timed from when the
+	// lock is taken costs 2.5s, so a renewal timed from after that read
+	// (2.5 + 1.2 = 3.7s) comes after the lock expired. Timed from when the
 	// lock was taken, the first renewal is due at once and has until 3.0s
-	// (the renewer gives up a sixth of the TTL early): 300ms of slack. With
+	// (the renewer gives up a sixth of the TTL early): 500ms of slack. With
 	// a 300ms TTL that slack was 30ms, which a loaded CI runner exceeded
-	// (#232). The handler runs past 3.9s so the old timing would cancel it.
-	store := &slowRecheck{SQLCache: sc, delay: 2700 * time.Millisecond}
+	// (#232). A stall only makes the old timing's renewal later, so the
+	// detection side needs no slack. The handler runs to 4.0s, past 3.7s,
+	// so the old timing would cancel it.
+	store := &slowRecheck{SQLCache: sc, delay: 2500 * time.Millisecond}
 
 	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
 		select {
