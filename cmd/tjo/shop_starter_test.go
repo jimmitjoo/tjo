@@ -1,14 +1,19 @@
 package main
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // The shop starter is a template name like the others: accepted by tjo new,
@@ -138,7 +143,7 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		t.Skip("no go toolchain")
 	}
 
-	work, appDir := scaffoldStarterForTest(t, "shop")
+	work, appDir := scaffoldStarterForTest(t, "shop", "sqlite")
 
 	runGo := func(args ...string) string {
 		t.Helper()
@@ -188,7 +193,9 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 // scaffoldStarterForTest generates template on SQLite into a temporary
 // directory, with a go.mod that points at this checkout. It returns the
 // temporary directory and the application inside it.
-func scaffoldStarterForTest(t *testing.T, template string) (work, appDir string) {
+// scaffoldStarterForTest generates the demo project from template for
+// dbType, against this checkout of the framework, and changes into it.
+func scaffoldStarterForTest(t *testing.T, template, dbType string) (work, appDir string) {
 	t.Helper()
 
 	framework, err := filepath.Abs("../..")
@@ -223,7 +230,7 @@ func scaffoldStarterForTest(t *testing.T, template string) (work, appDir string)
 	}
 	env := strings.ReplaceAll(string(envTpl), "${APP_NAME}", "demo")
 	env = strings.ReplaceAll(env, "${KEY}", "0123456789abcdef0123456789abcdef")
-	env = strings.ReplaceAll(env, "DATABASE_TYPE=", "DATABASE_TYPE=sqlite")
+	env = strings.ReplaceAll(env, "DATABASE_TYPE=", "DATABASE_TYPE="+dbType)
 	env = strings.ReplaceAll(env, "DATABASE_NAME=", "DATABASE_NAME=demo")
 	if err := os.WriteFile(filepath.Join(appDir, ".env"), []byte(env), 0o644); err != nil {
 		t.Fatal(err)
@@ -243,7 +250,7 @@ func scaffoldStarterForTest(t *testing.T, template string) (work, appDir string)
 		t.Fatal(err)
 	}
 
-	t.Setenv("DATABASE_TYPE", "sqlite")
+	t.Setenv("DATABASE_TYPE", dbType)
 	origAppURL := appUrl
 	appUrl = "demo"
 	t.Cleanup(func() { appUrl = origAppURL })
@@ -276,7 +283,7 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 			if dsn == "" {
 				t.Skipf("%s not set", tc.envKey)
 			}
-			db, err := sql.Open(tc.driver, dsn)
+			db, err := sql.Open(tc.driver, isolatedTestDB(t, tc.dialect, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -302,9 +309,9 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 				}
 			}
 
+			// In a database of its own, so down drops nothing anybody else
+			// made: on PostgreSQL it cascades to their foreign keys.
 			up, down := read("up"), read("down")
-			run(down)
-			t.Cleanup(func() { run(down) })
 			run(up)
 			run(down)
 			run(up)
@@ -332,6 +339,102 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 			}
 			if _, err := db.Exec("INSERT INTO product_variants (product_id, sku, name, price_minor) VALUES ("+ph(1)+", "+ph(2)+", "+ph(3)+", "+ph(4)+")", id, "MUG-1", "Again", 100); err == nil {
 				t.Error("a second variant with the same SKU was accepted")
+			}
+		})
+	}
+}
+
+// isolatedTestDB creates a PostgreSQL schema or a MySQL database with a name
+// of its own for this run, drops it when the test ends, and returns a DSN
+// for it. The test servers are shared with other runs and other packages
+// (#255), so a test drops only what it made.
+func isolatedTestDB(t *testing.T, dialect, dsn string) string {
+	t.Helper()
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	name := "tjo_shop_test_" + hex.EncodeToString(suffix[:])
+
+	exec := func(driver, stmt string) {
+		t.Helper()
+		db, err := sql.Open(driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	switch dialect {
+	case "postgres":
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec("pgx", "CREATE SCHEMA "+name)
+		t.Cleanup(func() { exec("pgx", "DROP SCHEMA IF EXISTS "+name+" CASCADE") })
+		q := u.Query()
+		q.Set("search_path", name)
+		u.RawQuery = q.Encode()
+		return u.String()
+	case "mysql":
+		cfg, err := mysqldriver.ParseDSN(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec("mysql", "CREATE DATABASE "+name)
+		t.Cleanup(func() { exec("mysql", "DROP DATABASE IF EXISTS "+name) })
+		cfg.DBName = name
+		return cfg.FormatDSN()
+	}
+	t.Fatalf("no isolated database for %s", dialect)
+	return ""
+}
+
+// The generated shop package's tests run on PostgreSQL, MySQL and MariaDB
+// too, each in a project generated for that database. The router tests in
+// the project's root package use tjotest, which is SQLite only, so they
+// skip there; the domain code they call is what these runs cover.
+func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go toolchain")
+	}
+	cases := []struct{ name, envKey, dbType string }{
+		{"postgres", "TJO_TEST_POSTGRES_DSN", "postgres"},
+		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql"},
+		{"mariadb", "TJO_TEST_MARIADB_DSN", "mariadb"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := strings.TrimSpace(os.Getenv(tc.envKey))
+			if dsn == "" {
+				t.Skipf("%s not set", tc.envKey)
+			}
+			_, appDir := scaffoldStarterForTest(t, "shop", tc.dbType)
+
+			cmd := exec.Command("go", "test", "-count=1", "-v", "./shop/")
+			cmd.Dir = appDir
+			cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off",
+				"SHOP_TEST_DSN="+dsn, "SHOP_TEST_DATABASE_TYPE="+tc.dbType)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("go test ./shop/ on %s failed: %v\n%s", tc.name, err, out)
+			}
+			if strings.Contains(string(out), "--- SKIP") {
+				t.Errorf("a shop test skipped on %s:\n%s", tc.name, out)
+			}
+			for _, want := range []string{
+				"--- PASS: TestPriceCartTakesPricesAndVATFromTheDatabase",
+				"--- PASS: TestAddToCartChecksSaleAndStock",
+				"--- PASS: TestSearchShowsOnlyPublishedProducts",
+				"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
+			} {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)
+				}
 			}
 		})
 	}
