@@ -97,6 +97,11 @@ type Tjo struct {
 	// which is how tjotest runs them in parallel tests.
 	Env func(key string) (string, bool)
 
+	// Clock, when set before New, is the application's time source: request
+	// contexts carry it (see the clock package), and the SQL cache and job
+	// queue read it. Nil is time.Now. tjotest sets a clock tests can move.
+	Clock func() time.Time
+
 	mailPreviewsOnce sync.Once
 	mailPreviews     *mailPreviews
 }
@@ -761,6 +766,9 @@ func (g *Tjo) setupSQLQueue(cfg *jobs.ManagerConfig) error {
 	defer cancel()
 
 	queue := jobs.NewSQLQueue(db, cfg.DefaultQueue, dialect)
+	if g.Clock != nil {
+		queue.SetClock(g.Clock)
+	}
 	if err := queue.Migrate(ctx); err != nil {
 		return fmt.Errorf("job queue migration: %w", err)
 	}
@@ -780,6 +788,9 @@ func (g *Tjo) setupSQLQueue(cfg *jobs.ManagerConfig) error {
 			return queue
 		}
 		q := jobs.NewSQLQueue(db, name, dialect)
+		if g.Clock != nil {
+			q.SetClock(g.Clock)
+		}
 		q.SetBatches(batches)
 		return q
 	}
@@ -814,6 +825,9 @@ func (g *Tjo) setupSQLCache() error {
 	}
 
 	sqlCache := cache.NewSQLCache(g.Data.DB.Pool, dialect, prefix)
+	if g.Clock != nil {
+		sqlCache.SetClock(g.Clock)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := sqlCache.Migrate(ctx); err != nil {

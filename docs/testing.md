@@ -49,6 +49,23 @@ written by their `db` tags, as `database.Values` reads them; an `id` tagged
 `factories` package is only imported from tests, so it is not compiled into
 the application.
 
+## Time
+
+The application's clock is the test's to move. A reset token valid for an
+hour, a cache entry with a minute to live and a delayed job are all judged by
+it:
+
+```go
+app.Travel(2 * time.Hour)                          // forward
+app.Freeze(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)) // stop at an instant
+now := app.Now()
+```
+
+Request contexts carry it (`clock.Now(r.Context())`), and the SQL cache and
+the job queue read it. Code of your own that decides whether something has
+expired should ask `clock.Now(ctx)` rather than `time.Now()`. Redis and Badger
+expire entries themselves, so only the database cache follows the clock.
+
 ## Outbound HTTP
 
 Give the code under test a client from `httpclient.New(httpclient.WithTransport(fake))`

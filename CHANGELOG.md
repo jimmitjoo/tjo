@@ -9,6 +9,12 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **The application's clock (`#207`)**: `tjo.Tjo.Clock`, set before `New`,
+  is the time source request contexts carry (package `clock`:
+  `clock.Now(ctx)`), and the SQL cache and job queue read it. Reset tokens
+  are judged by it. tjotest gives each application a clock the test moves
+  with `app.Travel(d)` and `app.Freeze(t)`, so expiry is tested through the
+  router without waiting. See docs/testing.md.
 - **Idempotency-Key middleware (`#159`)**: `api.Idempotency` and
   `api.NewIdempotency` replay stored `2xx` and deterministic `4xx` (`400`,
   `404`, `422`) responses (excluding `Set-Cookie`, with

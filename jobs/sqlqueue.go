@@ -109,6 +109,10 @@ func (q *SQLQueue) SetBatches(b *Batches) {
 func (q *SQLQueue) Name() string { return q.name }
 
 // clock is the time every statement is stamped with and compared against.
+// SetClock replaces time.Now for claims, delays and leases, as the
+// application's Clock does. Call it before the queue is used.
+func (q *SQLQueue) SetClock(now func() time.Time) { q.now = now }
+
 func (q *SQLQueue) clock() time.Time {
 	if q.now != nil {
 		return q.now().UTC()
