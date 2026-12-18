@@ -86,7 +86,10 @@ res, err := drv.Search(ctx, "products", search.Query{
 - All drivers enforce the same validation upfront: index names and attribute
   keys match `[a-zA-Z0-9_-]{1,64}`, document IDs match `[a-zA-Z0-9_-]{1,191}`,
   attribute values are at most 191 bytes, `Offset` is bounded to `0..1000`, and
-  a query accepts at most 200 total filter values.
+  a query accepts at most 200 total filter values. HTTP handlers passing
+  user-supplied `Offset` or `Filters` should check
+  `errors.Is(err, search.ErrInvalidQuery)` and
+  `errors.Is(err, search.ErrInvalidFilterKey)` and return `400 Bad Request`.
 - Text is normalized to Unicode NFC before indexing and tokenizing so composed
   and decomposed accents (`"naïve"`) match consistently across all drivers.
 - Empty `Query.Text` returns all documents matching `Filters` with facet counts
@@ -108,12 +111,16 @@ type ProductChanged struct {
 search.IndexOnEvent(bus, "search.products.sync", drv, "products",
     func(ctx context.Context, e ProductChanged) (search.Document, bool, error) {
         p, err := models.Products.Find(ctx, e.ID)
-        if errors.Is(err, sql.ErrNoRows) || !p.Published {
-            // Returning ok=false with ID removes unpublished/deleted items.
+        if errors.Is(err, sql.ErrNoRows) {
+            // Deleted record: returning ok=false with ID removes it from the index.
             return search.Document{ID: e.ID}, false, nil
         }
         if err != nil {
             return search.Document{}, false, err
+        }
+        if !p.Published {
+            // Unpublished draft: remove from the index.
+            return search.Document{ID: e.ID}, false, nil
         }
         return search.Document{
             ID:         p.ID,
@@ -131,9 +138,17 @@ _ = events.DispatchTx(ctx, tx, bus, ProductChanged{ID: product.ID})
 To backfill existing records after enabling search or switching drivers, call
 `search.Reindex(ctx, drv, "products", docs)`.
 
+**Known concurrency limitation:** with multiple concurrent job workers, two
+workers handling events for the same document ID at the exact same moment can
+race (worker A reads before delete, worker B deletes, worker A writes the
+older row). Applications that need strict single-document ordering under high
+concurrency should serialize indexing per document or run periodic `Reindex`
+sweeps.
+
 ## Blog starter
 
 Projects created with `tjo new myapp -t blog` migrate the search index once at
-startup (`InitPostSearch`), queue post indexing and deletion via `app.Events`
-and `search.IndexOnEvent` (`PostChanged{ID}`), provide `ReindexPosts(ctx)` for
-backfilling existing posts, and serve full-text search at `GET /posts?q=...`.
+startup (`InitPostSearch`), backfill existing posts (`ReindexPosts`), queue
+post indexing and deletion inside the write transaction via
+`events.DispatchTx` (`PostChanged{ID}`), and serve full-text search at
+`GET /posts?q=...`.

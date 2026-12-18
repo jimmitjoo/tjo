@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/jimmitjoo/tjo/database"
@@ -58,26 +59,41 @@ func (m PostModel) GetBySlug(ctx context.Context, slug string) (*Post, error) {
 
 // Insert creates a new post
 func (m PostModel) Insert(ctx context.Context, post Post) (int, error) {
+	return m.InsertTx(ctx, nil, post)
+}
+
+// InsertTx creates a new post inside tx (or on the pool when tx is nil).
+func (m PostModel) InsertTx(ctx context.Context, tx *sql.Tx, post Post) (int, error) {
 	post.CreatedAt = time.Now()
 	post.UpdatedAt = post.CreatedAt
 
-	id, err := m.table().InsertGetID(ctx, database.Values(post))
+	id, err := m.table().WithTx(tx).InsertGetID(ctx, database.Values(post))
 	return int(id), err
 }
 
 // Update updates an existing post. created_at is left alone: the handler
 // builds the Post from the form, so it holds the zero time.
 func (m PostModel) Update(ctx context.Context, post Post) error {
+	return m.UpdateTx(ctx, nil, post)
+}
+
+// UpdateTx updates an existing post inside tx (or on the pool when tx is nil).
+func (m PostModel) UpdateTx(ctx context.Context, tx *sql.Tx, post Post) error {
 	post.UpdatedAt = time.Now()
 
 	values := database.Values(post)
 	delete(values, "created_at")
-	_, err := m.table().Where("id", "=", post.ID).Update(ctx, values)
+	_, err := m.table().WithTx(tx).Where("id", "=", post.ID).Update(ctx, values)
 	return err
 }
 
 // Delete removes a post
 func (m PostModel) Delete(ctx context.Context, id int) error {
-	_, err := m.table().Where("id", "=", id).Delete(ctx)
+	return m.DeleteTx(ctx, nil, id)
+}
+
+// DeleteTx removes a post inside tx (or on the pool when tx is nil).
+func (m PostModel) DeleteTx(ctx context.Context, tx *sql.Tx, id int) error {
+	_, err := m.table().WithTx(tx).Where("id", "=", id).Delete(ctx)
 	return err
 }

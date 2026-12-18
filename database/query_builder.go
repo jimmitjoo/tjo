@@ -191,6 +191,18 @@ func NewQueryBuilder(db *sql.DB) *QueryBuilder {
 	return qb
 }
 
+// WithTx returns a copy of the builder that runs against tx instead of the
+// pool, so model writes and events.DispatchTx / jobs.EnqueueTx can share one
+// SQL transaction. When tx is nil, qb is returned unchanged.
+func (qb *QueryBuilder) WithTx(tx *sql.Tx) *QueryBuilder {
+	if tx == nil {
+		return qb
+	}
+	clone := *qb
+	clone.db = tx
+	return &clone
+}
+
 // query, exec and scanRow are the only places the builder reaches the
 // database, so the missing-connection check lives here once.
 func (qb *QueryBuilder) query(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error) {

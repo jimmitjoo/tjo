@@ -165,6 +165,10 @@ func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res, sErr := drv.Search(r.Context(), postsSearchIndex, search.Query{Text: query, Limit: 50})
+		if errors.Is(sErr, search.ErrInvalidQuery) || errors.Is(sErr, search.ErrInvalidFilterKey) {
+			h.App.ErrorStatus(w, http.StatusBadRequest)
+			return
+		}
 		if sErr != nil {
 			h.App.Logging.Logger.Error(sErr.Error())
 			h.App.Error500(w, r)
@@ -237,7 +241,7 @@ func (h *Handlers) PostsNew(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// PostsCreate creates a new post and queues search indexing via events.
+// PostsCreate creates a new post and queues search indexing in the same transaction.
 func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 	form, ok := h.bindPost(w, r, 0, "/posts/new")
 	if !ok {
@@ -250,16 +254,31 @@ func (h *Handlers) PostsCreate(w http.ResponseWriter, r *http.Request) {
 		Content: form.Content,
 	}
 
-	id, err := h.Models.Posts.Insert(r.Context(), post)
+	tx, err := h.App.Data.DB.Pool.BeginTx(r.Context(), nil)
+	if err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+		return
+	}
+	defer tx.Rollback()
+
+	id, err := h.Models.Posts.InsertTx(r.Context(), tx, post)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}
 	if h.App.Events != nil {
-		if err := events.Dispatch(r.Context(), h.App.Events, PostChanged{ID: id}); err != nil {
-			h.App.Logging.Logger.Warn("search: could not enqueue post index job", map[string]interface{}{"post_id": id, "error": err.Error()})
+		if err := events.DispatchTx(r.Context(), tx, h.App.Events, PostChanged{ID: id}); err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			h.App.Error500(w, r)
+			return
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+		return
 	}
 
 	h.App.HTTP.Session.Put(r.Context(), "flash", "Post created successfully!")
@@ -292,7 +311,7 @@ func (h *Handlers) PostsEdit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// PostsUpdate updates an existing post and queues search reindexing via events.
+// PostsUpdate updates an existing post and queues search reindexing in the same transaction.
 func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
@@ -312,23 +331,37 @@ func (h *Handlers) PostsUpdate(w http.ResponseWriter, r *http.Request) {
 		Content: form.Content,
 	}
 
-	err = h.Models.Posts.Update(r.Context(), post)
+	tx, err := h.App.Data.DB.Pool.BeginTx(r.Context(), nil)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}
+	defer tx.Rollback()
+
+	if err := h.Models.Posts.UpdateTx(r.Context(), tx, post); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+		return
+	}
 	if h.App.Events != nil {
-		if err := events.Dispatch(r.Context(), h.App.Events, PostChanged{ID: id}); err != nil {
-			h.App.Logging.Logger.Warn("search: could not enqueue post reindex job", map[string]interface{}{"post_id": id, "error": err.Error()})
+		if err := events.DispatchTx(r.Context(), tx, h.App.Events, PostChanged{ID: id}); err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			h.App.Error500(w, r)
+			return
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+		return
 	}
 
 	h.App.HTTP.Session.Put(r.Context(), "flash", "Post updated successfully!")
 	http.Redirect(w, r, "/posts", http.StatusSeeOther)
 }
 
-// PostsDelete deletes a post and queues search index removal via events.
+// PostsDelete deletes a post and queues search index removal in the same transaction.
 func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
@@ -336,16 +369,30 @@ func (h *Handlers) PostsDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = h.Models.Posts.Delete(r.Context(), id)
+	tx, err := h.App.Data.DB.Pool.BeginTx(r.Context(), nil)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 		return
 	}
+	defer tx.Rollback()
+
+	if err := h.Models.Posts.DeleteTx(r.Context(), tx, id); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+		return
+	}
 	if h.App.Events != nil {
-		if err := events.Dispatch(r.Context(), h.App.Events, PostChanged{ID: id}); err != nil {
-			h.App.Logging.Logger.Warn("search: could not enqueue post delete job", map[string]interface{}{"post_id": id, "error": err.Error()})
+		if err := events.DispatchTx(r.Context(), tx, h.App.Events, PostChanged{ID: id}); err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			h.App.Error500(w, r)
+			return
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+		return
 	}
 
 	h.App.HTTP.Session.Put(r.Context(), "flash", "Post deleted successfully!")

@@ -8,10 +8,14 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// blogRoutes adds blog-specific routes and initializes queued post search once at startup.
+// blogRoutes adds blog-specific routes, initializes queued post search once at
+// startup, and backfills any existing posts into the index.
 func blogRoutes(mux *chi.Mux, h *handlers.Handlers) {
-	if err := h.InitPostSearch(context.Background()); err != nil {
+	ctx := context.Background()
+	if err := h.InitPostSearch(ctx); err != nil {
 		h.App.Logging.Logger.Error("search: could not initialize post search", map[string]interface{}{"error": err.Error()})
+	} else if err := h.ReindexPosts(ctx); err != nil {
+		h.App.Logging.Logger.Warn("search: could not backfill posts", map[string]interface{}{"error": err.Error()})
 	}
 
 	// Blog posts
