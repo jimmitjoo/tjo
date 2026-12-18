@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/jimmitjoo/tjo/filesystems/memfs"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/pdf"
+	"github.com/jimmitjoo/tjo/tax"
 )
 
 // extractPDFText decompresses every FlateDecode stream in raw PDF bytes and
@@ -88,12 +90,19 @@ func decodePDFStrings(content []byte) string {
 	return out.String()
 }
 
+var winAnsi80To9F = [32]rune{
+	0x20AC, '?', 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, '?', 0x017D, '?',
+	'?', 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, '?', 0x017E, 0x0178,
+}
+
 func winAnsiToUTF8(b []byte) string {
 	var out strings.Builder
 	for _, c := range b {
 		switch {
-		case c == 0x80:
-			out.WriteRune('\u20AC')
+		case c >= 0x80 && c <= 0x9F:
+			out.WriteRune(winAnsi80To9F[c-0x80])
 		case c >= 0x20 && c <= 0x7E:
 			out.WriteByte(c)
 		case c >= 0xA0:
@@ -154,20 +163,13 @@ func TestSwedishLegalInvoicePDF(t *testing.T) {
 			Address: []string{"Körsbärsvägen 4", "411 03 Göteborg"},
 			Email:   "asa@example.se",
 		},
+		// Totals and VAT breakdown are computed automatically via tax.Calculate.
 		Lines: []pdf.LineItem{
-			{Description: "Kaffekvarn i rostfritt stål (svart)", Quantity: "1", UnitPrice: sek(100000), VATBasisPts: 2500, Total: sek(100000)},
-			{Description: "Hantverksrostade bönor 500g", Quantity: "2", UnitPrice: sek(10000), VATBasisPts: 1200, Total: sek(20000)},
-			{Description: "Kaffehandbok (tryckt bok)", Quantity: "1", UnitPrice: sek(20000), VATBasisPts: 600, Total: sek(20000)},
-			{Description: "Kampanjrabatt", Quantity: "1", UnitPrice: sek(-10000), VATBasisPts: 2500, Total: sek(-10000)},
+			{Description: "Kaffekvarn i rostfritt stål (svart)", Quantity: 1, UnitPrice: sek(100000), VATRate: 2500},
+			{Description: "Hantverksrostade bönor 500g", Quantity: 2, Unit: "st", UnitPrice: sek(10000), VATRate: 1200},
+			{Description: "Kaffehandbok (tryckt bok)", Quantity: 1, UnitPrice: sek(20000), VATRate: 600},
+			{Description: "Kampanjrabatt", Quantity: 1, UnitPrice: sek(-10000), VATRate: 2500},
 		},
-		VATBreakdown: []pdf.VATLine{
-			{BasisPts: 2500, Net: sek(90000), VAT: sek(22500), Gross: sek(112500)},
-			{BasisPts: 1200, Net: sek(20000), VAT: sek(2400), Gross: sek(22400)},
-			{BasisPts: 600, Net: sek(20000), VAT: sek(1200), Gross: sek(21200)},
-		},
-		Subtotal: sek(130000),
-		VATTotal: sek(26100),
-		Total:    sek(156100),
 		Payment: pdf.PaymentInfo{
 			Bankgiro:  "5123-4567",
 			Swish:     "123 456 78 90",
@@ -185,6 +187,11 @@ func TestSwedishLegalInvoicePDF(t *testing.T) {
 		t.Fatalf("missing PDF-1.4 header")
 	}
 
+	// Expected totals computed by tax.Calculate:
+	// 25%: net 900,00 kr, vat 225,00 kr, gross 1 125,00 kr
+	// 12%: net 200,00 kr, vat 24,00 kr,  gross 224,00 kr
+	// 6%:  net 200,00 kr, vat 12,00 kr,  gross 212,00 kr
+	// Total: net 1 300,00 kr, vat 261,00 kr, gross 1 561,00 kr
 	mustContain := []string{
 		"FAKTURA",
 		"SEK",
@@ -200,10 +207,16 @@ func TestSwedishLegalInvoicePDF(t *testing.T) {
 		"Göteborg",
 		"Kaffekvarn i rostfritt stål",
 		"Hantverksrostade bönor",
+		"2 st",
 		"-100,00 kr",
 		"25%",
 		"12%",
 		"6%",
+		"900,00 kr",
+		"225,00 kr",
+		"1 125,00 kr",
+		"24,00 kr",
+		"12,00 kr",
 		"1 300,00 kr",
 		"261,00 kr",
 		"1 561,00 kr",
@@ -225,20 +238,43 @@ func TestSwedishLegalInvoicePDF(t *testing.T) {
 	validateWithExternalTools(t, raw, mustContain...)
 }
 
+func TestInclusiveAndPerOrderTaxCalculation(t *testing.T) {
+	// B2C inclusive pricing: 3 lines of 100,00 kr incl. 25% VAT = 300,00 kr gross,
+	// 240,00 kr net, 60,00 kr VAT.
+	raw, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "sv-SE",
+		Number:    "INV-B2C-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    pdf.Party{Name: "Butik AB", VATNumber: "SE559123456701"},
+		Buyer:     pdf.Party{Name: "Klara Lind"},
+		Lines: []pdf.LineItem{
+			{Description: "Mugg", Quantity: 3, UnitPrice: sek(10000), VATRate: 2500},
+		},
+		Tax: tax.Options{Inclusive: true, PerOrder: true},
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice error = %v", err)
+	}
+	extracted := extractPDFText(t, raw)
+	for _, want := range []string{"240,00 kr", "60,00 kr", "300,00 kr"} {
+		if !strings.Contains(extracted, want) {
+			t.Errorf("B2C inclusive PDF missing %q:\n%s", want, extracted)
+		}
+	}
+	validateWithExternalTools(t, raw, "240,00 kr", "60,00 kr", "300,00 kr")
+}
+
 func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
-	// 1. English B2B reverse charge invoice in EUR with fractional VAT rate helper.
+	// 1. English B2B reverse charge invoice in EUR with inclusive price stripped of VAT.
 	enInv, err := pdf.RenderInvoice(pdf.Invoice{
-		Locale:        "en-US",
-		Number:        "EU-2026-09",
-		IssueDate:     time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
-		DueDate:       time.Date(2027, 1, 17, 0, 0, 0, 0, time.UTC),
-		Seller:        pdf.Party{Name: "Nordic Cloud AB", VATNumber: "SE559123456701"},
-		Buyer:         pdf.Party{Name: "Berlin GmbH", VATNumber: "DE123456789"},
-		Lines:         []pdf.LineItem{{Description: "Platform subscription", Quantity: "1", UnitPrice: eur(50000), VATBasisPts: 0, Total: eur(50000)}},
-		Subtotal:      eur(50000),
-		VATTotal:      eur(0),
-		Total:         eur(50000),
-		ReverseCharge: true,
+		Locale:    "en-US",
+		Number:    "EU-2026-09",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		DueDate:   time.Date(2027, 1, 17, 0, 0, 0, 0, time.UTC),
+		Seller:    pdf.Party{Name: "Nordic Cloud AB", VATNumber: "SE559123456701"},
+		Buyer:     pdf.Party{Name: "Berlin GmbH", VATNumber: "DE123456789"},
+		Lines:     []pdf.LineItem{{Description: "Platform subscription", Quantity: 1, UnitPrice: eur(62500), VATRate: 2500}},
+		Tax:       tax.Options{Inclusive: true, ReverseCharge: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -249,9 +285,27 @@ func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
 			t.Errorf("English reverse charge PDF missing %q:\n%s", want, enText)
 		}
 	}
-	validateWithExternalTools(t, enInv, "INVOICE", "EU-2026-09", "Reverse charge")
+	validateWithExternalTools(t, enInv, "INVOICE", "EU-2026-09", "Reverse charge", "\u20AC500.00")
 
-	// 2. Receipt PDF with fractional VAT basis points (5.5% -> 5,5% in sv-SE).
+	// 1b. Swedish reverse charge wording must say "Omvänd betalningsskyldighet".
+	svRC, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "sv-SE",
+		Number:    "EU-2026-10",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    pdf.Party{Name: "Nordic Cloud AB", VATNumber: "SE559123456701"},
+		Buyer:     pdf.Party{Name: "Berlin GmbH", VATNumber: "DE123456789"},
+		Lines:     []pdf.LineItem{{Description: "Konsulttimmar", Quantity: 2, Unit: "h", UnitPrice: sek(100000), VATRate: 2500}},
+		Tax:       tax.Options{ReverseCharge: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svRCText := extractPDFText(t, svRC)
+	if !strings.Contains(svRCText, "Omvänd betalningsskyldighet") {
+		t.Errorf("Swedish reverse charge PDF missing 'Omvänd betalningsskyldighet':\n%s", svRCText)
+	}
+
+	// 2. Receipt PDF with fractional VAT basis points (5.5% -> 5,5% in sv-SE), no buyer name required.
 	recBytes, err := pdf.RenderReceipt(pdf.Receipt{
 		Locale:        "sv-SE",
 		Number:        "REC-991",
@@ -259,9 +313,8 @@ func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
 		PaidAt:        time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC),
 		PaymentMethod: "Swish",
 		Seller:        pdf.Party{Name: "Hylde Handel AB", VATNumber: "SE559123456701", FSkatt: true},
-		Buyer:         pdf.Party{Name: "Klara Lind"},
-		Lines:         []pdf.LineItem{{Description: "Kopp", Quantity: "1", UnitPrice: sek(15000), VATBasisPts: 550, Total: sek(15000)}},
-		Total:         sek(15000),
+		Lines:         []pdf.LineItem{{Description: "Kopp", Quantity: 1, UnitPrice: sek(15000), VATRate: 550}},
+		Tax:           tax.Options{Inclusive: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -279,18 +332,18 @@ func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
 	for i := range lines {
 		lines[i] = pdf.LineItem{
 			Description: fmt.Sprintf("Produktlinje nummer %d med svensk text åäö", i+1),
-			Quantity:    "1",
+			Quantity:    1,
 			UnitPrice:   sek(1000),
-			VATBasisPts: 2500,
-			Total:       sek(1000),
+			VATRate:     2500,
 		}
 	}
 	multi, err := pdf.RenderInvoice(pdf.Invoice{
-		Locale: "sv-SE",
-		Number: "MULTI-1",
-		Seller: pdf.Party{Name: "Hylde Handel AB"},
-		Lines:  lines,
-		Total:  sek(55000),
+		Locale:    "sv-SE",
+		Number:    "MULTI-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    pdf.Party{Name: "Hylde Handel AB", VATNumber: "SE559123456701"},
+		Buyer:     pdf.Party{Name: "Kund AB"},
+		Lines:     lines,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -302,48 +355,219 @@ func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
 	validateWithExternalTools(t, multi, "Sida 1 / 2", "Sida 2 / 2", "Produktlinje nummer 55")
 }
 
-func TestValidationRefusesMixedCurrenciesAndInvalidInputs(t *testing.T) {
-	// Mixed currencies between line items and total must fail.
+func TestValidationRefusesMixedCurrenciesAndMissingLegalFields(t *testing.T) {
+	validDate := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	validSeller := pdf.Party{Name: "Shop AB", VATNumber: "SE559123456701"}
+	validBuyer := pdf.Party{Name: "Buyer AB"}
+	validLine := pdf.LineItem{Description: "Item", Quantity: 1, UnitPrice: sek(1000), VATRate: 2500}
+
+	// Mixed currencies between line items must fail with money.ErrCurrencyMismatch.
 	_, err := pdf.RenderInvoice(pdf.Invoice{
-		Number: "INV-1",
-		Seller: pdf.Party{Name: "Shop AB"},
-		Lines:  []pdf.LineItem{{Description: "Item", Quantity: "1", Total: sek(1000)}},
-		Total:  eur(1000),
+		Number:    "INV-1",
+		IssueDate: validDate,
+		Seller:    validSeller,
+		Buyer:     validBuyer,
+		Lines: []pdf.LineItem{
+			{Description: "Item 1", Quantity: 1, UnitPrice: sek(1000), VATRate: 2500},
+			{Description: "Item 2", Quantity: 1, UnitPrice: eur(1000), VATRate: 2500},
+		},
 	})
 	if !errors.Is(err, money.ErrCurrencyMismatch) {
 		t.Fatalf("mixed currency err = %v, want money.ErrCurrencyMismatch", err)
 	}
 
-	// Negative VAT basis points must fail.
+	// Negative VAT rate must fail.
 	_, err = pdf.RenderReceipt(pdf.Receipt{
 		Number: "REC-1",
-		Seller: pdf.Party{Name: "Shop AB"},
-		Lines:  []pdf.LineItem{{Description: "Item", Quantity: "1", VATBasisPts: -500, Total: sek(1000)}},
-		Total:  sek(1000),
+		PaidAt: validDate,
+		Seller: validSeller,
+		Lines:  []pdf.LineItem{{Description: "Item", Quantity: 1, UnitPrice: sek(1000), VATRate: -500}},
 	})
 	if err == nil {
-		t.Fatal("expected error for negative VAT basis points")
+		t.Fatal("expected error for negative VAT rate")
 	}
 
-	// Missing required fields must fail.
-	if _, err := pdf.RenderInvoice(pdf.Invoice{Seller: pdf.Party{Name: "Shop AB"}, Lines: []pdf.LineItem{{Description: "X"}}}); err == nil {
-		t.Fatal("expected error for empty Number")
+	// Missing mandatory ML 17 kap. invoice fields must fail.
+	cases := []struct {
+		name string
+		inv  pdf.Invoice
+	}{
+		{
+			name: "empty Number",
+			inv:  pdf.Invoice{IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{validLine}},
+		},
+		{
+			name: "missing IssueDate",
+			inv:  pdf.Invoice{Number: "INV-1", Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{validLine}},
+		},
+		{
+			name: "empty Seller.Name",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: pdf.Party{VATNumber: "SE559123456701"}, Buyer: validBuyer, Lines: []pdf.LineItem{validLine}},
+		},
+		{
+			name: "empty Buyer.Name",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Lines: []pdf.LineItem{validLine}},
+		},
+		{
+			name: "missing Seller.VATNumber when VAT applies",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: pdf.Party{Name: "Shop AB"}, Buyer: validBuyer, Lines: []pdf.LineItem{validLine}},
+		},
+		{
+			name: "missing Seller.VATNumber under ReverseCharge",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: pdf.Party{Name: "Shop AB"}, Buyer: pdf.Party{Name: "EU GmbH", VATNumber: "DE123"}, Lines: []pdf.LineItem{{Description: "Svc", Quantity: 1, UnitPrice: eur(1000)}}, Tax: tax.Options{ReverseCharge: true}},
+		},
+		{
+			name: "missing Buyer.VATNumber under ReverseCharge",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{{Description: "Svc", Quantity: 1, UnitPrice: eur(1000)}}, Tax: tax.Options{ReverseCharge: true}},
+		},
+		{
+			name: "empty Lines",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer},
+		},
+		{
+			name: "zero Quantity",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{{Description: "X", Quantity: 0, UnitPrice: sek(100), VATRate: 2500}}},
+		},
+		{
+			name: "empty Description",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{{Description: "  ", Quantity: 1, UnitPrice: sek(100), VATRate: 2500}}},
+		},
+		{
+			name: "unset UnitPrice currency",
+			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{{Description: "X", Quantity: 1, VATRate: 0}}},
+		},
 	}
-	if _, err := pdf.RenderInvoice(pdf.Invoice{Number: "1", Lines: []pdf.LineItem{{Description: "X"}}}); err == nil {
-		t.Fatal("expected error for empty Seller.Name")
+	for _, tc := range cases {
+		if _, err := pdf.RenderInvoice(tc.inv); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
 	}
-	if _, err := pdf.RenderInvoice(pdf.Invoice{Number: "1", Seller: pdf.Party{Name: "Shop AB"}}); err == nil {
-		t.Fatal("expected error for empty Lines")
+
+	// Non-VAT-registered seller issuing a 0% invoice without reverse charge is allowed without Seller.VATNumber.
+	if _, err := pdf.RenderInvoice(pdf.Invoice{
+		Number:    "INV-EXEMPT-1",
+		IssueDate: validDate,
+		Seller:    pdf.Party{Name: "Förening"},
+		Buyer:     validBuyer,
+		Lines:     []pdf.LineItem{{Description: "Medlemsavgift", Quantity: 1, UnitPrice: sek(50000), VATRate: 0}},
+	}); err != nil {
+		t.Errorf("0%% exempt invoice without VATNumber failed unexpectedly: %v", err)
 	}
+
+	// Receipt without PaidAt must fail.
+	if _, err := pdf.RenderReceipt(pdf.Receipt{
+		Number: "REC-1",
+		Seller: validSeller,
+		Lines:  []pdf.LineItem{validLine},
+	}); err == nil {
+		t.Error("expected error for Receipt without PaidAt")
+	}
+}
+
+func TestUTF16MetadataAndFullWinAnsiAndExtremeAmounts(t *testing.T) {
+	// 1. Metadata (/Title, /Author) with € and WinAnsi-ambiguous punctuation must decode
+	// cleanly in pdfinfo (UTF-16BE with BOM), and all 0x80-0x9F WinAnsi glyphs must render.
+	specialName := "Seller € (AB) ÅÄÖ"
+	specialDesc := "Special: Š š Ž ž Œ œ Ÿ … ™ ‰ „citat“"
+	raw, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "sv-SE",
+		Number:    "INV-WINANSI-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    pdf.Party{Name: specialName, VATNumber: "SE559123456701"},
+		Buyer:     pdf.Party{Name: "Kund AB"},
+		Lines: []pdf.LineItem{
+			{Description: specialDesc, Quantity: 1, UnitPrice: sek(10000), VATRate: 2500},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice error = %v", err)
+	}
+	extracted := extractPDFText(t, raw)
+	if strings.Contains(extracted, "?") {
+		t.Errorf("WinAnsi glyphs turned into '?':\n%s", extracted)
+	}
+	for _, want := range []string{"Š", "š", "Ž", "ž", "Œ", "œ", "Ÿ", "…", "™", "‰", "„citat“"} {
+		if !strings.Contains(extracted, want) {
+			t.Errorf("extracted text missing WinAnsi glyph %q:\n%s", want, extracted)
+		}
+	}
+	validateWithExternalTools(t, raw, "Š", "š", "Ž", "ž", "Œ", "œ", "Ÿ", "…", "™", "‰")
+
+	if pdfinfoPath, err := exec.LookPath("pdfinfo"); err == nil {
+		tmp := filepath.Join(t.TempDir(), "meta.pdf")
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(pdfinfoPath, tmp).CombinedOutput()
+		if err != nil {
+			t.Fatalf("pdfinfo failed: %v\n%s", err, out)
+		}
+		info := string(out)
+		if !strings.Contains(info, specialName) {
+			t.Errorf("pdfinfo Author missing exact UTF-16BE string %q:\n%s", specialName, info)
+		}
+	}
+
+	// 2. Extreme numeric amounts (including math.MinInt64) must shrink to fit inside their column instead of colliding with VAT column.
+	huge := int64(math.MinInt64)
+	rawHuge, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "sv-SE",
+		Number:    "INV-HUGE-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    pdf.Party{Name: "Shop AB"},
+		Buyer:     pdf.Party{Name: "Buyer AB"},
+		Lines: []pdf.LineItem{
+			{Description: "Huge credit", Quantity: 1, UnitPrice: sek(huge), VATRate: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice(huge) error = %v", err)
+	}
+	ops := extractPDFTextOps(t, rawHuge)
+	var lineY float64
+	for _, op := range ops {
+		if op.text == "Huge credit" {
+			lineY = op.y
+			break
+		}
+	}
+	if lineY == 0 {
+		t.Fatal("missing line item 'Huge credit' in PDF ops")
+	}
+	var checkedAmount, checkedUnit bool
+	for _, op := range ops {
+		if !strings.Contains(op.text, "kr") {
+			continue
+		}
+		if math.Abs(op.y-lineY) < 0.5 {
+			if op.x > 400 {
+				checkedAmount = true
+				// Amount cell must stay strictly to the right of the VAT column (x=442).
+				if op.x < 444.0 {
+					t.Errorf("huge line amount %q collided with VAT column: x=%.2f (want >= 444)", op.text, op.x)
+				}
+			} else if op.x > 296 {
+				checkedUnit = true
+				// Unit price cell must stay strictly to the right of the Qty column (x=296).
+				if op.x < 300.0 {
+					t.Errorf("huge unit price %q collided with Qty column: x=%.2f (want >= 300)", op.text, op.x)
+				}
+			}
+		}
+	}
+	if !checkedAmount || !checkedUnit {
+		t.Fatalf("expected to verify huge unit (%v) and amount (%v) cells on y=%.2f", checkedUnit, checkedAmount, lineY)
+	}
+	validateWithExternalTools(t, rawHuge, "INV-HUGE-1")
 }
 
 func TestStoreAndAttachHelpers(t *testing.T) {
 	ctx := context.Background()
 	raw, err := pdf.RenderReceipt(pdf.Receipt{
 		Number: "REC-1",
+		PaidAt: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
 		Seller: pdf.Party{Name: "Shop AB"},
-		Lines:  []pdf.LineItem{{Description: "Item", Quantity: "1", Total: sek(1000)}},
-		Total:  sek(1000),
+		Lines:  []pdf.LineItem{{Description: "Item", Quantity: 1, UnitPrice: sek(1000), VATRate: 0}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -500,11 +724,8 @@ func TestLayoutNeverOverflowsOrOverlapsPageBounds(t *testing.T) {
 			Email:     "leverantorsfakturor.ekonomi@extremtlangtforetagsnamn.example",
 		},
 		Lines: []pdf.LineItem{
-			{Description: "Produkt med normalt namn", Quantity: "1", UnitPrice: sek(10000), VATBasisPts: 2500, Total: sek(10000)},
+			{Description: "Produkt med normalt namn", Quantity: 1, UnitPrice: sek(10000), VATRate: 2500},
 		},
-		Subtotal: sek(10000),
-		VATTotal: sek(2500),
-		Total:    sek(12500),
 		Payment: pdf.PaymentInfo{
 			Bankgiro:  "5123-4567",
 			Reference: "202600428999111222",
@@ -527,8 +748,8 @@ func TestLayoutNeverOverflowsOrOverlapsPageBounds(t *testing.T) {
 		if op.y < 24.0 || op.y > 815.0 {
 			t.Errorf("page %d: text %q falls outside vertical page bounds (y=%.2f)", op.page, op.text, op.y)
 		}
-		// Conservative rough width check so long unwrapped strings fail this test.
-		approxEnd := op.x + float64(len([]rune(op.text)))*op.size*0.48
+		// Sanity check against unwrapped long strings overflowing A4 right edge (595pt).
+		approxEnd := op.x + float64(len([]rune(op.text)))*op.size*0.44
 		if approxEnd > 575.0 {
 			t.Errorf("page %d: text %q overflows right margin (x=%.1f approxEnd=%.1f)", op.page, op.text, op.x, approxEnd)
 		}

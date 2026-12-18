@@ -25,12 +25,15 @@ major version is 0, breaking changes may land in a minor release.
 - **PDF invoices and receipts (`#170`)**: opt-in `pdf` package rendering A4
   PDF 1.4 invoices (`pdf.RenderInvoice`) and payment receipts
   (`pdf.RenderReceipt`) in pure Go with zero cgo, zero headless browser, and
-  zero third-party dependencies. Uses `money.Money` formatting and basis-point
-  VAT rates, supports Swedish legal invoice fields (org.nr, `Momsreg.nr`,
-  `Säte`, `Godkänd för F-skatt`, per-rate VAT breakdown, EU B2B reverse charge,
-  Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR, automatic multi-page pagination), plus
-  `pdf.Store` for `filesystems.FS` and `pdf.Attach` for `tjo.MailMessage`. See
-  [docs/pdf.md](docs/pdf.md).
+  zero third-party dependencies. Computes line totals, per-rate VAT tables,
+  and grand totals through `tax.Calculate` on `money.Money`, validates
+  mandatory legal invoice fields (including `Seller.VATNumber` and
+  `Buyer.VATNumber` for reverse charge), supports Swedish legal invoice fields
+  (org.nr, `Momsreg.nr`, `Säte`, `Godkänd för F-skatt`,
+  `Omvänd betalningsskyldighet`, Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR,
+  automatic wrapping and multi-page pagination), plus immutable `pdf.Store`
+  (`ErrAlreadyExists`) for `filesystems.FS` and `pdf.Attach` for
+  `tjo.MailMessage`. See [docs/pdf.md](docs/pdf.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse
   charge and a breakdown per rate for receipts. Rates are the application's

@@ -3,10 +3,12 @@ package pdf
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/tax"
 )
 
 // Party describes the seller or buyer printed on an invoice or receipt.
@@ -32,62 +34,50 @@ type PaymentInfo struct {
 	Terms     string // e.g. "30 dagar netto" / "Net 30 days"
 }
 
-// LineItem is a single line on an invoice or receipt.
+// LineItem is a single line on an invoice or receipt. Line totals, the per-rate
+// VAT table, and document totals are computed automatically via tax.Calculate.
 type LineItem struct {
 	Description string
-	Quantity    string      // e.g. "2" or "1,5 h"
-	UnitPrice   money.Money // formatted with document Locale when non-zero
-	VATBasisPts int64       // e.g. 2500 for 25%, 1200 for 12%, 600 for 6%, 0 for 0%
-	VATRate     string      // optional custom rate label; overrides VATBasisPts when set
-	Total       money.Money // formatted with document Locale
-}
-
-// VATLine summarizes net, VAT and gross totals for one VAT rate.
-type VATLine struct {
-	BasisPts int64  // e.g. 2500 for 25%
-	Rate     string // optional custom rate label; overrides BasisPts when set
-	Net      money.Money
-	VAT      money.Money
-	Gross    money.Money
+	Quantity    int64       // required, non-zero (e.g. 2)
+	Unit        string      // optional display unit appended to Quantity (e.g. "st", "h", "kg")
+	UnitPrice   money.Money // unit price (excl. VAT when Tax.Inclusive is false, incl. VAT when true)
+	VATRate     tax.Rate    // VAT rate in basis points (e.g. 2500 for 25%, 1200 for 12%, 600 for 6%, 0 for 0%)
 }
 
 // Invoice describes a legal invoice (including Swedish Mervärdesskattelagen
-// requirements) rendered to PDF via RenderInvoice.
+// 17 kap. requirements) rendered to PDF via RenderInvoice.
+//
+// VAT breakdown and document totals are always computed from Lines and Tax via
+// tax.Calculate so rendered totals cannot contradict line items.
 type Invoice struct {
-	Locale        string // "sv-SE" (default), "en-US", "de-DE", ...
-	Number        string // unique sequential invoice number
-	OrderNumber   string
-	IssueDate     time.Time
-	DueDate       time.Time
-	DeliveryDate  *time.Time
-	Currency      string // optional ISO 4217 code; inferred from money fields when empty
-	Seller        Party
-	Buyer         Party
-	Lines         []LineItem
-	VATBreakdown  []VATLine
-	Subtotal      money.Money // net total excluding VAT (printed when Currency is set)
-	VATTotal      money.Money // total VAT (printed when Currency is set)
-	Total         money.Money // grand total to pay
-	ReverseCharge bool        // EU B2B reverse charge ("Omvänd skattskyldighet")
-	Payment       PaymentInfo
-	Notes         string
+	Locale       string // "sv-SE" (default), "en-US", "de-DE", ...
+	Number       string // required: unique sequential invoice number
+	OrderNumber  string
+	IssueDate    time.Time // required: invoice issue date
+	DueDate      time.Time
+	DeliveryDate *time.Time
+	Seller       Party       // Seller.Name required; Seller.VATNumber required when VAT or reverse charge applies
+	Buyer        Party       // Buyer.Name required; Buyer.VATNumber required when Tax.ReverseCharge is true
+	Lines        []LineItem  // required: at least one line item
+	Tax          tax.Options // Inclusive, PerOrder, ReverseCharge, Rounding
+	Payment      PaymentInfo
+	Notes        string
 }
 
 // Receipt describes a payment receipt rendered to PDF via RenderReceipt.
+//
+// VAT breakdown and document totals are always computed from Lines and Tax via
+// tax.Calculate.
 type Receipt struct {
 	Locale        string // "sv-SE" (default), "en-US", "de-DE", ...
-	Number        string // receipt number
+	Number        string // required: receipt number
 	OrderNumber   string
-	PaidAt        time.Time
-	PaymentMethod string // e.g. "Swish", "Klarna", "Visa **** 4242"
-	Currency      string // optional ISO 4217 code; inferred from money fields when empty
-	Seller        Party
-	Buyer         Party
-	Lines         []LineItem
-	VATBreakdown  []VATLine
-	Subtotal      money.Money
-	VATTotal      money.Money
-	Total         money.Money
+	PaidAt        time.Time   // required: payment date/time
+	PaymentMethod string      // e.g. "Swish", "Klarna", "Visa **** 4242"
+	Seller        Party       // Seller.Name required; Seller.VATNumber required when VAT or reverse charge applies
+	Buyer         Party       // optional on retail receipts; Buyer.VATNumber required when Tax.ReverseCharge is true
+	Lines         []LineItem  // required: at least one line item
+	Tax           tax.Options // Inclusive, PerOrder, ReverseCharge, Rounding
 	Notes         string
 }
 
@@ -212,47 +202,53 @@ func docLabels(locale string, isReceipt bool) labels {
 	}
 }
 
-// RenderInvoice renders inv into a valid A4 PDF 1.4 document.
+// RenderInvoice validates inv, computes VAT and totals via tax.Calculate, and
+// renders a valid A4 PDF 1.4 document.
 func RenderInvoice(inv Invoice) ([]byte, error) {
 	if strings.TrimSpace(inv.Number) == "" {
 		return nil, errors.New("pdf: Invoice.Number cannot be empty")
 	}
+	if inv.IssueDate.IsZero() {
+		return nil, errors.New("pdf: Invoice.IssueDate is required")
+	}
 	if strings.TrimSpace(inv.Seller.Name) == "" {
 		return nil, errors.New("pdf: Invoice.Seller.Name cannot be empty")
+	}
+	if strings.TrimSpace(inv.Buyer.Name) == "" {
+		return nil, errors.New("pdf: Invoice.Buyer.Name cannot be empty")
 	}
 	if len(inv.Lines) == 0 {
 		return nil, errors.New("pdf: Invoice must contain at least one line item")
 	}
 	doc := billingDoc{
-		isReceipt:     false,
-		locale:        inv.Locale,
-		number:        inv.Number,
-		orderNumber:   inv.OrderNumber,
-		issueDate:     inv.IssueDate,
-		dueDate:       inv.DueDate,
-		deliveryDate:  inv.DeliveryDate,
-		currency:      inv.Currency,
-		seller:        inv.Seller,
-		buyer:         inv.Buyer,
-		lines:         inv.Lines,
-		vatBreakdown:  inv.VATBreakdown,
-		subtotal:      inv.Subtotal,
-		vatTotal:      inv.VATTotal,
-		total:         inv.Total,
-		reverseCharge: inv.ReverseCharge,
-		payment:       inv.Payment,
-		notes:         inv.Notes,
+		isReceipt:    false,
+		locale:       inv.Locale,
+		number:       inv.Number,
+		orderNumber:  inv.OrderNumber,
+		issueDate:    inv.IssueDate,
+		dueDate:      inv.DueDate,
+		deliveryDate: inv.DeliveryDate,
+		seller:       inv.Seller,
+		buyer:        inv.Buyer,
+		lines:        inv.Lines,
+		taxOpts:      inv.Tax,
+		payment:      inv.Payment,
+		notes:        inv.Notes,
 	}
-	if err := validateBillingDoc(&doc); err != nil {
+	if err := prepareBillingDoc(&doc); err != nil {
 		return nil, err
 	}
 	return renderBillingDoc(doc)
 }
 
-// RenderReceipt renders rec into a valid A4 PDF 1.4 document.
+// RenderReceipt validates rec, computes VAT and totals via tax.Calculate, and
+// renders a valid A4 PDF 1.4 document.
 func RenderReceipt(rec Receipt) ([]byte, error) {
 	if strings.TrimSpace(rec.Number) == "" {
 		return nil, errors.New("pdf: Receipt.Number cannot be empty")
+	}
+	if rec.PaidAt.IsZero() {
+		return nil, errors.New("pdf: Receipt.PaidAt is required")
 	}
 	if strings.TrimSpace(rec.Seller.Name) == "" {
 		return nil, errors.New("pdf: Receipt.Seller.Name cannot be empty")
@@ -267,17 +263,13 @@ func RenderReceipt(rec Receipt) ([]byte, error) {
 		orderNumber:   rec.OrderNumber,
 		paidAt:        rec.PaidAt,
 		paymentMethod: rec.PaymentMethod,
-		currency:      rec.Currency,
 		seller:        rec.Seller,
 		buyer:         rec.Buyer,
 		lines:         rec.Lines,
-		vatBreakdown:  rec.VATBreakdown,
-		subtotal:      rec.Subtotal,
-		vatTotal:      rec.VATTotal,
-		total:         rec.Total,
+		taxOpts:       rec.Tax,
 		notes:         rec.Notes,
 	}
-	if err := validateBillingDoc(&doc); err != nil {
+	if err := prepareBillingDoc(&doc); err != nil {
 		return nil, err
 	}
 	return renderBillingDoc(doc)
@@ -297,80 +289,62 @@ type billingDoc struct {
 	seller        Party
 	buyer         Party
 	lines         []LineItem
-	vatBreakdown  []VATLine
-	subtotal      money.Money
-	vatTotal      money.Money
-	total         money.Money
-	reverseCharge bool
+	taxOpts       tax.Options
+	breakdown     tax.Breakdown
 	payment       PaymentInfo
 	notes         string
 }
 
-func validateBillingDoc(b *billingDoc) error {
+func prepareBillingDoc(b *billingDoc) error {
 	if b.locale == "" {
 		b.locale = "sv-SE"
 	}
-	currency := strings.TrimSpace(b.currency)
-	checkMoney := func(m money.Money) error {
-		if m == (money.Money{}) {
-			return nil
+
+	taxLines := make([]tax.Line, len(b.lines))
+	hasVAT := false
+	for i, l := range b.lines {
+		if strings.TrimSpace(l.Description) == "" {
+			return fmt.Errorf("pdf: line %d Description cannot be empty", i+1)
 		}
-		if m.Currency == "" {
-			return fmt.Errorf("%w: amount %d has empty currency", money.ErrUnknownCurrency, m.Amount)
+		if l.Quantity == 0 {
+			return fmt.Errorf("pdf: line %d Quantity cannot be zero", i+1)
 		}
-		if currency == "" {
-			currency = m.Currency
-			return nil
+		if strings.TrimSpace(l.UnitPrice.Currency) == "" {
+			return fmt.Errorf("%w: line %d UnitPrice currency cannot be empty", money.ErrUnknownCurrency, i+1)
 		}
-		if m.Currency != currency {
-			return fmt.Errorf("%w: %s and %s", money.ErrCurrencyMismatch, currency, m.Currency)
+		if l.VATRate > 0 {
+			hasVAT = true
 		}
-		return nil
+		taxLines[i] = tax.Line{
+			Price:    l.UnitPrice,
+			Quantity: l.Quantity,
+			Rate:     l.VATRate,
+		}
 	}
 
-	for _, l := range b.lines {
-		if l.VATBasisPts < 0 {
-			return fmt.Errorf("pdf: negative VAT basis points %d", l.VATBasisPts)
-		}
-		if err := checkMoney(l.UnitPrice); err != nil {
-			return err
-		}
-		if err := checkMoney(l.Total); err != nil {
-			return err
-		}
+	breakdown, err := tax.Calculate(taxLines, b.taxOpts)
+	if err != nil {
+		return fmt.Errorf("pdf: calculate VAT: %w", err)
 	}
-	for _, v := range b.vatBreakdown {
-		if v.BasisPts < 0 {
-			return fmt.Errorf("pdf: negative VAT basis points %d", v.BasisPts)
-		}
-		if err := checkMoney(v.Net); err != nil {
-			return err
-		}
-		if err := checkMoney(v.VAT); err != nil {
-			return err
-		}
-		if err := checkMoney(v.Gross); err != nil {
-			return err
-		}
+
+	if (hasVAT || breakdown.VAT.Amount != 0 || b.taxOpts.ReverseCharge) && strings.TrimSpace(b.seller.VATNumber) == "" {
+		return errors.New("pdf: Seller.VATNumber is required when VAT or reverse charge applies")
 	}
-	if err := checkMoney(b.subtotal); err != nil {
-		return err
+	if b.taxOpts.ReverseCharge && strings.TrimSpace(b.buyer.VATNumber) == "" {
+		return errors.New("pdf: Buyer.VATNumber is required when ReverseCharge is enabled")
 	}
-	if err := checkMoney(b.vatTotal); err != nil {
-		return err
-	}
-	if err := checkMoney(b.total); err != nil {
-		return err
-	}
-	b.currency = currency
+
+	b.breakdown = breakdown
+	b.currency = b.lines[0].UnitPrice.Currency
 	return nil
 }
 
-func formatMoneyOpt(m money.Money, locale string) string {
-	if m == (money.Money{}) {
-		return ""
+func formatQuantity(qty int64, unit string) string {
+	s := strconv.FormatInt(qty, 10)
+	if u := strings.TrimSpace(unit); u != "" {
+		return s + " " + u
 	}
-	return m.Format(locale)
+	return s
 }
 
 // formatBasisPoints formats a VAT rate in basis points (2500 -> "25%",
@@ -452,24 +426,27 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 			leftY -= lineStep
 		}
 	}
-	doc.drawTextColor(fontBold, 8.5, marginLeft, leftY, 0.42, 0.46, 0.52, strings.ToUpper(lbl.buyer))
-	leftY -= 14
-	if b.buyer.Name != "" {
-		drawBuyerWrapped(fontBold, 10.5, 13.5, b.buyer.Name)
-	}
-	for _, line := range b.buyer.Address {
-		if strings.TrimSpace(line) != "" {
-			drawBuyerWrapped(fontRegular, 9.5, 12.5, line)
+	hasBuyerInfo := b.buyer.Name != "" || len(b.buyer.Address) > 0 || b.buyer.OrgNumber != "" || b.buyer.VATNumber != "" || b.buyer.Email != ""
+	if hasBuyerInfo {
+		doc.drawTextColor(fontBold, 8.5, marginLeft, leftY, 0.42, 0.46, 0.52, strings.ToUpper(lbl.buyer))
+		leftY -= 14
+		if b.buyer.Name != "" {
+			drawBuyerWrapped(fontBold, 10.5, 13.5, b.buyer.Name)
 		}
-	}
-	if b.buyer.OrgNumber != "" {
-		drawBuyerWrapped(fontRegular, 9, 12.5, lbl.orgNumber+": "+b.buyer.OrgNumber)
-	}
-	if b.buyer.VATNumber != "" {
-		drawBuyerWrapped(fontRegular, 9, 12.5, lbl.vatNumber+": "+b.buyer.VATNumber)
-	}
-	if b.buyer.Email != "" {
-		drawBuyerWrapped(fontRegular, 9, 12.5, b.buyer.Email)
+		for _, line := range b.buyer.Address {
+			if strings.TrimSpace(line) != "" {
+				drawBuyerWrapped(fontRegular, 9.5, 12.5, line)
+			}
+		}
+		if b.buyer.OrgNumber != "" {
+			drawBuyerWrapped(fontRegular, 9, 12.5, lbl.orgNumber+": "+b.buyer.OrgNumber)
+		}
+		if b.buyer.VATNumber != "" {
+			drawBuyerWrapped(fontRegular, 9, 12.5, lbl.vatNumber+": "+b.buyer.VATNumber)
+		}
+		if b.buyer.Email != "" {
+			drawBuyerWrapped(fontRegular, 9, 12.5, b.buyer.Email)
+		}
 	}
 
 	rightY := metaStartY
@@ -523,7 +500,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	colUnitR := 390.0
 	colVATR := 442.0
 	colAmtR := rightEdge
-	descMaxW := colQtyR - colDesc - 36.0
+	descMaxW := colQtyR - colDesc - 46.0
 
 	drawTableHeader := func() {
 		doc.fillRect(marginLeft, y-5, contentWidth, 20, 0.94, 0.95, 0.97)
@@ -548,7 +525,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	ensureSpace(36, false)
 	drawTableHeader()
 
-	for _, item := range b.lines {
+	for idx, item := range b.lines {
 		descLines := wrapText(fontRegular, 9.5, descMaxW, item.Description)
 		if len(descLines) == 0 {
 			descLines = []string{""}
@@ -556,19 +533,29 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		rowHeight := float64(len(descLines))*13.0 + 7.0
 		ensureSpace(rowHeight, true)
 
-		vatText := item.VATRate
-		if vatText == "" {
-			vatText = formatBasisPoints(item.VATBasisPts, b.locale)
+		lineRes := b.breakdown.Lines[idx]
+		shownRate := item.VATRate
+		if b.taxOpts.ReverseCharge {
+			shownRate = 0
+		}
+		vatText := formatBasisPoints(shownRate, b.locale)
+
+		unitPrice := item.UnitPrice
+		lineAmount := lineRes.Net
+		if b.taxOpts.Inclusive && !b.taxOpts.ReverseCharge {
+			lineAmount = lineRes.Gross
+		} else if b.taxOpts.Inclusive && b.taxOpts.ReverseCharge && lineRes.Net.Amount%item.Quantity == 0 {
+			unitPrice = money.New(lineRes.Net.Amount/item.Quantity, lineRes.Net.Currency)
 		}
 
 		for i, dl := range descLines {
 			ensureSpace(14, true)
 			doc.drawText(fontRegular, 9.5, colDesc+4, y, dl)
 			if i == 0 {
-				doc.drawRightText(fontRegular, 9.5, colQtyR, y, item.Quantity)
-				doc.drawRightText(fontRegular, 9.5, colUnitR, y, formatMoneyOpt(item.UnitPrice, b.locale))
-				doc.drawRightText(fontRegular, 9.5, colVATR, y, vatText)
-				doc.drawRightText(fontRegular, 9.5, colAmtR-4, y, formatMoneyOpt(item.Total, b.locale))
+				doc.drawRightTextFit(fontRegular, 9.5, 5.5, colDesc+descMaxW+8, colQtyR, y, formatQuantity(item.Quantity, item.Unit))
+				doc.drawRightTextFit(fontRegular, 9.5, 5.5, colQtyR+6, colUnitR, y, unitPrice.Format(b.locale))
+				doc.drawRightTextFit(fontRegular, 9.5, 5.5, colUnitR+6, colVATR, y, vatText)
+				doc.drawRightTextFit(fontRegular, 9.5, 5.5, colVATR+6, colAmtR-4, y, lineAmount.Format(b.locale))
 			}
 			y -= 13
 		}
@@ -576,18 +563,22 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		y -= 6
 	}
 
-	// Totals + VAT breakdown block
-	neededSummary := 90.0 + float64(len(b.vatBreakdown))*14.0
-	if b.reverseCharge {
+	// Totals + VAT breakdown block derived strictly from tax.Calculate.
+	vatRows := b.breakdown.Rates
+	if b.taxOpts.ReverseCharge {
+		vatRows = []tax.RateTotal{{Rate: 0, Amounts: b.breakdown.Amounts}}
+	}
+	neededSummary := 90.0 + float64(len(vatRows))*14.0
+	if b.taxOpts.ReverseCharge {
 		neededSummary += 18
 	}
 	ensureSpace(neededSummary, false)
 	y -= 8
 
 	summaryTopY := y
-	// Left side: VAT breakdown table (if provided)
+	// Left side: VAT breakdown table
 	vatY := summaryTopY
-	if len(b.vatBreakdown) > 0 {
+	if len(vatRows) > 0 {
 		doc.drawTextColor(fontBold, 8.5, marginLeft, vatY, 0.42, 0.46, 0.52, strings.ToUpper(lbl.vatSummary))
 		vatY -= 14
 		doc.drawText(fontBold, 8.5, marginLeft, vatY, lbl.vatRate)
@@ -595,15 +586,11 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		doc.drawRightText(fontBold, 8.5, 240, vatY, lbl.vat)
 		doc.drawRightText(fontBold, 8.5, 316, vatY, lbl.gross)
 		vatY -= 13
-		for _, vl := range b.vatBreakdown {
-			rateText := vl.Rate
-			if rateText == "" {
-				rateText = formatBasisPoints(vl.BasisPts, b.locale)
-			}
-			doc.drawText(fontRegular, 8.5, marginLeft, vatY, rateText)
-			doc.drawRightText(fontRegular, 8.5, 166, vatY, formatMoneyOpt(vl.Net, b.locale))
-			doc.drawRightText(fontRegular, 8.5, 240, vatY, formatMoneyOpt(vl.VAT, b.locale))
-			doc.drawRightText(fontRegular, 8.5, 316, vatY, formatMoneyOpt(vl.Gross, b.locale))
+		for _, vl := range vatRows {
+			doc.drawText(fontRegular, 8.5, marginLeft, vatY, formatBasisPoints(vl.Rate, b.locale))
+			doc.drawRightTextFit(fontRegular, 8.5, 5.0, marginLeft+38, 166, vatY, vl.Net.Format(b.locale))
+			doc.drawRightTextFit(fontRegular, 8.5, 5.0, 170, 240, vatY, vl.VAT.Format(b.locale))
+			doc.drawRightTextFit(fontRegular, 8.5, 5.0, 244, 316, vatY, vl.Gross.Format(b.locale))
 			vatY -= 13
 		}
 	}
@@ -611,16 +598,14 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	// Right side: Subtotal, Total VAT, Grand Total
 	totY := summaryTopY
 	totLabelX := 342.0
-	if s := formatMoneyOpt(b.subtotal, b.locale); s != "" {
-		doc.drawText(fontRegular, 9.5, totLabelX, totY, lbl.subtotal)
-		doc.drawRightText(fontRegular, 9.5, rightEdge, totY, s)
-		totY -= 15
-	}
-	if s := formatMoneyOpt(b.vatTotal, b.locale); s != "" {
-		doc.drawText(fontRegular, 9.5, totLabelX, totY, lbl.totalVAT)
-		doc.drawRightText(fontRegular, 9.5, rightEdge, totY, s)
-		totY -= 15
-	}
+	doc.drawText(fontRegular, 9.5, totLabelX, totY, lbl.subtotal)
+	doc.drawRightTextFit(fontRegular, 9.5, 5.5, totLabelX+86, rightEdge, totY, b.breakdown.Net.Format(b.locale))
+	totY -= 15
+
+	doc.drawText(fontRegular, 9.5, totLabelX, totY, lbl.totalVAT)
+	doc.drawRightTextFit(fontRegular, 9.5, 5.5, totLabelX+86, rightEdge, totY, b.breakdown.VAT.Format(b.locale))
+	totY -= 15
+
 	doc.drawLine(totLabelX, totY+6, rightEdge, totY+6, 1.0, 0.12, 0.14, 0.18)
 	totY -= 8
 	grandLabel := lbl.totalToPay
@@ -628,12 +613,12 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		grandLabel = lbl.totalPaid
 	}
 	doc.drawText(fontBold, 11.5, totLabelX, totY, grandLabel)
-	doc.drawRightText(fontBold, 11.5, rightEdge, totY, formatMoneyOpt(b.total, b.locale))
+	doc.drawRightTextFit(fontBold, 11.5, 6.0, totLabelX+74, rightEdge, totY, b.breakdown.Gross.Format(b.locale))
 	totY -= 18
 
 	y = min(vatY, totY) - 8
 
-	if b.reverseCharge {
+	if b.taxOpts.ReverseCharge {
 		ensureSpace(18, false)
 		for _, rl := range wrapText(fontBold, 9.5, contentWidth, lbl.reverseCharge) {
 			ensureSpace(14, false)

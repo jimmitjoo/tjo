@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"fmt"
 	"strings"
+	"unicode/utf16"
 )
 
 const (
@@ -71,6 +72,30 @@ func (d *document) drawRightTextColor(f fontID, size, rightX, y, r, g, b float64
 		x = marginLeft
 	}
 	d.drawTextColor(f, size, x, y, r, g, b, text)
+}
+
+// drawRightTextFit right-aligns text ending at rightX and shrinks font size
+// (down to minSize) if needed so the rendered text stays >= minX and never
+// collides with the column to its left.
+func (d *document) drawRightTextFit(f fontID, size, minSize, minX, rightX, y float64, text string) {
+	if text == "" {
+		return
+	}
+	maxW := rightX - minX
+	w := estimateTextWidth(f, size, text)
+	if maxW > 0 && w > maxW {
+		scaled := size * (maxW / w)
+		if scaled < minSize {
+			scaled = minSize
+		}
+		size = scaled
+		w = estimateTextWidth(f, size, text)
+	}
+	x := rightX - w
+	if x < minX {
+		x = minX
+	}
+	d.drawText(f, size, x, y, text)
 }
 
 func (d *document) drawLine(x1, y1, x2, y2, width, r, g, b float64) {
@@ -140,14 +165,15 @@ func (d *document) bytes() ([]byte, error) {
 	writeObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
 	writeObj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
 
-	// 5: Info dictionary
+	// 5: Info dictionary (UTF-16BE with BOM per PDF 1.4 Section 3.8.1 so
+	// readers decode Unicode characters such as €, ÅÄÖ, and punctuation reliably).
 	var info strings.Builder
 	info.WriteString("<< /Producer (Tjo PDF)")
 	if d.title != "" {
-		fmt.Fprintf(&info, " /Title (%s)", pdfEscape(encodeWinAnsi(d.title)))
+		fmt.Fprintf(&info, " /Title <%s>", encodePDFUTF16BEHex(d.title))
 	}
 	if d.author != "" {
-		fmt.Fprintf(&info, " /Author (%s)", pdfEscape(encodeWinAnsi(d.author)))
+		fmt.Fprintf(&info, " /Author <%s>", encodePDFUTF16BEHex(d.author))
 	}
 	info.WriteString(" >>")
 	writeObj(5, info.String())
@@ -177,41 +203,71 @@ func (d *document) bytes() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// encodePDFUTF16BEHex encodes s as uppercase hex UTF-16BE with a leading BOM
+// (FEFF) for PDF text string dictionary entries (/Title, /Author).
+func encodePDFUTF16BEHex(s string) string {
+	units := utf16.Encode([]rune(s))
+	var b strings.Builder
+	b.Grow(4 + len(units)*4)
+	b.WriteString("FEFF")
+	for _, u := range units {
+		fmt.Fprintf(&b, "%04X", u)
+	}
+	return b.String()
+}
+
+// winAnsiHigh maps all 27 defined Windows-1252 code points in 0x80..0x9F.
+var winAnsiHigh = map[rune]byte{
+	'\u20AC': 0x80, // €
+	'\u201A': 0x82, // ‚
+	'\u0192': 0x83, // ƒ
+	'\u201E': 0x84, // „
+	'\u2026': 0x85, // …
+	'\u2020': 0x86, // †
+	'\u2021': 0x87, // ‡
+	'\u02C6': 0x88, // ˆ
+	'\u2030': 0x89, // ‰
+	'\u0160': 0x8A, // Š
+	'\u2039': 0x8B, // ‹
+	'\u0152': 0x8C, // Œ
+	'\u017D': 0x8E, // Ž
+	'\u2018': 0x91, // ‘
+	'\u2019': 0x92, // ’
+	'\u201C': 0x93, // “
+	'\u201D': 0x94, // ”
+	'\u2022': 0x95, // •
+	'\u2013': 0x96, // en-dash
+	'\u2014': 0x97, // em-dash
+	'\u02DC': 0x98, // ˜
+	'\u2122': 0x99, // ™
+	'\u0161': 0x9A, // š
+	'\u203A': 0x9B, // ›
+	'\u0153': 0x9C, // œ
+	'\u017E': 0x9E, // ž
+	'\u0178': 0x9F, // Ÿ
+}
+
 // encodeWinAnsi converts UTF-8 text into Windows-1252 bytes for PDF Type1
-// WinAnsiEncoding, preserving Swedish ÅÄÖåäö, Nordic characters, and EUR.
+// WinAnsiEncoding, preserving Swedish ÅÄÖåäö, Nordic characters, EUR, and
+// every printable Windows-1252 code point.
 func encodeWinAnsi(s string) []byte {
 	out := make([]byte, 0, len(s))
 	for _, r := range s {
 		switch {
-		case r == '\u00A0' || r == '\u202F' || r == '\t':
+		case r == '\u00A0' || r == '\u202F' || r == '\t' || r == '\r' || r == '\n':
 			out = append(out, ' ')
 		case r >= 0x20 && r <= 0x7E:
 			out = append(out, byte(r))
 		case r >= 0xA0 && r <= 0xFF:
-			// Latin-1 supplement (includes Å 0xC5, Ä 0xC4, Ö 0xD6, å 0xE5, ä 0xE4, ö 0xF6, é, £, §).
 			out = append(out, byte(r))
 		case r == '\u2212': // Unicode minus sign emitted by money.Money.Format
 			out = append(out, '-')
-		case r == '\u20AC': // Euro sign
-			out = append(out, 0x80)
-		case r == '\u2013':
-			out = append(out, 0x96)
-		case r == '\u2014':
-			out = append(out, 0x97)
-		case r == '\u2018':
-			out = append(out, 0x91)
-		case r == '\u2019':
-			out = append(out, 0x92)
-		case r == '\u201C':
-			out = append(out, 0x93)
-		case r == '\u201D':
-			out = append(out, 0x94)
-		case r == '\u2022':
-			out = append(out, 0x95)
-		case r == '\r' || r == '\n':
-			out = append(out, ' ')
 		default:
-			out = append(out, '?')
+			if b, ok := winAnsiHigh[r]; ok {
+				out = append(out, b)
+			} else {
+				out = append(out, '?')
+			}
 		}
 	}
 	return out
@@ -238,33 +294,57 @@ func pdfEscape(raw []byte) string {
 	return b.String()
 }
 
-// estimateTextWidth estimates rendered Helvetica width in points with a slight
-// conservative margin so wrapped lines never exceed their column bounds in any
-// PDF viewer.
+// Standard Adobe Type 1 AFM widths (in 1/1000 em) for WinAnsi bytes 0x20..0xFF.
+var helveticaWidths = [256]uint16{
+	0x20: 278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+	0x30: 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+	0x40: 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+	0x50: 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+	0x60: 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+	0x70: 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 350,
+	0x80: 556, 556, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 556, 611, 556,
+	0x90: 556, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 556, 500, 667,
+	0xA0: 278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+	0xB0: 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+	0xC0: 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+	0xD0: 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+	0xE0: 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+	0xF0: 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+}
+
+var helveticaBoldWidths = [256]uint16{
+	0x20: 278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+	0x30: 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+	0x40: 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+	0x50: 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+	0x60: 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+	0x70: 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 350,
+	0x80: 556, 556, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 556, 611, 556,
+	0x90: 556, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 556, 500, 667,
+	0xA0: 278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+	0xB0: 400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+	0xC0: 722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+	0xD0: 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+	0xE0: 556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+	0xF0: 611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+}
+
+// estimateTextWidth computes the exact rendered Helvetica / Helvetica-Bold
+// width in points from Adobe Type 1 AFM metrics for WinAnsiEncoding.
 func estimateTextWidth(f fontID, size float64, text string) float64 {
-	var units float64
-	for _, r := range text {
-		switch r {
-		case ' ', '\u00A0', '\u202F', 'i', 'l', 'I', '!', '.', ',', ':', ';', '\'', '|', 'j':
-			units += 0.30
-		case 'f', 'r', 't', '(', ')', '-', '\u2212', '/', '[', ']':
-			units += 0.36
-		case 'm', 'w', 'M', 'W', 'Ö', 'Ä', 'Å', '€', '%', '@':
-			units += 0.84
-		default:
-			if r >= 'A' && r <= 'Z' {
-				units += 0.72
-			} else if r >= '0' && r <= '9' {
-				units += 0.58
-			} else {
-				units += 0.56
-			}
-		}
-	}
+	table := &helveticaWidths
 	if f == fontBold {
-		units *= 1.07
+		table = &helveticaBoldWidths
 	}
-	return units * size
+	var sum uint64
+	for _, b := range encodeWinAnsi(text) {
+		w := table[b]
+		if w == 0 {
+			w = 556
+		}
+		sum += uint64(w)
+	}
+	return float64(sum) * size / 1000.0
 }
 
 // wrapText splits text into lines fitting within maxWidth points while keeping

@@ -9,6 +9,10 @@ It is an opt-in package: applications that do not import
 
 ## Quick start
 
+Line totals, the per-rate VAT breakdown, and grand totals are always computed
+from `Lines` and `Tax` using `tax.Calculate`, so a rendered invoice can never
+display totals that contradict its line items.
+
 ```go
 raw, err := pdf.RenderInvoice(pdf.Invoice{
     Locale:      "sv-SE",
@@ -31,23 +35,20 @@ raw, err := pdf.RenderInvoice(pdf.Invoice{
     Lines: []pdf.LineItem{
         {
             Description: "Kaffekvarn",
-            Quantity:    "1",
+            Quantity:    1,
             UnitPrice:   money.New(100000, "SEK"),
-            VATBasisPts: 2500, // 25%
-            Total:       money.New(100000, "SEK"),
+            VATRate:     2500, // 25%
         },
-    },
-    VATBreakdown: []pdf.VATLine{
         {
-            BasisPts: 2500,
-            Net:      money.New(100000, "SEK"),
-            VAT:      money.New(25000, "SEK"),
-            Gross:    money.New(125000, "SEK"),
+            Description: "Hantverksrostade bönor 500g",
+            Quantity:    2,
+            Unit:        "st",
+            UnitPrice:   money.New(10000, "SEK"),
+            VATRate:     1200, // 12%
         },
     },
-    Subtotal: money.New(100000, "SEK"),
-    VATTotal: money.New(25000, "SEK"),
-    Total:    money.New(125000, "SEK"),
+    // Set Tax: tax.Options{Inclusive: true} for VAT-inclusive B2C prices,
+    // or Tax: tax.Options{ReverseCharge: true} for EU B2B reverse charge.
     Payment: pdf.PaymentInfo{
         Bankgiro:  "5123-4567",
         Reference: "202600428",
@@ -62,17 +63,36 @@ currencies with `money.ErrCurrencyMismatch`. Use
 `pdf.RenderReceipt(pdf.Receipt{...})` for payment receipts (showing paid date,
 payment method, and total paid).
 
+### Required fields
+
+`RenderInvoice` enforces mandatory legal invoice fields before rendering:
+
+- `Number`, `IssueDate`, `Seller.Name`, `Buyer.Name`, and at least one line item
+  with non-empty `Description`, non-zero `Quantity`, and a valid `UnitPrice`
+  currency.
+- `Seller.VATNumber` whenever any line carries VAT (`VATRate > 0`) or
+  `Tax.ReverseCharge` is enabled.
+- `Buyer.VATNumber` whenever `Tax.ReverseCharge` is enabled (renders the
+  `"Omvänd betalningsskyldighet / Reverse charge"` notice).
+
+`RenderReceipt` enforces `Number`, `PaidAt`, `Seller.Name`, valid `Lines`, and
+the same VAT number rules (`Buyer.Name` is optional on retail receipts).
+
 ## Storing and emailing PDFs
 
 Store a rendered PDF through any `filesystems.FS` backend (`localfs`, S3,
-MinIO, or `memfs` in tests):
+MinIO, or `memfs` in tests). `Store` refuses to overwrite an existing key
+(returning `pdf.ErrAlreadyExists`) so archived legal invoices remain immutable:
 
 ```go
 key, err := pdf.Store(ctx, disk, "invoices/2026", "INV-2026-0042.pdf", raw)
 ```
 
-Attach a rendered PDF to a `tjo.MailMessage` (always `defer cleanup()` after
-sending so the temporary file is removed):
+Attach a rendered PDF to a `tjo.MailMessage`. Call `cleanup()` only **after**
+the mail has actually been sent:
+
+- For synchronous `app.SendMail`, `defer cleanup()` in the sending function is
+  safe:
 
 ```go
 msg := &tjo.MailMessage{
@@ -88,18 +108,26 @@ defer cleanup()
 return app.SendMail(ctx, *msg)
 ```
 
+- For asynchronous queued mail (`Module.Queue`), do **not** `defer cleanup()`
+  in the HTTP handler, or the temp file will be deleted before the background
+  mail worker reads it. Instead, archive the PDF with `pdf.Store` and attach it
+  inside the background worker, or render and attach inside the worker itself.
+
 ## Features and limits
 
 - **Swedish legal fields**: supports seller org.nr, VAT registration number
   (`Momsreg.nr`), registered seat (`Säte`), `Godkänd för F-skatt`, buyer VAT
   number, sequential invoice number, issue/due/delivery dates, per-rate VAT
-  breakdown (`25%`, `12%`, `6%`, `0%`), EU B2B reverse charge notice
-  (`ReverseCharge: true`), and Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR payment
-  instructions.
+  breakdown computed via `tax.Calculate`, EU B2B reverse charge
+  (`Tax: tax.Options{ReverseCharge: true}`), and
+  Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR payment instructions.
 - **Character encoding**: uses standard PDF Type1 Helvetica / Helvetica-Bold
-  with `WinAnsiEncoding` (Windows-1252), supporting Swedish (`ÅÄÖåäö`),
-  Nordic, Western European characters, and the Euro sign (`€`) with compact
-  Flate-compressed streams (typically 2-5 KiB per invoice). Characters outside
-  Windows-1252 (such as CJK or emoji) are replaced with `?`.
-- **Automatic pagination**: invoices with many line items automatically flow
-  across multiple A4 pages, repeating table headers and page numbers.
+  with full `WinAnsiEncoding` (Windows-1252, including Swedish `ÅÄÖåäö`,
+  Nordic/Western European characters, `€`, and `0x80..0x9F` glyphs), exact
+  Adobe AFM glyph metrics, and UTF-16BE (with BOM) PDF document metadata
+  (`/Title`, `/Author`). Compact Flate-compressed streams (typically 2-5 KiB
+  per invoice). Characters outside Windows-1252 (such as CJK or emoji) are
+  replaced with `?` in body text.
+- **Automatic pagination and wrapping**: long seller/buyer names, addresses,
+  payment terms, notes, and multi-page line tables wrap and flow cleanly across
+  multiple A4 pages, repeating table headers, footers, and page numbers.
