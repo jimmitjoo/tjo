@@ -284,3 +284,20 @@ func TestADatabaseErrorIsNotAValidationResult(t *testing.T) {
 		t.Fatalf("a database failure was reported as a validation error: %v", err)
 	}
 }
+
+// A misspelt ignore field (the form name instead of the Go name) would drop the
+// "AND id <> ?" and make every update collide with its own row, so it fails
+// loudly like same and required_if do.
+func TestUniqueWithAnUnknownIgnoreFieldFailsLoudly(t *testing.T) {
+	v := New(WithDB(openSQLite(t), "sqlite"))
+	type in struct {
+		ID    int
+		Email string `validate:"unique=users.email:Id"`
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("an unknown ignore field was silently skipped")
+		}
+	}()
+	v.Struct(context.Background(), &in{ID: 1, Email: "taken@example.com"})
+}

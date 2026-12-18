@@ -188,7 +188,11 @@ func (v *Validator) found(ctx context.Context, f Field, unique bool) bool {
 	query := "SELECT 1 FROM " + table + " WHERE " + column + " = " + v.placeholder(1)
 	args := []any{deref(f.Value).Interface()}
 	if unique && ignore != "" {
-		if s := f.Struct.FieldByName(ignore); s.IsValid() && !s.IsZero() {
+		s := f.Struct.FieldByName(ignore)
+		if !s.IsValid() {
+			panic(fmt.Sprintf("validate: unique names unknown ignore field %q (use the Go field name)", ignore))
+		}
+		if !s.IsZero() {
 			query += " AND id <> " + v.placeholder(2)
 			args = append(args, deref(s).Interface())
 		}
