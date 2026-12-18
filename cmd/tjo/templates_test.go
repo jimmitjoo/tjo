@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/core"
+	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/render"
 )
 
@@ -602,6 +603,8 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		addFromTemplates("templates/starters/blog/views/posts/"+name, "posts/"+name)
 	}
 	addFromTemplates("templates/starters/saas/views/billing/plans.html", "billing/plans.html")
+	addFromTemplates("templates/starters/saas/views/billing/checkout.html", "billing/checkout.html")
+	addFromTemplates("templates/starters/saas/views/billing/invoices.html", "billing/invoices.html")
 	addFromTemplates("templates/starters/saas/views/dashboard/index.html", "dashboard/index.html")
 
 	renderer := &render.Render{Views: fsys}
@@ -638,11 +641,43 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			Team                struct{ Slug string }
 			Plans               []samplePlan
 			CurrentSubscription *struct{ PlanID string }
+			IdempotencyKey      string
 		}{
 			Team:                struct{ Slug string }{Slug: "acme"},
 			Plans:               []samplePlan{{ID: "pro", Name: "Pro", Description: "Grow", PriceMonth: 4900, Features: []string{"Unlimited"}}},
 			CurrentSubscription: &struct{ PlanID string }{PlanID: "pro"},
+			IdempotencyKey:      "idem-123",
 		}, "$49"},
+		{"billing/checkout", struct {
+			Team           struct{ Slug, Name string }
+			Plan           samplePlan
+			IntentID       string
+			ClientSecret   string
+			PublishableKey string
+		}{
+			Team:           struct{ Slug, Name string }{Slug: "acme", Name: "Acme"},
+			Plan:           samplePlan{ID: "pro", Name: "Pro", PriceMonth: 4900},
+			IntentID:       "pi_test_123",
+			ClientSecret:   "pi_test_123_secret_abc",
+			PublishableKey: "pk_test_123",
+		}, `data-client-secret="pi_test_123_secret_abc"`},
+		{"billing/invoices", struct {
+			Team     struct{ Slug string }
+			Invoices []struct {
+				ID          string
+				Description string
+				Status      string
+				Amount      money.Money
+			}
+		}{
+			Team: struct{ Slug string }{Slug: "acme"},
+			Invoices: []struct {
+				ID          string
+				Description string
+				Status      string
+				Amount      money.Money
+			}{{ID: "pi_test_123", Description: "Pro plan", Status: "succeeded", Amount: money.New(4900, "USD")}},
+		}, "pi_test_123"},
 		{"dashboard/index", struct {
 			Teams []struct {
 				Slug      string

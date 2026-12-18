@@ -5,29 +5,70 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/statemachine"
 )
 
-// Subscription represents a team's subscription
+// SubscriptionStatus is the persisted lifecycle state of a team subscription.
+type SubscriptionStatus string
+
+const (
+	SubStatusFree     SubscriptionStatus = "free"
+	SubStatusPending  SubscriptionStatus = "pending"
+	SubStatusTrialing SubscriptionStatus = "trialing"
+	SubStatusActive   SubscriptionStatus = "active"
+	SubStatusPastDue  SubscriptionStatus = "past_due"
+	SubStatusCanceled SubscriptionStatus = "canceled"
+)
+
+// SubscriptionStateMachine builds the allowed state transitions for the
+// subscriptions table. Every status change goes through this machine in a
+// SQL transaction so racing webhooks or handlers cannot apply illegal moves.
+func SubscriptionStateMachine(dialect jobs.Dialect) *statemachine.Machine[SubscriptionStatus] {
+	return statemachine.New(statemachine.Config{
+		Entity:  "subscription",
+		Table:   "subscriptions",
+		ID:      "id",
+		State:   "status",
+		Dialect: dialect,
+	}, map[SubscriptionStatus][]SubscriptionStatus{
+		SubStatusFree:     {SubStatusPending, SubStatusActive},
+		SubStatusPending:  {SubStatusActive, SubStatusPastDue, SubStatusCanceled, SubStatusFree},
+		SubStatusTrialing: {SubStatusActive, SubStatusPastDue, SubStatusCanceled},
+		SubStatusActive:   {SubStatusPastDue, SubStatusCanceled, SubStatusFree},
+		SubStatusPastDue:  {SubStatusActive, SubStatusCanceled, SubStatusFree},
+		SubStatusCanceled: {SubStatusPending, SubStatusActive, SubStatusFree},
+	})
+}
+
+// Subscription represents a team's subscription.
+//
+// Paid plan upgrades are staged in PendingPlanID and PendingIntentID until
+// Stripe confirms payment via a verified webhook; PlanID is only promoted on
+// the intent's transition to succeeded.
 type Subscription struct {
 	ID               int        `db:"id,omitempty"`
 	TeamID           int        `db:"team_id"`
 	PlanID           string     `db:"plan_id"` // free, starter, pro, enterprise
-	Status           string     `db:"status"`  // active, canceled, past_due, trialing
-	StripeCustomerID string     `db:"stripe_customer_id,omitempty"`
-	StripeSubID      string     `db:"stripe_subscription_id,omitempty"`
-	CurrentPeriodEnd time.Time  `db:"current_period_end"`
+	PendingPlanID    string     `db:"pending_plan_id"`
+	PendingIntentID  string     `db:"pending_intent_id"`
+	ActiveIntentID   string     `db:"active_intent_id"`
+	Status           string     `db:"status"` // free, pending, trialing, active, past_due, canceled
+	StripeCustomerID string     `db:"stripe_customer_id"`
+	StripeSubID      string     `db:"stripe_subscription_id"`
+	CurrentPeriodEnd *time.Time `db:"current_period_end,omitempty"`
 	CanceledAt       *time.Time `db:"canceled_at,omitempty"`
 	CreatedAt        time.Time  `db:"created_at"`
 	UpdatedAt        time.Time  `db:"updated_at"`
 }
 
-// Plan represents a subscription plan
+// Plan represents a subscription plan.
 type Plan struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	PriceMonth  int    `json:"price_month"` // in cents
-	PriceYear   int    `json:"price_year"`  // in cents
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	PriceMonth  int      `json:"price_month"` // in cents (USD)
+	PriceYear   int      `json:"price_year"`  // in cents (USD)
 	Features    []string `json:"features"`
 }
 
@@ -36,7 +77,7 @@ func (p Plan) MonthlyDollars() int {
 	return p.PriceMonth / 100
 }
 
-// AvailablePlans returns all available subscription plans
+// AvailablePlans returns all available subscription plans.
 func AvailablePlans() []Plan {
 	return []Plan{
 		{
@@ -51,7 +92,7 @@ func AvailablePlans() []Plan {
 			ID:          "starter",
 			Name:        "Starter",
 			Description: "For small teams",
-			PriceMonth:  1900, // $19
+			PriceMonth:  1900,  // $19
 			PriceYear:   19000, // $190/year
 			Features:    []string{"5 team members", "10,000 API calls/month", "Email support", "Basic analytics"},
 		},
@@ -59,7 +100,7 @@ func AvailablePlans() []Plan {
 			ID:          "pro",
 			Name:        "Pro",
 			Description: "For growing businesses",
-			PriceMonth:  4900, // $49
+			PriceMonth:  4900,  // $49
 			PriceYear:   49000, // $490/year
 			Features:    []string{"Unlimited team members", "100,000 API calls/month", "Priority support", "Advanced analytics", "Custom integrations"},
 		},
@@ -74,6 +115,16 @@ func AvailablePlans() []Plan {
 	}
 }
 
+// PlanByID looks up a plan by its ID.
+func PlanByID(id string) (Plan, bool) {
+	for _, p := range AvailablePlans() {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return Plan{}, false
+}
+
 // SubscriptionModel reads and writes the subscriptions table.
 type SubscriptionModel struct {
 	db DB
@@ -83,23 +134,43 @@ func (m SubscriptionModel) table() *database.QueryBuilder {
 	return m.db.Table("subscriptions")
 }
 
-// GetByTeam returns a team's subscription
+// GetByTeam returns a team's subscription.
 func (m SubscriptionModel) GetByTeam(ctx context.Context, teamID int) (*Subscription, error) {
 	return database.One[*Subscription](ctx, m.table().Where("team_id", "=", teamID))
 }
 
-// Insert creates a new subscription
+// GetByPendingIntent returns the subscription awaiting payment for intentID.
+func (m SubscriptionModel) GetByPendingIntent(ctx context.Context, intentID string) (*Subscription, error) {
+	return database.One[*Subscription](ctx, m.table().Where("pending_intent_id", "=", intentID))
+}
+
+// ListOverdue returns active paid subscriptions whose current billing period
+// has ended at or before now.
+func (m SubscriptionModel) ListOverdue(ctx context.Context, now time.Time) ([]*Subscription, error) {
+	return database.All[*Subscription](ctx, m.table().
+		Where("status", "=", string(SubStatusActive)).
+		Where("plan_id", "!=", "free").
+		Where("current_period_end", "<=", now.UTC()))
+}
+
+// Insert creates a new subscription.
 func (m SubscriptionModel) Insert(ctx context.Context, sub Subscription) (int, error) {
-	sub.CreatedAt = time.Now()
+	if sub.PlanID == "" {
+		sub.PlanID = "free"
+	}
+	if sub.Status == "" {
+		sub.Status = string(SubStatusFree)
+	}
+	sub.CreatedAt = time.Now().UTC()
 	sub.UpdatedAt = sub.CreatedAt
 
 	id, err := m.table().InsertGetID(ctx, database.Values(sub))
 	return int(id), err
 }
 
-// Update updates a subscription, leaving created_at alone
+// Update updates a subscription, leaving created_at alone.
 func (m SubscriptionModel) Update(ctx context.Context, sub Subscription) error {
-	sub.UpdatedAt = time.Now()
+	sub.UpdatedAt = time.Now().UTC()
 
 	values := database.Values(sub)
 	delete(values, "created_at")
@@ -107,23 +178,76 @@ func (m SubscriptionModel) Update(ctx context.Context, sub Subscription) error {
 	return err
 }
 
-// Cancel cancels a subscription
+// Cancel marks a subscription as canceled.
 func (m SubscriptionModel) Cancel(ctx context.Context, id int) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	_, err := m.table().Where("id", "=", id).Update(ctx, map[string]interface{}{
-		"status":      "canceled",
-		"canceled_at": now,
-		"updated_at":  now,
+		"status":            string(SubStatusCanceled),
+		"pending_plan_id":   "",
+		"pending_intent_id": "",
+		"canceled_at":       now,
+		"updated_at":        now,
 	})
 	return err
 }
 
-// IsActive returns true if the subscription is active
-func (s *Subscription) IsActive() bool {
-	return s.Status == "active" || s.Status == "trialing"
+// IsActiveAt reports whether the subscription grants active entitlement at now.
+// Entitlement fails closed on status and on an expired or missing period end
+// for paid plans.
+func (s *Subscription) IsActiveAt(now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	if s.Status != string(SubStatusActive) && s.Status != string(SubStatusTrialing) {
+		return false
+	}
+	if s.PlanID == "free" {
+		return true
+	}
+	return s.CurrentPeriodEnd != nil && now.UTC().Before(s.CurrentPeriodEnd.UTC())
 }
 
-// IsPro returns true if the subscription is pro or enterprise
+// IsActive reports whether the subscription is currently active and within its
+// paid billing period.
+func (s *Subscription) IsActive() bool {
+	return s.IsActiveAt(time.Now().UTC())
+}
+
+// IsProAt reports whether the team holds an active Pro or Enterprise
+// entitlement at now. Fails closed on status and billing period expiry.
+func (s *Subscription) IsProAt(now time.Time) bool {
+	return s.IsActiveAt(now) && (s.PlanID == "pro" || s.PlanID == "enterprise")
+}
+
+// IsPro reports whether the team currently holds an active Pro or Enterprise
+// entitlement.
 func (s *Subscription) IsPro() bool {
-	return s.PlanID == "pro" || s.PlanID == "enterprise"
+	return s.IsProAt(time.Now().UTC())
+}
+
+func planRank(planID string) int {
+	switch planID {
+	case "free":
+		return 0
+	case "starter":
+		return 1
+	case "pro":
+		return 2
+	case "enterprise":
+		return 3
+	default:
+		return -1
+	}
+}
+
+// HasPlan reports whether the subscription grants at least planID at now.
+func (s *Subscription) HasPlan(planID string, now time.Time) bool {
+	if planID == "free" {
+		return true
+	}
+	if !s.IsActiveAt(now) {
+		return false
+	}
+	want := planRank(planID)
+	return want >= 0 && planRank(s.PlanID) >= want
 }

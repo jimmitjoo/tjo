@@ -1,14 +1,33 @@
 package main
 
 import (
+	"context"
+	"fmt"
+
+	"${APP_NAME}/data"
 	"${APP_NAME}/handlers/billing"
 	"${APP_NAME}/handlers/dashboard"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
 )
 
-// saasRoutes sets up SaaS-specific routes
-func saasRoutes(mux *chi.Mux, dashboardHandlers *dashboard.Handlers, billingHandlers *billing.Handlers) {
+// saasRoutes wires SaaS dashboard, team billing, and verified Stripe webhook
+// routes onto mux. It fails closed at startup if billing credentials are missing.
+func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.Option) (*billing.Handlers, error) {
+	dashboardHandlers := &dashboard.Handlers{
+		App:    app,
+		Models: models,
+	}
+
+	billingHandlers, err := billing.NewHandlers(context.Background(), app, models, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("saas billing setup: %w", err)
+	}
+
+	// Signed Stripe webhook endpoint (exempt from token CSRF in billing.NewHandlers).
+	mux.Post("/webhooks/stripe", billingHandlers.Webhook)
+
 	// Dashboard routes
 	mux.Get("/dashboard", dashboardHandlers.Index)
 
@@ -20,7 +39,10 @@ func saasRoutes(mux *chi.Mux, dashboardHandlers *dashboard.Handlers, billingHand
 		// Billing routes
 		r.Get("/billing", billingHandlers.Plans)
 		r.Post("/billing/subscribe/{plan}", billingHandlers.Subscribe)
+		r.Post("/billing/confirm", billingHandlers.Confirm)
 		r.Post("/billing/cancel", billingHandlers.Cancel)
 		r.Get("/billing/invoices", billingHandlers.Invoices)
 	})
+
+	return billingHandlers, nil
 }

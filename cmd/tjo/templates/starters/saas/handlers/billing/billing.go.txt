@@ -1,44 +1,331 @@
 package billing
 
 import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"${APP_NAME}/data"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/statemachine"
+	"github.com/jimmitjoo/tjo/webhook"
 )
 
-type Handlers struct {
-	App    *tjo.Tjo
-	Models data.Models
+// Option configures NewHandlers.
+type Option func(*config)
+
+type config struct {
+	driver payments.Driver
+	now    func() time.Time
 }
 
-// Plans displays available subscription plans
-func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
+// WithDriver injects an explicit payments.Driver (for tests). Production
+// callers should leave this unset so NewHandlers reads STRIPE_SECRET_KEY and
+// STRIPE_WEBHOOK_SECRET and fails closed if either is missing.
+func WithDriver(d payments.Driver) Option {
+	return func(c *config) { c.driver = d }
+}
+
+// WithClock overrides the clock used for billing periods and state history.
+func WithClock(now func() time.Time) Option {
+	return func(c *config) { c.now = now }
+}
+
+// Handlers coordinates SaaS team billing, Stripe payments, inbound webhooks,
+// and subscription state transitions.
+type Handlers struct {
+	App          *tjo.Tjo
+	Models       data.Models
+	Payments     *payments.Manager
+	Inbound      *webhook.Inbound
+	Jobs         *jobs.JobManager
+	StateMachine *statemachine.Machine[data.SubscriptionStatus]
+
+	db             *sql.DB
+	dialect        jobs.Dialect
+	driverName     string
+	webhookHandler http.Handler
+	now            func() time.Time
+}
+
+// NewHandlers initializes Stripe payments, inbound webhooks, background job
+// workers, and the subscription state machine. It fails closed if
+// STRIPE_SECRET_KEY or STRIPE_WEBHOOK_SECRET is missing (never falling back to
+// payments.FakeDriver), and exempts /webhooks/stripe from token CSRF.
+func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, opts ...Option) (*Handlers, error) {
+	if app == nil || app.Data.DB.Pool == nil {
+		return nil, errors.New("billing: database connection pool is required")
+	}
+	if app.Background == nil || app.Background.Jobs == nil {
+		return nil, errors.New("billing: background job manager is required")
+	}
+
+	var cfg config
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	nowFn := cfg.now
+	if nowFn == nil {
+		if app.Clock != nil {
+			nowFn = func() time.Time { return app.Clock().UTC() }
+		} else {
+			nowFn = func() time.Time { return time.Now().UTC() }
+		}
+	}
+
+	getenv := func(key string) string {
+		if app.Env != nil {
+			if v, ok := app.Env(key); ok {
+				return v
+			}
+		}
+		return os.Getenv(key)
+	}
+
+	driver := cfg.driver
+	if driver == nil {
+		secretKey := strings.TrimSpace(getenv("STRIPE_SECRET_KEY"))
+		webhookSecret := strings.TrimSpace(getenv("STRIPE_WEBHOOK_SECRET"))
+		if secretKey == "" || webhookSecret == "" {
+			return nil, errors.New("billing: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET are required (refusing to start without live payment credentials)")
+		}
+		var err error
+		driver, err = payments.NewStripeDriver(secretKey, payments.WithStripeWebhookSecrets(webhookSecret))
+		if err != nil {
+			return nil, fmt.Errorf("billing: stripe driver: %w", err)
+		}
+	}
+
+	db := app.Data.DB.Pool
+	dialect := dialectFor(app.Config.Database.Type)
+	jm := app.Background.Jobs
+
+	if err := statemachine.MigrateHistory(ctx, db, dialect); err != nil {
+		return nil, fmt.Errorf("billing: migrate statemachine: %w", err)
+	}
+	sm := data.SubscriptionStateMachine(dialect)
+	sm.SetClock(nowFn)
+
+	inbound, err := webhook.NewInbound(db, dialect, jm, webhook.WithClock(nowFn))
+	if err != nil {
+		return nil, fmt.Errorf("billing: webhook inbound: %w", err)
+	}
+	if err := inbound.Migrate(ctx); err != nil {
+		return nil, fmt.Errorf("billing: migrate webhooks: %w", err)
+	}
+
+	h := &Handlers{
+		App:          app,
+		Models:       models,
+		Inbound:      inbound,
+		Jobs:         jm,
+		StateMachine: sm,
+		db:           db,
+		dialect:      dialect,
+		driverName:   driver.Name(),
+		now:          nowFn,
+	}
+
+	mgr, err := payments.NewManager(db, dialect,
+		payments.WithClock(nowFn),
+		payments.WithOnEvent(h.handlePaymentEvent),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("billing: payments manager: %w", err)
+	}
+	if err := mgr.Migrate(ctx); err != nil {
+		return nil, fmt.Errorf("billing: migrate payments: %w", err)
+	}
+	if err := mgr.RegisterDriver(driver); err != nil {
+		return nil, fmt.Errorf("billing: register driver: %w", err)
+	}
+	h.Payments = mgr
+
+	wh, err := mgr.WebhookHandler(driver.Name(), inbound)
+	if err != nil {
+		return nil, fmt.Errorf("billing: webhook handler: %w", err)
+	}
+	h.webhookHandler = wh
+
+	// Exempt the signed Stripe webhook receiver from token CSRF while keeping
+	// full CSRF protection on all browser billing forms.
+	app.ExemptCSRF("/webhooks/stripe")
+
+	// Register hourly overdue expiration on the application's scheduler when
+	// present (tjo.ListenAndServe starts both Background.Jobs and Schedule).
+	if app.Schedule != nil {
+		_ = app.Schedule.Add("billing:expire-overdue", "@hourly", func(ctx context.Context) error {
+			_, err := h.ExpireOverdue(ctx)
+			return err
+		})
+	}
+
+	return h, nil
+}
+
+func (h *Handlers) getenv(key string) string {
+	if h.App != nil && h.App.Env != nil {
+		if v, ok := h.App.Env(key); ok {
+			return v
+		}
+	}
+	return os.Getenv(key)
+}
+
+// Webhook handles verified Stripe webhook deliveries at POST /webhooks/stripe.
+func (h *Handlers) Webhook(w http.ResponseWriter, r *http.Request) {
+	if h.webhookHandler == nil {
+		http.Error(w, "billing webhooks not configured", http.StatusServiceUnavailable)
+		return
+	}
+	h.webhookHandler.ServeHTTP(w, r)
+}
+
+func (h *Handlers) rebind(q string) string {
+	if h.dialect != jobs.DialectPostgres {
+		return q
+	}
+	var out strings.Builder
+	out.Grow(len(q) + 16)
+	n := 0
+	for i := 0; i < len(q); i++ {
+		if q[i] == '?' {
+			n++
+			fmt.Fprintf(&out, "$%d", n)
+			continue
+		}
+		out.WriteByte(q[i])
+	}
+	return out.String()
+}
+
+func dialectFor(dbType string) jobs.Dialect {
+	switch strings.ToLower(strings.TrimSpace(dbType)) {
+	case "postgres", "postgresql", "pgx":
+		return jobs.DialectPostgres
+	case "mysql", "mariadb":
+		return jobs.DialectMySQL
+	default:
+		return jobs.DialectSQLite
+	}
+}
+
+func wantsJSON(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept"), "application/json") ||
+		strings.Contains(r.Header.Get("Content-Type"), "application/json")
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func randomToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*data.Team, bool) {
+	userID := h.App.HTTP.Session.GetInt(r.Context(), "userID")
+	if userID == 0 {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		} else {
+			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+		}
+		return nil, false
+	}
+
 	teamSlug := r.PathValue("team")
 	if teamSlug == "" {
-		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
-		return
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing team"})
+		} else {
+			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+		}
+		return nil, false
 	}
 
 	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
 	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
-		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "team not found"})
+		} else {
+			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+		}
+		return nil, false
+	}
+
+	member, err := h.Models.Teams.IsMember(r.Context(), team.ID, userID)
+	if err != nil || !member {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		} else {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+		}
+		return nil, false
+	}
+	return team, true
+}
+
+func (h *Handlers) checkoutIdempotencyKey(r *http.Request, teamID int, planID string) string {
+	if k := strings.TrimSpace(r.Header.Get("Idempotency-Key")); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(r.FormValue("idempotency_key")); k != "" {
+		return k
+	}
+	sessKey := fmt.Sprintf("billing_idem_%d_%s", teamID, planID)
+	if existing := strings.TrimSpace(h.App.HTTP.Session.GetString(r.Context(), sessKey)); existing != "" {
+		return existing
+	}
+	tok := randomToken()
+	h.App.HTTP.Session.Put(r.Context(), sessKey, tok)
+	return tok
+}
+
+// Plans displays available subscription plans for the team.
+func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
+	team, ok := h.requireTeamMember(w, r)
+	if !ok {
 		return
 	}
 
-	// Get current subscription
 	currentSub, _ := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 
-	err = h.App.HTTP.Render.Page(w, r, "billing/plans", struct {
+	idemKey := strings.TrimSpace(h.App.HTTP.Session.GetString(r.Context(), fmt.Sprintf("billing_form_idem_%d", team.ID)))
+	if idemKey == "" {
+		idemKey = randomToken()
+		h.App.HTTP.Session.Put(r.Context(), fmt.Sprintf("billing_form_idem_%d", team.ID), idemKey)
+	}
+
+	err := h.App.HTTP.Render.Page(w, r, "billing/plans", struct {
 		Team                *data.Team
 		Plans               []data.Plan
 		CurrentSubscription *data.Subscription
+		IdempotencyKey      string
 	}{
 		Team:                team,
 		Plans:               data.AvailablePlans(),
 		CurrentSubscription: currentSub,
+		IdempotencyKey:      idemKey,
 	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
@@ -46,95 +333,616 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Subscribe handles plan subscription
+// Subscribe stages a paid plan upgrade in PendingPlanID / PendingIntentID and
+// creates a Stripe PaymentIntent without granting entitlement until Stripe
+// confirms payment via a verified webhook.
 func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
-	teamSlug := r.PathValue("team")
-	planID := r.PathValue("plan")
-
-	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
-	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
-		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+	team, ok := h.requireTeamMember(w, r)
+	if !ok {
 		return
 	}
 
-	// TODO: Integrate with Stripe
-	// For now, just update the subscription in the database
-	currentSub, err := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
+	planID := strings.TrimSpace(r.PathValue("plan"))
+	plan, valid := data.PlanByID(planID)
+	if !valid || planID == "enterprise" {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid plan"})
+			return
+		}
+		h.App.HTTP.Session.Put(r.Context(), "error", "Invalid subscription plan")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	ctx := r.Context()
+	sub, err := h.ensureSubscription(ctx, team.ID)
 	if err != nil {
-		// Create new subscription
-		_, err = h.Models.Subscriptions.Insert(r.Context(), data.Subscription{
-			TeamID: team.ID,
-			PlanID: planID,
-			Status: "active",
+		h.App.Logging.Logger.Error(err.Error())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load subscription"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Failed to load subscription")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	// Refuse charging again if the team already holds an active, unexpired
+	// subscription on this exact plan.
+	if sub.PlanID == plan.ID && sub.IsActiveAt(h.now()) {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "already subscribed to this plan"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "flash", "Your team is already on this plan.")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	// Free plan needs no payment.
+	if plan.PriceMonth == 0 {
+		if err := h.switchToFree(ctx, sub); err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			if wantsJSON(r) {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update subscription"})
+				return
+			}
+			h.App.HTTP.Session.Put(ctx, "error", "Failed to update subscription")
+			http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", team.ID), randomToken())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusOK, map[string]any{"plan_id": "free", "status": string(data.SubStatusFree)})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "flash", "Switched to Free plan.")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	idemKey := h.checkoutIdempotencyKey(r, team.ID, plan.ID)
+	req := payments.CreateIntentRequest{
+		Amount:         money.New(int64(plan.PriceMonth), "USD"),
+		Reference:      fmt.Sprintf("team:%d:plan:%s", team.ID, plan.ID),
+		Description:    fmt.Sprintf("%s plan for %s", plan.Name, team.Name),
+		IdempotencyKey: fmt.Sprintf("sub:%d:%s:%s", team.ID, plan.ID, idemKey),
+		Metadata: map[string]string{
+			"team_id":   strconv.Itoa(team.ID),
+			"team_slug": team.Slug,
+			"plan_id":   plan.ID,
+		},
+	}
+	// Only pass CustomerID when we hold a real Stripe customer ID (cus_...);
+	// Stripe rejects arbitrary application strings such as "team:1".
+	if strings.HasPrefix(sub.StripeCustomerID, "cus_") {
+		req.CustomerID = sub.StripeCustomerID
+	}
+
+	intent, err := h.Payments.CreateIntent(ctx, h.driverName, req)
+	if err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to create payment intent"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Failed to start payment checkout")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	// Never re-stage an intent returned from the idempotency cache that is
+	// already terminal.
+	switch intent.Status {
+	case payments.StatusSucceeded:
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"intent_id": intent.ID,
+				"status":    string(intent.Status),
+				"plan_id":   plan.ID,
+			})
+			return
+		}
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	case payments.StatusFailed, payments.StatusCanceled:
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "payment intent is no longer active"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "That checkout attempt already ended; please try again.")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	// Best-effort cancel any superseded open pending intent for this team.
+	if sub.PendingIntentID != "" && sub.PendingIntentID != intent.ID {
+		_, _ = h.Payments.Cancel(ctx, sub.PendingIntentID)
+	}
+
+	// Stage the upgrade in pending_plan_id / pending_intent_id without changing
+	// plan_id or granting active entitlement until Stripe confirms payment.
+	if err := h.stagePendingUpgrade(ctx, sub, plan.ID, intent.ID); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to stage subscription upgrade"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Failed to update subscription")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"intent_id":     intent.ID,
+			"client_secret": intent.ClientSecret,
+			"status":        string(intent.Status),
+			"plan_id":       plan.ID,
 		})
-	} else {
-		// Update existing subscription
-		currentSub.PlanID = planID
-		err = h.Models.Subscriptions.Update(r.Context(), *currentSub)
+		return
 	}
 
+	err = h.App.HTTP.Render.Page(w, r, "billing/checkout", struct {
+		Team           *data.Team
+		Plan           data.Plan
+		IntentID       string
+		ClientSecret   string
+		PublishableKey string
+	}{
+		Team:           team,
+		Plan:           plan,
+		IntentID:       intent.ID,
+		ClientSecret:   intent.ClientSecret,
+		PublishableKey: h.getenv("STRIPE_PUBLISHABLE_KEY"),
+	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
-		h.App.HTTP.Session.Put(r.Context(), "error", "Failed to update subscription")
-	} else {
-		h.App.HTTP.Session.Put(r.Context(), "flash", "Subscription updated successfully!")
+		h.App.Error500(w, r)
 	}
-
-	http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
 }
 
-// Cancel handles subscription cancellation
+// Confirm confirms a pending payment intent server-side with a payment method
+// token (for example a Stripe pm_... returned by Stripe Elements).
+func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
+	team, ok := h.requireTeamMember(w, r)
+	if !ok {
+		return
+	}
+
+	var intentID, methodID, returnURL string
+	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		var body struct {
+			IntentID        string `json:"intent_id"`
+			PaymentMethodID string `json:"payment_method_id"`
+			ReturnURL       string `json:"return_url"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		intentID = strings.TrimSpace(body.IntentID)
+		methodID = strings.TrimSpace(body.PaymentMethodID)
+		returnURL = strings.TrimSpace(body.ReturnURL)
+	} else {
+		intentID = strings.TrimSpace(r.FormValue("intent_id"))
+		methodID = strings.TrimSpace(r.FormValue("payment_method_id"))
+		returnURL = strings.TrimSpace(r.FormValue("return_url"))
+	}
+
+	ctx := r.Context()
+	if intentID == "" || methodID == "" {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "intent_id and payment_method_id are required"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Payment method is required")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	sub, err := h.Models.Subscriptions.GetByTeam(ctx, team.ID)
+	if err != nil || sub.PendingIntentID == "" || sub.PendingIntentID != intentID {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no matching pending checkout intent"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "No matching pending payment found")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	updated, err := h.Payments.Confirm(ctx, intentID, payments.ConfirmRequest{
+		MethodID:  methodID,
+		ReturnURL: returnURL,
+	})
+	if err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "payment confirmation failed"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Payment confirmation failed")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	// Rotate the form checkout idempotency token so a future upgrade gets a fresh key.
+	h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", team.ID), randomToken())
+
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"intent_id":    updated.ID,
+			"status":       string(updated.Status),
+			"redirect_url": updated.RedirectURL,
+		})
+		return
+	}
+	h.App.HTTP.Session.Put(ctx, "flash", "Payment submitted; your plan will activate as soon as Stripe confirms it.")
+	http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+}
+
+// Cancel transitions the team's subscription to canceled through the state machine.
 func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
-	teamSlug := r.PathValue("team")
-
-	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
-	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
-		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+	team, ok := h.requireTeamMember(w, r)
+	if !ok {
 		return
 	}
 
-	currentSub, err := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
+	ctx := r.Context()
+	sub, err := h.Models.Subscriptions.GetByTeam(ctx, team.ID)
 	if err != nil {
-		h.App.HTTP.Session.Put(r.Context(), "error", "No subscription found")
-		http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no subscription found"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "No subscription found")
+		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 		return
 	}
 
-	// TODO: Cancel with Stripe
-	err = h.Models.Subscriptions.Cancel(r.Context(), currentSub.ID)
-	if err != nil {
+	if err := h.cancelSubscription(ctx, sub); err != nil {
 		h.App.Logging.Logger.Error(err.Error())
-		h.App.HTTP.Session.Put(r.Context(), "error", "Failed to cancel subscription")
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "failed to cancel subscription"})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "error", "Failed to cancel subscription")
 	} else {
-		h.App.HTTP.Session.Put(r.Context(), "flash", "Subscription canceled")
+		h.App.HTTP.Session.Put(ctx, fmt.Sprintf("billing_form_idem_%d", team.ID), randomToken())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusOK, map[string]string{"status": string(data.SubStatusCanceled)})
+			return
+		}
+		h.App.HTTP.Session.Put(ctx, "flash", "Subscription canceled")
 	}
 
-	http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
+	http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 }
 
-// Invoices displays billing history
+// Invoices displays payment history for the team from payments.Manager.
 func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
-	teamSlug := r.PathValue("team")
-
-	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
-	if err != nil {
-		h.App.Logging.Logger.Error(err.Error())
-		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+	team, ok := h.requireTeamMember(w, r)
+	if !ok {
 		return
 	}
 
-	// TODO: Fetch invoices from Stripe
-	err = h.App.HTTP.Render.Page(w, r, "billing/invoices", struct {
+	var intents []payments.Intent
+	for _, p := range data.AvailablePlans() {
+		if p.PriceMonth == 0 {
+			continue
+		}
+		found, err := h.Payments.ListIntentsByReference(r.Context(), fmt.Sprintf("team:%d:plan:%s", team.ID, p.ID))
+		if err == nil {
+			intents = append(intents, found...)
+		}
+	}
+
+	err := h.App.HTTP.Render.Page(w, r, "billing/invoices", struct {
 		Team     *data.Team
-		Invoices []any
+		Invoices []payments.Intent
 	}{
 		Team:     team,
-		Invoices: []any{},
+		Invoices: intents,
 	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.Error500(w, r)
 	}
+}
+
+// ExpireOverdue transitions active paid subscriptions whose current_period_end
+// has passed to past_due via statemachine. When a Stripe customer ID and saved
+// payment method exist, it also stages an idempotent renewal intent so payment
+// automatically restores the subscription to active.
+func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
+	now := h.now()
+	overdue, err := h.Models.Subscriptions.ListOverdue(ctx, now)
+	if err != nil {
+		return 0, err
+	}
+	transitioned := 0
+	for _, sub := range overdue {
+		tx, err := h.db.BeginTx(ctx, nil)
+		if err != nil {
+			return transitioned, err
+		}
+		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), data.SubStatusActive, data.SubStatusPastDue); err != nil {
+			_ = tx.Rollback()
+			if errors.Is(err, statemachine.ErrStale) {
+				continue
+			}
+			return transitioned, err
+		}
+		if _, err := tx.ExecContext(ctx, h.rebind(`UPDATE subscriptions SET updated_at = ? WHERE id = ?`), now, sub.ID); err != nil {
+			_ = tx.Rollback()
+			return transitioned, err
+		}
+		if err := tx.Commit(); err != nil {
+			return transitioned, err
+		}
+		transitioned++
+
+		// Attempt off-session renewal when a real Stripe customer ID and saved method exist.
+		if strings.HasPrefix(sub.StripeCustomerID, "cus_") && sub.CurrentPeriodEnd != nil {
+			if plan, ok := data.PlanByID(sub.PlanID); ok && plan.PriceMonth > 0 {
+				methods, err := h.Payments.ListMethods(ctx, sub.StripeCustomerID)
+				if err == nil && len(methods) > 0 {
+					intent, err := h.Payments.CreateIntent(ctx, h.driverName, payments.CreateIntentRequest{
+						Amount:         money.New(int64(plan.PriceMonth), "USD"),
+						CustomerID:     sub.StripeCustomerID,
+						MethodID:       methods[0].ID,
+						Reference:      fmt.Sprintf("team:%d:plan:%s", sub.TeamID, plan.ID),
+						Description:    fmt.Sprintf("Renewal: %s plan", plan.Name),
+						IdempotencyKey: fmt.Sprintf("renew:%d:%d", sub.ID, sub.CurrentPeriodEnd.Unix()),
+					})
+					if err == nil {
+						_, _ = h.db.ExecContext(ctx, h.rebind(`
+							UPDATE subscriptions
+							SET pending_plan_id = ?, pending_intent_id = ?, updated_at = ?
+							WHERE id = ? AND status = ?`),
+							plan.ID, intent.ID, now, sub.ID, string(data.SubStatusPastDue),
+						)
+					}
+				}
+			}
+		}
+	}
+	return transitioned, nil
+}
+
+// handlePaymentEvent reacts strictly to verified state transitions from
+// payments.Manager:
+//   - Only activates a subscription when an intent transitions INTO succeeded
+//     AND matches subscriptions.pending_intent_id.
+//   - Never activates on refunds, duplicate succeeded events, or unrelated intents.
+//   - Transitions pending/active subscriptions to past_due on intent failure,
+//     and cancels active subscriptions on full refund.
+func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
+	if ev.Intent == nil {
+		return
+	}
+
+	switch ev.Type {
+	case "intent.updated":
+		// Activate ONLY on the transition into StatusSucceeded for the stored pending_intent_id.
+		if ev.Intent.Status == payments.StatusSucceeded && ev.PreviousStatus != payments.StatusSucceeded {
+			h.activatePendingIntent(ctx, ev.Intent)
+			return
+		}
+		// Mark past_due on transition into StatusFailed for the stored pending_intent_id.
+		if ev.Intent.Status == payments.StatusFailed && ev.PreviousStatus != payments.StatusFailed {
+			h.failPendingIntent(ctx, ev.Intent)
+			return
+		}
+
+	case "refund.created", "refund.updated":
+		// A refund must NEVER reactivate a canceled subscription. If a paid
+		// subscription's payment is fully refunded, fail closed by canceling it.
+		if ev.Intent.CapturedAmount.Amount > 0 && ev.Intent.RefundedAmount.Amount >= ev.Intent.CapturedAmount.Amount {
+			h.cancelOnFullRefund(ctx, ev.Intent)
+		}
+	}
+}
+
+func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.Intent) {
+	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
+	if err != nil || sub.PendingPlanID == "" {
+		return
+	}
+	now := h.now()
+	periodEnd := now.AddDate(0, 1, 0)
+
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+
+	curStatus := data.SubscriptionStatus(sub.Status)
+	if curStatus != data.SubStatusActive {
+		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusActive); err != nil {
+			return
+		}
+	}
+	res, err := tx.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET plan_id = ?, pending_plan_id = '', pending_intent_id = '',
+		    active_intent_id = ?, current_period_end = ?, canceled_at = NULL, updated_at = ?
+		WHERE id = ? AND pending_intent_id = ?`),
+		sub.PendingPlanID, intent.ID, periodEnd, now, sub.ID, intent.ID,
+	)
+	if err != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	_ = tx.Commit()
+}
+
+func (h *Handlers) failPendingIntent(ctx context.Context, intent *payments.Intent) {
+	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
+	if err != nil {
+		return
+	}
+	now := h.now()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+
+	curStatus := data.SubscriptionStatus(sub.Status)
+	shouldMarkPastDue := curStatus == data.SubStatusPending || curStatus == data.SubStatusTrialing ||
+		(curStatus == data.SubStatusActive && (sub.CurrentPeriodEnd == nil || !now.Before(sub.CurrentPeriodEnd.UTC())))
+	if shouldMarkPastDue {
+		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusPastDue); err != nil {
+			return
+		}
+	}
+	_, err = tx.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET pending_plan_id = '', pending_intent_id = '', updated_at = ?
+		WHERE id = ? AND pending_intent_id = ?`),
+		now, sub.ID, intent.ID,
+	)
+	if err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
+func (h *Handlers) cancelOnFullRefund(ctx context.Context, intent *payments.Intent) {
+	teamID := parseTeamIDFromReference(intent.Reference)
+	if teamID == 0 {
+		return
+	}
+	sub, err := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if err != nil || data.SubscriptionStatus(sub.Status) != data.SubStatusActive {
+		return
+	}
+	// Only cancel when the refunded intent is the one backing the currently
+	// active subscription; refunding a superseded historical payment must not
+	// revoke a newer paid period.
+	if sub.ActiveIntentID != intent.ID {
+		return
+	}
+	_ = h.cancelSubscription(ctx, sub)
+}
+
+func parseTeamIDFromReference(ref string) int {
+	// Format: "team:<id>:plan:<plan>"
+	if !strings.HasPrefix(ref, "team:") {
+		return 0
+	}
+	rest := strings.TrimPrefix(ref, "team:")
+	idPart, _, _ := strings.Cut(rest, ":")
+	id, err := strconv.Atoi(idPart)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+func (h *Handlers) ensureSubscription(ctx context.Context, teamID int) (*data.Subscription, error) {
+	sub, err := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if err == nil {
+		return sub, nil
+	}
+	id, err := h.Models.Subscriptions.Insert(ctx, data.Subscription{
+		TeamID: teamID,
+		PlanID: "free",
+		Status: string(data.SubStatusFree),
+	})
+	if err != nil {
+		// Handle concurrent insert race cleanly.
+		if existing, getErr := h.Models.Subscriptions.GetByTeam(ctx, teamID); getErr == nil {
+			return existing, nil
+		}
+		return nil, err
+	}
+	sub, err = h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if err != nil {
+		return &data.Subscription{ID: id, TeamID: teamID, PlanID: "free", Status: string(data.SubStatusFree)}, nil
+	}
+	return sub, nil
+}
+
+func (h *Handlers) stagePendingUpgrade(ctx context.Context, sub *data.Subscription, planID, intentID string) error {
+	now := h.now()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	curStatus := data.SubscriptionStatus(sub.Status)
+	if curStatus == data.SubStatusFree || curStatus == data.SubStatusCanceled {
+		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusPending); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET pending_plan_id = ?, pending_intent_id = ?, updated_at = ?
+		WHERE id = ?`),
+		planID, intentID, now, sub.ID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (h *Handlers) switchToFree(ctx context.Context, sub *data.Subscription) error {
+	now := h.now()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	curStatus := data.SubscriptionStatus(sub.Status)
+	if curStatus != data.SubStatusFree {
+		if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusFree); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET plan_id = 'free', pending_plan_id = '', pending_intent_id = '',
+		    active_intent_id = '', current_period_end = NULL, canceled_at = NULL, updated_at = ?
+		WHERE id = ?`),
+		now, sub.ID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (h *Handlers) cancelSubscription(ctx context.Context, sub *data.Subscription) error {
+	curStatus := data.SubscriptionStatus(sub.Status)
+	if curStatus == data.SubStatusCanceled {
+		return nil
+	}
+	now := h.now()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := h.StateMachine.Transition(ctx, tx, strconv.Itoa(sub.ID), curStatus, data.SubStatusCanceled); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, h.rebind(`
+		UPDATE subscriptions
+		SET pending_plan_id = '', pending_intent_id = '', active_intent_id = '',
+		    canceled_at = ?, updated_at = ?
+		WHERE id = ?`),
+		now, now, sub.ID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

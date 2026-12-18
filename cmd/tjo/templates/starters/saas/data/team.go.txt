@@ -133,3 +133,15 @@ func (m TeamModel) RemoveMember(ctx context.Context, teamID, userID int) error {
 func (m TeamModel) GetMembers(ctx context.Context, teamID int) ([]TeamMember, error) {
 	return database.All[TeamMember](ctx, m.members().Where("team_id", "=", teamID))
 }
+
+// IsMember reports whether userID is a member of teamID.
+func (m TeamModel) IsMember(ctx context.Context, teamID, userID int) (bool, error) {
+	if userID == 0 {
+		return false, nil
+	}
+	members, err := database.All[TeamMember](ctx, m.members().Where("team_id", "=", teamID).Where("user_id", "=", userID))
+	if err != nil {
+		return false, err
+	}
+	return len(members) > 0, nil
+}
