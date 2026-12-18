@@ -202,3 +202,17 @@ func TestTheHTMLPartEscapesItsData(t *testing.T) {
 		t.Fatalf("user data was rendered as markup:\n%s", html)
 	}
 }
+
+// A message rendered by app.SendMail carries its bodies; the module sends them
+// as they are (the HTML still gets its CSS inlined) and reads no template.
+func TestPrerenderedBodiesAreSentAsTheyAre(t *testing.T) {
+	msg := Message{Template: "does-not-exist", HTML: "<p style=\"color:red\">Hi</p>", Text: "Hi"}
+	html, err := mailer.buildHTMLMessage(msg)
+	if err != nil || !strings.Contains(html, "Hi") {
+		t.Fatalf("html = %q, err = %v", html, err)
+	}
+	text, err := mailer.buildPlainTextMessage(msg)
+	if err != nil || text != "Hi" {
+		t.Fatalf("text = %q, err = %v", text, err)
+	}
+}

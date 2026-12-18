@@ -112,9 +112,10 @@ func (h *Handlers) sendActivationLink(user data.User) {
 		From:     os.Getenv("MAIL_FROM_ADDRESS"),
 	}
 
-	// Through the email module registered in bootstrap.go. Without one this
-	// returns tjo.ErrNoMailer rather than dropping the link.
-	if err := h.App.Background.Mail.Send(context.Background(), msg); err != nil {
+	// Rendered from views/mail/welcome.html and .txt, and sent through the
+	// email module registered in bootstrap.go. Without one this returns
+	// tjo.ErrNoMailer rather than dropping the link.
+	if err := h.App.SendMail(context.Background(), msg); err != nil {
 		h.App.Logging.Logger.Error("error sending email", map[string]interface{}{"error": err.Error()})
 		return
 	}
@@ -424,7 +425,8 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 		From:     os.Getenv("MAIL_FROM_ADDRESS"),
 	}
 
-	if err := h.App.Background.Mail.Send(context.Background(), msg); err != nil {
+	// Rendered from views/mail/password-reset.html and .txt.
+	if err := h.App.SendMail(context.Background(), msg); err != nil {
 		h.App.Logging.Logger.Error("error sending email", map[string]interface{}{"error": err.Error()})
 	}
 }

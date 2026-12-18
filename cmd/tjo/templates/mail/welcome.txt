@@ -1,0 +1,5 @@
+Welcome!
+
+Please open the link below to activate your account. The link expires in 60 minutes.
+
+{{ .Data.Link }}

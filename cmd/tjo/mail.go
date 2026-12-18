@@ -1,36 +1,31 @@
 package main
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
-func doMail(arg3 string) error {
-	rootPath := getRootPath()
-	var pathBuilder strings.Builder
-	lowerArg := strings.ToLower(arg3)
-
-	// Build htmlMail path
-	pathBuilder.WriteString(rootPath)
-	pathBuilder.WriteString("/email/")
-	pathBuilder.WriteString(lowerArg)
-	pathBuilder.WriteString(".html.tmpl")
-	htmlMail := pathBuilder.String()
-
-	// Build plainTextMail path
-	pathBuilder.Reset()
-	pathBuilder.WriteString(rootPath)
-	pathBuilder.WriteString("/email/")
-	pathBuilder.WriteString(lowerArg)
-	pathBuilder.WriteString(".plain.tmpl")
-	plainTextMail := pathBuilder.String()
-
-	err := copyFileFromTemplate("templates/email/html.tmpl.txt", htmlMail)
-	if err != nil {
+// doMail writes views/mail/<name>.html and .txt, and the shared mail layout
+// if the project has none. Mail lives with the other views so it is compiled
+// into the binary with them; app.SendMail renders it.
+func doMail(name string) error {
+	dir := filepath.Join(getRootPath(), "views", "mail")
+	if err := ensureMailLayout(dir); err != nil {
 		return err
 	}
-
-	err = copyFileFromTemplate("templates/email/plain.tmpl.txt", plainTextMail)
-	if err != nil {
+	lower := strings.ToLower(name)
+	if err := copyFileFromTemplate("templates/mail/mail.html.txt", filepath.Join(dir, lower+".html")); err != nil {
 		return err
 	}
+	return copyFileFromTemplate("templates/mail/mail.txt.txt", filepath.Join(dir, lower+".txt"))
+}
 
-	return nil
+// ensureMailLayout writes views/mail/layout.html unless it exists: it is the
+// application's to change, so it is never overwritten.
+func ensureMailLayout(dir string) error {
+	layout := filepath.Join(dir, "layout.html")
+	if fileExists(layout) {
+		return nil
+	}
+	return copyFileFromTemplate("templates/mail/layout.html", layout)
 }

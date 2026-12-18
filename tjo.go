@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -75,6 +76,9 @@ type Tjo struct {
 	// it always has. Each file system is rooted at the directory itself.
 	Views      fs.FS
 	Migrations fs.FS
+
+	mailPreviewsOnce sync.Once
+	mailPreviews     *mailPreviews
 }
 
 type Server struct {

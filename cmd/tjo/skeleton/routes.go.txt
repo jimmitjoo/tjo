@@ -22,5 +22,9 @@ func (a *application) routes() *chi.Mux {
 	fileServer := http.FileServer(http.Dir("./public"))
 	a.App.HTTP.Router.Handle("/public/*", http.StripPrefix("/public", fileServer))
 
+	// Mail previews at /_mail, in debug only: register samples with
+	// a.App.MailPreview. Outside debug every path under it is a 404.
+	a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())
+
 	return a.App.HTTP.Router
 }
