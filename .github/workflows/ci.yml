@@ -64,6 +64,22 @@ jobs:
           --health-timeout 5s
           --health-retries 20
 
+      # MariaDB shares DialectMySQL with MySQL but rejects MySQL 8.0+ syntax
+      # such as INSERT ... VALUES (...) AS alias. Running both in CI catches
+      # dialect drift before release.
+      mariadb:
+        image: ${{ matrix.module == '.' && 'mariadb:11' || '' }}
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: tjotest
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mariadb-admin ping -h 127.0.0.1 -psecret"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
     steps:
       - uses: actions/checkout@v7
 
@@ -93,6 +109,7 @@ jobs:
         env:
           TJO_TEST_POSTGRES_DSN: ${{ matrix.module == '.' && 'postgres://tjo:secret@localhost:5432/tjotest?sslmode=disable' || '' }}
           TJO_TEST_MYSQL_DSN: ${{ matrix.module == '.' && 'root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC' || '' }}
+          TJO_TEST_MARIADB_DSN: ${{ matrix.module == '.' && 'root:secret@tcp(127.0.0.1:3307)/tjotest?parseTime=true&loc=UTC' || '' }}
         run: go test -short -race -timeout 5m ./...
 
   # Scorecard rates the repository against automated supply-chain checks and

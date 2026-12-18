@@ -2,19 +2,34 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/gomodule/redigo/redis"
 )
 
+var (
+	// ErrNotFound is returned by Get when a key is absent or expired.
+	ErrNotFound = errors.New("cache: key not found")
+
+	// ErrLockNotAcquired is returned by Lock when another holder owns the key.
+	ErrLockNotAcquired = errors.New("cache: lock already held")
+
+	// ErrLockNotHeld is returned by Release or Extend when the lock expired or
+	// is now owned by another token.
+	ErrLockNotHeld = errors.New("cache: lock no longer held")
+)
+
 type Cache interface {
-	Has(string) (bool, error)
-	Get(string) (interface{}, error)
-	Set(string, interface{}, ...int) error
-	Forget(string) error
-	EmptyByMatch(string) error
-	Flush() error
+	Has(ctx context.Context, key string) (bool, error)
+	Get(ctx context.Context, key string) (any, error)
+	Set(ctx context.Context, key string, value any, ttl ...int) error
+	Forget(ctx context.Context, key string) error
+	EmptyByMatch(ctx context.Context, pattern string) error
+	Flush(ctx context.Context) error
 }
 
 type RedisCache struct {
@@ -22,18 +37,21 @@ type RedisCache struct {
 	Prefix string
 }
 
-type Entry map[string]interface{}
+var (
+	_ Cache  = (*RedisCache)(nil)
+	_ Locker = (*RedisCache)(nil)
+)
+
+type Entry map[string]any
 
 // Encode and Decode are how every backend stores an Entry, exported for the
 // ones that live in their own package, such as badgercache.
 func Encode(item Entry) ([]byte, error) {
 	b := bytes.Buffer{}
 	e := gob.NewEncoder(&b)
-	err := e.Encode(item)
-	if err != nil {
+	if err := e.Encode(item); err != nil {
 		return nil, err
 	}
-
 	return b.Bytes(), nil
 }
 
@@ -42,28 +60,41 @@ func Decode(str string) (Entry, error) {
 	b.WriteString(str)
 	d := gob.NewDecoder(&b)
 	var item Entry
-	err := d.Decode(&item)
-	if err != nil {
+	if err := d.Decode(&item); err != nil {
 		return nil, err
 	}
-
 	return item, nil
 }
 
-func (c *RedisCache) Has(str string) (bool, error) {
+func (c *RedisCache) Has(ctx context.Context, str string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	key := c.Prefix + str
-	conn := c.Conn.Get()
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return false, err
+	}
 	defer conn.Close()
 
-	return redis.Bool(conn.Do("EXISTS", key))
+	return redis.Bool(redis.DoContext(conn, ctx, "EXISTS", key))
 }
 
-func (c *RedisCache) Get(str string) (interface{}, error) {
+func (c *RedisCache) Get(ctx context.Context, str string) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := c.Prefix + str
-	conn := c.Conn.Get()
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer conn.Close()
 
-	cacheEntry, err := redis.Bytes(conn.Do("GET", key))
+	cacheEntry, err := redis.Bytes(redis.DoContext(conn, ctx, "GET", key))
+	if errors.Is(err, redis.ErrNil) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -76,55 +107,63 @@ func (c *RedisCache) Get(str string) (interface{}, error) {
 	return decoded[key], nil
 }
 
-func (c *RedisCache) Set(str string, value interface{}, ttl ...int) error {
+func (c *RedisCache) Set(ctx context.Context, str string, value any, ttl ...int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	key := c.Prefix + str
-	conn := c.Conn.Get()
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer conn.Close()
 
-	entry := Entry{}
-	entry[key] = value
-
+	entry := Entry{key: value}
 	encoded, err := Encode(entry)
 	if err != nil {
 		return err
 	}
 
-	if len(ttl) > 0 {
-		_, err = conn.Do("SETEX", key, ttl[0], string(encoded))
-		if err != nil {
-			return err
-		}
+	if len(ttl) > 0 && ttl[0] > 0 {
+		_, err = redis.DoContext(conn, ctx, "SETEX", key, ttl[0], string(encoded))
 	} else {
-		_, err = conn.Do("SET", key, string(encoded))
-		if err != nil {
-			return err
-		}
+		_, err = redis.DoContext(conn, ctx, "SET", key, string(encoded))
 	}
-
-	return nil
-}
-
-func (c *RedisCache) Forget(str string) error {
-	key := c.Prefix + str
-	conn := c.Conn.Get()
-	defer conn.Close()
-
-	_, err := conn.Do("DEL", key)
 	return err
 }
 
-func (c *RedisCache) EmptyByMatch(str string) error {
-	conn := c.Conn.Get()
+func (c *RedisCache) Forget(ctx context.Context, str string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := c.Prefix + str
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer conn.Close()
 
-	keys, err := redis.Strings(conn.Do("KEYS", c.Prefix+str))
+	_, err = redis.DoContext(conn, ctx, "DEL", key)
+	return err
+}
+
+func (c *RedisCache) EmptyByMatch(ctx context.Context, str string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	keys, err := redis.Strings(redis.DoContext(conn, ctx, "KEYS", c.Prefix+str))
 	if err != nil {
 		return err
 	}
 
 	for _, key := range keys {
-		_, err = conn.Do("DEL", key)
-		if err != nil {
+		if _, err := redis.DoContext(conn, ctx, "DEL", key); err != nil {
 			return err
 		}
 	}
@@ -132,15 +171,104 @@ func (c *RedisCache) EmptyByMatch(str string) error {
 	return nil
 }
 
-func (c *RedisCache) Flush() error {
-	return c.EmptyByMatch("*")
+func (c *RedisCache) Flush(ctx context.Context) error {
+	return c.EmptyByMatch(ctx, "*")
+}
+
+const (
+	redisUnlockScript = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
+	redisExtendScript = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("PEXPIRE", KEYS[1], ARGV[2]) else return 0 end`
+)
+
+// Lock atomically acquires a token-fenced lock in Redis for ttl.
+func (c *RedisCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ttl <= 0 {
+		return nil, errors.New("cache: lock ttl must be positive")
+	}
+	ttlMs := ttl.Milliseconds()
+	if ttlMs <= 0 {
+		ttlMs = 1
+	}
+
+	token, err := newLockToken()
+	if err != nil {
+		return nil, err
+	}
+
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	fullKey := c.Prefix + "lock:" + key
+	_, err = redis.String(redis.DoContext(conn, ctx, "SET", fullKey, token, "PX", ttlMs, "NX"))
+	if errors.Is(err, redis.ErrNil) {
+		return nil, ErrLockNotAcquired
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &Lock{
+		key:   key,
+		token: token,
+		release: func(rctx context.Context, _, tok string) error {
+			if err := rctx.Err(); err != nil {
+				return err
+			}
+			rc, err := c.Conn.GetContext(rctx)
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+
+			n, err := redis.Int(redis.DoContext(rc, rctx, "EVAL", redisUnlockScript, 1, fullKey, tok))
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrLockNotHeld
+			}
+			return nil
+		},
+		extend: func(ectx context.Context, _, tok string, newTTL time.Duration) error {
+			if err := ectx.Err(); err != nil {
+				return err
+			}
+			if newTTL <= 0 {
+				return errors.New("cache: lock ttl must be positive")
+			}
+			ms := newTTL.Milliseconds()
+			if ms <= 0 {
+				ms = 1
+			}
+			ec, err := c.Conn.GetContext(ectx)
+			if err != nil {
+				return err
+			}
+			defer ec.Close()
+
+			n, err := redis.Int(redis.DoContext(ec, ectx, "EVAL", redisExtendScript, 1, fullKey, tok, ms))
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrLockNotHeld
+			}
+			return nil
+		},
+	}, nil
 }
 
 // GetTyped is a generic helper for type-safe cache retrieval.
-// Example: user, err := GetTyped[User](cache, "user:123")
-func GetTyped[T any](c Cache, key string) (T, error) {
+// Example: user, err := GetTyped[User](ctx, c, "user:123")
+func GetTyped[T any](ctx context.Context, c Cache, key string) (T, error) {
 	var zero T
-	value, err := c.Get(key)
+	value, err := c.Get(ctx, key)
 	if err != nil {
 		return zero, err
 	}
@@ -154,9 +282,9 @@ func GetTyped[T any](c Cache, key string) (T, error) {
 }
 
 // MustGet is a generic helper that panics on error (use only when cache hit is guaranteed).
-// Example: config := MustGet[Config](cache, "app:config")
-func MustGet[T any](c Cache, key string) T {
-	value, err := GetTyped[T](c, key)
+// Example: config := MustGet[Config](ctx, c, "app:config")
+func MustGet[T any](ctx context.Context, c Cache, key string) T {
+	value, err := GetTyped[T](ctx, c, key)
 	if err != nil {
 		panic(fmt.Sprintf("cache.MustGet: %v", err))
 	}
@@ -167,8 +295,8 @@ func MustGet[T any](c Cache, key string) T {
 // Example:
 //
 //	userCache := NewTypedCache[User](redisCache)
-//	userCache.Set("user:123", user, 3600)
-//	user, err := userCache.Get("user:123")
+//	_ = userCache.Set(ctx, "user:123", user, 3600)
+//	user, err := userCache.Get(ctx, "user:123")
 type TypedCache[T any] struct {
 	cache Cache
 }
@@ -179,31 +307,36 @@ func NewTypedCache[T any](c Cache) *TypedCache[T] {
 }
 
 // Has checks if a key exists in the cache.
-func (tc *TypedCache[T]) Has(key string) (bool, error) {
-	return tc.cache.Has(key)
+func (tc *TypedCache[T]) Has(ctx context.Context, key string) (bool, error) {
+	return tc.cache.Has(ctx, key)
 }
 
 // Get retrieves a typed value from the cache.
-func (tc *TypedCache[T]) Get(key string) (T, error) {
-	return GetTyped[T](tc.cache, key)
+func (tc *TypedCache[T]) Get(ctx context.Context, key string) (T, error) {
+	return GetTyped[T](ctx, tc.cache, key)
 }
 
 // Set stores a typed value in the cache with optional TTL in seconds.
-func (tc *TypedCache[T]) Set(key string, value T, ttl ...int) error {
-	return tc.cache.Set(key, value, ttl...)
+func (tc *TypedCache[T]) Set(ctx context.Context, key string, value T, ttl ...int) error {
+	return tc.cache.Set(ctx, key, value, ttl...)
 }
 
 // Forget removes a key from the cache.
-func (tc *TypedCache[T]) Forget(key string) error {
-	return tc.cache.Forget(key)
+func (tc *TypedCache[T]) Forget(ctx context.Context, key string) error {
+	return tc.cache.Forget(ctx, key)
 }
 
 // EmptyByMatch removes all keys matching the pattern.
-func (tc *TypedCache[T]) EmptyByMatch(pattern string) error {
-	return tc.cache.EmptyByMatch(pattern)
+func (tc *TypedCache[T]) EmptyByMatch(ctx context.Context, pattern string) error {
+	return tc.cache.EmptyByMatch(ctx, pattern)
 }
 
 // Flush removes all entries from the cache.
-func (tc *TypedCache[T]) Flush() error {
-	return tc.cache.Flush()
+func (tc *TypedCache[T]) Flush(ctx context.Context) error {
+	return tc.cache.Flush(ctx)
+}
+
+// Remember returns the cached value for key or computes it once with loader.
+func (tc *TypedCache[T]) Remember(ctx context.Context, key string, ttl time.Duration, loader func(context.Context) (T, error)) (T, error) {
+	return Remember(ctx, tc.cache, key, ttl, loader)
 }

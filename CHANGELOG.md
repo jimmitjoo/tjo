@@ -7,6 +7,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **`cache.Cache` methods now take `context.Context` (`#150`)**: `Has`, `Get`,
+  `Set`, `Forget`, `EmptyByMatch`, `Flush`, `GetTyped`, `MustGet` and
+  `TypedCache[T]` now accept `ctx context.Context` as their first argument,
+  and cache misses return `cache.ErrNotFound`. Upgrade existing call sites by
+  passing `r.Context()` (or `ctx`) as the first argument.
+
 ### Added
 
 - **Declarative validation (`#147`)**: package `validate` checks structs
@@ -39,6 +47,19 @@ major version is 0, breaking changes may land in a minor release.
   the `{{ if can "ability" .Data.Subject }}` template helper in `render`,
   `tjo make policy <Name>` code and test generation, and
   [docs/authorization.md](docs/authorization.md).
+- **Cache atomic locks, `Remember` and SQL driver (`#150`)**:
+  - `cache.Locker` (`Lock(ctx, key, ttl) (*Lock, error)`) with unique owner
+    token fencing (`Lock.Release`, `Lock.Extend`, `ErrLockNotAcquired`,
+    `ErrLockNotHeld`), implemented atomically on `RedisCache` (SET PX NX +
+    Lua compare-and-delete/extend) and `SQLCache` (`tjo_cache_locks` on
+    SQLite, PostgreSQL, MySQL and MariaDB).
+  - `cache.Remember[T](ctx, c, key, ttl, loader)` (and `TypedCache[T].Remember`)
+    with single-flight deduplication so concurrent callers on a cold key run
+    `loader` once, isolating individual caller cancellation and never caching
+    errors.
+  - `cache.SQLCache` (`CACHE=database`) storing entries in `tjo_cache` and
+    locks in `tjo_cache_locks` on SQLite, PostgreSQL, MySQL and MariaDB, with
+    a background expiry sweep stopped synchronously in `Tjo.Shutdown`.
 
 ### Fixed
 

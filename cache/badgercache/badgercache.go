@@ -9,6 +9,7 @@ package badgercache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -25,16 +26,24 @@ type Cache struct {
 	Prefix string
 }
 
-func (b *Cache) Has(str string) (bool, error) {
-	key := b.Prefix + str
-	_, err := b.Get(key)
-	if err != nil {
+func (b *Cache) Has(ctx context.Context, str string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, err := b.Get(ctx, str)
+	if errors.Is(err, cache.ErrNotFound) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func (b *Cache) Get(str string) (interface{}, error) {
+func (b *Cache) Get(ctx context.Context, str string) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := b.Prefix + str
 	var fromCache []byte
 	err := b.Conn.View(func(txn *badger.Txn) error {
@@ -47,6 +56,9 @@ func (b *Cache) Get(str string) (interface{}, error) {
 			return nil
 		})
 	})
+	if errors.Is(err, badger.ErrKeyNotFound) {
+		return nil, cache.ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +71,10 @@ func (b *Cache) Get(str string) (interface{}, error) {
 	return decoded[str], nil
 }
 
-func (b *Cache) Set(str string, value interface{}, ttl ...int) error {
+func (b *Cache) Set(ctx context.Context, str string, value any, ttl ...int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	key := b.Prefix + str
 	encoded, err := cache.Encode(cache.Entry{str: value})
 	if err != nil {
@@ -67,7 +82,7 @@ func (b *Cache) Set(str string, value interface{}, ttl ...int) error {
 	}
 
 	e := badger.NewEntry([]byte(key), encoded)
-	if len(ttl) > 0 {
+	if len(ttl) > 0 && ttl[0] > 0 {
 		e = e.WithTTL(time.Second * time.Duration(ttl[0]))
 	}
 	// Update's error is the write's outcome. It used to be discarded, so a
@@ -77,14 +92,20 @@ func (b *Cache) Set(str string, value interface{}, ttl ...int) error {
 	})
 }
 
-func (b *Cache) Forget(str string) error {
+func (b *Cache) Forget(ctx context.Context, str string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	key := b.Prefix + str
 	return b.Conn.Update(func(txn *badger.Txn) error {
 		return txn.Delete([]byte(key))
 	})
 }
 
-func (b *Cache) EmptyByMatch(str string) error {
+func (b *Cache) EmptyByMatch(ctx context.Context, str string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	opts := badger.DefaultIteratorOptions
 	opts.PrefetchValues = false
 
@@ -94,12 +115,15 @@ func (b *Cache) EmptyByMatch(str string) error {
 		it := txn.NewIterator(opts)
 		defer it.Close()
 		for it.Rewind(); it.Valid(); it.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			item := it.Item()
 			// KeyCopy, not Key: badger reuses the buffer behind Key() on the
 			// next iteration, so the accumulated slice would hold aliases to
 			// overwritten memory by the time it is used.
 			k := item.KeyCopy(nil)
-			match, err := path.Match(str, string(k))
+			match, err := path.Match(b.Prefix+str, string(k))
 			if err != nil {
 				return err
 			}
@@ -109,22 +133,22 @@ func (b *Cache) EmptyByMatch(str string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
 
-	err = b.Conn.Update(func(txn *badger.Txn) error {
+	return b.Conn.Update(func(txn *badger.Txn) error {
 		for _, k := range keysToDelete {
-			err := txn.Delete(k)
-			if err != nil {
+			if err := txn.Delete(k); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-
-	return err
 }
 
-func (b *Cache) Flush() error {
-	return b.EmptyByMatch("*")
+func (b *Cache) Flush(ctx context.Context) error {
+	return b.EmptyByMatch(ctx, "*")
 }
 
 // Module opens the Badger database under RootPath/tmp/badger, makes it

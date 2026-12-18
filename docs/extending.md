@@ -22,33 +22,37 @@ Implement the `cache.Cache` interface to add a new caching backend.
 ```go
 package mycache
 
-import "github.com/jimmitjoo/tjo/cache"
+import (
+    "context"
+
+    "github.com/jimmitjoo/tjo/cache"
+)
 
 type MyCache struct {
     // Your cache connection
 }
 
-func (c *MyCache) Has(key string) (bool, error) {
+func (c *MyCache) Has(ctx context.Context, key string) (bool, error) {
     // Return true if key exists
 }
 
-func (c *MyCache) Get(key string) (interface{}, error) {
-    // Return cached value
+func (c *MyCache) Get(ctx context.Context, key string) (any, error) {
+    // Return cached value, or cache.ErrNotFound when absent or expired
 }
 
-func (c *MyCache) Set(key string, value interface{}, ttl ...int) error {
+func (c *MyCache) Set(ctx context.Context, key string, value any, ttl ...int) error {
     // Store value with optional TTL in seconds
 }
 
-func (c *MyCache) Forget(key string) error {
+func (c *MyCache) Forget(ctx context.Context, key string) error {
     // Delete a single key
 }
 
-func (c *MyCache) EmptyByMatch(pattern string) error {
+func (c *MyCache) EmptyByMatch(ctx context.Context, pattern string) error {
     // Delete keys matching pattern
 }
 
-func (c *MyCache) Flush() error {
+func (c *MyCache) Flush(ctx context.Context) error {
     // Clear entire cache
 }
 ```
@@ -306,7 +310,7 @@ Tjo includes these implementations out of the box:
 
 | Interface | Implementations |
 |-----------|----------------|
-| Cache | `RedisCache`, `badgercache.Cache` (with `badgercache.NewModule()`) |
+| Cache | `RedisCache`, `SQLCache` (`CACHE=database`), `badgercache.Cache` (with `badgercache.NewModule()`) |
 | FS | `S3`, `MinIO` (with `s3filesystem.NewModule()`, `miniofilesystem.NewModule()`) |
 | SMSProvider | `Vonage`, `Twilio` |
 | RateLimiter | `TokenBucket` |

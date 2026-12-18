@@ -75,6 +75,7 @@ type DataService struct {
 	Files      *FileSystemRegistry
 	redisCache *cache.RedisCache
 	redisPool  *redis.Pool
+	sqlCache   *cache.SQLCache
 }
 
 // NewDataService creates a new data service

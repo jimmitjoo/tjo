@@ -9,13 +9,17 @@ import (
 	"github.com/gomodule/redigo/redis"
 )
 
-var testRedisCache RedisCache
+var (
+	testRedisCache RedisCache
+	testMiniRedis  *miniredis.Miniredis
+)
 
 func TestMain(m *testing.M) {
 	s, err := miniredis.Run()
 	if err != nil {
 		panic(err)
 	}
+	testMiniRedis = s
 
 	defer s.Close()
 
