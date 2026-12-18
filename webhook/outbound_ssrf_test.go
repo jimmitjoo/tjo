@@ -120,14 +120,20 @@ func TestOutboundDialTimeSSRFAndProxyBypass(t *testing.T) {
 	}
 }
 
-// Canceling the handler context (worker shutdown or lease loss) must NOT count
-// as an endpoint failure or advance FailingSince.
+// Canceling the handler context mid-request (worker shutdown or lease loss)
+// must NOT count as an endpoint failure or advance FailingSince. When the
+// final infrastructure attempt is canceled, the delivery is marked failed so
+// it is not stranded in pending.
 func TestOutboundContextCancelDoesNotCountAsEndpointFailure(t *testing.T) {
 	ctx := context.Background()
 	db, jm := openOutboundSQLiteForUnitTest(t)
 
+	shutdownCtx, cancel := context.WithCancel(ctx)
+	var roundTripReached atomic.Int32
 	canceledClient := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			roundTripReached.Add(1)
+			cancel()
 			<-r.Context().Done()
 			return nil, r.Context().Err()
 		}),
@@ -156,13 +162,15 @@ func TestOutboundContextCancelDoesNotCountAsEndpointFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shutdownCtx, cancel := context.WithCancel(ctx)
-	cancel()
-
+	// Non-final attempt: returns context.Canceled, delivery stays pending, endpoint untouched.
 	job := out.newDeliveryJob(deliveries[0].ID, ep.ID, "order.paid", 0)
+	job.Attempts = 1
 	err = out.deliverJob(shutdownCtx, job)
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("deliverJob with canceled ctx = %v, want context.Canceled", err)
+		t.Fatalf("deliverJob with mid-flight cancel = %v, want context.Canceled", err)
+	}
+	if roundTripReached.Load() != 1 {
+		t.Fatalf("RoundTrip was reached %d times, want 1 (cancel must happen during client.Do)", roundTripReached.Load())
 	}
 
 	epAfter, err := out.FindEndpoint(ctx, ep.ID)
@@ -177,7 +185,72 @@ func TestOutboundContextCancelDoesNotCountAsEndpointFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if delivAfter.Status != DeliveryStatusPending || delivAfter.Attempts != 0 {
-		t.Fatalf("shutdown cancellation modified delivery: %+v", delivAfter)
+		t.Fatalf("non-final shutdown cancellation modified delivery: %+v", delivAfter)
+	}
+
+	// Final infrastructure attempt: delivery marked failed so it is never stranded
+	// in pending, while endpoint still is not blamed.
+	shutdownCtx2, cancel2 := context.WithCancel(ctx)
+	out.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cancel2()
+			return nil, r.Context().Err()
+		}),
+	}
+	job.Attempts = job.MaxAttempts
+	if err := out.deliverJob(shutdownCtx2, job); !errors.Is(err, context.Canceled) {
+		t.Fatalf("final attempt cancel = %v, want context.Canceled", err)
+	}
+	delivFinal, err := out.FindDelivery(ctx, deliveries[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delivFinal.Status != DeliveryStatusFailed {
+		t.Fatalf("final canceled attempt left delivery %q, want failed", delivFinal.Status)
+	}
+	epFinal, err := out.FindEndpoint(ctx, ep.ID)
+	if err != nil || epFinal.FailingSince != nil || epFinal.Disabled {
+		t.Fatalf("final canceled attempt blamed endpoint: %+v, err=%v", epFinal, err)
+	}
+}
+
+// Redeliver must refuse to start a second retry chain for an already-pending delivery.
+func TestOutboundRedeliverGuardsPendingStatus(t *testing.T) {
+	ctx := context.Background()
+	db, jm := openOutboundSQLiteForUnitTest(t)
+
+	out, err := NewOutbound(db, jobs.DialectSQLite, jm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.CreateEndpoint(ctx, EndpointInput{
+		SubscriberID: "sub-guard",
+		URL:          "https://guard.partner.example/hook",
+		Secret:       "whsec_ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := out.Dispatch(ctx, "sub-guard", "order.paid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countJobs := func() int {
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tjo_jobs`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := countJobs()
+	if err := out.Redeliver(ctx, ds[0].ID); err != nil {
+		t.Fatalf("Redeliver(pending) = %v, want nil no-op", err)
+	}
+	if after := countJobs(); after != before {
+		t.Fatalf("Redeliver on pending delivery enqueued duplicate job (%d -> %d)", before, after)
 	}
 }
 

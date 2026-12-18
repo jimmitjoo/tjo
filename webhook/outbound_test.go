@@ -116,16 +116,17 @@ func TestOutboundSignedDeliveryVerifiesWithInboundVerifier(t *testing.T) {
 			t.Fatalf("verified = %+v, want ID=%s EventType=order.paid", verified, deliveries[0].ID)
 		}
 
-		// RecentDeliveries redacts URL query parameters and omits raw payloads.
+		// RecentDeliveries redacts URL paths and query parameters (Slack-style
+		// path tokens never leak) and omits raw payloads.
 		recent, err := out.RecentDeliveries(ctx, 10)
 		if err != nil || len(recent) != 1 {
 			t.Fatalf("RecentDeliveries = (%+v, %v), want 1 entry", recent, err)
 		}
-		if strings.Contains(recent[0].EndpointURL, "secret-query") {
-			t.Fatalf("RecentDeliveries leaked query string in EndpointURL: %q", recent[0].EndpointURL)
+		if strings.Contains(recent[0].EndpointURL, "secret-query") || strings.Contains(recent[0].EndpointURL, "/tjo") {
+			t.Fatalf("RecentDeliveries leaked path or query in EndpointURL: %q", recent[0].EndpointURL)
 		}
-		if recent[0].EndpointURL != "https://hooks.partner.example/tjo" {
-			t.Fatalf("RecentDeliveries EndpointURL = %q, want redacted URL", recent[0].EndpointURL)
+		if recent[0].EndpointURL != "https://hooks.partner.example" {
+			t.Fatalf("RecentDeliveries EndpointURL = %q, want scheme://host only", recent[0].EndpointURL)
 		}
 		if len(recent[0].Payload) != 0 {
 			t.Fatalf("RecentDeliveries loaded %d payload bytes, want 0", len(recent[0].Payload))

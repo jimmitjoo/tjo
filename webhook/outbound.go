@@ -449,17 +449,14 @@ func (o *Outbound) validateURL(raw string) error {
 	return nil
 }
 
-// redactURL strips query parameters and fragments from raw URLs so tokens in
-// query strings never reach logs, last_error, or the ops dashboard.
+// redactURL keeps only scheme and host so path tokens (such as Slack-style
+// webhook URLs), query parameters, and fragments never reach logs, errors, or ops.
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return raw
 	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
+	return u.Scheme + "://" + u.Host
 }
 
 func sanitizeTransportError(err error, endpointURL string) string {
@@ -851,17 +848,22 @@ func (o *Outbound) Redeliver(ctx context.Context, deliveryID string) error {
 	if disabled != 0 {
 		return ErrEndpointDisabled
 	}
-	if DeliveryStatus(status) == DeliveryStatusDelivered {
+	if DeliveryStatus(status) != DeliveryStatusFailed && DeliveryStatus(status) != DeliveryStatusHeld {
 		return nil
 	}
 
 	now := o.clock()
-	if _, err := tx.ExecContext(ctx, o.rebind(
+	res, err := tx.ExecContext(ctx, o.rebind(
 		`UPDATE tjo_webhook_deliveries
 		 SET status = ?, last_error = NULL, updated_at = ?
-		 WHERE id = ?`),
-		string(DeliveryStatusPending), now, deliveryID); err != nil {
+		 WHERE id = ? AND status IN (?, ?)`),
+		string(DeliveryStatusPending), now, deliveryID,
+		string(DeliveryStatusFailed), string(DeliveryStatusHeld))
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return nil
 	}
 	if err := o.jobs.EnqueueTx(ctx, tx, o.newDeliveryJob(deliveryID, endpointID, eventType, 0)); err != nil {
 		return err
@@ -1120,12 +1122,28 @@ func (o *Outbound) deliverJob(ctx context.Context, job *jobs.Job) error {
 	}
 	if ep.Disabled {
 		now := o.clock()
-		_, err := o.db.ExecContext(ctx, o.rebind(
+		// Hold conditionally on the endpoint still being disabled so a
+		// concurrent EnableEndpoint never leaves this delivery stranded as held.
+		res, err := o.db.ExecContext(ctx, o.rebind(
 			`UPDATE tjo_webhook_deliveries
 			 SET status = ?, updated_at = ?
-			 WHERE id = ? AND status != ?`),
-			string(DeliveryStatusHeld), now, deliv.ID, string(DeliveryStatusDelivered))
-		return err
+			 WHERE id = ? AND status != ?
+			   AND EXISTS (SELECT 1 FROM tjo_webhook_endpoints WHERE id = ? AND disabled = 1)`),
+			string(DeliveryStatusHeld), now, deliv.ID, string(DeliveryStatusDelivered), ep.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			return nil
+		}
+		// Endpoint may have been re-enabled concurrently; re-read before deciding.
+		ep, err = o.FindEndpoint(ctx, deliv.EndpointID)
+		if err != nil {
+			return err
+		}
+		if ep.Disabled {
+			return nil
+		}
 	}
 
 	// Re-validate URL before sending (defense in depth if URL was altered in DB).
@@ -1157,8 +1175,20 @@ func (o *Outbound) deliverJob(ctx context.Context, job *jobs.Job) error {
 	if err != nil {
 		// Shutdown or lease loss cancels the handler context: do not blame the
 		// endpoint or advance its failing window. Return ctx.Err() so the job
-		// queue can re-deliver once another worker takes over.
+		// queue can re-deliver once another worker takes over; if this was the
+		// final infrastructure attempt, mark the delivery failed so it is never
+		// left pending with no job.
 		if ctx.Err() != nil {
+			if job.MaxAttempts > 0 && job.Attempts >= job.MaxAttempts {
+				saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = o.db.ExecContext(saveCtx, o.rebind(
+					`UPDATE tjo_webhook_deliveries
+					 SET status = ?, last_error = ?, updated_at = ?
+					 WHERE id = ? AND status = ?`),
+					string(DeliveryStatusFailed), "delivery aborted: "+ctx.Err().Error(),
+					o.clock(), deliv.ID, string(DeliveryStatusPending))
+				cancel()
+			}
 			return ctx.Err()
 		}
 		return o.recordFailure(ctx, deliv, ep, retryIndex, 0, "", err)
@@ -1400,13 +1430,25 @@ func (o *Outbound) DeliveriesForEndpoint(ctx context.Context, endpointID string,
 }
 
 // PruneDeliveries deletes completed/failed delivery log entries older than
-// olderThan. Pending and held deliveries are never pruned.
+// olderThan, and abandons held deliveries older than max(olderThan, 30 days)
+// so permanently disabled endpoints do not grow the table without bound.
+// Pending deliveries are never pruned.
 func (o *Outbound) PruneDeliveries(ctx context.Context, olderThan time.Duration) (int64, error) {
-	cutoff := o.clock().Add(-olderThan)
+	now := o.clock()
+	cutoff := now.Add(-olderThan)
+	heldAge := olderThan
+	const minHeldRetention = 30 * 24 * time.Hour
+	if heldAge < minHeldRetention {
+		heldAge = minHeldRetention
+	}
+	heldCutoff := now.Add(-heldAge)
+
 	res, err := o.db.ExecContext(ctx, o.rebind(
 		`DELETE FROM tjo_webhook_deliveries
-		 WHERE status IN (?, ?) AND created_at < ?`),
-		string(DeliveryStatusDelivered), string(DeliveryStatusFailed), cutoff)
+		 WHERE (status IN (?, ?) AND created_at < ?)
+		    OR (status = ? AND created_at < ?)`),
+		string(DeliveryStatusDelivered), string(DeliveryStatusFailed), cutoff,
+		string(DeliveryStatusHeld), heldCutoff)
 	if err != nil {
 		return 0, err
 	}
