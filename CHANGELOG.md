@@ -7,6 +7,36 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-18
+
+Commerce: VAT, stock reservation with order states, payments with Stripe,
+Klarna and Swish drivers, PDF invoices and receipts, and the saas starter's
+billing built on top of them. Every money path was reviewed for double
+charges and double refunds on retries, timeouts and out-of-order webhooks,
+and is tested on SQLite, PostgreSQL, MySQL and MariaDB.
+
+### Upgrading from v0.21.x
+
+1. `go get github.com/jimmitjoo/tjo@v0.22.0` and
+   `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.22.0`.
+2. Nothing else is required: every addition is a new opt-in package
+   (`tax`, `inventory`, `statemachine`, `payments`, `pdf`). `filesystems.FS`
+   is unchanged; `PutExclusive` is an optional extra that `localfs`, `memfs`,
+   S3 and MinIO now implement.
+3. **Adopting payments, inventory or order states?** Call
+   `payments.Manager.Migrate`, `inventory.Store.Migrate` and
+   `statemachine.MigrateHistory` once at startup to create their tables. For
+   Stripe, subscribe your webhook endpoint to the events listed in
+   docs/payments.md; card refunds arrive as `refund.*` only on endpoints at
+   API version 2024-10-28 or later, otherwise as `charge.refund.updated`.
+4. **Apps generated from the saas starter** keep their own billing code. A
+   new saas app needs `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`,
+   `STRIPE_WEBHOOK_SECRET` and `APP_URL` in `.env`; billing answers 503 until
+   they are set. Renewal is not automatic yet (#236).
+5. **Mail through mailgun, sparkpost or sendgrid** now actually sends
+   attachments (#224). Check that messages you send there carry only the
+   attachments you intend.
+
 ### Added
 
 - **Klarna and Swish payment drivers (`#168`)**: adds `payments.KlarnaDriver`
@@ -24,7 +54,6 @@ major version is 0, breaking changes may land in a minor release.
   mTLS GET, asynchronous refund rollback), plus a shared driver conformance
   test suite covering `fake`, `stripe`, `klarna`, and `swish` across SQLite,
   PostgreSQL, MySQL, and MariaDB. See [docs/payments.md](docs/payments.md).
-
 - **SaaS starter billing (`#167`)**: wired the `saas` starter template
   (`tjo new -t saas`) to `payments.StripeDriver`, `webhook.Inbound`,
   `statemachine`, and `app.Background.Jobs`. `billing.NewHandlers` fails closed
@@ -42,7 +71,6 @@ major version is 0, breaking changes may land in a minor release.
   `ExpireOverdue` (canceling revokes access immediately without an automatic
   refund; off-session renewal is tracked separately). Replaced legacy
   `001_`/`002_` SQL files with SQLite, PostgreSQL, and MySQL migrations.
-
 - **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
   provider-neutral intents, server-side confirmation (`Confirm`),
   reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic
@@ -55,7 +83,6 @@ major version is 0, breaking changes may land in a minor release.
   third-party SDKs, built on `httpclient`, pinned `Stripe-Version`, ISK/UGX
   minor-unit conversion, account-scoped idempotency keys) and
   `payments.FakeDriver`. See [docs/payments.md](docs/payments.md).
-
 - **PDF invoices and receipts (`#170`)**: opt-in `pdf` package rendering A4
   PDF 1.4 invoices (`pdf.RenderInvoice`) and payment receipts
   (`pdf.RenderReceipt`) in pure Go with zero cgo, zero headless browser, and
@@ -69,7 +96,7 @@ major version is 0, breaking changes may land in a minor release.
   `Godkänd för F-skatt`, `Omvänd betalningsskyldighet`,
   Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR, full wrapping and multi-page
   pagination), plus atomic immutable `pdf.Store` (`ErrAlreadyExists`, using
-  `PutExclusive` on `localfs.Disk` and `memfs.FS`) and `pdf.Attach` for
+  `PutExclusive` on `localfs.Disk`, `memfs.FS`, S3 and MinIO) and `pdf.Attach` for
   `tjo.MailMessage`. See [docs/pdf.md](docs/pdf.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse
