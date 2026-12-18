@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jimmitjoo/tjo/validate"
 )
 
 // Go types to JSON Schema, and back again to check an instance against one.
@@ -44,6 +48,15 @@ type Schema struct {
 
 	Enum    []any `json:"enum,omitempty"`
 	Example any   `json:"example,omitempty"`
+
+	// Constraints from validate tags, so the document says what the server
+	// enforces.
+	MinLength *int     `json:"minLength,omitempty"`
+	MaxLength *int     `json:"maxLength,omitempty"`
+	Minimum   *float64 `json:"minimum,omitempty"`
+	Maximum   *float64 `json:"maximum,omitempty"`
+	MinItems  *int     `json:"minItems,omitempty"`
+	MaxItems  *int     `json:"maxItems,omitempty"`
 }
 
 // schemaSet collects the named schemas an operation refers to.
@@ -197,6 +210,10 @@ func (s *schemaSet) objectSchema(t reflect.Type) *Schema {
 		if field.PkgPath != "" && !field.Anonymous {
 			continue // unexported
 		}
+		// Path, query and header fields are parameters, not body.
+		if isParam(field) {
+			continue
+		}
 
 		tag := field.Tag.Get("json")
 		name, opts, _ := strings.Cut(tag, ",")
@@ -231,12 +248,16 @@ func (s *schemaSet) objectSchema(t reflect.Type) *Schema {
 		if description := field.Tag.Get("doc"); description != "" {
 			property = withDescription(property, description)
 		}
+		rules, _ := validate.Parse(field.Tag.Get("validate"))
+		property = withRules(property, field.Type, rules)
 		schema.Properties[name] = property
 
 		// omitempty means the field may be absent; a pointer means it may be
 		// null. Neither is required, and everything else is: encoding/json
-		// writes it unconditionally.
-		if !strings.Contains(opts, "omitempty") && field.Type.Kind() != reflect.Ptr {
+		// writes it unconditionally. A required rule makes even those
+		// required, because the server refuses the request without them.
+		if (!strings.Contains(opts, "omitempty") && field.Type.Kind() != reflect.Ptr) ||
+			slices.ContainsFunc(rules, func(r validate.Rule) bool { return r.Name == "required" }) {
 			schema.Required = append(schema.Required, name)
 		}
 	}
@@ -247,6 +268,60 @@ func (s *schemaSet) objectSchema(t reflect.Type) *Schema {
 	}
 
 	return schema
+}
+
+// withRules adds what validate rules enforce to a property's schema, copying
+// it so a shared $ref schema is never changed.
+func withRules(s *Schema, t reflect.Type, rules []validate.Rule) *Schema {
+	if len(rules) == 0 {
+		return s
+	}
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	copied := *s
+	for _, r := range rules {
+		n, numeric := strconv.ParseFloat(r.Arg, 64)
+		switch r.Name {
+		case "email":
+			copied.Format = "email"
+		case "url":
+			copied.Format = "uri"
+		case "date":
+			copied.Format = "date"
+		case "in":
+			copied.Enum = nil
+			for _, v := range strings.Split(r.Arg, "|") {
+				copied.Enum = append(copied.Enum, v)
+			}
+		case "min", "max":
+			if numeric != nil {
+				continue
+			}
+			i := int(n)
+			switch t.Kind() {
+			case reflect.String:
+				if r.Name == "min" {
+					copied.MinLength = &i
+				} else {
+					copied.MaxLength = &i
+				}
+			case reflect.Slice, reflect.Array, reflect.Map:
+				if r.Name == "min" {
+					copied.MinItems = &i
+				} else {
+					copied.MaxItems = &i
+				}
+			default:
+				if r.Name == "min" {
+					copied.Minimum = &n
+				} else {
+					copied.Maximum = &n
+				}
+			}
+		}
+	}
+	return &copied
 }
 
 // withDescription attaches a description without mutating a shared $ref schema.

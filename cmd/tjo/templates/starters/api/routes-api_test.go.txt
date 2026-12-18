@@ -61,10 +61,58 @@ func TestTheOpenAPIDocumentBuilds(t *testing.T) {
 	}
 }
 
+// The typed resource handlers through a router: each answers its success
+// status, its body matches its description, and a bad request is a 422. The
+// JWT middleware is left out; what is under test is the handlers.
+func TestTheResourceRoutesAnswerWhatTheyDescribe(t *testing.T) {
+	r := chi.NewRouter()
+	resourceRoutes(r, &v1.ResourceHandler{})
+
+	ops := map[string]api.Op{}
+	chi.Walk(r, func(method, pattern string, h http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if op, ok := api.DescriptionOf(h); ok {
+			ops[method+" "+pattern] = op
+		}
+		return nil
+	})
+
+	cases := []struct {
+		method, target, route, body string
+		want                        int
+	}{
+		{"GET", "/resources?page=2&per_page=10", "/resources", "", http.StatusOK},
+		{"POST", "/resources", "/resources", `{"name":"Example"}`, http.StatusCreated},
+		{"GET", "/resources/1", "/resources/{id}", "", http.StatusOK},
+		{"PUT", "/resources/1", "/resources/{id}", `{"name":"Example"}`, http.StatusOK},
+		{"DELETE", "/resources/1", "/resources/{id}", "", http.StatusNoContent},
+		{"POST", "/resources", "/resources", `{"name":""}`, http.StatusUnprocessableEntity},
+		{"GET", "/resources?per_page=1000", "/resources", "", http.StatusUnprocessableEntity},
+	}
+	for _, c := range cases {
+		t.Run(c.method+" "+c.target, func(t *testing.T) {
+			req := request(c.method, c.target, c.body)
+			if c.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != c.want {
+				t.Fatalf("answered %d, want %d\n\nbody: %s", rec.Code, c.want, rec.Body.String())
+			}
+			op, ok := ops[c.method+" "+c.route]
+			if !ok {
+				t.Fatalf("%s %s is not described", c.method, c.route)
+			}
+			if err := api.CheckResponse(op, rec.Code, rec.Body.Bytes()); err != nil {
+				t.Fatalf("%v\n\nbody: %s", err, rec.Body.String())
+			}
+		})
+	}
+}
+
 // And the handlers write what they say they write. Change a response type
 // without changing its declaration and this is what fails.
 func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
-	resources := &v1.ResourceHandler{}
 	auth := &v1.AuthHandler{JWTSecret: "test-secret"}
 
 	cases := []struct {
@@ -74,12 +122,6 @@ func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
 		request *http.Request
 		call    func(http.ResponseWriter, *http.Request)
 	}{
-		{"list", listResourcesOp, http.StatusOK, request("GET", "/api/v1/resources", ""), resources.List},
-		{"get", getResourceOp, http.StatusOK, withParam(request("GET", "/api/v1/resources/1", ""), "id", "1"), resources.Get},
-		{"create", createResourceOp, http.StatusCreated, request("POST", "/api/v1/resources", `{"name":"Example"}`), resources.Create},
-		{"update", updateResourceOp, http.StatusOK, withParam(request("PUT", "/api/v1/resources/1", `{"name":"Example"}`), "id", "1"), resources.Update},
-		{"delete", deleteResourceOp, http.StatusNoContent, withParam(request("DELETE", "/api/v1/resources/1", ""), "id", "1"), resources.Delete},
-
 		{"login", loginOp, http.StatusOK,
 			request("POST", "/api/v1/auth/login", `{"email":"someone@example.com","password":"secret"}`), auth.Login},
 
@@ -111,13 +153,6 @@ func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
 
 func request(method, target, body string) *http.Request {
 	return httptest.NewRequest(method, target, strings.NewReader(body))
-}
-
-// withParam sets a path parameter the way the router would, so a handler can
-// be called without one in front of it.
-func withParam(r *http.Request, key, value string) *http.Request {
-	r.SetPathValue(key, value)
-	return r
 }
 
 // withClaims puts authenticated claims in the context, as middleware.JWTAuth

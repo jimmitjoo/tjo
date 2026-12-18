@@ -17,6 +17,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Typed handlers (`#149`)**: `api.Handle(v, op, func(ctx, In) (Out, error))`
+  binds `In` from the body and from fields tagged `path`, `query` and
+  `header` (which override the body), validates it, answers 422 or 400, and
+  writes `Out` in the envelope; `api.Problem(status, code, message)` answers a
+  chosen error and any other error is a logged 500. The OpenAPI description
+  comes from the same types, with validation rules as schema constraints. The
+  api starter's resource routes use it. `validate.Decode`,
+  `validate.DecodeValues` and `Validator.Check` expose the pieces.
 - **Declarative validation (`#147`)**: package `validate` checks structs
   against rules on a `validate` tag (`required`, `required_if`,
   `required_with`, `accepted`, `email`, `url`, `date`, `min`, `max`, `in`,

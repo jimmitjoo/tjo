@@ -91,10 +91,13 @@ against an older server.
 | `exists=table.column` | A row has this value. |
 
 Rules other than `required`, `required_if`, `required_with` and `accepted`
-skip an empty field: an empty optional URL is no URL, not a bad one. A value
+skip an absent field (a blank string, a nil pointer, an empty slice): an empty
+optional URL is no URL, not a bad one. A plain number or bool is never absent,
+so `min=1` refuses 0; use a pointer for a number that may be left out. A value
 that does not convert into its field (an age of "abc") is that field's error.
 
-Fields are named by their `form` tag, else their `json` tag, else the Go name,
+Fields are named by their `form` tag, else their `json` tag, else their
+`path`, `query` or `header` tag, else the Go name,
 and that is the key in `Errors`. A `form:"-"` field is never bound from the
 request, so the handler can set it, as the blog starter does with the ID that
 `unique` ignores.

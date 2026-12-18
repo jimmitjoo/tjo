@@ -1,11 +1,13 @@
 package v1
 
 import (
-	"encoding/json"
-	"net/http"
-	"strconv"
+	"context"
 )
 
+// ResourceHandler answers the resource routes. Each method takes a typed
+// request and returns a typed response: api.Handle binds and validates the
+// request (body, path and query), writes the response in the API envelope,
+// and describes both in the OpenAPI document from these same types.
 type ResourceHandler struct {
 	// Add your dependencies here
 }
@@ -17,27 +19,40 @@ type Resource struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
+type ListResourcesRequest struct {
+	Page    *int `query:"page" validate:"min=1"`
+	PerPage *int `query:"per_page" validate:"min=1,max=100"`
+}
+
+type ResourceID struct {
+	ID int `path:"id" validate:"min=1"`
+}
+
 type CreateResourceRequest struct {
-	Name string `json:"name"`
+	Name string `json:"name" validate:"required,max=255"`
+}
+
+type UpdateResourceRequest struct {
+	ID   int    `path:"id" validate:"min=1"`
+	Name string `json:"name" validate:"required,max=255"`
 }
 
 type ListResponse struct {
-	Data       []Resource `json:"data"`
+	Resources  []Resource `json:"resources"`
 	Page       int        `json:"page"`
 	PerPage    int        `json:"per_page"`
 	Total      int        `json:"total"`
 	TotalPages int        `json:"total_pages"`
 }
 
-// List returns a paginated list of resources
-func (h *ResourceHandler) List(w http.ResponseWriter, r *http.Request) {
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	if page < 1 {
-		page = 1
+// List returns a page of resources.
+func (h *ResourceHandler) List(ctx context.Context, in ListResourcesRequest) (ListResponse, error) {
+	page, perPage := 1, 20
+	if in.Page != nil {
+		page = *in.Page
 	}
-	perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
-	if perPage < 1 || perPage > 100 {
-		perPage = 20
+	if in.PerPage != nil {
+		perPage = *in.PerPage
 	}
 
 	// TODO: Replace with actual database query
@@ -46,94 +61,51 @@ func (h *ResourceHandler) List(w http.ResponseWriter, r *http.Request) {
 		{ID: 2, Name: "Example Resource 2", CreatedAt: "2024-01-01T00:00:00Z", UpdatedAt: "2024-01-01T00:00:00Z"},
 	}
 
-	response := ListResponse{
-		Data:       resources,
+	return ListResponse{
+		Resources:  resources,
 		Page:       page,
 		PerPage:    perPage,
 		Total:      len(resources),
 		TotalPages: 1,
-	}
-
-	respondWithJSON(w, http.StatusOK, response)
+	}, nil
 }
 
-// Get returns a single resource by ID
-func (h *ResourceHandler) Get(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid resource ID")
-		return
-	}
-
-	// TODO: Replace with actual database query
-	resource := Resource{
-		ID:        id,
+// Get returns one resource.
+func (h *ResourceHandler) Get(ctx context.Context, in ResourceID) (Resource, error) {
+	// TODO: Replace with actual database query, and for a missing row:
+	//	return Resource{}, api.Problem(http.StatusNotFound, "NOT_FOUND", "No such resource")
+	return Resource{
+		ID:        in.ID,
 		Name:      "Example Resource",
 		CreatedAt: "2024-01-01T00:00:00Z",
 		UpdatedAt: "2024-01-01T00:00:00Z",
-	}
-
-	respondWithJSON(w, http.StatusOK, resource)
+	}, nil
 }
 
-// Create creates a new resource
-func (h *ResourceHandler) Create(w http.ResponseWriter, r *http.Request) {
-	var req CreateResourceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	if req.Name == "" {
-		respondWithError(w, http.StatusBadRequest, "Name is required")
-		return
-	}
-
+// Create creates a resource.
+func (h *ResourceHandler) Create(ctx context.Context, in CreateResourceRequest) (Resource, error) {
 	// TODO: Replace with actual database insert
-	resource := Resource{
+	return Resource{
 		ID:        1,
-		Name:      req.Name,
+		Name:      in.Name,
 		CreatedAt: "2024-01-01T00:00:00Z",
 		UpdatedAt: "2024-01-01T00:00:00Z",
-	}
-
-	respondWithJSON(w, http.StatusCreated, resource)
+	}, nil
 }
 
-// Update updates an existing resource
-func (h *ResourceHandler) Update(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid resource ID")
-		return
-	}
-
-	var req CreateResourceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
+// Update replaces a resource.
+func (h *ResourceHandler) Update(ctx context.Context, in UpdateResourceRequest) (Resource, error) {
 	// TODO: Replace with actual database update
-	resource := Resource{
-		ID:        id,
-		Name:      req.Name,
+	return Resource{
+		ID:        in.ID,
+		Name:      in.Name,
 		CreatedAt: "2024-01-01T00:00:00Z",
 		UpdatedAt: "2024-01-01T00:00:00Z",
-	}
-
-	respondWithJSON(w, http.StatusOK, resource)
+	}, nil
 }
 
-// Delete removes a resource
-func (h *ResourceHandler) Delete(w http.ResponseWriter, r *http.Request) {
-	_, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid resource ID")
-		return
-	}
-
+// Delete removes a resource. 204 has no body, so the response type is struct{}.
+func (h *ResourceHandler) Delete(ctx context.Context, in ResourceID) (struct{}, error) {
 	// TODO: Replace with actual database delete
-
-	w.WriteHeader(http.StatusNoContent)
+	return struct{}{}, nil
 }

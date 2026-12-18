@@ -40,6 +40,18 @@ func Bind[T any](v *Validator, r *http.Request) (T, error) {
 
 // Bind is the non-generic form of the package-level Bind.
 func (v *Validator) Bind(r *http.Request, dst any) error {
+	err := Decode(r, dst)
+	var errs Errors
+	if err != nil && !errors.As(err, &errs) {
+		return err
+	}
+	return v.Check(r.Context(), dst, errs)
+}
+
+// Decode is Bind without the rules: it fills dst from the body and returns
+// Errors only for values that do not convert. Use it to fill more of dst (path
+// and query parameters, with DecodeValues) before validating it with Struct.
+func Decode(r *http.Request, dst any) error {
 	ctx := r.Context()
 	var errs Errors
 
@@ -58,9 +70,23 @@ func (v *Validator) Bind(r *http.Request, dst any) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrBadRequest, err)
 		}
-		errs = decodeForm(ctx, r, dst)
+		errs = decodeValues(ctx, dst, func(sf reflect.StructField) (string, bool) {
+			// form:"-" is set by the handler, never by the client.
+			if sf.Tag.Get("form") == "-" {
+				return "", false
+			}
+			return ClientName(sf), true
+		}, r.Form, r.MultipartForm)
 	}
+	if errs != nil {
+		return errs
+	}
+	return nil
+}
 
+// Check validates dst and merges in errs from decoding, which win for their
+// field because a value that did not convert is the more specific message.
+func (v *Validator) Check(ctx context.Context, dst any, errs Errors) error {
 	err := v.Struct(ctx, dst)
 	var ruleErrs Errors
 	switch {
@@ -89,10 +115,20 @@ var (
 	fileHeaderType = reflect.TypeOf((*multipart.FileHeader)(nil))
 )
 
-// decodeForm sets dst's fields from r.Form and r.MultipartForm by ClientName.
-// Fields absent from the form keep their zero value (nil for pointers), which
-// is how required tells "not sent" from "sent as 0".
-func decodeForm(ctx context.Context, r *http.Request, dst any) Errors {
+// DecodeValues fills the fields of dst that carry tag (path, query, header)
+// from values, keyed by the tag's name. It returns Errors for values that do
+// not convert. Validate dst with Struct afterwards.
+func DecodeValues(ctx context.Context, dst any, tag string, values map[string][]string) Errors {
+	return decodeValues(ctx, dst, func(sf reflect.StructField) (string, bool) {
+		name, _, _ := strings.Cut(sf.Tag.Get(tag), ",")
+		return name, name != "" && name != "-"
+	}, values, nil)
+}
+
+// decodeValues sets dst's fields from values (and files) under the name
+// nameOf gives each field. Fields absent from values keep their zero value
+// (nil for pointers), which is how required tells "not sent" from "sent as 0".
+func decodeValues(ctx context.Context, dst any, nameOf func(reflect.StructField) (string, bool), form map[string][]string, multi *multipart.Form) Errors {
 	rv := reflect.ValueOf(dst).Elem()
 	rt := rv.Type()
 	printer := i18n.From(ctx)
@@ -106,11 +142,13 @@ func decodeForm(ctx context.Context, r *http.Request, dst any) Errors {
 
 	for i := 0; i < rt.NumField(); i++ {
 		sf := rt.Field(i)
-		// form:"-" is set by the handler, never by the client.
-		if !sf.IsExported() || sf.Tag.Get("form") == "-" {
+		if !sf.IsExported() {
 			continue
 		}
-		name := ClientName(sf)
+		name, ok := nameOf(sf)
+		if !ok {
+			continue
+		}
 		field := rv.Field(i)
 
 		// A file field only ever takes uploaded files. A text value under its
@@ -118,8 +156,8 @@ func decodeForm(ctx context.Context, r *http.Request, dst any) Errors {
 		// the string conversion.
 		isFile := sf.Type == fileHeaderType || (sf.Type.Kind() == reflect.Slice && sf.Type.Elem() == fileHeaderType)
 		if isFile {
-			if r.MultipartForm != nil {
-				if files := r.MultipartForm.File[name]; len(files) > 0 {
+			if multi != nil {
+				if files := multi.File[name]; len(files) > 0 {
 					if sf.Type == fileHeaderType {
 						field.Set(reflect.ValueOf(files[0]))
 					} else {
@@ -130,7 +168,7 @@ func decodeForm(ctx context.Context, r *http.Request, dst any) Errors {
 			continue
 		}
 
-		values, sent := r.Form[name]
+		values, sent := form[name]
 		if !sent || len(values) == 0 {
 			continue
 		}
