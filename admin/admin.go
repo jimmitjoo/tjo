@@ -48,9 +48,11 @@
 package admin
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"html/template"
 	"net/http"
 	"strings"
 	"sync"
@@ -89,6 +91,18 @@ type Config struct {
 	// Uploads receives files from file fields. Without it, a file field falls
 	// back to a plain text input for a path.
 	Uploads Uploader
+
+	// CSRFToken returns the application's CSRF token for a request. When set,
+	// every POST form the panel renders carries it as a hidden csrf_token
+	// field, and custom pages can render it with CSRFField. A panel mounted
+	// behind tjo's CSRF middleware needs it, or every write is refused:
+	//
+	//	CSRFToken: func(r *http.Request) string {
+	//	    return tjo.CSRFToken(app.HTTP.Session, r)
+	//	},
+	//
+	// Without it the panel relies on its cross-origin protection alone.
+	CSRFToken func(*http.Request) string
 }
 
 // Panel is a mounted admin.
@@ -100,6 +114,7 @@ type Panel struct {
 	actor      func(ctx Context) string
 	audit      *Audit
 	uploads    Uploader
+	csrfToken  func(*http.Request) string
 
 	mu        sync.RWMutex
 	resources []*Resource
@@ -176,6 +191,7 @@ func New(cfg Config) *Panel {
 		actor:      cfg.Actor,
 		audit:      audit,
 		uploads:    cfg.Uploads,
+		csrfToken:  cfg.CSRFToken,
 		byName:     map[string]*Resource{},
 		byPath:     map[string]*Page{},
 	}
@@ -305,7 +321,43 @@ func (p *Panel) Handler(mount string) http.Handler {
 		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
 	}))
 
-	return protection.Handler(mux)
+	return protection.Handler(p.withCSRFToken(mux))
+}
+
+// csrfTokenKey carries the request's CSRF token in its context.
+type csrfTokenKey struct{}
+
+// withCSRFToken looks the token up once per request, for the panel's own
+// forms and for custom pages through CSRFField.
+func (p *Panel) withCSRFToken(next http.Handler) http.Handler {
+	if p.csrfToken == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := p.csrfToken(r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), csrfTokenKey{}, token)))
+	})
+}
+
+// CSRFToken returns the CSRF token of the panel request behind ctx, or "" when
+// the panel has no Config.CSRFToken or ctx is not from a panel request.
+func CSRFToken(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	token, _ := ctx.Value(csrfTokenKey{}).(string)
+	return token
+}
+
+// CSRFField renders the hidden csrf_token input for a custom page's own POST
+// form. It renders nothing when there is no token, so a page can include it
+// unconditionally.
+func CSRFField(ctx context.Context) Content {
+	token := CSRFToken(ctx)
+	if token == "" {
+		return ""
+	}
+	return Content(`<input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(token) + `">`)
 }
 
 // Resources returns the registered resources, for a nav or a test.

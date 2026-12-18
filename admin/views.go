@@ -160,6 +160,7 @@ type nav struct {
 
 	Title     string
 	Mount     string
+	CSRF      string
 	Resources []navItem
 	Pages     []navItem
 }
@@ -257,7 +258,7 @@ func (p *Panel) render(w http.ResponseWriter, r *http.Request, data page) {
 
 // navFor lists what this visitor may open.
 func (p *Panel) navFor(ctx Context) nav {
-	out := nav{localised: localised{p: i18n.From(ctx)}, Title: p.title, Mount: p.mount}
+	out := nav{localised: localised{p: i18n.From(ctx)}, Title: p.title, Mount: p.mount, CSRF: CSRFToken(ctx)}
 
 	for _, r := range p.Resources() {
 		if p.allow(ctx, Query{Action: ActionList, Resource: r.slug()}) != nil {
