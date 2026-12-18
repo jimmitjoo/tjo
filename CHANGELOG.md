@@ -7,6 +7,13 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **Realtime across instances (`#164`)**: package `pubsub` (memory,
+  Postgres LISTEN/NOTIFY, Redis) and a `Relay` on `sse.Broker` and
+  `websocket.Config`, so a broadcast on one app server reaches clients on the
+  others, each once. See docs/realtime.md.
+
 ## [0.20.0] - 2026-12-18
 
 Integrations and testing: an HTTP client that retries safely, inbound and

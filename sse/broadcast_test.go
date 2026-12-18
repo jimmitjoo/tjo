@@ -3,13 +3,20 @@ package sse
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gomodule/redigo/redis"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/pubsub"
 )
 
 // testWriter is a ResponseWriter whose writes are observable and, optionally,
@@ -292,4 +299,72 @@ func ExampleBroker() {
 	// Output:
 	// event: patch
 	// data: <li>INV-1042 paid</li>
+}
+
+// Two instances of an application share a relay: an event broadcast on one
+// reaches a stream connected to the other, and each stream gets it once.
+func TestBrokersShareBroadcastsThroughARelay(t *testing.T) {
+	relay := pubsub.NewMemory()
+	a, b := &Broker{Relay: relay}, &Broker{Relay: relay}
+	defer a.Close()
+	defer b.Close()
+
+	onA, onB := a.subscribe("orders"), b.subscribe("orders")
+	a.Broadcast("orders", Event{Name: "paid", Data: "42"})
+
+	for name, ch := range map[string]chan Event{"same instance": onA, "other instance": onB} {
+		select {
+		case e := <-ch:
+			if e.Name != "paid" || e.Data != "42" {
+				t.Fatalf("%s got %+v", name, e)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s got nothing", name)
+		}
+		select {
+		case e := <-ch:
+			t.Fatalf("%s got a second copy: %+v", name, e)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// The same, over the relays an application deploys with.
+func TestBrokersShareBroadcastsOverRedisAndPostgres(t *testing.T) {
+	srv := miniredis.RunT(t)
+	pool := func() *redis.Pool {
+		return &redis.Pool{Dial: func() (redis.Conn, error) { return redis.Dial("tcp", srv.Addr()) }}
+	}
+	relays := map[string][2]pubsub.PubSub{
+		"redis": {pubsub.NewRedis(pool(), "app:"), pubsub.NewRedis(pool(), "app:")},
+	}
+	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
+		open := func() *sql.DB {
+			db, err := sql.Open("pgx", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			return db
+		}
+		relays["postgres"] = [2]pubsub.PubSub{pubsub.NewPostgres(open()), pubsub.NewPostgres(open())}
+	}
+	for name, r := range relays {
+		t.Run(name, func(t *testing.T) {
+			a, b := &Broker{Relay: r[0]}, &Broker{Relay: r[1]}
+			defer a.Close()
+			defer b.Close()
+			onB := b.subscribe("orders")
+			time.Sleep(100 * time.Millisecond)
+			a.Broadcast("orders", Event{Name: "paid", Data: "42"})
+			select {
+			case e := <-onB:
+				if e.Data != "42" {
+					t.Fatalf("got %+v", e)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the other instance got nothing")
+			}
+		})
+	}
 }

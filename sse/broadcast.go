@@ -1,9 +1,14 @@
 package sse
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/pubsub"
 )
 
 // ErrSlowSubscriber is returned by Serve when a subscriber fell far enough
@@ -48,8 +53,54 @@ type Broker struct {
 	// Zero means DefaultKeepAlive; negative disables it.
 	KeepAlive time.Duration
 
+	// Relay carries broadcasts to the brokers of the application's other
+	// instances (pubsub.NewPostgres, pubsub.NewRedis). With a relay, every
+	// broadcast goes through it, this instance's own subscribers included, so
+	// each stream gets an event once whichever instance sent it. Nil means
+	// one instance.
+	Relay pubsub.PubSub
+
 	mu     sync.Mutex
 	topics map[string]map[chan Event]struct{}
+
+	relayOnce   sync.Once
+	relayErr    error
+	relayCancel context.CancelFunc
+}
+
+// relayChannel is the pubsub channel brokers share.
+const relayChannel = "tjo.sse"
+
+type relayed struct {
+	Topic string `json:"topic"`
+	Event Event  `json:"event"`
+}
+
+// startRelay subscribes to the relay once.
+func (b *Broker) startRelay() error {
+	b.relayOnce.Do(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		b.mu.Lock()
+		b.relayCancel = cancel
+		b.mu.Unlock()
+		b.relayErr = b.Relay.Subscribe(ctx, relayChannel, func(payload []byte) {
+			var m relayed
+			if json.Unmarshal(payload, &m) == nil {
+				b.deliver(m.Topic, m.Event)
+			}
+		})
+	})
+	return b.relayErr
+}
+
+// Close stops listening on the relay.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	cancel := b.relayCancel
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 const (
@@ -71,6 +122,25 @@ const (
 //
 // Safe to call from anywhere -- a handler, a job, a cron entry.
 func (b *Broker) Broadcast(topic string, e Event) {
+	if b.Relay != nil {
+		payload, err := json.Marshal(relayed{Topic: topic, Event: e})
+		if err == nil {
+			err = b.startRelay()
+		}
+		if err == nil {
+			err = b.Relay.Publish(context.Background(), relayChannel, payload)
+		}
+		if err == nil {
+			return
+		}
+		// The other instances miss this one; this instance's streams do not.
+		slog.Warn("sse: could not relay a broadcast; delivering locally only", "topic", topic, "error", err)
+	}
+	b.deliver(topic, e)
+}
+
+// deliver sends e to this instance's subscribers of topic.
+func (b *Broker) deliver(topic string, e Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -116,6 +186,11 @@ func (b *Broker) Patch(topic, name, fragment string) {
 // One goroutine owns the stream, satisfying Stream's concurrency contract:
 // producers write to the broker, and only Serve writes to the stream.
 func (b *Broker) Serve(s *Stream, topic string) error {
+	if b.Relay != nil {
+		if err := b.startRelay(); err != nil {
+			return err
+		}
+	}
 	ch := b.subscribe(topic)
 	defer b.unsubscribe(topic, ch)
 
@@ -162,6 +237,12 @@ func (b *Broker) Subscribers(topic string) int {
 }
 
 func (b *Broker) subscribe(topic string) chan Event {
+	// A subscriber on this instance must hear broadcasts from the others,
+	// so the relay is listened to from the first subscription. Serve has
+	// already reported a relay that cannot be listened to.
+	if b.Relay != nil {
+		_ = b.startRelay()
+	}
 	size := b.Buffer
 	if size <= 0 {
 		size = DefaultBuffer

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -28,6 +29,10 @@ type Hub struct {
 	// channel makes every subsequent send a panic rather than a no-op.
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// id tells this hub's relayed messages from other instances'.
+	id       string
+	relaying atomic.Bool
 }
 
 type Client struct {
@@ -105,6 +110,7 @@ func NewHub(config *Config) *Hub {
 		roomMessages: make(chan *RoomMessage, config.RoomMessageBuffer),
 		config:       config,
 		done:         make(chan struct{}),
+		id:           generateClientID(),
 	}
 
 	// Configure upgrader with origin checking
@@ -147,6 +153,13 @@ func (h *Hub) checkOrigin(r *http.Request) bool {
 }
 
 func (h *Hub) Run(ctx context.Context) {
+	if h.config.Relay != nil {
+		if err := h.config.Relay.Subscribe(ctx, relayChannel, h.fromRelay); err != nil {
+			slog.Error("websocket: could not listen on the relay; broadcasts stay on this instance", "error", err)
+		} else {
+			h.relaying.Store(true)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -360,6 +373,13 @@ func (h *Hub) BroadcastToAll(message []byte) {
 		return
 	default:
 	}
+	if h.relay(relayed{Message: message}) {
+		return
+	}
+	h.enqueueAll(message)
+}
+
+func (h *Hub) enqueueAll(message []byte) {
 
 	select {
 	case h.broadcast <- message:
@@ -370,6 +390,17 @@ func (h *Hub) BroadcastToAll(message []byte) {
 }
 
 func (h *Hub) BroadcastToRoom(roomName string, message []byte, exclude *Client) {
+	excludeID := ""
+	if exclude != nil {
+		excludeID = exclude.id
+	}
+	if h.relay(relayed{Room: roomName, Message: message, Origin: h.id, ExcludeID: excludeID}) {
+		return
+	}
+	h.enqueueRoom(roomName, message, exclude)
+}
+
+func (h *Hub) enqueueRoom(roomName string, message []byte, exclude *Client) {
 	roomMsg := &RoomMessage{
 		Room:    roomName,
 		Message: message,
@@ -689,4 +720,60 @@ func (c *Client) GetRooms() []string {
 		rooms = append(rooms, room)
 	}
 	return rooms
+}
+
+// relayChannel is the pubsub channel hubs share.
+const relayChannel = "tjo.ws"
+
+// relayed is a broadcast on its way between instances. The excluded client
+// (usually the sender) lives on the origin hub only.
+type relayed struct {
+	Room      string `json:"room,omitempty"`
+	Message   []byte `json:"message"`
+	Origin    string `json:"origin,omitempty"`
+	ExcludeID string `json:"exclude,omitempty"`
+}
+
+// relay publishes m and reports whether it did. Delivery on this instance
+// then happens when the relay hands the message back.
+func (h *Hub) relay(m relayed) bool {
+	if !h.relaying.Load() {
+		return false
+	}
+	payload, err := json.Marshal(m)
+	if err == nil {
+		err = h.config.Relay.Publish(context.Background(), relayChannel, payload)
+	}
+	if err != nil {
+		slog.Warn("websocket: could not relay a broadcast; delivering locally only", "error", err)
+		return false
+	}
+	return true
+}
+
+func (h *Hub) fromRelay(payload []byte) {
+	var m relayed
+	if json.Unmarshal(payload, &m) != nil {
+		return
+	}
+	if m.Room == "" {
+		h.enqueueAll(m.Message)
+		return
+	}
+	var exclude *Client
+	if m.Origin == h.id && m.ExcludeID != "" {
+		exclude = h.clientByID(m.ExcludeID)
+	}
+	h.enqueueRoom(m.Room, m.Message, exclude)
+}
+
+func (h *Hub) clientByID(id string) *Client {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for c := range h.clients {
+		if c.id == id {
+			return c
+		}
+	}
+	return nil
 }
