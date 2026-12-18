@@ -12,7 +12,7 @@ import (
 	"github.com/jimmitjoo/tjo/money"
 )
 
-const intentColumns = `id, provider, provider_id, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
+const intentColumns = `id, provider, provider_id, provider_reference, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, reported_refunded_amount, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
 
 func (m *Manager) rebind(query string) string {
 	if m.dialect != jobs.DialectPostgres {
@@ -50,33 +50,40 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			{
 				name: "tjo_payment_intents",
 				ddl: `CREATE TABLE tjo_payment_intents (
-					id              TEXT PRIMARY KEY,
-					provider        TEXT NOT NULL,
-					provider_id     TEXT NOT NULL,
-					idempotency_key TEXT NOT NULL,
-					customer_id     TEXT NOT NULL DEFAULT '',
-					reference       TEXT NOT NULL DEFAULT '',
-					amount          BIGINT NOT NULL,
-					currency        CHAR(3) NOT NULL,
-					captured_amount BIGINT NOT NULL DEFAULT 0,
-					refunded_amount BIGINT NOT NULL DEFAULT 0,
-					capture_mode    TEXT NOT NULL,
-					status          TEXT NOT NULL,
-					client_secret   TEXT NOT NULL DEFAULT '',
-					redirect_url    TEXT NOT NULL DEFAULT '',
-					method_id       TEXT NOT NULL DEFAULT '',
-					description     TEXT NOT NULL DEFAULT '',
-					failure_code    TEXT NOT NULL DEFAULT '',
-					failure_message TEXT NOT NULL DEFAULT '',
-					metadata        TEXT NOT NULL DEFAULT '{}',
-					created_at      TIMESTAMPTZ NOT NULL,
-					updated_at      TIMESTAMPTZ NOT NULL
+					id                       TEXT PRIMARY KEY,
+					provider                 TEXT NOT NULL,
+					provider_id              TEXT NOT NULL,
+					provider_reference       TEXT NOT NULL DEFAULT '',
+					idempotency_key          TEXT NOT NULL,
+					customer_id              TEXT NOT NULL DEFAULT '',
+					reference                TEXT NOT NULL DEFAULT '',
+					amount                   BIGINT NOT NULL,
+					currency                 CHAR(3) NOT NULL,
+					captured_amount          BIGINT NOT NULL DEFAULT 0,
+					refunded_amount          BIGINT NOT NULL DEFAULT 0,
+					reported_refunded_amount BIGINT NOT NULL DEFAULT 0,
+					capture_mode             TEXT NOT NULL,
+					status                   TEXT NOT NULL,
+					client_secret            TEXT NOT NULL DEFAULT '',
+					redirect_url             TEXT NOT NULL DEFAULT '',
+					method_id                TEXT NOT NULL DEFAULT '',
+					description              TEXT NOT NULL DEFAULT '',
+					failure_code             TEXT NOT NULL DEFAULT '',
+					failure_message          TEXT NOT NULL DEFAULT '',
+					metadata                 TEXT NOT NULL DEFAULT '{}',
+					created_at               TIMESTAMPTZ NOT NULL,
+					updated_at               TIMESTAMPTZ NOT NULL
 				)`,
 			},
 			{
 				name:    "tjo_payment_intents_provider_uid",
 				indexOn: "tjo_payment_intents",
 				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_provider_uid ON tjo_payment_intents (provider, provider_id)`,
+			},
+			{
+				name:    "tjo_payment_intents_prov_ref_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_prov_ref_idx ON tjo_payment_intents (provider, provider_reference)`,
 			},
 			{
 				name:    "tjo_payment_intents_idem_uid",
@@ -160,33 +167,40 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			{
 				name: "tjo_payment_intents",
 				ddl: `CREATE TABLE tjo_payment_intents (
-					id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-					provider        VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					provider_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					idempotency_key VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					customer_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
-					reference       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
-					amount          BIGINT NOT NULL,
-					currency        CHAR(3) NOT NULL,
-					captured_amount BIGINT NOT NULL DEFAULT 0,
-					refunded_amount BIGINT NOT NULL DEFAULT 0,
-					capture_mode    VARCHAR(32) NOT NULL,
-					status          VARCHAR(32) NOT NULL,
-					client_secret   TEXT NOT NULL,
-					redirect_url    TEXT NOT NULL,
-					method_id       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
-					description     TEXT NOT NULL,
-					failure_code    VARCHAR(128) NOT NULL DEFAULT '',
-					failure_message TEXT NOT NULL,
-					metadata        TEXT NOT NULL,
-					created_at      DATETIME(6) NOT NULL,
-					updated_at      DATETIME(6) NOT NULL
+					id                       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+					provider                 VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					provider_id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					provider_reference       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					idempotency_key          VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					customer_id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					reference                VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					amount                   BIGINT NOT NULL,
+					currency                 CHAR(3) NOT NULL,
+					captured_amount          BIGINT NOT NULL DEFAULT 0,
+					refunded_amount          BIGINT NOT NULL DEFAULT 0,
+					reported_refunded_amount BIGINT NOT NULL DEFAULT 0,
+					capture_mode             VARCHAR(32) NOT NULL,
+					status                   VARCHAR(32) NOT NULL,
+					client_secret            TEXT NOT NULL,
+					redirect_url             TEXT NOT NULL,
+					method_id                VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					description              TEXT NOT NULL,
+					failure_code             VARCHAR(128) NOT NULL DEFAULT '',
+					failure_message          TEXT NOT NULL,
+					metadata                 TEXT NOT NULL,
+					created_at               DATETIME(6) NOT NULL,
+					updated_at               DATETIME(6) NOT NULL
 				)`,
 			},
 			{
 				name:    "tjo_payment_intents_provider_uid",
 				indexOn: "tjo_payment_intents",
 				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_provider_uid ON tjo_payment_intents (provider, provider_id)`,
+			},
+			{
+				name:    "tjo_payment_intents_prov_ref_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_prov_ref_idx ON tjo_payment_intents (provider, provider_reference)`,
 			},
 			{
 				name:    "tjo_payment_intents_idem_uid",
@@ -267,33 +281,40 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			{
 				name: "tjo_payment_intents",
 				ddl: `CREATE TABLE tjo_payment_intents (
-					id              TEXT PRIMARY KEY,
-					provider        TEXT NOT NULL,
-					provider_id     TEXT NOT NULL,
-					idempotency_key TEXT NOT NULL,
-					customer_id     TEXT NOT NULL DEFAULT '',
-					reference       TEXT NOT NULL DEFAULT '',
-					amount          INTEGER NOT NULL,
-					currency        TEXT NOT NULL,
-					captured_amount INTEGER NOT NULL DEFAULT 0,
-					refunded_amount INTEGER NOT NULL DEFAULT 0,
-					capture_mode    TEXT NOT NULL,
-					status          TEXT NOT NULL,
-					client_secret   TEXT NOT NULL DEFAULT '',
-					redirect_url    TEXT NOT NULL DEFAULT '',
-					method_id       TEXT NOT NULL DEFAULT '',
-					description     TEXT NOT NULL DEFAULT '',
-					failure_code    TEXT NOT NULL DEFAULT '',
-					failure_message TEXT NOT NULL DEFAULT '',
-					metadata        TEXT NOT NULL DEFAULT '{}',
-					created_at      DATETIME NOT NULL,
-					updated_at      DATETIME NOT NULL
+					id                       TEXT PRIMARY KEY,
+					provider                 TEXT NOT NULL,
+					provider_id              TEXT NOT NULL,
+					provider_reference       TEXT NOT NULL DEFAULT '',
+					idempotency_key          TEXT NOT NULL,
+					customer_id              TEXT NOT NULL DEFAULT '',
+					reference                TEXT NOT NULL DEFAULT '',
+					amount                   INTEGER NOT NULL,
+					currency                 TEXT NOT NULL,
+					captured_amount          INTEGER NOT NULL DEFAULT 0,
+					refunded_amount          INTEGER NOT NULL DEFAULT 0,
+					reported_refunded_amount INTEGER NOT NULL DEFAULT 0,
+					capture_mode             TEXT NOT NULL,
+					status                   TEXT NOT NULL,
+					client_secret            TEXT NOT NULL DEFAULT '',
+					redirect_url             TEXT NOT NULL DEFAULT '',
+					method_id                TEXT NOT NULL DEFAULT '',
+					description              TEXT NOT NULL DEFAULT '',
+					failure_code             TEXT NOT NULL DEFAULT '',
+					failure_message          TEXT NOT NULL DEFAULT '',
+					metadata                 TEXT NOT NULL DEFAULT '{}',
+					created_at               DATETIME NOT NULL,
+					updated_at               DATETIME NOT NULL
 				)`,
 			},
 			{
 				name:    "tjo_payment_intents_provider_uid",
 				indexOn: "tjo_payment_intents",
 				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_provider_uid ON tjo_payment_intents (provider, provider_id)`,
+			},
+			{
+				name:    "tjo_payment_intents_prov_ref_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_prov_ref_idx ON tjo_payment_intents (provider, provider_reference)`,
 			},
 			{
 				name:    "tjo_payment_intents_idem_uid",
@@ -429,8 +450,8 @@ func (m *Manager) insertIntent(ctx context.Context, in *Intent) error {
 	_, err := m.db.ExecContext(ctx, m.rebind(`
 		INSERT INTO tjo_payment_intents
 			(`+intentColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		in.ID, in.Provider, in.ProviderID, in.IdempotencyKey, in.CustomerID, in.Reference,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		in.ID, in.Provider, in.ProviderID, in.ProviderReference, in.IdempotencyKey, in.CustomerID, in.Reference,
 		in.Amount.Amount, in.Amount.Currency, in.CapturedAmount.Amount, in.RefundedAmount.Amount,
 		string(in.CaptureMode), string(in.Status), in.ClientSecret, in.RedirectURL,
 		in.MethodID, in.Description, in.FailureCode, in.FailureMessage,
@@ -478,19 +499,20 @@ type rowScanner interface {
 
 func scanIntent(s rowScanner) (*Intent, error) {
 	var (
-		in                            Intent
-		amt, capAmt, refAmt           int64
-		currency, capMode, status     string
-		metaJSON                      string
+		in                                     Intent
+		amt, capAmt, refAmt, reportedRefAmt    int64
+		currency, capMode, status              string
+		metaJSON                               string
 	)
 	if err := s.Scan(
-		&in.ID, &in.Provider, &in.ProviderID, &in.IdempotencyKey, &in.CustomerID, &in.Reference,
-		&amt, &currency, &capAmt, &refAmt, &capMode, &status,
+		&in.ID, &in.Provider, &in.ProviderID, &in.ProviderReference, &in.IdempotencyKey, &in.CustomerID, &in.Reference,
+		&amt, &currency, &capAmt, &refAmt, &reportedRefAmt, &capMode, &status,
 		&in.ClientSecret, &in.RedirectURL, &in.MethodID, &in.Description,
 		&in.FailureCode, &in.FailureMessage, &metaJSON, &in.CreatedAt, &in.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
+	_ = reportedRefAmt
 	currency = strings.TrimSpace(currency)
 	in.Amount = money.New(amt, currency)
 	in.CapturedAmount = money.New(capAmt, currency)
@@ -550,6 +572,32 @@ func (m *Manager) getRefundByProviderIDTx(ctx context.Context, tx *sql.Tx, provi
 		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
 		FROM tjo_payment_refunds
 		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
+	r, err := scanRefund(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (m *Manager) getRefundByIDTx(ctx context.Context, tx *sql.Tx, id, intentID string) (*Refund, error) {
+	row := tx.QueryRowContext(ctx, m.rebind(`
+		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		FROM tjo_payment_refunds
+		WHERE id = ? AND intent_id = ?`), id, intentID)
+	r, err := scanRefund(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (m *Manager) findOrphanPendingRefundTx(ctx context.Context, tx *sql.Tx, intentID string, amount int64) (*Refund, error) {
+	row := tx.QueryRowContext(ctx, m.rebind(`
+		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		FROM tjo_payment_refunds
+		WHERE intent_id = ? AND provider_refund_id IS NULL AND status = 'pending' AND amount = ?
+		ORDER BY created_at ASC, id ASC
+		LIMIT 1`), intentID, amount)
 	r, err := scanRefund(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

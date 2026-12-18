@@ -275,10 +275,15 @@ func TestStripeDriverAndSignedWebhooksAgainstFakeStripeAPI(t *testing.T) {
 	gotDetached := detachedMethod
 	gotCreateIdem := seenIdemKeys["create:stripe-idem-1"]
 	gotRefundIdem := seenIdemKeys["refund:"+intent.ID+":stripe-ref-1"]
-	gotVersions := len(seenStripeVers)
+	gotVersions := append([]string(nil), seenStripeVers...)
 	mu.Unlock()
-	if gotDetached != "pm_card_visa" || gotCreateIdem != 1 || gotRefundIdem != 1 || gotVersions == 0 {
-		t.Fatalf("unexpected Stripe API calls: detached=%q createIdem=%d refundIdem=%d versions=%d", gotDetached, gotCreateIdem, gotRefundIdem, gotVersions)
+	if gotDetached != "pm_card_visa" || gotCreateIdem != 1 || gotRefundIdem != 1 || len(gotVersions) == 0 {
+		t.Fatalf("unexpected Stripe API calls: detached=%q createIdem=%d refundIdem=%d versions=%v", gotDetached, gotCreateIdem, gotRefundIdem, gotVersions)
+	}
+	for _, v := range gotVersions {
+		if v != "2024-06-20" {
+			t.Fatalf("Stripe-Version = %q, want 2024-06-20", v)
+		}
 	}
 }
 

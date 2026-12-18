@@ -90,66 +90,82 @@ func TestAmbiguousRefundErrorKeepsPendingAndRetriesSameKey(t *testing.T) {
 	}
 }
 
-// Regression #5: ISK has 0 decimals in money.Money, but Stripe requires ISK in
-// two-decimal minor units (5 ISK -> amount=500).
+// Regression #5: ISK and UGX have 0 decimals in ISO 4217 / money.Money, but
+// Stripe requires both in two-decimal minor units (5 ISK -> amount=500).
 func TestStripeISKUsesTwoDecimalScale(t *testing.T) {
-	ctx := context.Background()
-	var gotCreateAmount, gotRefundAmount string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/payment_intents":
-			gotCreateAmount = r.FormValue("amount")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":              "pi_isk_1",
-				"status":          "succeeded",
-				"amount":          500,
-				"amount_received": 500,
-				"currency":        "isk",
-				"client_secret":   "sec",
+	for _, tc := range []struct {
+		currency string
+		wantPay  string
+		wantRef  string
+	}{
+		{"ISK", "500", "200"},
+		{"UGX", "500", "200"},
+	} {
+		t.Run(tc.currency, func(t *testing.T) {
+			ctx := context.Background()
+			var gotCreateAmount, gotRefundAmount string
+			curLower := "isk"
+			if tc.currency == "UGX" {
+				curLower = "ugx"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/payment_intents":
+					gotCreateAmount = r.FormValue("amount")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":              "pi_" + curLower + "_1",
+						"status":          "succeeded",
+						"amount":          500,
+						"amount_received": 500,
+						"currency":        curLower,
+						"client_secret":   "sec",
+					})
+				case "/v1/refunds":
+					gotRefundAmount = r.FormValue("amount")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":             "re_" + curLower + "_1",
+						"amount":         200,
+						"currency":       curLower,
+						"status":         "succeeded",
+						"payment_intent": "pi_" + curLower + "_1",
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			mgr := newTestSQLiteManager(t)
+			sd, err := payments.NewStripeDriver("sk_test_"+curLower, payments.WithStripeBaseURL(srv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = mgr.RegisterDriver(sd)
+
+			intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(5, tc.currency),
 			})
-		case "/v1/refunds":
-			gotRefundAmount = r.FormValue("amount")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":             "re_isk_1",
-				"amount":         200,
-				"status":         "succeeded",
-				"payment_intent": "pi_isk_1",
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotCreateAmount != tc.wantPay {
+				t.Fatalf("Stripe received %s amount = %q, want %q", tc.currency, gotCreateAmount, tc.wantPay)
+			}
+			if intent.CapturedAmount != money.New(5, tc.currency) {
+				t.Fatalf("local CapturedAmount = %v, want 5 %s", intent.CapturedAmount, tc.currency)
+			}
 
-	mgr := newTestSQLiteManager(t)
-	sd, err := payments.NewStripeDriver("sk_test_isk", payments.WithStripeBaseURL(srv.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = mgr.RegisterDriver(sd)
-
-	intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
-		Amount: money.New(5, "ISK"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotCreateAmount != "500" {
-		t.Fatalf("Stripe received ISK amount = %q, want \"500\" (for 5 ISK)", gotCreateAmount)
-	}
-	if intent.CapturedAmount != money.New(5, "ISK") {
-		t.Fatalf("local CapturedAmount = %v, want 5 ISK", intent.CapturedAmount)
-	}
-
-	refAmt := money.New(2, "ISK")
-	ref, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &refAmt, IdempotencyKey: "isk-r1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotRefundAmount != "200" || ref.Amount != money.New(2, "ISK") {
-		t.Fatalf("Stripe refund ISK = %q / local %v, want \"200\" / 2 ISK", gotRefundAmount, ref.Amount)
+			refAmt := money.New(2, tc.currency)
+			ref, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &refAmt, IdempotencyKey: curLower + "-r1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotRefundAmount != tc.wantRef || ref.Amount != money.New(2, tc.currency) {
+				t.Fatalf("Stripe refund %s = %q / local %v, want %q / 2 %s", tc.currency, gotRefundAmount, ref.Amount, tc.wantRef, tc.currency)
+			}
+		})
 	}
 }
 
@@ -288,5 +304,134 @@ func TestReconcileConfirmAndUnknownIntentWebhook(t *testing.T) {
 	confirmed, err := mgr.Confirm(ctx, intent2.ID, payments.ConfirmRequest{IdempotencyKey: "conf-1"})
 	if err != nil || confirmed.Status != payments.StatusSucceeded || confirmed.CapturedAmount.Amount != 3000 {
 		t.Fatalf("Confirm = %+v, %v; want succeeded with 3000 captured", confirmed, err)
+	}
+}
+
+// Regression #226-R1: A keyless refund that hits a timeout must return the
+// pending *Refund (carrying its generated IdempotencyKey) alongside the error
+// so the caller can safely retry with that exact key instead of refunding twice.
+func TestKeylessRefundTimeoutReturnsPendingKeyForSafeRetry(t *testing.T) {
+	ctx := context.Background()
+	mgr := newTestSQLiteManager(t)
+	fake := payments.NewFakeDriver(payments.WithFakeAutoSucceed(true))
+	_ = mgr.RegisterDriver(fake)
+
+	intent, err := mgr.CreateIntent(ctx, "fake", payments.CreateIntentRequest{
+		Amount: money.New(10000, "SEK"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake.SetNextRefundError(context.DeadlineExceeded)
+	part := money.New(5000, "SEK")
+	pendingRef, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &part})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if pendingRef == nil || pendingRef.IdempotencyKey == "" || pendingRef.Status != payments.RefundStatusPending {
+		t.Fatalf("keyless timeout returned refund=%+v, want non-nil pending refund with generated IdempotencyKey", pendingRef)
+	}
+
+	// Retry using the returned key succeeds once with total refunded=5000.
+	ref, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
+		Amount:         &part,
+		IdempotencyKey: pendingRef.IdempotencyKey,
+	})
+	if err != nil || ref.Status != payments.RefundStatusSucceeded {
+		t.Fatalf("retry with returned key = %+v, %v", ref, err)
+	}
+	cur, _ := mgr.GetIntent(ctx, intent.ID)
+	if cur.RefundedAmount.Amount != 5000 {
+		t.Fatalf("RefundedAmount = %d, want 5000", cur.RefundedAmount.Amount)
+	}
+}
+
+// Regression #226-R2: When a refund times out (leaving a pending row without
+// provider_refund_id) and the provider's webhook arrives for that same refund,
+// the webhook must adopt the pending row instead of counting both (1000 vs 500).
+func TestPendingRefundAdoptedByWebhookWithoutDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	mgr := newTestSQLiteManager(t)
+	fake := payments.NewFakeDriver(payments.WithFakeAutoSucceed(true))
+	_ = mgr.RegisterDriver(fake)
+
+	intent, err := mgr.CreateIntent(ctx, "fake", payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake.SetNextRefundError(context.DeadlineExceeded)
+	part := money.New(500, "SEK")
+	_, _ = mgr.Refund(ctx, intent.ID, payments.RefundRequest{Amount: &part, IdempotencyKey: "k-adopt"})
+
+	// Webhook arrives reporting that the 500 refund actually succeeded at provider.
+	b, _ := json.Marshal(payments.FakeWebhookPayload{
+		ProviderIntentID: intent.ProviderID,
+		Refunds: []payments.WebhookRefund{{
+			ProviderRefundID: "re_provider_500",
+			Status:           payments.RefundStatusSucceeded,
+			Amount:           500,
+		}},
+	})
+	if err := mgr.ApplyWebhook(ctx, "fake", &webhook.InboundEvent{EventType: "refund.updated", Payload: b}); err != nil {
+		t.Fatal(err)
+	}
+
+	cur, _ := mgr.GetIntent(ctx, intent.ID)
+	if cur.RefundedAmount.Amount != 500 {
+		t.Fatalf("RefundedAmount = %d, want 500 (pending row and webhook row double-counted)", cur.RefundedAmount.Amount)
+	}
+	refunds, _ := mgr.ListRefunds(ctx, intent.ID)
+	if len(refunds) != 1 || refunds[0].ProviderRefundID != "re_provider_500" || refunds[0].Status != payments.RefundStatusSucceeded {
+		t.Fatalf("refunds = %+v, want single adopted succeeded row", refunds)
+	}
+}
+
+// Regression #226-R3: Recomputing from refund rows must not drop refunded_amount
+// below a higher cumulative total reported by a total-only charge.refunded event.
+func TestRecomputeNeverDropsBelowReportedRefundTotal(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":              "pi_floor_1",
+			"status":          "succeeded",
+			"amount":          1000,
+			"amount_received": 1000,
+			"currency":        "sek",
+			"client_secret":   "sec",
+		})
+	}))
+	defer srv.Close()
+
+	mgr := newTestSQLiteManager(t)
+	sd, _ := payments.NewStripeDriver("sk_test_floor", payments.WithStripeBaseURL(srv.URL))
+	_ = mgr.RegisterDriver(sd)
+
+	intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	applyRaw := func(evType, raw string) {
+		t.Helper()
+		if err := mgr.ApplyWebhook(ctx, "stripe", &webhook.InboundEvent{EventType: evType, Payload: []byte(raw)}); err != nil {
+			t.Fatalf("ApplyWebhook(%s): %v", evType, err)
+		}
+	}
+
+	// Two out-of-band refunds total 500; total-only charge.refunded arrives first.
+	applyRaw("charge.refunded", `{"id":"evt_f1","type":"charge.refunded","data":{"object":{"payment_intent":"pi_floor_1","amount_refunded":500,"currency":"sek"}}}`)
+	// Only one of the two refunds (200) reports via refund.updated.
+	applyRaw("refund.updated", `{"id":"evt_f2","type":"refund.updated","data":{"object":{"id":"re_part_200","amount":200,"currency":"sek","status":"succeeded","payment_intent":"pi_floor_1"}}}`)
+
+	cur, _ := mgr.GetIntent(ctx, intent.ID)
+	if cur.RefundedAmount.Amount != 500 {
+		t.Fatalf("RefundedAmount dropped to %d, want 500 (must keep reported total floor)", cur.RefundedAmount.Amount)
 	}
 }

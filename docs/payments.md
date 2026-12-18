@@ -49,7 +49,11 @@ r.Post("/webhooks/stripe", wh.ServeHTTP)
 ```
 
 Mount `/webhooks/stripe` outside CSRF middleware (it is authenticated by the
-provider's HMAC signature, not a browser session cookie).
+provider's HMAC signature, not a browser session cookie). By default, a webhook
+referencing an intent not found locally returns `payments.ErrNotFound` so
+`webhook.Inbound` retries if the webhook arrived before `CreateIntent`
+committed. If multiple unrelated apps share one Stripe account, pass
+`payments.WithIgnoreUnknownIntents(true)` to `NewManager`.
 
 ### Create an intent, capture, cancel, and refund
 

@@ -143,35 +143,38 @@ var (
 // LineItem describes one optional order line passed to providers that itemize
 // checkout sessions (such as Klarna Payments).
 type LineItem struct {
-	Name      string
-	Quantity  int64
-	UnitPrice money.Money
-	TaxRateBP int64 // VAT rate in basis points (e.g. 2500 for 25%)
-	Total     money.Money
+	Name           string
+	Quantity       int64
+	UnitPrice      money.Money
+	TaxRateBP      int64       // VAT rate in basis points (e.g. 2500 for 25%)
+	TaxAmount      money.Money // exact VAT amount for this line (e.g. from tax.Calculate)
+	DiscountAmount money.Money // optional line-level discount amount (positive minor units)
+	Total          money.Money
 }
 
 // Intent is the durable local representation of a provider payment intent.
 type Intent struct {
-	ID             string
-	Provider       string
-	ProviderID     string
-	IdempotencyKey string
-	CustomerID     string
-	Reference      string // application-defined order, invoice, or team ID
-	Amount         money.Money
-	CapturedAmount money.Money
-	RefundedAmount money.Money
-	CaptureMode    CaptureMode
-	Status         Status
-	ClientSecret   string // frontend token (Stripe client_secret, Klarna client_token, Swish token)
-	RedirectURL    string // optional redirect URL for hosted/3DS flows
-	MethodID       string // optional saved payment method ID
-	Description    string
-	FailureCode    string
-	FailureMessage string
-	Metadata       map[string]string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID                string
+	Provider          string
+	ProviderID        string
+	ProviderReference string // provider settlement/bank reference (e.g. Swish paymentReference)
+	IdempotencyKey    string
+	CustomerID        string
+	Reference         string // application-defined order, invoice, or team ID
+	Amount            money.Money
+	CapturedAmount    money.Money
+	RefundedAmount    money.Money
+	CaptureMode       CaptureMode
+	Status            Status
+	ClientSecret      string // frontend token (Stripe client_secret, Klarna client_token, Swish token)
+	RedirectURL       string // optional redirect URL for hosted/3DS flows
+	MethodID          string // optional saved payment method ID
+	Description       string
+	FailureCode       string
+	FailureMessage    string
+	Metadata          map[string]string
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // Refund records one full or partial refund against a succeeded Intent.
@@ -218,6 +221,7 @@ type CreateIntentRequest struct {
 	Amount         money.Money
 	CaptureMode    CaptureMode // defaults to CaptureAutomatic
 	CustomerID     string
+	PayerPhone     string // optional payer phone number in E.164 / Swish format (e.g. "46701234567")
 	Reference      string
 	Description    string
 	MethodID       string // optional local SavedMethod.ID or provider method ID
@@ -254,15 +258,16 @@ type SaveMethodRequest struct {
 
 // ProviderIntent is the provider-side state returned by Driver methods.
 type ProviderIntent struct {
-	ProviderID     string
-	Status         Status
-	CapturedAmount int64          // minor units captured so far (0 if not yet captured)
-	RefundedAmount *int64         // optional authoritative cumulative refunded minor units
-	Refunds        []WebhookRefund // optional individual refunds reported by FetchIntent
-	ClientSecret   string
-	RedirectURL    string
-	FailureCode    string
-	FailureMessage string
+	ProviderID        string
+	ProviderReference string // optional provider settlement/bank reference (e.g. Swish paymentReference)
+	Status            Status
+	CapturedAmount    int64           // minor units captured so far (0 if not yet captured)
+	RefundedAmount    *int64          // optional authoritative cumulative refunded minor units
+	Refunds           []WebhookRefund // optional individual refunds reported by FetchIntent
+	ClientSecret      string
+	RedirectURL       string
+	FailureCode       string
+	FailureMessage    string
 }
 
 // ProviderRefund is the provider-side result of Driver.Refund.
@@ -286,6 +291,7 @@ type ProviderMethod struct {
 // WebhookRefund describes one refund entry reported by a webhook or FetchIntent.
 type WebhookRefund struct {
 	ProviderRefundID string
+	LocalRefundID    string // optional local Refund.ID echoed via provider metadata
 	Status           RefundStatus
 	Amount           int64
 	FailureMessage   string
@@ -294,6 +300,7 @@ type WebhookRefund struct {
 // WebhookUpdate is the normalized payment update extracted by Driver.ParseWebhook.
 type WebhookUpdate struct {
 	ProviderIntentID    string
+	ProviderReference   string // optional provider settlement/bank reference (e.g. Swish paymentReference / originalPaymentReference)
 	Status              Status // optional when update is refund-only
 	CapturedAmount      *int64 // optional minor units captured
 	FailureCode         string
@@ -321,11 +328,12 @@ type Driver interface {
 // Manager coordinates payment drivers, durable SQL state, reconciliation, and
 // verified inbound webhook updates.
 type Manager struct {
-	db      *sql.DB
-	dialect jobs.Dialect
-	now     func() time.Time
-	logger  *slog.Logger
-	onEvent func(ctx context.Context, ev Event)
+	db                   *sql.DB
+	dialect              jobs.Dialect
+	now                  func() time.Time
+	logger               *slog.Logger
+	onEvent              func(ctx context.Context, ev Event)
+	ignoreUnknownIntents bool
 
 	mu      sync.RWMutex
 	drivers map[string]Driver
@@ -351,6 +359,14 @@ func WithLogger(l *slog.Logger) ManagerOption {
 // WithOnEvent registers a callback invoked after intent or refund state changes.
 func WithOnEvent(fn func(ctx context.Context, ev Event)) ManagerOption {
 	return func(m *Manager) { m.onEvent = fn }
+}
+
+// WithIgnoreUnknownIntents makes ApplyWebhook acknowledge webhooks for intents
+// not stored locally (useful when multiple unrelated applications share one
+// Stripe account). By default ApplyWebhook returns ErrNotFound so transient
+// webhook-before-commit races are retried by webhook.Inbound.
+func WithIgnoreUnknownIntents(v bool) ManagerOption {
+	return func(m *Manager) { m.ignoreUnknownIntents = v }
 }
 
 // NewManager creates a payment Manager backed by db. Call Migrate once before
@@ -462,10 +478,11 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 
 	now := m.clock()
 	intent := &Intent{
-		ID:             newID("pi"),
-		Provider:       driverName,
-		ProviderID:     pi.ProviderID,
-		IdempotencyKey: req.IdempotencyKey,
+		ID:                newID("pi"),
+		Provider:          driverName,
+		ProviderID:        pi.ProviderID,
+		ProviderReference: pi.ProviderReference,
+		IdempotencyKey:    req.IdempotencyKey,
 		CustomerID:     req.CustomerID,
 		Reference:      req.Reference,
 		Amount:         req.Amount,
@@ -554,10 +571,15 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	if pi.ProviderID != "" {
 		nextProviderID = pi.ProviderID
 	}
+	nextProviderRef := intent.ProviderReference
+	if pi.ProviderReference != "" {
+		nextProviderRef = pi.ProviderReference
+	}
 	nextStatus := intent.Status
 	if canAdvanceStatus(intent.Status, pi.Status) {
 		nextStatus = pi.Status
 	}
+	nextRank := statusRank(nextStatus)
 	nextCaptured := intent.CapturedAmount.Amount
 	if pi.CapturedAmount > nextCaptured {
 		nextCaptured = pi.CapturedAmount
@@ -572,15 +594,21 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 	_, err = m.db.ExecContext(ctx, m.rebind(`
 		UPDATE tjo_payment_intents
 		SET provider_id = ?,
-		    status = ?,
+		    provider_reference = CASE WHEN ? <> '' THEN ? ELSE provider_reference END,
+		    failure_code = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_code ELSE ? END,
+		    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
+		    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
 		    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
 		    redirect_url = ?,
-		    failure_code = ?,
-		    failure_message = ?,
 		    updated_at = ?
 		WHERE id = ? AND status NOT IN ('succeeded', 'canceled')`),
-		nextProviderID, string(nextStatus), nextCaptured, nextCaptured,
-		nextRedirect, pi.FailureCode, pi.FailureMessage, now, intent.ID,
+		nextProviderID,
+		nextProviderRef, nextProviderRef,
+		nextRank, pi.FailureCode,
+		nextRank, pi.FailureMessage,
+		nextRank, string(nextStatus),
+		nextCaptured, nextCaptured,
+		nextRedirect, now, intent.ID,
 	)
 	if err != nil {
 		return nil, err
@@ -613,6 +641,7 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 
 	upd := WebhookUpdate{
 		ProviderIntentID:    intent.ProviderID,
+		ProviderReference:   pi.ProviderReference,
 		Status:              pi.Status,
 		FailureCode:         pi.FailureCode,
 		FailureMessage:      pi.FailureMessage,
@@ -637,6 +666,12 @@ func (m *Manager) GetIntent(ctx context.Context, id string) (*Intent, error) {
 // GetIntentByProviderID returns the stored intent by provider name and provider intent ID.
 func (m *Manager) GetIntentByProviderID(ctx context.Context, provider, providerID string) (*Intent, error) {
 	return m.queryOneIntent(ctx, `SELECT `+intentColumns+` FROM tjo_payment_intents WHERE provider = ? AND provider_id = ?`, provider, providerID)
+}
+
+// GetIntentByProviderReference returns the stored intent by provider name and
+// provider settlement/bank reference (such as Swish's paymentReference).
+func (m *Manager) GetIntentByProviderReference(ctx context.Context, provider, providerRef string) (*Intent, error) {
+	return m.queryOneIntent(ctx, `SELECT `+intentColumns+` FROM tjo_payment_intents WHERE provider = ? AND provider_reference = ?`, provider, providerRef)
 }
 
 // ListIntentsByCustomer returns recent intents for customerID, newest first.
@@ -896,10 +931,13 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 			// Definitive provider rejection: release the reservation safely even
 			// if the caller's request context is already canceled.
 			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, err.Error())
+			return nil, err
 		}
 		// On an ambiguous error (timeout, network error, 5xx), keep the refund
-		// pending and reservation held so a same-key retry asks the provider again.
-		return nil, err
+		// pending and reservation held, and return the pending *Refund (with its
+		// generated IdempotencyKey) alongside err so the caller can safely retry
+		// using the exact same key instead of issuing a second refund.
+		return cloneRefund(refund), err
 	}
 
 	finalStatus := pr.Status
@@ -964,19 +1002,29 @@ func (m *Manager) releaseFailedRefund(ctx context.Context, refund *Refund, reaso
 	_ = tx.Commit()
 }
 
-// recomputeRefundedTx derives tjo_payment_intents.refunded_amount directly from
-// active (pending or succeeded) rows in tjo_payment_refunds so totals never drift.
+// recomputeRefundedTx sets tjo_payment_intents.refunded_amount to the maximum
+// of active (pending or succeeded) rows in tjo_payment_refunds and the
+// reported_refunded_amount floor from total-only webhooks so totals never drift
+// upward or drop below what the provider reported.
 func (m *Manager) recomputeRefundedTx(ctx context.Context, tx *sql.Tx, intentID string, now time.Time) error {
 	_, err := tx.ExecContext(ctx, m.rebind(`
 		UPDATE tjo_payment_intents
-		SET refunded_amount = (
-		        SELECT COALESCE(SUM(amount), 0)
-		        FROM tjo_payment_refunds
-		        WHERE intent_id = ? AND status IN ('pending', 'succeeded')
-		    ),
+		SET refunded_amount = CASE
+		        WHEN (
+		            SELECT COALESCE(SUM(amount), 0)
+		            FROM tjo_payment_refunds
+		            WHERE intent_id = ? AND status IN ('pending', 'succeeded')
+		        ) > reported_refunded_amount
+		        THEN (
+		            SELECT COALESCE(SUM(amount), 0)
+		            FROM tjo_payment_refunds
+		            WHERE intent_id = ? AND status IN ('pending', 'succeeded')
+		        )
+		        ELSE reported_refunded_amount
+		    END,
 		    updated_at = ?
 		WHERE id = ?`),
-		intentID, now, intentID,
+		intentID, intentID, now, intentID,
 	)
 	return err
 }
@@ -1127,12 +1175,22 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	if err != nil {
 		return err
 	}
-	if upd.ProviderIntentID == "" {
+	if upd.ProviderIntentID == "" && upd.ProviderReference == "" {
 		return nil
 	}
 
-	intent, err := m.GetIntentByProviderID(ctx, driverName, upd.ProviderIntentID)
+	var intent *Intent
+	if upd.ProviderIntentID != "" {
+		intent, err = m.GetIntentByProviderID(ctx, driverName, upd.ProviderIntentID)
+	} else {
+		intent, err = m.GetIntentByProviderReference(ctx, driverName, upd.ProviderReference)
+	}
 	if errors.Is(err, ErrNotFound) {
+		if m.ignoreUnknownIntents {
+			m.logger.Warn("payments: ignoring webhook for unknown intent",
+				"provider", driverName, "provider_intent_id", upd.ProviderIntentID, "provider_reference", upd.ProviderReference, "event_type", ev.EventType)
+			return nil
+		}
 		return fmt.Errorf("%w: provider %q intent %q (event %s)", ErrNotFound, driverName, upd.ProviderIntentID, ev.EventType)
 	}
 	if err != nil {
@@ -1140,6 +1198,15 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	}
 	return m.applyUpdate(ctx, intent, upd)
 }
+
+const sqlStatusRankExpr = `CASE status
+	WHEN 'pending' THEN 1
+	WHEN 'requires_action' THEN 2
+	WHEN 'failed' THEN 3
+	WHEN 'authorized' THEN 4
+	WHEN 'succeeded' THEN 5
+	WHEN 'canceled' THEN 5
+	ELSE 0 END`
 
 func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUpdate) error {
 	now := m.clock()
@@ -1173,6 +1240,8 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		capturedChanged = true
 	}
 
+	provRefChanged := upd.ProviderReference != "" && intent.ProviderReference == ""
+
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1180,8 +1249,9 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 	defer tx.Rollback()
 
 	var (
-		updatedRefund *Refund
-		refundsTouched bool
+		updatedRefund    *Refund
+		refundsTouched   bool
+		reversedRefunded int64
 	)
 
 	for _, wr := range upd.Refunds {
@@ -1189,6 +1259,16 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 			continue
 		}
 		existing, rErr := m.getRefundByProviderIDTx(ctx, tx, driverName, wr.ProviderRefundID)
+		if errors.Is(rErr, ErrNotFound) && wr.LocalRefundID != "" {
+			existing, rErr = m.getRefundByIDTx(ctx, tx, wr.LocalRefundID, intent.ID)
+		}
+		if errors.Is(rErr, ErrNotFound) {
+			// Adopt an orphan pending refund row (created before a timeout) that
+			// matches this intent and amount so the pending row and webhook row
+			// are never double-counted.
+			existing, rErr = m.findOrphanPendingRefundTx(ctx, tx, intent.ID, wr.Amount)
+		}
+
 		if errors.Is(rErr, ErrNotFound) {
 			refStatus := wr.Status
 			if refStatus == "" {
@@ -1221,19 +1301,31 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 				return insErr
 			}
 		} else if rErr == nil {
-			// Allow pending -> succeeded/failed/canceled AND succeeded -> failed/canceled
-			// (bank/ACH refunds can fail after initially appearing succeeded).
-			if wr.Status != "" && existing.Status != wr.Status && canTransitionRefund(existing.Status, wr.Status) {
+			needAttachID := existing.ProviderRefundID == "" && wr.ProviderRefundID != ""
+			needStatus := wr.Status != "" && existing.Status != wr.Status && canTransitionRefund(existing.Status, wr.Status)
+			if needAttachID || needStatus {
+				newStatus := existing.Status
+				if needStatus {
+					if existing.Status == RefundStatusSucceeded && (wr.Status == RefundStatusFailed || wr.Status == RefundStatusCanceled) {
+						reversedRefunded += existing.Amount.Amount
+					}
+					newStatus = wr.Status
+				}
+				newProvID := existing.ProviderRefundID
+				if needAttachID {
+					newProvID = wr.ProviderRefundID
+				}
 				_, err := tx.ExecContext(ctx, m.rebind(`
 					UPDATE tjo_payment_refunds
-					SET status = ?, failure_message = ?, updated_at = ?
+					SET provider_refund_id = ?, status = ?, failure_message = ?, updated_at = ?
 					WHERE id = ?`),
-					string(wr.Status), wr.FailureMessage, now, existing.ID,
+					nullString(newProvID), string(newStatus), wr.FailureMessage, now, existing.ID,
 				)
 				if err != nil {
 					return err
 				}
-				existing.Status = wr.Status
+				existing.ProviderRefundID = newProvID
+				existing.Status = newStatus
 				existing.FailureMessage = wr.FailureMessage
 				existing.UpdatedAt = now
 				updatedRefund = existing
@@ -1244,27 +1336,21 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		}
 	}
 
-	if statusChanged || capturedChanged {
+	if statusChanged || capturedChanged || provRefChanged {
 		nextRank := statusRank(nextStatus)
 		// Enforce monotonic status rank in SQL as well as Go so racing workers
 		// can never move an intent backwards. failure_code/failure_message come
 		// before status so MySQL/MariaDB evaluate CASE against the pre-update status.
-		statusRankExpr := `CASE status
-			WHEN 'pending' THEN 1
-			WHEN 'requires_action' THEN 2
-			WHEN 'failed' THEN 3
-			WHEN 'authorized' THEN 4
-			WHEN 'succeeded' THEN 5
-			WHEN 'canceled' THEN 5
-			ELSE 0 END`
 		_, err = tx.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_intents
-			SET failure_code = CASE WHEN `+statusRankExpr+` >= ? THEN failure_code ELSE ? END,
-			    failure_message = CASE WHEN `+statusRankExpr+` >= ? THEN failure_message ELSE ? END,
-			    status = CASE WHEN `+statusRankExpr+` >= ? THEN status ELSE ? END,
+			SET provider_reference = CASE WHEN ? <> '' AND provider_reference = '' THEN ? ELSE provider_reference END,
+			    failure_code = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_code ELSE ? END,
+			    failure_message = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN failure_message ELSE ? END,
+			    status = CASE WHEN `+sqlStatusRankExpr+` >= ? THEN status ELSE ? END,
 			    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
 			    updated_at = ?
 			WHERE id = ?`),
+			upd.ProviderReference, upd.ProviderReference,
 			nextRank, nextFailCode,
 			nextRank, nextFailMsg,
 			nextRank, string(nextStatus),
@@ -1276,28 +1362,41 @@ func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUp
 		}
 	}
 
-	if refundsTouched {
-		if err := m.recomputeRefundedTx(ctx, tx, intent.ID, now); err != nil {
-			return err
-		}
-	} else if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
-		// Total-only charge.refunded webhook (no individual refund rows): raise
-		// refunded_amount to max(tracked_sum, reported_total) without ever
-		// double-counting when individual refund.updated events arrive later.
+	if reversedRefunded > 0 {
 		_, err = tx.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_intents
-			SET refunded_amount = CASE
-			        WHEN ? > (SELECT COALESCE(SUM(amount), 0) FROM tjo_payment_refunds WHERE intent_id = ? AND status IN ('pending', 'succeeded'))
-			             AND ? > refunded_amount
-			        THEN ?
-			        ELSE refunded_amount
+			SET reported_refunded_amount = CASE
+			        WHEN reported_refunded_amount >= ? THEN reported_refunded_amount - ?
+			        ELSE 0
 			    END,
 			    updated_at = ?
 			WHERE id = ?`),
-			*upd.TotalRefundedAmount, intent.ID, *upd.TotalRefundedAmount, *upd.TotalRefundedAmount,
-			now, intent.ID,
+			reversedRefunded, reversedRefunded, now, intent.ID,
 		)
 		if err != nil {
+			return err
+		}
+	}
+
+	if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
+		_, err = tx.ExecContext(ctx, m.rebind(`
+			UPDATE tjo_payment_intents
+			SET reported_refunded_amount = CASE
+			        WHEN ? > reported_refunded_amount THEN ?
+			        ELSE reported_refunded_amount
+			    END,
+			    updated_at = ?
+			WHERE id = ?`),
+			*upd.TotalRefundedAmount, *upd.TotalRefundedAmount, now, intent.ID,
+		)
+		if err != nil {
+			return err
+		}
+		refundsTouched = true
+	}
+
+	if refundsTouched {
+		if err := m.recomputeRefundedTx(ctx, tx, intent.ID, now); err != nil {
 			return err
 		}
 	}
