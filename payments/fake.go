@@ -3,6 +3,8 @@ package payments
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,20 +16,24 @@ import (
 	"github.com/jimmitjoo/tjo/webhook"
 )
 
-const defaultFakeWebhookSecret = "whsec_fake_test_secret"
+// FakePermanentError simulates a definitive provider rejection (equivalent to
+// HTTP 4xx) in tests so Manager releases a refund reservation.
+type FakePermanentError struct {
+	Msg string
+}
+
+func (e *FakePermanentError) Error() string   { return e.Msg }
+func (e *FakePermanentError) Permanent() bool { return true }
 
 // FakeWebhookPayload is the JSON payload accepted by FakeDriver's webhook handler.
 type FakeWebhookPayload struct {
-	ProviderIntentID    string       `json:"provider_intent_id"`
-	Status              Status       `json:"status,omitempty"`
-	CapturedAmount      *int64       `json:"captured_amount,omitempty"`
-	FailureCode         string       `json:"failure_code,omitempty"`
-	FailureMessage      string       `json:"failure_message,omitempty"`
-	ProviderRefundID    string       `json:"provider_refund_id,omitempty"`
-	RefundStatus        RefundStatus `json:"refund_status,omitempty"`
-	RefundAmount        int64        `json:"refund_amount,omitempty"`
-	TotalRefundedAmount *int64       `json:"total_refunded_amount,omitempty"`
-	RefundFailureMsg    string       `json:"refund_failure_message,omitempty"`
+	ProviderIntentID    string          `json:"provider_intent_id"`
+	Status              Status          `json:"status,omitempty"`
+	CapturedAmount      *int64          `json:"captured_amount,omitempty"`
+	FailureCode         string          `json:"failure_code,omitempty"`
+	FailureMessage      string          `json:"failure_message,omitempty"`
+	Refunds             []WebhookRefund `json:"refunds,omitempty"`
+	TotalRefundedAmount *int64          `json:"total_refunded_amount,omitempty"`
 }
 
 // FakeOption configures NewFakeDriver.
@@ -52,7 +58,7 @@ func WithFakeWebhookSecret(secret string) FakeOption {
 }
 
 // WithFakeAutoSucceed makes CreateIntent succeed immediately instead of waiting
-// for a webhook confirmation (useful for simple local development).
+// for a webhook confirmation (useful for unit tests).
 func WithFakeAutoSucceed(v bool) FakeOption {
 	return func(d *FakeDriver) { d.autoSucceed = v }
 }
@@ -67,8 +73,8 @@ type fakeIntentState struct {
 	clientSecret string
 }
 
-// FakeDriver is an in-memory payment Driver for deterministic tests and local
-// development without live provider credentials.
+// FakeDriver is an in-memory payment Driver for deterministic tests. Never
+// register FakeDriver in production.
 type FakeDriver struct {
 	name          string
 	webhookSecret string
@@ -83,11 +89,14 @@ type FakeDriver struct {
 	failNextCancel error
 }
 
-// NewFakeDriver creates a new in-memory FakeDriver.
+// NewFakeDriver creates a new in-memory FakeDriver with a per-instance random
+// webhook signing secret.
 func NewFakeDriver(opts ...FakeOption) *FakeDriver {
+	var raw [24]byte
+	_, _ = rand.Read(raw[:])
 	d := &FakeDriver{
 		name:          "fake",
-		webhookSecret: defaultFakeWebhookSecret,
+		webhookSecret: "whsec_fake_" + hex.EncodeToString(raw[:]),
 		intents:       make(map[string]*fakeIntentState),
 		methods:       make(map[string]ProviderMethod),
 	}
@@ -126,6 +135,19 @@ func (d *FakeDriver) SetNextCancelError(err error) {
 	d.mu.Unlock()
 }
 
+// SetIntentStatus updates an intent's provider-side state directly (for testing
+// Manager.Reconcile when a webhook was missed).
+func (d *FakeDriver) SetIntentStatus(providerIntentID string, status Status, captured int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st, ok := d.intents[providerIntentID]; ok {
+		st.status = status
+		if captured > 0 {
+			st.captured = captured
+		}
+	}
+}
+
 func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, _ string) (ProviderIntent, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -161,6 +183,47 @@ func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, _ 
 		CapturedAmount: captured,
 		ClientSecret:   secret,
 	}, nil
+}
+
+func (d *FakeDriver) Confirm(_ context.Context, providerIntentID string, _ ConfirmRequest) (ProviderIntent, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.intents[providerIntentID]
+	if !ok {
+		return ProviderIntent{}, ErrNotFound
+	}
+	if st.captureMode == CaptureManual {
+		st.status = StatusAuthorized
+	} else {
+		st.status = StatusSucceeded
+		st.captured = st.amount.Amount
+	}
+	return ProviderIntent{
+		ProviderID:     st.id,
+		Status:         st.status,
+		CapturedAmount: st.captured,
+		ClientSecret:   st.clientSecret,
+	}, nil
+}
+
+func (d *FakeDriver) FetchIntent(_ context.Context, providerIntentID string) (ProviderIntent, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.intents[providerIntentID]
+	if !ok {
+		return ProviderIntent{}, ErrNotFound
+	}
+	out := ProviderIntent{
+		ProviderID:     st.id,
+		Status:         st.status,
+		CapturedAmount: st.captured,
+		ClientSecret:   st.clientSecret,
+	}
+	if st.refunded > 0 {
+		ref := st.refunded
+		out.RefundedAmount = &ref
+	}
+	return out, nil
 }
 
 func (d *FakeDriver) Capture(_ context.Context, providerIntentID string, amount *money.Money, _ string) (ProviderIntent, error) {
@@ -257,7 +320,7 @@ func (d *FakeDriver) WebhookVerifier() webhook.Verifier {
 	return webhook.HMACVerifier(d.webhookSecret)
 }
 
-func (d *FakeDriver) ParseWebhook(ev *webhook.InboundEvent) (WebhookUpdate, error) {
+func (d *FakeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent) (WebhookUpdate, error) {
 	if ev == nil {
 		return WebhookUpdate{}, errors.New("payments: nil webhook event")
 	}
@@ -274,11 +337,8 @@ func (d *FakeDriver) ParseWebhook(ev *webhook.InboundEvent) (WebhookUpdate, erro
 		CapturedAmount:      p.CapturedAmount,
 		FailureCode:         p.FailureCode,
 		FailureMessage:      p.FailureMessage,
-		ProviderRefundID:    p.ProviderRefundID,
-		RefundStatus:        p.RefundStatus,
-		RefundAmount:        p.RefundAmount,
+		Refunds:             p.Refunds,
 		TotalRefundedAmount: p.TotalRefundedAmount,
-		RefundFailureMsg:    p.RefundFailureMsg,
 	}, nil
 }
 

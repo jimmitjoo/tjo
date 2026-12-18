@@ -1,6 +1,7 @@
 // Package payments provides a provider-neutral payment workflow (intents,
-// capture, cancel, full and partial refunds, saved payment methods, and
-// verified inbound webhooks) backed by the application's SQL database.
+// confirmation, reconciliation, capture, cancel, full and partial refunds,
+// saved payment methods, and verified inbound webhooks) backed by the
+// application's SQL database.
 //
 // It is an opt-in package: applications that do not import it do not link it.
 package payments
@@ -30,16 +31,43 @@ type Status string
 const (
 	StatusPending        Status = "pending"
 	StatusRequiresAction Status = "requires_action"
+	StatusFailed         Status = "failed"
 	StatusAuthorized     Status = "authorized"
 	StatusSucceeded      Status = "succeeded"
 	StatusCanceled       Status = "canceled"
-	StatusFailed         Status = "failed"
 )
 
 // IsTerminal reports whether s is a final intent status that late out-of-order
 // webhooks must not overwrite.
 func (s Status) IsTerminal() bool {
 	return s == StatusSucceeded || s == StatusCanceled
+}
+
+// statusRank imposes a strict forward progression on intent states so a late
+// out-of-order webhook (for example requires_action arriving after authorized)
+// can never move an intent backwards.
+func statusRank(s Status) int {
+	switch s {
+	case StatusPending:
+		return 1
+	case StatusRequiresAction:
+		return 2
+	case StatusFailed:
+		return 3
+	case StatusAuthorized:
+		return 4
+	case StatusSucceeded, StatusCanceled:
+		return 5
+	default:
+		return 0
+	}
+}
+
+func canAdvanceStatus(current, next Status) bool {
+	if next == "" || current == next || current.IsTerminal() {
+		return false
+	}
+	return statusRank(next) > statusRank(current)
 }
 
 // CaptureMode controls whether funds are captured automatically or held for a
@@ -61,6 +89,19 @@ const (
 	RefundStatusCanceled  RefundStatus = "canceled"
 )
 
+// PermanentError may be implemented by provider errors (for example HTTP 4xx
+// validation or card errors, excluding 408/429) to signal that the provider
+// definitely rejected the request and did not execute it.
+type PermanentError interface {
+	error
+	Permanent() bool
+}
+
+func isPermanentProviderError(err error) bool {
+	var pe PermanentError
+	return errors.As(err, &pe) && pe.Permanent()
+}
+
 var (
 	// ErrNotFound is returned when an intent, refund, or saved payment method
 	// does not exist in the database.
@@ -70,8 +111,8 @@ var (
 	// not registered on Manager.
 	ErrUnknownDriver = errors.New("payments: unknown driver")
 
-	// ErrInvalidState is returned when an operation (such as Capture, Cancel,
-	// or Refund) is not valid for the intent's current status.
+	// ErrInvalidState is returned when an operation (such as Confirm, Capture,
+	// Cancel, or Refund) is not valid for the intent's current status.
 	ErrInvalidState = errors.New("payments: invalid state transition")
 
 	// ErrInvalidAmount is returned when an amount is non-positive or exceeds
@@ -81,6 +122,10 @@ var (
 	// ErrRefundExceedsCaptured is returned when a refund would exceed the
 	// captured amount remaining on the intent.
 	ErrRefundExceedsCaptured = errors.New("payments: refund exceeds captured amount")
+
+	// ErrRefundFailed is returned when retrying a Refund with an idempotency
+	// key whose previous attempt failed permanently.
+	ErrRefundFailed = errors.New("payments: refund permanently failed")
 
 	// ErrIdempotencyConflict is returned when an idempotency key is reused with
 	// different request parameters.
@@ -94,6 +139,16 @@ var (
 	// that do not correspond to a payment state change (treated as processed).
 	ErrWebhookIgnored = errors.New("payments: webhook event ignored")
 )
+
+// LineItem describes one optional order line passed to providers that itemize
+// checkout sessions (such as Klarna Payments).
+type LineItem struct {
+	Name      string
+	Quantity  int64
+	UnitPrice money.Money
+	TaxRateBP int64 // VAT rate in basis points (e.g. 2500 for 25%)
+	Total     money.Money
+}
 
 // Intent is the durable local representation of a provider payment intent.
 type Intent struct {
@@ -152,9 +207,10 @@ type SavedMethod struct {
 // Event is delivered to Manager's optional OnEvent callback when a payment
 // intent or refund changes state (including from verified webhooks).
 type Event struct {
-	Type   string // "intent.created", "intent.updated", "refund.created", "refund.updated"
-	Intent *Intent
-	Refund *Refund
+	Type           string // "intent.created", "intent.updated", "refund.created", "refund.updated"
+	PreviousStatus Status // populated on "intent.updated"
+	Intent         *Intent
+	Refund         *Refund
 }
 
 // CreateIntentRequest configures Manager.CreateIntent.
@@ -167,7 +223,19 @@ type CreateIntentRequest struct {
 	MethodID       string // optional local SavedMethod.ID or provider method ID
 	IdempotencyKey string
 	ReturnURL      string
+	Lines          []LineItem
 	Metadata       map[string]string
+}
+
+// ConfirmRequest configures Manager.Confirm (for example, confirming a Stripe
+// PaymentIntent server-side or placing a Klarna order with an authorization token).
+type ConfirmRequest struct {
+	MethodID           string // optional local SavedMethod.ID or provider method ID
+	AuthorizationToken string // e.g. Klarna Payments authorization_token
+	ReturnURL          string
+	IdempotencyKey     string
+	Lines              []LineItem
+	Metadata           map[string]string
 }
 
 // RefundRequest configures Manager.Refund.
@@ -188,7 +256,9 @@ type SaveMethodRequest struct {
 type ProviderIntent struct {
 	ProviderID     string
 	Status         Status
-	CapturedAmount int64 // minor units captured so far (0 if not yet captured)
+	CapturedAmount int64          // minor units captured so far (0 if not yet captured)
+	RefundedAmount *int64         // optional authoritative cumulative refunded minor units
+	Refunds        []WebhookRefund // optional individual refunds reported by FetchIntent
 	ClientSecret   string
 	RedirectURL    string
 	FailureCode    string
@@ -213,20 +283,23 @@ type ProviderMethod struct {
 	ExpYear          int
 }
 
+// WebhookRefund describes one refund entry reported by a webhook or FetchIntent.
+type WebhookRefund struct {
+	ProviderRefundID string
+	Status           RefundStatus
+	Amount           int64
+	FailureMessage   string
+}
+
 // WebhookUpdate is the normalized payment update extracted by Driver.ParseWebhook.
 type WebhookUpdate struct {
-	ProviderIntentID string
-	Status           Status // optional when update is refund-only
-	CapturedAmount   *int64 // optional minor units captured
-	FailureCode      string
-	FailureMessage   string
-
-	// Refund fields (optional).
-	ProviderRefundID    string
-	RefundStatus        RefundStatus
-	RefundAmount        int64
-	TotalRefundedAmount *int64 // authoritative cumulative refunded minor units if reported by provider
-	RefundFailureMsg    string
+	ProviderIntentID    string
+	Status              Status // optional when update is refund-only
+	CapturedAmount      *int64 // optional minor units captured
+	FailureCode         string
+	FailureMessage      string
+	Refunds             []WebhookRefund // individual refunds reported in the event
+	TotalRefundedAmount *int64          // cumulative refunded minor units when no individual Refunds are present
 }
 
 // Driver is the contract each payment provider (Stripe, Klarna, Swish, Fake)
@@ -234,17 +307,19 @@ type WebhookUpdate struct {
 type Driver interface {
 	Name() string
 	CreateIntent(ctx context.Context, req CreateIntentRequest, providerMethodID string) (ProviderIntent, error)
+	Confirm(ctx context.Context, providerIntentID string, req ConfirmRequest) (ProviderIntent, error)
+	FetchIntent(ctx context.Context, providerIntentID string) (ProviderIntent, error)
 	Capture(ctx context.Context, providerIntentID string, amount *money.Money, idempotencyKey string) (ProviderIntent, error)
 	Cancel(ctx context.Context, providerIntentID string, idempotencyKey string) (ProviderIntent, error)
 	Refund(ctx context.Context, providerIntentID string, amount money.Money, reason, idempotencyKey string) (ProviderRefund, error)
 	SaveMethod(ctx context.Context, req SaveMethodRequest) (ProviderMethod, error)
 	DeleteMethod(ctx context.Context, providerMethodID string) error
 	WebhookVerifier() webhook.Verifier
-	ParseWebhook(event *webhook.InboundEvent) (WebhookUpdate, error)
+	ParseWebhook(ctx context.Context, event *webhook.InboundEvent) (WebhookUpdate, error)
 }
 
-// Manager coordinates payment drivers, durable SQL state, and verified inbound
-// webhook updates.
+// Manager coordinates payment drivers, durable SQL state, reconciliation, and
+// verified inbound webhook updates.
 type Manager struct {
 	db      *sql.DB
 	dialect jobs.Dialect
@@ -370,21 +445,14 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 		req.IdempotencyKey = newID("idem")
 	}
 
-	providerMethodID := ""
-	if req.MethodID != "" {
-		if saved, err := m.getMethod(ctx, req.MethodID); err == nil {
-			if saved.Provider != driverName {
-				return nil, fmt.Errorf("%w: saved method belongs to %q, not %q", ErrInvalidState, saved.Provider, driverName)
-			}
-			providerMethodID = saved.ProviderMethodID
-		} else if errors.Is(err, ErrNotFound) {
-			providerMethodID = req.MethodID
-		} else {
-			return nil, err
-		}
+	providerMethodID, err := m.resolveMethodID(ctx, driverName, req.MethodID)
+	if err != nil {
+		return nil, err
 	}
 
-	pi, err := d.CreateIntent(ctx, req, providerMethodID)
+	driverReq := req
+	driverReq.IdempotencyKey = "create:" + req.IdempotencyKey
+	pi, err := d.CreateIntent(ctx, driverReq, providerMethodID)
 	if err != nil {
 		return nil, err
 	}
@@ -427,6 +495,138 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 
 	m.emit(ctx, Event{Type: "intent.created", Intent: cloneIntent(intent)})
 	return intent, nil
+}
+
+func (m *Manager) resolveMethodID(ctx context.Context, driverName, methodID string) (string, error) {
+	if methodID == "" {
+		return "", nil
+	}
+	saved, err := m.getMethod(ctx, methodID)
+	if err == nil {
+		if saved.Provider != driverName {
+			return "", fmt.Errorf("%w: saved method belongs to %q, not %q", ErrInvalidState, saved.Provider, driverName)
+		}
+		return saved.ProviderMethodID, nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return methodID, nil
+	}
+	return "", err
+}
+
+// Confirm confirms an existing intent (for example confirming a Stripe
+// PaymentIntent server-side or placing a Klarna order using an authorization
+// token). If the provider replaces the session ID with an order ID, ProviderID
+// is updated atomically.
+func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmRequest) (*Intent, error) {
+	intent, err := m.GetIntent(ctx, intentID)
+	if err != nil {
+		return nil, err
+	}
+	if intent.Status.IsTerminal() {
+		return nil, fmt.Errorf("%w: cannot confirm intent in status %q", ErrInvalidState, intent.Status)
+	}
+	d, err := m.driver(intent.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if req.MethodID != "" {
+		pmID, err := m.resolveMethodID(ctx, intent.Provider, req.MethodID)
+		if err != nil {
+			return nil, err
+		}
+		req.MethodID = pmID
+	}
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = "confirm:" + intent.ID
+	} else {
+		req.IdempotencyKey = "confirm:" + intent.ID + ":" + req.IdempotencyKey
+	}
+
+	pi, err := d.Confirm(ctx, intent.ProviderID, req)
+	if err != nil {
+		return nil, err
+	}
+
+	now := m.clock()
+	prevStatus := intent.Status
+	nextProviderID := intent.ProviderID
+	if pi.ProviderID != "" {
+		nextProviderID = pi.ProviderID
+	}
+	nextStatus := intent.Status
+	if canAdvanceStatus(intent.Status, pi.Status) {
+		nextStatus = pi.Status
+	}
+	nextCaptured := intent.CapturedAmount.Amount
+	if pi.CapturedAmount > nextCaptured {
+		nextCaptured = pi.CapturedAmount
+	} else if nextStatus == StatusSucceeded && nextCaptured == 0 {
+		nextCaptured = intent.Amount.Amount
+	}
+	nextRedirect := intent.RedirectURL
+	if pi.RedirectURL != "" {
+		nextRedirect = pi.RedirectURL
+	}
+
+	_, err = m.db.ExecContext(ctx, m.rebind(`
+		UPDATE tjo_payment_intents
+		SET provider_id = ?,
+		    status = ?,
+		    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
+		    redirect_url = ?,
+		    failure_code = ?,
+		    failure_message = ?,
+		    updated_at = ?
+		WHERE id = ? AND status NOT IN ('succeeded', 'canceled')`),
+		nextProviderID, string(nextStatus), nextCaptured, nextCaptured,
+		nextRedirect, pi.FailureCode, pi.FailureMessage, now, intent.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	updated, err := m.GetIntent(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	if updated.Status != prevStatus || updated.ProviderID != intent.ProviderID {
+		m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: prevStatus, Intent: cloneIntent(updated)})
+	}
+	return updated, nil
+}
+
+// Reconcile queries the provider for the authoritative state of intentID and
+// applies any missed status, capture, or refund updates monotonically.
+func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, error) {
+	intent, err := m.GetIntent(ctx, intentID)
+	if err != nil {
+		return nil, err
+	}
+	d, err := m.driver(intent.Provider)
+	if err != nil {
+		return nil, err
+	}
+	pi, err := d.FetchIntent(ctx, intent.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+
+	upd := WebhookUpdate{
+		ProviderIntentID:    intent.ProviderID,
+		Status:              pi.Status,
+		FailureCode:         pi.FailureCode,
+		FailureMessage:      pi.FailureMessage,
+		Refunds:             pi.Refunds,
+		TotalRefundedAmount: pi.RefundedAmount,
+	}
+	if pi.CapturedAmount > 0 {
+		capAmt := pi.CapturedAmount
+		upd.CapturedAmount = &capAmt
+	}
+	if err := m.applyUpdate(ctx, intent, upd); err != nil {
+		return nil, err
+	}
+	return m.GetIntent(ctx, intent.ID)
 }
 
 // GetIntent returns the stored intent by its local ID.
@@ -483,7 +683,7 @@ func (m *Manager) Capture(ctx context.Context, intentID string, amount *money.Mo
 	if err != nil {
 		return nil, err
 	}
-	idemKey := fmt.Sprintf("cap-%s-%d", intent.ID, captureAmt.Amount)
+	idemKey := fmt.Sprintf("capture:%s:%d", intent.ID, captureAmt.Amount)
 	pi, err := d.Capture(ctx, intent.ProviderID, &captureAmt, idemKey)
 	if err != nil {
 		return nil, err
@@ -516,7 +716,7 @@ func (m *Manager) Capture(ctx context.Context, intentID string, amount *money.Mo
 	if err != nil {
 		return nil, err
 	}
-	m.emit(ctx, Event{Type: "intent.updated", Intent: cloneIntent(updated)})
+	m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: StatusAuthorized, Intent: cloneIntent(updated)})
 	return updated, nil
 }
 
@@ -537,7 +737,7 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := d.Cancel(ctx, intent.ProviderID, "cancel-"+intent.ID); err != nil {
+	if _, err := d.Cancel(ctx, intent.ProviderID, "cancel:"+intent.ID); err != nil {
 		return nil, err
 	}
 
@@ -559,13 +759,19 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	if err != nil {
 		return nil, err
 	}
-	m.emit(ctx, Event{Type: "intent.updated", Intent: cloneIntent(updated)})
+	m.emit(ctx, Event{Type: "intent.updated", PreviousStatus: intent.Status, Intent: cloneIntent(updated)})
 	return updated, nil
 }
 
 // Refund issues a full or partial refund against a succeeded intent. The refund
 // amount is atomically reserved in SQL before calling the provider so concurrent
 // partial refunds can never exceed CapturedAmount.
+//
+// On a definitive provider rejection (PermanentError, such as HTTP 4xx excluding
+// 408/429), the reservation is released immediately. On an ambiguous error (such
+// as a network timeout or 5xx), the refund stays pending with its reservation
+// held so retrying Refund with the same IdempotencyKey safely asks the provider
+// again with the same account-scoped Idempotency-Key.
 func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest) (*Refund, error) {
 	intent, err := m.GetIntent(ctx, intentID)
 	if err != nil {
@@ -575,101 +781,124 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 		return nil, fmt.Errorf("%w: cannot refund intent in status %q", ErrInvalidState, intent.Status)
 	}
 
+	d, err := m.driver(intent.Provider)
+	if err != nil {
+		return nil, err
+	}
+
+	var refund *Refund
 	if req.IdempotencyKey != "" {
 		existing, err := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey)
 		if err == nil {
 			if req.Amount != nil && existing.Amount != *req.Amount {
 				return nil, ErrIdempotencyConflict
 			}
-			return existing, nil
-		}
-		if !errors.Is(err, ErrNotFound) {
+			switch existing.Status {
+			case RefundStatusSucceeded:
+				return existing, nil
+			case RefundStatusFailed, RefundStatusCanceled:
+				return existing, fmt.Errorf("%w: %s", ErrRefundFailed, existing.FailureMessage)
+			case RefundStatusPending:
+				if existing.ProviderRefundID != "" {
+					// Already accepted by an asynchronous provider (e.g. Swish).
+					return existing, nil
+				}
+				// Previous attempt hit an ambiguous error before receiving a
+				// provider_refund_id: retry the provider call with the exact
+				// same idempotency key without reserving a second time.
+				refund = existing
+			}
+		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
 	} else {
 		req.IdempotencyKey = newID("refidem")
 	}
 
-	refundAmt := money.New(intent.CapturedAmount.Amount-intent.RefundedAmount.Amount, intent.Amount.Currency)
-	if req.Amount != nil {
-		if req.Amount.Currency != intent.Amount.Currency {
-			return nil, fmt.Errorf("%w: %s and %s", money.ErrCurrencyMismatch, intent.Amount.Currency, req.Amount.Currency)
-		}
-		if req.Amount.Amount <= 0 {
-			return nil, fmt.Errorf("%w: refund amount must be positive", ErrInvalidAmount)
-		}
-		refundAmt = *req.Amount
-	}
-	if refundAmt.Amount <= 0 {
-		return nil, fmt.Errorf("%w: nothing remaining to refund", ErrRefundExceedsCaptured)
-	}
-
-	d, err := m.driver(intent.Provider)
-	if err != nil {
-		return nil, err
-	}
-
-	now := m.clock()
-	refund := &Refund{
-		ID:             newID("re"),
-		IntentID:       intent.ID,
-		Provider:       intent.Provider,
-		IdempotencyKey: req.IdempotencyKey,
-		Amount:         refundAmt,
-		Reason:         req.Reason,
-		Status:         RefundStatusPending,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
-
-	// Atomically reserve the refund amount so concurrent partial refunds cannot
-	// exceed captured_amount.
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	res, err := tx.ExecContext(ctx, m.rebind(`
-		UPDATE tjo_payment_intents
-		SET refunded_amount = refunded_amount + ?, updated_at = ?
-		WHERE id = ? AND status = ? AND refunded_amount + ? <= captured_amount`),
-		refundAmt.Amount, now, intent.ID, string(StatusSucceeded), refundAmt.Amount,
-	)
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		_ = tx.Rollback()
-		return nil, ErrRefundExceedsCaptured
-	}
-	_, err = tx.ExecContext(ctx, m.rebind(`
-		INSERT INTO tjo_payment_refunds
-			(id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at)
-		VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, '', ?, ?)`),
-		refund.ID, refund.IntentID, refund.Provider, refund.IdempotencyKey,
-		refund.Amount.Amount, refund.Amount.Currency, refund.Reason, string(refund.Status),
-		refund.CreatedAt, refund.UpdatedAt,
-	)
-	if err != nil {
-		_ = tx.Rollback()
-		if isUniqueViolation(err) {
-			if existing, lookupErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); lookupErr == nil {
-				return existing, nil
+	if refund == nil {
+		refundAmt := money.New(intent.CapturedAmount.Amount-intent.RefundedAmount.Amount, intent.Amount.Currency)
+		if req.Amount != nil {
+			if req.Amount.Currency != intent.Amount.Currency {
+				return nil, fmt.Errorf("%w: %s and %s", money.ErrCurrencyMismatch, intent.Amount.Currency, req.Amount.Currency)
 			}
+			if req.Amount.Amount <= 0 {
+				return nil, fmt.Errorf("%w: refund amount must be positive", ErrInvalidAmount)
+			}
+			refundAmt = *req.Amount
 		}
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+		if refundAmt.Amount <= 0 {
+			return nil, fmt.Errorf("%w: nothing remaining to refund", ErrRefundExceedsCaptured)
+		}
+
+		now := m.clock()
+		refund = &Refund{
+			ID:             newID("re"),
+			IntentID:       intent.ID,
+			Provider:       intent.Provider,
+			IdempotencyKey: req.IdempotencyKey,
+			Amount:         refundAmt,
+			Reason:         req.Reason,
+			Status:         RefundStatusPending,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+
+		// Atomically reserve the refund amount so concurrent partial refunds
+		// cannot exceed captured_amount.
+		tx, err := m.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		res, err := tx.ExecContext(ctx, m.rebind(`
+			UPDATE tjo_payment_intents
+			SET refunded_amount = refunded_amount + ?, updated_at = ?
+			WHERE id = ? AND status = ? AND refunded_amount + ? <= captured_amount`),
+			refundAmt.Amount, now, intent.ID, string(StatusSucceeded), refundAmt.Amount,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			_ = tx.Rollback()
+			return nil, ErrRefundExceedsCaptured
+		}
+		_, err = tx.ExecContext(ctx, m.rebind(`
+			INSERT INTO tjo_payment_refunds
+				(id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at)
+			VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, '', ?, ?)`),
+			refund.ID, refund.IntentID, refund.Provider, refund.IdempotencyKey,
+			refund.Amount.Amount, refund.Amount.Currency, refund.Reason, string(refund.Status),
+			refund.CreatedAt, refund.UpdatedAt,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			if isUniqueViolation(err) {
+				if existing, lookupErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); lookupErr == nil {
+					return existing, nil
+				}
+			}
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 	}
 
 	// Call the provider outside the SQL transaction so DB connections are never
-	// held across network round-trips.
-	pr, err := d.Refund(ctx, intent.ProviderID, refundAmt, req.Reason, req.IdempotencyKey)
+	// held across network round-trips. Scope the idempotency key to the intent
+	// so keys never collide account-wide at providers such as Stripe.
+	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
+	pr, err := d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
 	if err != nil {
-		// Release the reservation on provider error.
-		m.releaseFailedRefund(ctx, refund, err.Error())
+		if isPermanentProviderError(err) {
+			// Definitive provider rejection: release the reservation safely even
+			// if the caller's request context is already canceled.
+			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, err.Error())
+		}
+		// On an ambiguous error (timeout, network error, 5xx), keep the refund
+		// pending and reservation held so a same-key retry asks the provider again.
 		return nil, err
 	}
 
@@ -684,7 +913,7 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	refund.UpdatedAt = updatedAt
 
 	if finalStatus == RefundStatusFailed || finalStatus == RefundStatusCanceled {
-		m.releaseFailedRefund(ctx, refund, pr.FailureMessage)
+		m.releaseFailedRefund(context.WithoutCancel(ctx), refund, pr.FailureMessage)
 	} else {
 		_, err = m.db.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_refunds
@@ -695,9 +924,15 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 		if err != nil {
 			if isUniqueViolation(err) && refund.ProviderRefundID != "" {
 				// A provider webhook already recorded this provider_refund_id while
-				// the HTTP call was returning; drop our placeholder row and return
-				// the webhook-recorded refund without double-counting.
-				_, _ = m.db.ExecContext(ctx, m.rebind(`DELETE FROM tjo_payment_refunds WHERE id = ?`), refund.ID)
+				// the HTTP call was returning; remove our placeholder row and
+				// recompute refunded_amount from tjo_payment_refunds.
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if tx, txErr := m.db.BeginTx(cleanupCtx, nil); txErr == nil {
+					_, _ = tx.ExecContext(cleanupCtx, m.rebind(`DELETE FROM tjo_payment_refunds WHERE id = ?`), refund.ID)
+					_ = m.recomputeRefundedTx(cleanupCtx, tx, intent.ID, m.clock())
+					_ = tx.Commit()
+				}
 				if existing, lookupErr := m.getRefundByProviderID(ctx, intent.Provider, refund.ProviderRefundID); lookupErr == nil {
 					return existing, nil
 				}
@@ -712,25 +947,38 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 }
 
 func (m *Manager) releaseFailedRefund(ctx context.Context, refund *Refund, reason string) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	now := m.clock()
-	tx, err := m.db.BeginTx(ctx, nil)
+	tx, err := m.db.BeginTx(cctx, nil)
 	if err != nil {
 		return
 	}
-	_, _ = tx.ExecContext(ctx, m.rebind(`
-		UPDATE tjo_payment_intents
-		SET refunded_amount = CASE WHEN refunded_amount >= ? THEN refunded_amount - ? ELSE 0 END,
-		    updated_at = ?
-		WHERE id = ?`),
-		refund.Amount.Amount, refund.Amount.Amount, now, refund.IntentID,
-	)
-	_, _ = tx.ExecContext(ctx, m.rebind(`
+	_, _ = tx.ExecContext(cctx, m.rebind(`
 		UPDATE tjo_payment_refunds
 		SET provider_refund_id = ?, status = ?, failure_message = ?, updated_at = ?
 		WHERE id = ?`),
 		nullString(refund.ProviderRefundID), string(RefundStatusFailed), reason, now, refund.ID,
 	)
+	_ = m.recomputeRefundedTx(cctx, tx, refund.IntentID, now)
 	_ = tx.Commit()
+}
+
+// recomputeRefundedTx derives tjo_payment_intents.refunded_amount directly from
+// active (pending or succeeded) rows in tjo_payment_refunds so totals never drift.
+func (m *Manager) recomputeRefundedTx(ctx context.Context, tx *sql.Tx, intentID string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, m.rebind(`
+		UPDATE tjo_payment_intents
+		SET refunded_amount = (
+		        SELECT COALESCE(SUM(amount), 0)
+		        FROM tjo_payment_refunds
+		        WHERE intent_id = ? AND status IN ('pending', 'succeeded')
+		    ),
+		    updated_at = ?
+		WHERE id = ?`),
+		intentID, now, intentID,
+	)
+	return err
 }
 
 // ListRefunds returns all refunds recorded for intentID, oldest first.
@@ -865,12 +1113,14 @@ func (m *Manager) WebhookHandler(driverName string, inbound *webhook.Inbound, op
 
 // ApplyWebhook parses a verified inbound webhook event with driverName and
 // applies monotonic state and refund updates to the local payment tables.
+// If the referenced intent does not yet exist locally, ErrNotFound is returned
+// so webhook.Inbound retries with backoff rather than silently acknowledging it.
 func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webhook.InboundEvent) error {
 	d, err := m.driver(driverName)
 	if err != nil {
 		return err
 	}
-	upd, err := d.ParseWebhook(ev)
+	upd, err := d.ParseWebhook(ctx, ev)
 	if errors.Is(err, ErrWebhookIgnored) {
 		return nil
 	}
@@ -883,24 +1133,25 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 
 	intent, err := m.GetIntentByProviderID(ctx, driverName, upd.ProviderIntentID)
 	if errors.Is(err, ErrNotFound) {
-		m.logger.Warn("payments: webhook for unknown intent ignored",
-			"provider", driverName, "provider_intent_id", upd.ProviderIntentID, "event_type", ev.EventType)
-		return nil
+		return fmt.Errorf("%w: provider %q intent %q (event %s)", ErrNotFound, driverName, upd.ProviderIntentID, ev.EventType)
 	}
 	if err != nil {
 		return err
 	}
+	return m.applyUpdate(ctx, intent, upd)
+}
 
+func (m *Manager) applyUpdate(ctx context.Context, intent *Intent, upd WebhookUpdate) error {
 	now := m.clock()
+	prevStatus := intent.Status
+	driverName := intent.Provider
+
 	nextStatus := intent.Status
-	nextCaptured := intent.CapturedAmount.Amount
 	nextFailCode := intent.FailureCode
 	nextFailMsg := intent.FailureMessage
-	changedIntent := false
+	statusChanged := false
 
-	// Monotonic status transition: never downgrade a terminal intent (succeeded
-	// or canceled) when an earlier webhook arrives out of order.
-	if upd.Status != "" && !intent.Status.IsTerminal() && upd.Status != intent.Status {
+	if canAdvanceStatus(intent.Status, upd.Status) {
 		nextStatus = upd.Status
 		if upd.Status == StatusSucceeded || upd.Status == StatusAuthorized {
 			nextFailCode = ""
@@ -909,46 +1160,53 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 			nextFailCode = upd.FailureCode
 			nextFailMsg = upd.FailureMessage
 		}
-		changedIntent = true
+		statusChanged = true
 	}
 
+	nextCaptured := intent.CapturedAmount.Amount
+	capturedChanged := false
 	if upd.CapturedAmount != nil && *upd.CapturedAmount > nextCaptured {
 		nextCaptured = *upd.CapturedAmount
-		changedIntent = true
+		capturedChanged = true
 	} else if nextStatus == StatusSucceeded && nextCaptured == 0 {
 		nextCaptured = intent.Amount.Amount
-		changedIntent = true
+		capturedChanged = true
 	}
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 
 	var (
 		updatedRefund *Refund
-		refundDelta   int64
-		refundFloor   int64
+		refundsTouched bool
 	)
-	if upd.ProviderRefundID != "" {
-		existing, rErr := m.getRefundByProviderID(ctx, driverName, upd.ProviderRefundID)
+
+	for _, wr := range upd.Refunds {
+		if wr.ProviderRefundID == "" {
+			continue
+		}
+		existing, rErr := m.getRefundByProviderIDTx(ctx, tx, driverName, wr.ProviderRefundID)
 		if errors.Is(rErr, ErrNotFound) {
-			refStatus := upd.RefundStatus
+			refStatus := wr.Status
 			if refStatus == "" {
 				refStatus = RefundStatusSucceeded
-			}
-			refAmt := upd.RefundAmount
-			if refAmt <= 0 && upd.TotalRefundedAmount != nil && *upd.TotalRefundedAmount > intent.RefundedAmount.Amount {
-				refAmt = *upd.TotalRefundedAmount - intent.RefundedAmount.Amount
 			}
 			rec := &Refund{
 				ID:               newID("re"),
 				IntentID:         intent.ID,
 				Provider:         driverName,
-				ProviderRefundID: upd.ProviderRefundID,
-				IdempotencyKey:   "wh-" + upd.ProviderRefundID,
-				Amount:           money.New(refAmt, intent.Amount.Currency),
+				ProviderRefundID: wr.ProviderRefundID,
+				IdempotencyKey:   "wh-" + wr.ProviderRefundID,
+				Amount:           money.New(wr.Amount, intent.Amount.Currency),
 				Status:           refStatus,
-				FailureMessage:   upd.RefundFailureMsg,
+				FailureMessage:   wr.FailureMessage,
 				CreatedAt:        now,
 				UpdatedAt:        now,
 			}
-			_, insErr := m.db.ExecContext(ctx, m.rebind(`
+			_, insErr := tx.ExecContext(ctx, m.rebind(`
 				INSERT INTO tjo_payment_refunds
 					(id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`),
@@ -958,68 +1216,59 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 			)
 			if insErr == nil {
 				updatedRefund = rec
-				if upd.TotalRefundedAmount == nil && refStatus != RefundStatusFailed && refStatus != RefundStatusCanceled {
-					refundDelta += refAmt
-					changedIntent = true
-				}
+				refundsTouched = true
 			} else if !isUniqueViolation(insErr) {
 				return insErr
 			}
 		} else if rErr == nil {
-			refStatus := upd.RefundStatus
-			if refStatus != "" && existing.Status != refStatus && existing.Status != RefundStatusSucceeded {
-				res, err := m.db.ExecContext(ctx, m.rebind(`
+			// Allow pending -> succeeded/failed/canceled AND succeeded -> failed/canceled
+			// (bank/ACH refunds can fail after initially appearing succeeded).
+			if wr.Status != "" && existing.Status != wr.Status && canTransitionRefund(existing.Status, wr.Status) {
+				_, err := tx.ExecContext(ctx, m.rebind(`
 					UPDATE tjo_payment_refunds
 					SET status = ?, failure_message = ?, updated_at = ?
-					WHERE id = ? AND status = ?`),
-					string(refStatus), upd.RefundFailureMsg, now, existing.ID, string(existing.Status),
+					WHERE id = ?`),
+					string(wr.Status), wr.FailureMessage, now, existing.ID,
 				)
 				if err != nil {
 					return err
 				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					if (refStatus == RefundStatusFailed || refStatus == RefundStatusCanceled) && existing.Status == RefundStatusPending {
-						refundDelta -= existing.Amount.Amount
-						changedIntent = true
-					}
-					existing.Status = refStatus
-					existing.FailureMessage = upd.RefundFailureMsg
-					existing.UpdatedAt = now
-					updatedRefund = existing
-				}
+				existing.Status = wr.Status
+				existing.FailureMessage = wr.FailureMessage
+				existing.UpdatedAt = now
+				updatedRefund = existing
+				refundsTouched = true
 			}
 		} else {
 			return rErr
 		}
 	}
 
-	if upd.TotalRefundedAmount != nil && *upd.TotalRefundedAmount > intent.RefundedAmount.Amount {
-		refundFloor = *upd.TotalRefundedAmount
-		changedIntent = true
-	}
-
-	if changedIntent {
-		// Apply monotonic SQL updates directly against current row values so a
-		// concurrent Refund reservation or terminal status transition can never
-		// be clobbered by a stale read. failure_code/failure_message appear
-		// before status so MySQL/MariaDB evaluate the CASE against the pre-update
-		// status column.
-		_, err = m.db.ExecContext(ctx, m.rebind(`
+	if statusChanged || capturedChanged {
+		nextRank := statusRank(nextStatus)
+		// Enforce monotonic status rank in SQL as well as Go so racing workers
+		// can never move an intent backwards. failure_code/failure_message come
+		// before status so MySQL/MariaDB evaluate CASE against the pre-update status.
+		statusRankExpr := `CASE status
+			WHEN 'pending' THEN 1
+			WHEN 'requires_action' THEN 2
+			WHEN 'failed' THEN 3
+			WHEN 'authorized' THEN 4
+			WHEN 'succeeded' THEN 5
+			WHEN 'canceled' THEN 5
+			ELSE 0 END`
+		_, err = tx.ExecContext(ctx, m.rebind(`
 			UPDATE tjo_payment_intents
-			SET failure_code = CASE WHEN status IN ('succeeded', 'canceled') THEN failure_code ELSE ? END,
-			    failure_message = CASE WHEN status IN ('succeeded', 'canceled') THEN failure_message ELSE ? END,
-			    status = CASE WHEN status IN ('succeeded', 'canceled') THEN status ELSE ? END,
+			SET failure_code = CASE WHEN `+statusRankExpr+` >= ? THEN failure_code ELSE ? END,
+			    failure_message = CASE WHEN `+statusRankExpr+` >= ? THEN failure_message ELSE ? END,
+			    status = CASE WHEN `+statusRankExpr+` >= ? THEN status ELSE ? END,
 			    captured_amount = CASE WHEN ? > captured_amount THEN ? ELSE captured_amount END,
-			    refunded_amount = CASE
-			        WHEN refunded_amount + ? < 0 THEN 0
-			        WHEN ? > refunded_amount + ? THEN ?
-			        ELSE refunded_amount + ?
-			    END,
 			    updated_at = ?
 			WHERE id = ?`),
-			nextFailCode, nextFailMsg, string(nextStatus),
+			nextRank, nextFailCode,
+			nextRank, nextFailMsg,
+			nextRank, string(nextStatus),
 			nextCaptured, nextCaptured,
-			refundDelta, refundFloor, refundDelta, refundFloor, refundDelta,
 			now, intent.ID,
 		)
 		if err != nil {
@@ -1027,16 +1276,69 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 		}
 	}
 
+	if refundsTouched {
+		if err := m.recomputeRefundedTx(ctx, tx, intent.ID, now); err != nil {
+			return err
+		}
+	} else if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
+		// Total-only charge.refunded webhook (no individual refund rows): raise
+		// refunded_amount to max(tracked_sum, reported_total) without ever
+		// double-counting when individual refund.updated events arrive later.
+		_, err = tx.ExecContext(ctx, m.rebind(`
+			UPDATE tjo_payment_intents
+			SET refunded_amount = CASE
+			        WHEN ? > (SELECT COALESCE(SUM(amount), 0) FROM tjo_payment_refunds WHERE intent_id = ? AND status IN ('pending', 'succeeded'))
+			             AND ? > refunded_amount
+			        THEN ?
+			        ELSE refunded_amount
+			    END,
+			    updated_at = ?
+			WHERE id = ?`),
+			*upd.TotalRefundedAmount, intent.ID, *upd.TotalRefundedAmount, *upd.TotalRefundedAmount,
+			now, intent.ID,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
 	latest, err := m.GetIntent(ctx, intent.ID)
 	if err != nil {
 		return err
 	}
-	if changedIntent {
-		m.emit(ctx, Event{Type: "intent.updated", Intent: cloneIntent(latest), Refund: cloneRefund(updatedRefund)})
-	} else if updatedRefund != nil {
-		m.emit(ctx, Event{Type: "refund.updated", Intent: cloneIntent(latest), Refund: cloneRefund(updatedRefund)})
+	if statusChanged || capturedChanged {
+		m.emit(ctx, Event{
+			Type:           "intent.updated",
+			PreviousStatus: prevStatus,
+			Intent:         cloneIntent(latest),
+			Refund:         cloneRefund(updatedRefund),
+		})
+	} else if updatedRefund != nil || (len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil) {
+		m.emit(ctx, Event{
+			Type:   "refund.updated",
+			Intent: cloneIntent(latest),
+			Refund: cloneRefund(updatedRefund),
+		})
 	}
 	return nil
+}
+
+func canTransitionRefund(current, next RefundStatus) bool {
+	if current == next {
+		return false
+	}
+	switch current {
+	case RefundStatusPending:
+		return next == RefundStatusSucceeded || next == RefundStatusFailed || next == RefundStatusCanceled
+	case RefundStatusSucceeded:
+		return next == RefundStatusFailed || next == RefundStatusCanceled
+	default:
+		return false
+	}
 }
 
 func newID(prefix string) string {

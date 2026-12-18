@@ -545,6 +545,18 @@ func (m *Manager) getRefundByProviderID(ctx context.Context, provider, provRefun
 	return r, err
 }
 
+func (m *Manager) getRefundByProviderIDTx(ctx context.Context, tx *sql.Tx, provider, provRefundID string) (*Refund, error) {
+	row := tx.QueryRowContext(ctx, m.rebind(`
+		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		FROM tjo_payment_refunds
+		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
+	r, err := scanRefund(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
 func (m *Manager) getMethod(ctx context.Context, id string) (*SavedMethod, error) {
 	return m.queryOneMethod(ctx, `
 		SELECT id, provider, provider_method_id, customer_id, type, brand, last4, exp_month, exp_year, created_at

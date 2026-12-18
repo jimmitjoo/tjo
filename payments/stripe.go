@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	defaultStripeBaseURL = "https://api.stripe.com"
-	maxStripeResponse    = 2 << 20 // 2 MiB
+	defaultStripeBaseURL    = "https://api.stripe.com"
+	defaultStripeAPIVersion = "2024-06-20"
+	maxStripeResponse       = 2 << 20 // 2 MiB
 )
 
 // StripeError represents an error returned by the Stripe HTTP API.
@@ -36,6 +38,14 @@ func (e *StripeError) Error() string {
 	return fmt.Sprintf("payments/stripe: HTTP %d (%s): %s", e.HTTPStatus, e.Type, e.Message)
 }
 
+// Permanent reports whether Stripe definitely rejected the request without
+// executing it (HTTP 4xx except 408 Request Timeout and 429 Too Many Requests).
+func (e *StripeError) Permanent() bool {
+	return e.HTTPStatus >= 400 && e.HTTPStatus < 500 &&
+		e.HTTPStatus != http.StatusRequestTimeout &&
+		e.HTTPStatus != http.StatusTooManyRequests
+}
+
 // StripeOption configures NewStripeDriver.
 type StripeOption func(*StripeDriver)
 
@@ -44,6 +54,16 @@ func WithStripeBaseURL(baseURL string) StripeOption {
 	return func(d *StripeDriver) {
 		if baseURL != "" {
 			d.baseURL = strings.TrimRight(baseURL, "/")
+		}
+	}
+}
+
+// WithStripeAPIVersion overrides the pinned Stripe-Version header
+// (default "2024-06-20").
+func WithStripeAPIVersion(version string) StripeOption {
+	return func(d *StripeDriver) {
+		if strings.TrimSpace(version) != "" {
+			d.apiVersion = strings.TrimSpace(version)
 		}
 	}
 }
@@ -74,6 +94,7 @@ func WithStripeWebhookSecrets(secrets ...string) StripeOption {
 type StripeDriver struct {
 	apiKey         string
 	baseURL        string
+	apiVersion     string
 	client         *http.Client
 	webhookSecrets []string
 }
@@ -84,9 +105,10 @@ func NewStripeDriver(secretKey string, opts ...StripeOption) (*StripeDriver, err
 		return nil, errors.New("payments/stripe: secret key is required")
 	}
 	d := &StripeDriver{
-		apiKey:  secretKey,
-		baseURL: defaultStripeBaseURL,
-		client:  httpclient.New(),
+		apiKey:     secretKey,
+		baseURL:    defaultStripeBaseURL,
+		apiVersion: defaultStripeAPIVersion,
+		client:     httpclient.New(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -98,6 +120,35 @@ func NewStripeDriver(secretKey string, opts ...StripeOption) (*StripeDriver, err
 
 // Name returns "stripe".
 func (d *StripeDriver) Name() string { return "stripe" }
+
+// stripeAmountMultiplier returns the conversion factor between money.Money's
+// ISO 4217 minor units and Stripe's wire amount. Stripe treats ISK and UGX as
+// two-decimal currencies ("to charge 5 ISK, provide 500") even though ISO 4217
+// and package money give them zero minor units.
+func stripeAmountMultiplier(currency string) int64 {
+	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "ISK", "UGX":
+		return 100
+	default:
+		return 1
+	}
+}
+
+func toStripeAmount(m money.Money) (int64, error) {
+	mult := stripeAmountMultiplier(m.Currency)
+	if mult == 1 {
+		return m.Amount, nil
+	}
+	if m.Amount > math.MaxInt64/mult || m.Amount < math.MinInt64/mult {
+		return 0, money.ErrOverflow
+	}
+	return m.Amount * mult, nil
+}
+
+func fromStripeAmount(stripeAmt int64, currency string) int64 {
+	mult := stripeAmountMultiplier(currency)
+	return stripeAmt / mult
+}
 
 type stripePaymentIntent struct {
 	ID               string `json:"id"`
@@ -116,11 +167,13 @@ type stripePaymentIntent struct {
 			URL string `json:"url"`
 		} `json:"redirect_to_url"`
 	} `json:"next_action"`
+	LatestCharge json.RawMessage `json:"latest_charge"`
 }
 
 type stripeRefund struct {
 	ID            string `json:"id"`
 	Amount        int64  `json:"amount"`
+	Currency      string `json:"currency"`
 	Status        string `json:"status"`
 	PaymentIntent string `json:"payment_intent"`
 	FailureReason string `json:"failure_reason"`
@@ -138,8 +191,12 @@ type stripePaymentMethod struct {
 }
 
 func (d *StripeDriver) CreateIntent(ctx context.Context, req CreateIntentRequest, providerMethodID string) (ProviderIntent, error) {
+	stripeAmt, err := toStripeAmount(req.Amount)
+	if err != nil {
+		return ProviderIntent{}, err
+	}
 	form := url.Values{}
-	form.Set("amount", strconv.FormatInt(req.Amount.Amount, 10))
+	form.Set("amount", strconv.FormatInt(stripeAmt, 10))
 	form.Set("currency", strings.ToLower(req.Amount.Currency))
 	if req.CaptureMode == CaptureManual {
 		form.Set("capture_method", "manual")
@@ -169,10 +226,67 @@ func (d *StripeDriver) CreateIntent(ctx context.Context, req CreateIntentRequest
 	return mapStripeIntent(pi), nil
 }
 
+func (d *StripeDriver) Confirm(ctx context.Context, providerIntentID string, req ConfirmRequest) (ProviderIntent, error) {
+	form := url.Values{}
+	if req.MethodID != "" {
+		form.Set("payment_method", req.MethodID)
+	}
+	if req.ReturnURL != "" {
+		form.Set("return_url", req.ReturnURL)
+	}
+	var pi stripePaymentIntent
+	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "/confirm"
+	if err := d.doForm(ctx, http.MethodPost, endpoint, form, req.IdempotencyKey, &pi); err != nil {
+		return ProviderIntent{}, err
+	}
+	return mapStripeIntent(pi), nil
+}
+
+func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string) (ProviderIntent, error) {
+	var pi stripePaymentIntent
+	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "?expand[]=latest_charge"
+	if err := d.doForm(ctx, http.MethodGet, endpoint, nil, "", &pi); err != nil {
+		return ProviderIntent{}, err
+	}
+	out := mapStripeIntent(pi)
+	// When latest_charge is expanded as an object, surface refund state for Reconcile.
+	if len(pi.LatestCharge) > 0 && pi.LatestCharge[0] == '{' {
+		var ch stripeChargeObject
+		if err := json.Unmarshal(pi.LatestCharge, &ch); err == nil {
+			cur := ch.Currency
+			if cur == "" {
+				cur = pi.Currency
+			}
+			if ch.Refunds != nil && len(ch.Refunds.Data) > 0 {
+				for _, sr := range ch.Refunds.Data {
+					rc := sr.Currency
+					if rc == "" {
+						rc = cur
+					}
+					out.Refunds = append(out.Refunds, WebhookRefund{
+						ProviderRefundID: sr.ID,
+						Status:           mapStripeRefundStatus(sr.Status),
+						Amount:           fromStripeAmount(sr.Amount, rc),
+						FailureMessage:   sr.FailureReason,
+					})
+				}
+			} else if ch.AmountRefunded > 0 {
+				refAmt := fromStripeAmount(ch.AmountRefunded, cur)
+				out.RefundedAmount = &refAmt
+			}
+		}
+	}
+	return out, nil
+}
+
 func (d *StripeDriver) Capture(ctx context.Context, providerIntentID string, amount *money.Money, idempotencyKey string) (ProviderIntent, error) {
 	form := url.Values{}
 	if amount != nil {
-		form.Set("amount_to_capture", strconv.FormatInt(amount.Amount, 10))
+		stripeAmt, err := toStripeAmount(*amount)
+		if err != nil {
+			return ProviderIntent{}, err
+		}
+		form.Set("amount_to_capture", strconv.FormatInt(stripeAmt, 10))
 	}
 	var pi stripePaymentIntent
 	endpoint := "/v1/payment_intents/" + url.PathEscape(providerIntentID) + "/capture"
@@ -192,9 +306,13 @@ func (d *StripeDriver) Cancel(ctx context.Context, providerIntentID string, idem
 }
 
 func (d *StripeDriver) Refund(ctx context.Context, providerIntentID string, amount money.Money, reason, idempotencyKey string) (ProviderRefund, error) {
+	stripeAmt, err := toStripeAmount(amount)
+	if err != nil {
+		return ProviderRefund{}, err
+	}
 	form := url.Values{}
 	form.Set("payment_intent", providerIntentID)
-	form.Set("amount", strconv.FormatInt(amount.Amount, 10))
+	form.Set("amount", strconv.FormatInt(stripeAmt, 10))
 	switch reason {
 	case "duplicate", "fraudulent", "requested_by_customer":
 		form.Set("reason", reason)
@@ -208,10 +326,14 @@ func (d *StripeDriver) Refund(ctx context.Context, providerIntentID string, amou
 	if err := d.doForm(ctx, http.MethodPost, "/v1/refunds", form, idempotencyKey, &sr); err != nil {
 		return ProviderRefund{}, err
 	}
+	cur := sr.Currency
+	if cur == "" {
+		cur = amount.Currency
+	}
 	return ProviderRefund{
 		ProviderRefundID: sr.ID,
 		Status:           mapStripeRefundStatus(sr.Status),
-		Amount:           sr.Amount,
+		Amount:           fromStripeAmount(sr.Amount, cur),
 		FailureMessage:   sr.FailureReason,
 	}, nil
 }
@@ -263,13 +385,14 @@ type stripeWebhookEnvelope struct {
 
 type stripeChargeObject struct {
 	PaymentIntent  string `json:"payment_intent"`
+	Currency       string `json:"currency"`
 	AmountRefunded int64  `json:"amount_refunded"`
 	Refunds        *struct {
 		Data []stripeRefund `json:"data"`
 	} `json:"refunds"`
 }
 
-func (d *StripeDriver) ParseWebhook(ev *webhook.InboundEvent) (WebhookUpdate, error) {
+func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent) (WebhookUpdate, error) {
 	if ev == nil {
 		return WebhookUpdate{}, errors.New("payments/stripe: nil webhook event")
 	}
@@ -296,18 +419,20 @@ func (d *StripeDriver) ParseWebhook(ev *webhook.InboundEvent) (WebhookUpdate, er
 			FailureCode:      mapped.FailureCode,
 			FailureMessage:   mapped.FailureMessage,
 		}
-		if env.Type == "payment_intent.succeeded" {
+		switch env.Type {
+		case "payment_intent.succeeded":
 			upd.Status = StatusSucceeded
-			capAmt := pi.AmountReceived
-			if capAmt <= 0 {
-				capAmt = pi.Amount
+			rawCap := pi.AmountReceived
+			if rawCap <= 0 {
+				rawCap = pi.Amount
 			}
+			capAmt := fromStripeAmount(rawCap, pi.Currency)
 			upd.CapturedAmount = &capAmt
-		} else if env.Type == "payment_intent.amount_capturable_updated" {
+		case "payment_intent.amount_capturable_updated":
 			upd.Status = StatusAuthorized
-		} else if env.Type == "payment_intent.payment_failed" {
+		case "payment_intent.payment_failed":
 			upd.Status = StatusFailed
-		} else if env.Type == "payment_intent.canceled" {
+		case "payment_intent.canceled":
 			upd.Status = StatusCanceled
 		}
 		return upd, nil
@@ -320,21 +445,29 @@ func (d *StripeDriver) ParseWebhook(ev *webhook.InboundEvent) (WebhookUpdate, er
 		if ch.PaymentIntent == "" {
 			return WebhookUpdate{}, ErrWebhookIgnored
 		}
-		totalRef := ch.AmountRefunded
 		upd := WebhookUpdate{
-			ProviderIntentID:    ch.PaymentIntent,
-			TotalRefundedAmount: &totalRef,
+			ProviderIntentID: ch.PaymentIntent,
 		}
 		if ch.Refunds != nil && len(ch.Refunds.Data) > 0 {
-			latest := ch.Refunds.Data[0]
-			upd.ProviderRefundID = latest.ID
-			upd.RefundStatus = mapStripeRefundStatus(latest.Status)
-			upd.RefundAmount = latest.Amount
-			upd.RefundFailureMsg = latest.FailureReason
+			for _, sr := range ch.Refunds.Data {
+				cur := sr.Currency
+				if cur == "" {
+					cur = ch.Currency
+				}
+				upd.Refunds = append(upd.Refunds, WebhookRefund{
+					ProviderRefundID: sr.ID,
+					Status:           mapStripeRefundStatus(sr.Status),
+					Amount:           fromStripeAmount(sr.Amount, cur),
+					FailureMessage:   sr.FailureReason,
+				})
+			}
+		} else {
+			totalRef := fromStripeAmount(ch.AmountRefunded, ch.Currency)
+			upd.TotalRefundedAmount = &totalRef
 		}
 		return upd, nil
 
-	case "refund.updated", "charge.refund.updated":
+	case "refund.updated", "refund.failed", "charge.refund.updated":
 		var sr stripeRefund
 		if err := json.Unmarshal(env.Data.Object, &sr); err != nil {
 			return WebhookUpdate{}, fmt.Errorf("payments/stripe: decode refund: %w", err)
@@ -342,12 +475,18 @@ func (d *StripeDriver) ParseWebhook(ev *webhook.InboundEvent) (WebhookUpdate, er
 		if sr.PaymentIntent == "" {
 			return WebhookUpdate{}, ErrWebhookIgnored
 		}
+		st := mapStripeRefundStatus(sr.Status)
+		if env.Type == "refund.failed" {
+			st = RefundStatusFailed
+		}
 		return WebhookUpdate{
 			ProviderIntentID: sr.PaymentIntent,
-			ProviderRefundID: sr.ID,
-			RefundStatus:     mapStripeRefundStatus(sr.Status),
-			RefundAmount:     sr.Amount,
-			RefundFailureMsg: sr.FailureReason,
+			Refunds: []WebhookRefund{{
+				ProviderRefundID: sr.ID,
+				Status:           st,
+				Amount:           fromStripeAmount(sr.Amount, sr.Currency),
+				FailureMessage:   sr.FailureReason,
+			}},
 		}, nil
 
 	default:
@@ -365,6 +504,9 @@ func (d *StripeDriver) doForm(ctx context.Context, method, path string, form url
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+d.apiKey)
+	if d.apiVersion != "" {
+		req.Header.Set("Stripe-Version", d.apiVersion)
+	}
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
@@ -416,7 +558,7 @@ func mapStripeIntent(pi stripePaymentIntent) ProviderIntent {
 	out := ProviderIntent{
 		ProviderID:     pi.ID,
 		Status:         mapStripeStatus(pi.Status),
-		CapturedAmount: pi.AmountReceived,
+		CapturedAmount: fromStripeAmount(pi.AmountReceived, pi.Currency),
 		ClientSecret:   pi.ClientSecret,
 	}
 	if pi.LastPaymentError != nil {

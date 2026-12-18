@@ -84,8 +84,19 @@ refund, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
 
 `Refund` atomically reserves the refund amount in SQL before calling the
 provider, so concurrent partial refunds can never exceed `CapturedAmount`
-(`payments.ErrRefundExceedsCaptured`). If the provider rejects the refund, the
-reservation is rolled back automatically.
+(`payments.ErrRefundExceedsCaptured`). If the provider definitively rejects
+the refund (`PermanentError`, such as HTTP 4xx excluding 408/429), the
+reservation is released automatically. On an ambiguous error (timeout, network
+error, or 5xx), the refund stays `pending` with its reservation held so
+retrying `Refund` with the same `IdempotencyKey` safely asks the provider
+again with the exact same account-scoped `Idempotency-Key`.
+
+### Confirming and reconciling intents
+
+Use `mgr.Confirm(ctx, intent.ID, payments.ConfirmRequest{...})` to confirm a
+payment server-side (or place an order with a Klarna authorization token), and
+`mgr.Reconcile(ctx, intent.ID)` to fetch authoritative state from the provider
+via `Driver.FetchIntent` when a webhook was missed or delayed.
 
 ## Saved payment methods
 
@@ -100,10 +111,11 @@ err = mgr.DeleteMethod(ctx, pm.ID)
 
 ## Testing
 
-Use `payments.NewFakeDriver()` in unit and integration tests (and in local
-development when `STRIPE_SECRET_KEY` is unset). `FakeDriver.NewWebhookRequest`
-builds signed HTTP requests you can post directly through your `chi` router
-into `mgr.WebhookHandler`.
+Use `payments.NewFakeDriver()` in unit and integration tests. Each
+`FakeDriver` generates a unique random signing secret; **never register
+`FakeDriver` in production** (fail closed at startup if live credentials are
+missing). `FakeDriver.NewWebhookRequest` builds signed HTTP requests you can
+post directly through your `chi` router into `mgr.WebhookHandler`.
 
 To run the live Stripe test-mode smoke test, set a Stripe test key
 (`sk_test_...`):

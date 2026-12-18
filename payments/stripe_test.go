@@ -34,11 +34,12 @@ func TestStripeDriverAndSignedWebhooksAgainstFakeStripeAPI(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		seenIdemKeys   = map[string]int{}
+		seenStripeVers []string
 		detachedMethod string
 	)
 
-	// Fake Stripe v1 REST server verifying auth, form encoding, Idempotency-Key,
-	// and returning realistic Stripe JSON objects.
+	// Fake Stripe v1 REST server verifying auth, Stripe-Version, form encoding,
+	// Idempotency-Key, and returning realistic Stripe JSON objects.
 	stripeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+apiKey {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -49,11 +50,14 @@ func TestStripeDriverAndSignedWebhooksAgainstFakeStripeAPI(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if ik := r.Header.Get("Idempotency-Key"); ik != "" {
-			mu.Lock()
-			seenIdemKeys[ik]++
-			mu.Unlock()
+		mu.Lock()
+		if v := r.Header.Get("Stripe-Version"); v != "" {
+			seenStripeVers = append(seenStripeVers, v)
 		}
+		if ik := r.Header.Get("Idempotency-Key"); ik != "" {
+			seenIdemKeys[ik]++
+		}
+		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -269,11 +273,12 @@ func TestStripeDriverAndSignedWebhooksAgainstFakeStripeAPI(t *testing.T) {
 	}
 	mu.Lock()
 	gotDetached := detachedMethod
-	gotCreateIdem := seenIdemKeys["stripe-idem-1"]
-	gotRefundIdem := seenIdemKeys["stripe-ref-1"]
+	gotCreateIdem := seenIdemKeys["create:stripe-idem-1"]
+	gotRefundIdem := seenIdemKeys["refund:"+intent.ID+":stripe-ref-1"]
+	gotVersions := len(seenStripeVers)
 	mu.Unlock()
-	if gotDetached != "pm_card_visa" || gotCreateIdem != 1 || gotRefundIdem != 1 {
-		t.Fatalf("unexpected Stripe API calls: detached=%q createIdem=%d refundIdem=%d", gotDetached, gotCreateIdem, gotRefundIdem)
+	if gotDetached != "pm_card_visa" || gotCreateIdem != 1 || gotRefundIdem != 1 || gotVersions == 0 {
+		t.Fatalf("unexpected Stripe API calls: detached=%q createIdem=%d refundIdem=%d versions=%d", gotDetached, gotCreateIdem, gotRefundIdem, gotVersions)
 	}
 }
 

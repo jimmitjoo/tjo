@@ -10,13 +10,17 @@ major version is 0, breaking changes may land in a minor release.
 ### Added
 
 - **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
-  provider-neutral intents, manual/automatic capture, cancel, full and partial
-  refunds (atomically guarded against concurrent over-refunds), saved payment
-  methods, SQL state across SQLite, PostgreSQL, MySQL and MariaDB, and
-  verified/deduplicated inbound webhook processing via `webhook.Inbound`.
-  Ships `payments.StripeDriver` (zero third-party SDKs, built on `httpclient`),
-  `payments.FakeDriver`, and wired billing + webhook handling in the `saas`
-  starter template. See [docs/payments.md](docs/payments.md).
+  provider-neutral intents, server-side confirmation (`Confirm`),
+  reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic
+  capture, cancel, full and partial refunds (atomically reserved in SQL,
+  keeping pending reservations across ambiguous timeouts for safe same-key
+  retries, with totals derived from `tjo_payment_refunds`), saved payment
+  methods, strictly ordered status transitions, SQL state across SQLite,
+  PostgreSQL, MySQL and MariaDB, and verified/deduplicated inbound webhook
+  processing via `webhook.Inbound`. Ships `payments.StripeDriver` (zero
+  third-party SDKs, built on `httpclient`, pinned `Stripe-Version`, ISK/UGX
+  minor-unit conversion, account-scoped idempotency keys) and
+  `payments.FakeDriver`. See [docs/payments.md](docs/payments.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse
   charge and a breakdown per rate for receipts. Rates are the application's

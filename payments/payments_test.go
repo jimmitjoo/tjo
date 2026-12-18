@@ -337,8 +337,8 @@ func TestFullPaymentFlowAcrossAllEngines(t *testing.T) {
 				t.Fatalf("late webhook downgraded intent: %+v, err=%v", afterLate, err)
 			}
 
-			// 5. Partial refunds + failed provider rollback + over-refund guard.
-			fake.SetNextRefundError(errors.New("temporary gateway error"))
+			// 5. Partial refunds + permanent provider failure rollback + over-refund guard.
+			fake.SetNextRefundError(&payments.FakePermanentError{Msg: "charge cannot be refunded"})
 			part1 := money.New(4000, "SEK")
 			if _, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
 				Amount:         &part1,
@@ -347,10 +347,16 @@ func TestFullPaymentFlowAcrossAllEngines(t *testing.T) {
 			}); err == nil {
 				t.Fatal("expected provider refund error")
 			}
-			// Reservation must have been rolled back cleanly!
+			// Permanent failure must roll back the reservation and reject same-key retries with ErrRefundFailed.
 			cur, _ := mgr.GetIntent(ctx, intent.ID)
 			if cur.RefundedAmount.Amount != 0 {
 				t.Fatalf("failed refund did not roll back refunded_amount: got %d, want 0", cur.RefundedAmount.Amount)
+			}
+			if _, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
+				Amount:         &part1,
+				IdempotencyKey: "ref-fail-1",
+			}); !errors.Is(err, payments.ErrRefundFailed) {
+				t.Fatalf("retry of permanently failed refund err = %v, want ErrRefundFailed", err)
 			}
 
 			ref1, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
