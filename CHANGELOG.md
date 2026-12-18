@@ -7,6 +7,11 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-18
+
+Upgrade with `go get github.com/jimmitjoo/tjo@v0.18.1`. Applications that
+use the email module should take it.
+
 ### Security
 
 - **HTML mail escapes its data**: the email module rendered the HTML part of a
