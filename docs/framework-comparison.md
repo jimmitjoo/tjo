@@ -6,7 +6,7 @@
 
 ## How this was checked
 
-Star counts and last-push dates come from the GitHub API on **2026-08-14**, via
+Star counts and last-push dates come from the GitHub API on **2026-12-18**, via
 `make comparison-check`. Feature rows for Tjo are asserted against this
 repository's source on every build -- see "Rows this repository asserts about
 itself" below. Feature rows for **GoFr, GoFrame and Encore** were filled in on 2026-08-05 by
@@ -91,20 +91,20 @@ does. It is in the release checklist instead.
 
 | Framework | Stars | Last push | Read |
 |---|--:|---|---|
-| [Gin](https://github.com/gin-gonic/gin) | 89,114 | 2026-08-04 | Dominant. Minimalist router plus middleware |
-| [PocketBase](https://github.com/pocketbase/pocketbase) | 60,670 | 2026-08-14 | A backend in one binary, not a framework. Included because its admin UI is what people compare an admin panel to |
-| [Fiber](https://github.com/gofiber/fiber) | 40,066 | 2026-08-14 | Express-shaped, on fasthttp |
-| [Echo](https://github.com/labstack/echo) | 32,652 | 2026-08-04 | Minimalist, with a large built-in middleware set |
-| [Beego](https://github.com/beego/beego) | 32,412 | 2026-07-28 | Full-stack, still active |
-| [Iris](https://github.com/kataras/iris) | 25,563 | 2026-07-27 | Feature-rich |
-| [Chi](https://github.com/go-chi/chi) | 22,670 | 2026-08-10 | A router, not a framework. Tjo uses it |
-| [GoFr](https://github.com/gofr-dev/gofr) | 21,020 | 2026-08-13 | Opinionated microservice framework, observability first |
-| [GoFrame](https://github.com/gogf/gf) | 13,242 | 2026-08-14 | Batteries-included, large in China |
-| [Revel](https://github.com/revel/revel) | 13,221 | **2023-10-28** | **Unmaintained.** Two years and ten months without a push |
-| [Encore](https://github.com/encoredev/encore) | 12,254 | 2026-08-14 | Infrastructure-from-code; a different category |
-| [Buffalo](https://github.com/gobuffalo/buffalo) | 8,409 | 2026-03-21 | Rails-shaped. Slowing: nearly 5 months since a push |
-| [Huma](https://github.com/danielgtaylor/huma) | 4,319 | 2026-08-08 | OpenAPI-first, layers over other routers |
-| [Fuego](https://github.com/go-fuego/fuego) | 1,760 | 2026-08-10 | OpenAPI-first, newer |
+| [Gin](https://github.com/gin-gonic/gin) | 89,732 | 2026-12-14 | Dominant. Minimalist router plus middleware |
+| [PocketBase](https://github.com/pocketbase/pocketbase) | 61,540 | 2026-10-26 | A backend in one binary, not a framework. Included because its admin UI is what people compare an admin panel to |
+| [Fiber](https://github.com/gofiber/fiber) | 41,050 | 2026-12-18 | Express-shaped, on fasthttp |
+| [Echo](https://github.com/labstack/echo) | 32,924 | 2026-12-12 | Minimalist, with a large built-in middleware set |
+| [Beego](https://github.com/beego/beego) | 32,485 | 2026-12-14 | Full-stack, still active |
+| [Iris](https://github.com/kataras/iris) | 25,548 | 2026-12-01 | Feature-rich |
+| [Chi](https://github.com/go-chi/chi) | 23,294 | 2026-12-07 | A router, not a framework. Tjo uses it |
+| [GoFr](https://github.com/gofr-dev/gofr) | 20,749 | 2026-12-18 | Opinionated microservice framework, observability first |
+| [GoFrame](https://github.com/gogf/gf) | 13,338 | 2026-12-16 | Batteries-included, large in China |
+| [Revel](https://github.com/revel/revel) | 13,203 | **2023-10-28** | **Unmaintained.** Three years and one month without a push |
+| [Encore](https://github.com/encoredev/encore) | 12,862 | 2026-12-18 | Infrastructure-from-code; a different category |
+| [Buffalo](https://github.com/gobuffalo/buffalo) | 8,425 | 2026-03-21 | Rails-shaped. Slowing: nearly 9 months since a push |
+| [Huma](https://github.com/danielgtaylor/huma) | 4,621 | 2026-11-29 | OpenAPI-first, layers over other routers |
+| [Fuego](https://github.com/go-fuego/fuego) | 1,785 | 2026-12-15 | OpenAPI-first, newer |
 
 **Revel is in the tables below and should be read as a historical column.** It
 has not been pushed since October 2023. It is also, along with Iris, one of the
