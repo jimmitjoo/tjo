@@ -103,6 +103,15 @@ func (m TeamModel) Update(ctx context.Context, team Team) error {
 	return err
 }
 
+// UpdateName updates only the team's name and updated_at columns.
+func (m TeamModel) UpdateName(ctx context.Context, id int, name string) error {
+	_, err := m.table().Where("id", "=", id).Update(ctx, map[string]interface{}{
+		"name":       name,
+		"updated_at": time.Now(),
+	})
+	return err
+}
+
 // Delete removes a team
 func (m TeamModel) Delete(ctx context.Context, id int) error {
 	// Delete team members first

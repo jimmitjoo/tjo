@@ -43,6 +43,7 @@ func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.
 			mux.Route("/team/{team}", func(r chi.Router) {
 				r.Get("/", dashboardHandlers.TeamDashboard)
 				r.Get("/settings", dashboardHandlers.Settings)
+				r.Post("/settings", dashboardHandlers.UpdateSettings)
 				r.Get("/billing", disabled)
 				r.Post("/billing/subscribe/{plan}", disabled)
 				r.Post("/billing/confirm", disabled)
@@ -61,6 +62,7 @@ func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.
 	mux.Route("/team/{team}", func(r chi.Router) {
 		r.Get("/", dashboardHandlers.TeamDashboard)
 		r.Get("/settings", dashboardHandlers.Settings)
+		r.Post("/settings", dashboardHandlers.UpdateSettings)
 
 		// Billing routes. Only the checkout page rendered by Subscribe needs
 		// the Stripe Payment Element CSP; plans and invoices keep the strict
