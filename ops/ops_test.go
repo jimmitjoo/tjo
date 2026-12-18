@@ -14,8 +14,10 @@ import (
 
 	"github.com/jimmitjoo/tjo/admin"
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/httpclient"
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/webhook"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -436,5 +438,85 @@ func TestTheOpsDashboardTranslates(t *testing.T) {
 		if strings.Contains(body, key) {
 			t.Errorf("the raw key %q reached the page", key)
 		}
+	}
+}
+
+func TestWebhookDeliveriesAreShownInOpsDashboardWithoutSecrets(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+
+	q := jobs.NewSQLQueue(db, "default", jobs.DialectSQLite)
+	if err := q.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg := jobs.DefaultManagerConfig()
+	cfg.DefaultWorkers = 1
+	cfg.MaxQueueSize = 0
+	cfg.NewQueue = func(string) jobs.Queue { return q }
+	jm := jobs.NewJobManager(cfg)
+
+	fake := httpclient.NewFake()
+	fake.On(http.MethodPost, "https://hooks.customer.example/services/T000/SECRET_PATH?token=ops_query_secret").Respond(http.StatusBadGateway, "upstream gateway down")
+
+	out, err := webhook.NewOutbound(db, jobs.DialectSQLite, jm,
+		webhook.WithOutboundHTTPClient(httpclient.New(httpclient.WithTransport(fake), httpclient.WithRetries(0))),
+		webhook.WithRetryDelays(),
+		webhook.WithDisableAfter(0),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	const secret = "whsec_super_secret_never_show_in_ops"
+	if _, err := out.CreateEndpoint(ctx, webhook.EndpointInput{
+		SubscriberID: "cust-1",
+		URL:          "https://hooks.customer.example/services/T000/SECRET_PATH?token=ops_query_secret",
+		Secret:       secret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Dispatch(ctx, "cust-1", "order.shipped", map[string]any{"order": 42}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := jm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = jm.Shutdown(stopCtx)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if recent, err := out.RecentDeliveries(ctx, 5); err == nil && len(recent) == 1 && recent[0].Attempts == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	h := mount(t, Config{Webhooks: out}, admin.AllowAll)
+	body := get(t, h, "/p/ops").Body.String()
+
+	for _, want := range []string{
+		"Webhook deliveries",
+		"order.shipped",
+		"https://hooks.customer.example",
+		"502",
+		"upstream gateway down",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("ops page missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, secret) {
+		t.Fatalf("ops page leaked webhook signing secret!")
+	}
+	if strings.Contains(body, "ops_query_secret") || strings.Contains(body, "SECRET_PATH") {
+		t.Fatalf("ops page leaked URL path or query token!")
 	}
 }
