@@ -7,6 +7,25 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-18
+
+Files, search and realtime: images resized and converted to WebP as queued
+jobs, full-text search on the database you already run (or Meilisearch),
+broadcasts that reach clients on every app server, and local disk storage
+with temporary links (released in v0.20.0). Money arrived early from v0.22.
+
+### Upgrading from v0.20.x
+
+1. `go get github.com/jimmitjoo/tjo@v0.21.0` and
+   `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.21.0`.
+2. Nothing else is required: every addition is a new opt-in package
+   (`images`, `search`, `pubsub`, `money`) or field (`sse.Broker.Relay`,
+   `websocket.WithRelay`).
+3. **Several app servers behind a load balancer?** Set a relay so SSE and
+   WebSocket broadcasts reach clients on the other instances; see
+   docs/realtime.md. Without one, a broadcast reaches only the clients of the
+   instance that sent it, as before.
+
 ### Added
 
 - **Money (`#165`)**: package `money` holds amounts as int64 minor units with
