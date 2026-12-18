@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/joho/godotenv"
 )
 
 // The shop starter is a template name like the others: accepted by tjo new,
@@ -40,6 +41,12 @@ func TestStarterEnvInjectAddsMissingVariablesOnce(t *testing.T) {
 	if err := os.WriteFile(".env", []byte("APP_NAME=demo\nSHOP_CURRENCY=EUR\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(".env.example", []byte("APP_NAME=myapp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".gitignore", []byte("/vendor\n.env"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	for range 2 {
 		if err := applyStarterTemplate("shop", "demo"); err != nil {
@@ -64,6 +71,29 @@ func TestStarterEnvInjectAddsMissingVariablesOnce(t *testing.T) {
 	}
 	if _, err := os.Stat("env.inject.txt"); !os.IsNotExist(err) {
 		t.Errorf("env.inject.txt was copied into the project (stat err %v)", err)
+	}
+
+	// The example a new clone starts from lists them too.
+	example, err := os.ReadFile(".env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"SHOP_ADMIN_USER_IDS=", "SHOP_CURRENCY=SEK", "SHOP_MEDIA_DIR="} {
+		if n := strings.Count(string(example), key); n != 1 {
+			t.Errorf("%s appears %d times in .env.example, want 1:\n%s", key, n, example)
+		}
+	}
+
+	// Uploaded images are data, not source.
+	ignore, err := os.ReadFile(".gitignore")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(ignore), "/vendor\n.env\n") || strings.Count(string(ignore), "\n/storage/media/\n") != 1 {
+		t.Errorf(".gitignore = %q, want /storage/media/ added once after what was there", ignore)
+	}
+	if _, err := os.Stat("gitignore.inject.txt"); !os.IsNotExist(err) {
+		t.Errorf("gitignore.inject.txt was copied into the project (stat err %v)", err)
 	}
 }
 
@@ -438,4 +468,52 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func injectShopEnv(t *testing.T, before string) string {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".env", []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := injectEnv("templates/starters/shop", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// injectEnv keeps the .env readable whatever shape it is in: a last line
+// without a newline, an empty file, and keys written as "export KEY=",
+// which godotenv reads too.
+func TestInjectEnvHandlesEveryShapeOfEnvFile(t *testing.T) {
+	t.Run("no trailing newline", func(t *testing.T) {
+		got := injectShopEnv(t, "APP_NAME=demo")
+		if !strings.HasPrefix(got, "APP_NAME=demo\n\n# Shop starter.") {
+			t.Errorf("got %q", got)
+		}
+		env, err := godotenv.Unmarshal(got)
+		if err != nil || env["APP_NAME"] != "demo" || env["SHOP_CURRENCY"] != "SEK" {
+			t.Errorf("parsed %v, %v", env, err)
+		}
+	})
+	t.Run("empty file", func(t *testing.T) {
+		got := injectShopEnv(t, "")
+		if !strings.HasPrefix(got, "# Shop starter.") {
+			t.Errorf("an empty .env becomes %q, want the starter's lines first", got)
+		}
+	})
+	t.Run("export prefix", func(t *testing.T) {
+		got := injectShopEnv(t, "export SHOP_CURRENCY=EUR\n")
+		env, _ := godotenv.Unmarshal(got)
+		if env["SHOP_CURRENCY"] != "EUR" {
+			t.Errorf("export SHOP_CURRENCY=EUR became %q:\n%s", env["SHOP_CURRENCY"], got)
+		}
+		if strings.Count(got, "SHOP_CURRENCY=") != 1 {
+			t.Errorf("SHOP_CURRENCY is written twice:\n%s", got)
+		}
+	})
 }

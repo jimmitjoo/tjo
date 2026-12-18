@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -228,6 +229,9 @@ func applyStarterTemplate(template, appname string) error {
 	if err := injectEnv(templateDir, appname); err != nil {
 		return err
 	}
+	if err := injectGitignore(templateDir); err != nil {
+		return err
+	}
 
 	return fs.WalkDir(templateFS, templateDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -240,7 +244,7 @@ func applyStarterTemplate(template, appname string) error {
 		}
 
 		// Skip special injection files
-		if strings.HasSuffix(path, "models.inject.txt") || strings.HasSuffix(path, "env.inject.txt") {
+		if strings.HasSuffix(path, ".inject.txt") {
 			return nil
 		}
 
@@ -325,29 +329,47 @@ func applyStarterTemplate(template, appname string) error {
 
 // injectEnv appends the variables in a starter's env.inject.txt to .env,
 // each with the comment lines directly above it, unless .env already sets
-// the variable. A variable is never written twice: godotenv keeps the last
-// of two, so a second copy appended below would silently undo an edit made
-// to the first.
+// the variable, and the same to .env.example when the project has one. A
+// variable is never written twice: godotenv keeps the last of two, so a
+// second copy appended below would silently undo an edit made to the first.
 func injectEnv(templateDir, appname string) error {
 	data, err := templateFS.ReadFile(templateDir + "/env.inject.txt")
 	if err != nil {
 		// No inject file, that's OK
 		return nil
 	}
-	existing, err := os.ReadFile(".env")
-	if err != nil {
+	lines := strings.ReplaceAll(string(data), "${APP_NAME}", appname)
+	if err := injectEnvFile(".env", lines); err != nil {
 		return fmt.Errorf("the %s starter adds variables to .env, which could not be read: %w", filepath.Base(templateDir), err)
+	}
+	if err := injectEnvFile(".env.example", lines); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// injectEnvFile appends the variables of inject that file does not set.
+func injectEnvFile(file, inject string) error {
+	existing, err := os.ReadFile(file)
+	if err != nil {
+		return err
 	}
 
 	has := map[string]bool{}
 	for _, line := range strings.Split(string(existing), "\n") {
-		if key, _, ok := strings.Cut(strings.TrimSpace(line), "="); ok && !strings.HasPrefix(key, "#") {
-			has[strings.TrimSpace(key)] = true
+		key, _, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || strings.HasPrefix(key, "#") {
+			continue
 		}
+		// godotenv also reads "export KEY=value".
+		if rest, found := strings.CutPrefix(key, "export"); found && strings.TrimLeft(rest, " \t") != rest {
+			key = rest
+		}
+		has[strings.TrimSpace(key)] = true
 	}
 
 	var add, comments []string
-	for _, line := range strings.Split(strings.ReplaceAll(string(data), "${APP_NAME}", appname), "\n") {
+	for _, line := range strings.Split(inject, "\n") {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case trimmed == "":
@@ -370,13 +392,58 @@ func injectEnv(templateDir, appname string) error {
 	if len(add) == 0 {
 		return nil
 	}
+	return os.WriteFile(file, []byte(appendBlock(string(existing), add)), 0o600)
+}
 
-	out := string(existing)
-	if !strings.HasSuffix(out, "\n") {
+// appendBlock adds lines to the end of a file's text, after a blank line
+// unless the file is empty.
+func appendBlock(existing string, lines []string) string {
+	out := ""
+	if strings.TrimSpace(existing) != "" {
+		out = existing
+		if !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
 		out += "\n"
 	}
-	out += "\n" + strings.Join(add, "\n") + "\n"
-	return os.WriteFile(".env", []byte(out), 0o600)
+	return out + strings.Join(lines, "\n") + "\n"
+}
+
+// injectGitignore appends the lines of a starter's gitignore.inject.txt that
+// the project's .gitignore does not have yet. A project without a .gitignore
+// is left without one.
+func injectGitignore(templateDir string) error {
+	data, err := templateFS.ReadFile(templateDir + "/gitignore.inject.txt")
+	if err != nil {
+		return nil
+	}
+	existing, err := os.ReadFile(".gitignore")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	has := map[string]bool{}
+	for _, line := range strings.Split(string(existing), "\n") {
+		has[strings.TrimSpace(line)] = true
+	}
+	var add []string
+	patterns := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" && !has[trimmed] {
+			add = append(add, line)
+			has[trimmed] = true
+			if !strings.HasPrefix(trimmed, "#") {
+				patterns++
+			}
+		}
+	}
+	// A comment alone, its pattern already there, is not worth adding.
+	if patterns == 0 {
+		return nil
+	}
+	return os.WriteFile(".gitignore", []byte(appendBlock(string(existing), add)), 0o644)
 }
 
 // injectModels reads models.inject.txt and adds models to models.go

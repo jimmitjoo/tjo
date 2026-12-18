@@ -1,0 +1,2 @@
+# Product images uploaded through the admin panel, and their variants.
+/storage/media/

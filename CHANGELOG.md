@@ -25,9 +25,11 @@ major version is 0, breaking changes may land in a minor release.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form
   with `Available` and saving it unchanged dropped what checkouts held.
-- **`env.inject.txt` for starter templates**: a starter can add the variables
-  it reads to the generated `.env`. A variable `.env` already has is left as
-  it is, and none is written twice.
+- **`env.inject.txt` and `gitignore.inject.txt` for starter templates**: a
+  starter can add the variables it reads to the generated `.env` and
+  `.env.example`, and paths to `.gitignore`. A variable already set (also as
+  `export KEY=`) or a path already listed is left as it is, and none is
+  written twice.
 
 ### Fixed
 
