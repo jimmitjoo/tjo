@@ -283,6 +283,7 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 					out.Refunds = append(out.Refunds, WebhookRefund{
 						ProviderRefundID: sr.ID,
 						IdempotencyKey:   stripeRefundIdempotencyKey(sr.Metadata),
+						MetadataTracked:  true,
 						Status:           mapStripeRefundStatus(sr.Status),
 						Amount:           fromStripeAmount(sr.Amount, rc),
 						FailureMessage:   sr.FailureReason,
@@ -478,6 +479,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 				upd.Refunds = append(upd.Refunds, WebhookRefund{
 					ProviderRefundID: sr.ID,
 					IdempotencyKey:   stripeRefundIdempotencyKey(sr.Metadata),
+					MetadataTracked:  true,
 					Status:           mapStripeRefundStatus(sr.Status),
 					Amount:           fromStripeAmount(sr.Amount, cur),
 					FailureMessage:   sr.FailureReason,
@@ -506,6 +508,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 			Refunds: []WebhookRefund{{
 				ProviderRefundID: sr.ID,
 				IdempotencyKey:   stripeRefundIdempotencyKey(sr.Metadata),
+				MetadataTracked:  true,
 				Status:           st,
 				Amount:           fromStripeAmount(sr.Amount, sr.Currency),
 				FailureMessage:   sr.FailureReason,

@@ -83,6 +83,7 @@ type FakeDriver struct {
 	mu             sync.Mutex
 	seq            int
 	intents        map[string]*fakeIntentState
+	refunds        map[string]ProviderRefund
 	methods        map[string]ProviderMethod
 	failNextRefund error
 	failNextCreate error
@@ -98,6 +99,7 @@ func NewFakeDriver(opts ...FakeOption) *FakeDriver {
 		name:          "fake",
 		webhookSecret: "whsec_fake_" + hex.EncodeToString(raw[:]),
 		intents:       make(map[string]*fakeIntentState),
+		refunds:       make(map[string]ProviderRefund),
 		methods:       make(map[string]ProviderMethod),
 	}
 	for _, opt := range opts {
@@ -267,7 +269,7 @@ func (d *FakeDriver) Cancel(_ context.Context, providerIntentID string, _ string
 	}, nil
 }
 
-func (d *FakeDriver) Refund(_ context.Context, providerIntentID string, amount money.Money, _, _ string) (ProviderRefund, error) {
+func (d *FakeDriver) Refund(_ context.Context, providerIntentID string, amount money.Money, _, idempotencyKey string) (ProviderRefund, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.failNextRefund != nil {
@@ -278,6 +280,21 @@ func (d *FakeDriver) Refund(_ context.Context, providerIntentID string, amount m
 	st, ok := d.intents[providerIntentID]
 	if !ok {
 		return ProviderRefund{}, ErrNotFound
+	}
+	if idempotencyKey != "" {
+		cacheKey := providerIntentID + ":" + idempotencyKey
+		if prev, ok := d.refunds[cacheKey]; ok {
+			return prev, nil
+		}
+		d.seq++
+		pr := ProviderRefund{
+			ProviderRefundID: fmt.Sprintf("fake_re_%d", d.seq),
+			Status:           RefundStatusSucceeded,
+			Amount:           amount.Amount,
+		}
+		st.refunded += amount.Amount
+		d.refunds[cacheKey] = pr
+		return pr, nil
 	}
 	d.seq++
 	refID := fmt.Sprintf("fake_re_%d", d.seq)

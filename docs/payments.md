@@ -49,11 +49,18 @@ r.Post("/webhooks/stripe", wh.ServeHTTP)
 ```
 
 Mount `/webhooks/stripe` outside CSRF middleware (it is authenticated by the
-provider's HMAC signature, not a browser session cookie). By default, a webhook
-referencing an intent not found locally returns `payments.ErrNotFound` so
-`webhook.Inbound` retries if the webhook arrived before `CreateIntent`
-committed. If multiple unrelated apps share one Stripe account, pass
-`payments.WithIgnoreUnknownIntents(true)` to `NewManager`.
+provider's HMAC signature, not a browser session cookie). Subscribe your Stripe
+webhook endpoint to `payment_intent.succeeded`,
+`payment_intent.amount_capturable_updated`, `payment_intent.requires_action`,
+`payment_intent.processing`, `payment_intent.payment_failed`,
+`payment_intent.canceled`, `charge.refunded`, `refund.created`,
+`refund.updated`, and `refund.failed` (with API version `2024-06-20`,
+`charge.refunded` carries only the cumulative total, so subscribing to
+`refund.*` ensures individual refund statuses and failures are tracked). By
+default, a webhook referencing an intent not found locally returns
+`payments.ErrNotFound` so `webhook.Inbound` retries if the webhook arrived
+before `CreateIntent` committed. If multiple unrelated apps share one Stripe
+account, pass `payments.WithIgnoreUnknownIntents(true)` to `NewManager`.
 
 ### Create an intent, capture, cancel, and refund
 
@@ -89,11 +96,13 @@ refund, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
 `Refund` atomically reserves the refund amount in SQL before calling the
 provider, so concurrent partial refunds can never exceed `CapturedAmount`
 (`payments.ErrRefundExceedsCaptured`). If the provider definitively rejects
-the refund (`PermanentError`, such as HTTP 4xx excluding 408/429), the
-reservation is released automatically. On an ambiguous error (timeout, network
-error, or 5xx), the refund stays `pending` with its reservation held so
-retrying `Refund` with the same `IdempotencyKey` safely asks the provider
-again with the exact same account-scoped `Idempotency-Key`.
+the initial refund attempt (`PermanentError`, such as HTTP 4xx excluding
+408/409/429), the reservation is released automatically. On an ambiguous error
+(timeout, network error, HTTP 409 `idempotency_key_in_use`, or 5xx), the refund
+stays `pending` with its reservation held and the pending `*Refund` (with its
+`IdempotencyKey`) is returned alongside the error; retrying `Refund` with the
+same `IdempotencyKey` reconciles with the provider first and then safely
+retries with the exact same account-scoped `Idempotency-Key`.
 
 ### Confirming and reconciling intents
 

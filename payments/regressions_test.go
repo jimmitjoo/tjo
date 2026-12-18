@@ -460,6 +460,14 @@ func TestStripe409IdempotencyInUseDoesNotReleaseRefund(t *testing.T) {
 				"currency":        "sek",
 				"client_secret":   "sec",
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_409_1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "pi_409_1",
+				"status":          "succeeded",
+				"amount":          1000,
+				"amount_received": 1000,
+				"currency":        "sek",
+			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
 			n := refundCalls.Add(1)
 			switch n {
