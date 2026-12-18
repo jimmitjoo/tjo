@@ -512,12 +512,16 @@ func (m *Manager) objectExists(ctx context.Context, obj ddlObject) (bool, error)
 }
 
 func (m *Manager) insertIntent(ctx context.Context, in *Intent) error {
+	confirmAttempted := 0
+	if in.confirmAttempted {
+		confirmAttempted = 1
+	}
 	_, err := m.db.ExecContext(ctx, m.rebind(`
 		INSERT INTO tjo_payment_intents
 			(`+intentColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		in.ID, in.Provider, in.ProviderID, in.ProviderReference, in.IdempotencyKey, in.CustomerID, in.Reference,
-		in.Amount.Amount, in.Amount.Currency, in.CapturedAmount.Amount, in.RefundedAmount.Amount,
+		in.Amount.Amount, in.Amount.Currency, in.CapturedAmount.Amount, in.RefundedAmount.Amount, confirmAttempted,
 		string(in.CaptureMode), string(in.Status), in.ClientSecret, in.RedirectURL,
 		in.MethodID, in.Description, in.FailureCode, in.FailureMessage,
 		encodeMetadata(in.Metadata), in.CreatedAt, in.UpdatedAt,

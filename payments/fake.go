@@ -86,9 +86,13 @@ type FakeDriver struct {
 	intents        map[string]*fakeIntentState
 	refunds        map[string]ProviderRefund
 	methods        map[string]ProviderMethod
-	failNextRefund error
-	failNextCreate error
-	failNextCancel error
+	failNextRefund     error
+	failNextCreate     error
+	failNextCancel     error
+	failNextOffSession *struct {
+		code    string
+		message string
+	}
 }
 
 // NewFakeDriver creates a new in-memory FakeDriver with a per-instance random
@@ -139,6 +143,17 @@ func (d *FakeDriver) SetNextCancelError(err error) {
 	d.mu.Unlock()
 }
 
+// FailNextOffSession makes the next off-session CreateIntent call return a
+// declined/failed ProviderIntent with the given code and message.
+func (d *FakeDriver) FailNextOffSession(code, message string) {
+	d.mu.Lock()
+	d.failNextOffSession = &struct {
+		code    string
+		message string
+	}{code: code, message: message}
+	d.mu.Unlock()
+}
+
 // SetIntentStatus updates an intent's provider-side state directly (for testing
 // Manager.Reconcile when a webhook was missed).
 func (d *FakeDriver) SetIntentStatus(providerIntentID string, status Status, captured int64) {
@@ -182,6 +197,25 @@ func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, pr
 	status := StatusPending
 	var captured int64
 	if d.autoSucceed || req.OffSession {
+		if req.OffSession && d.failNextOffSession != nil {
+			f := d.failNextOffSession
+			d.failNextOffSession = nil
+			d.intents[pid] = &fakeIntentState{
+				id:           pid,
+				amount:       req.Amount,
+				captureMode:  req.CaptureMode,
+				status:       StatusFailed,
+				clientSecret: secret,
+			}
+			return ProviderIntent{
+				ProviderID:     pid,
+				MethodID:       providerMethodID,
+				Status:         StatusFailed,
+				ClientSecret:   secret,
+				FailureCode:    f.code,
+				FailureMessage: f.message,
+			}, nil
+		}
 		if req.CaptureMode == CaptureManual {
 			status = StatusAuthorized
 		} else {

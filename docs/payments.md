@@ -113,7 +113,37 @@ payment server-side (or place an order with a Klarna authorization token), and
 `mgr.Reconcile(ctx, intent.ID)` to fetch authoritative state from the provider
 via `Driver.FetchIntent` when a webhook was missed or delayed.
 
-## Saved payment methods
+## Customers, saved payment methods, and off-session renewals
+
+Drivers that implement the optional `payments.CustomerDriver` interface (such
+as `StripeDriver` and `FakeDriver`) support creating customer records via
+`Manager.CreateCustomer`:
+
+```go
+cusID, err := mgr.CreateCustomer(ctx, "stripe", payments.CreateCustomerRequest{
+    Email:          user.Email,
+    Name:           team.Name,
+    Reference:      fmt.Sprintf("team:%d", team.ID),
+    IdempotencyKey: persistedTeamNonce,
+})
+```
+
+To save a payment method during on-session checkout and reuse it later for
+off-session renewals:
+
+1. Pass `CustomerID: cusID` and
+   `SetupFutureUsage: payments.SetupFutureUsageOffSession` to `CreateIntent`.
+2. When the intent succeeds, read `intent.MethodID` (populated from Stripe's
+   `payment_method` field in both API responses and webhooks) and call
+   `mgr.SaveMethod`.
+3. For scheduled renewals, call `CreateIntent` with `CustomerID`, `MethodID`,
+   and `OffSession: true` (or `Confirm` with `OffSession: true`). `Manager`
+   pre-reserves the local intent row before calling the provider and attaches
+   `metadata[tjo_idempotency_key]` so an ambiguous 5xx/timeout/409 still leaves
+   a durable local row that the settlement webhook adopts. Klarna and Swish
+   fail closed with `payments.ErrUnsupported` when `OffSession` is set.
+4. Use `mgr.ListOrphanPendingRefunds(ctx, limit)` in a periodic sweep to retry
+   any refund whose initial attempt hit an ambiguous error.
 
 ```go
 pm, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{

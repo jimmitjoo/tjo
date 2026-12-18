@@ -161,8 +161,9 @@ type stripePaymentIntent struct {
 	AmountReceived   int64           `json:"amount_received"`
 	AmountCapturable int64           `json:"amount_capturable"`
 	Currency         string          `json:"currency"`
-	ClientSecret     string          `json:"client_secret"`
-	PaymentMethod    json.RawMessage `json:"payment_method"`
+	ClientSecret     string            `json:"client_secret"`
+	PaymentMethod    json.RawMessage   `json:"payment_method"`
+	Metadata         map[string]string `json:"metadata"`
 	LastPaymentError *struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -501,6 +502,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 		mapped := mapStripeIntent(pi)
 		upd := WebhookUpdate{
 			ProviderIntentID: mapped.ProviderID,
+			IdempotencyKey:   strings.TrimSpace(pi.Metadata["tjo_idempotency_key"]),
 			MethodID:         mapped.MethodID,
 			Status:           mapped.Status,
 			FailureCode:      mapped.FailureCode,

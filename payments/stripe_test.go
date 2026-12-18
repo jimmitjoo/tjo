@@ -526,3 +526,140 @@ func TestStripeCustomerSetupFutureUsageAndOffSession(t *testing.T) {
 		})
 	}
 }
+
+// Regression (#236 Blocker A): when an off-session CreateIntent charges the
+// card at Stripe but returns an ambiguous 500/timeout, Manager must have
+// pre-reserved a local pending row carrying the idempotency key and return it
+// alongside the error, so a subsequent payment_intent.succeeded webhook
+// carrying metadata[tjo_idempotency_key] adopts the row instead of failing
+// with ErrNotFound.
+func TestOffSessionCreateIntentAmbiguous500AdoptedByWebhook(t *testing.T) {
+	for _, eng := range testEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			var capturedKey string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
+					capturedKey = r.Form.Get("metadata[tjo_idempotency_key]")
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{"type": "api_error", "message": "upstream 500 after charge"},
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			var updatedEvents []payments.Event
+			db := eng.open(t)
+			mgr, err := payments.NewManager(db, eng.dialect, payments.WithOnEvent(func(_ context.Context, ev payments.Event) {
+				if ev.Type == "intent.updated" {
+					updatedEvents = append(updatedEvents, ev)
+				}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			sd, err := payments.NewStripeDriver("sk_test_500",
+				payments.WithStripeBaseURL(srv.URL),
+				payments.WithStripeHTTPClient(&http.Client{}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.RegisterDriver(sd); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			reserved, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount:         money.New(4900, "USD"),
+				CustomerID:     "cus_500",
+				MethodID:       "pm_500",
+				OffSession:     true,
+				IdempotencyKey: "renew-500-key",
+			})
+			if err == nil {
+				t.Fatal("expected 500 error from off-session CreateIntent")
+			}
+			if reserved == nil || reserved.ID == "" {
+				t.Fatalf("reserved intent = %+v, want non-nil local reserved intent on ambiguous 500", reserved)
+			}
+			if capturedKey != "renew-500-key" {
+				t.Fatalf("metadata[tjo_idempotency_key] = %q, want renew-500-key", capturedKey)
+			}
+
+			// Stripe delivers payment_intent.succeeded for the charge whose POST returned 500.
+			payload, _ := json.Marshal(map[string]any{
+				"id":   "evt_off_500",
+				"type": "payment_intent.succeeded",
+				"data": map[string]any{
+					"object": map[string]any{
+						"id":              "pi_stripe_500_real",
+						"status":          "succeeded",
+						"amount":          4900,
+						"amount_received": 4900,
+						"currency":        "usd",
+						"payment_method":  "pm_500",
+						"metadata":        map[string]string{"tjo_idempotency_key": "renew-500-key"},
+					},
+				},
+			})
+			if err := mgr.ApplyWebhook(ctx, "stripe", &webhook.InboundEvent{
+				EventType: "payment_intent.succeeded",
+				Payload:   payload,
+			}); err != nil {
+				t.Fatalf("ApplyWebhook after ambiguous 500: %v", err)
+			}
+
+			got, err := mgr.GetIntent(ctx, reserved.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ProviderID != "pi_stripe_500_real" || got.Status != payments.StatusSucceeded || got.CapturedAmount.Amount != 4900 {
+				t.Fatalf("adopted intent = %+v, want pi_stripe_500_real / succeeded / 4900", got)
+			}
+			if len(updatedEvents) != 1 || updatedEvents[0].Intent == nil || updatedEvents[0].Intent.ID != reserved.ID {
+				t.Fatalf("intent.updated events = %+v, want 1 event for %s", updatedEvents, reserved.ID)
+			}
+		})
+	}
+}
+
+// Regression (#236 nit): Klarna and Swish do not support off-session payments
+// and must fail closed with ErrUnsupported rather than silently ignoring OffSession.
+func TestKlarnaAndSwishRejectOffSession(t *testing.T) {
+	ctx := context.Background()
+	kd, err := payments.NewKlarnaDriver("u", "p", payments.WithKlarnaBaseURL("http://127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kd.CreateIntent(ctx, payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"), CustomerID: "cus_1", MethodID: "pm_1", OffSession: true,
+	}, "pm_1"); !errors.Is(err, payments.ErrUnsupported) {
+		t.Fatalf("Klarna CreateIntent(OffSession) = %v, want ErrUnsupported", err)
+	}
+	if _, err := kd.Confirm(ctx, "ord_1", payments.ConfirmRequest{OffSession: true}); !errors.Is(err, payments.ErrUnsupported) {
+		t.Fatalf("Klarna Confirm(OffSession) = %v, want ErrUnsupported", err)
+	}
+
+	sd, err := payments.NewSwishDriver(payments.SwishConfig{
+		PayeeAlias: "1231181189", CallbackURL: "https://shop.example/cb", BaseURL: "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sd.CreateIntent(ctx, payments.CreateIntentRequest{
+		Amount: money.New(1000, "SEK"), CustomerID: "cus_1", MethodID: "pm_1", OffSession: true,
+	}, "pm_1"); !errors.Is(err, payments.ErrUnsupported) {
+		t.Fatalf("Swish CreateIntent(OffSession) = %v, want ErrUnsupported", err)
+	}
+	if _, err := sd.Confirm(ctx, "sw_1", payments.ConfirmRequest{OffSession: true}); !errors.Is(err, payments.ErrUnsupported) {
+		t.Fatalf("Swish Confirm(OffSession) = %v, want ErrUnsupported", err)
+	}
+}
