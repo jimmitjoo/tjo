@@ -1,0 +1,40 @@
+package main
+
+import (
+	"log"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+func (a *application) routes() *chi.Mux {
+	// Security headers, CORS and a request body cap are applied by the
+	// framework: a strict policy in production, a relaxed CSP and no HSTS when
+	// DEBUG=true, and the origins in CORS_ALLOWED_ORIGINS. Change
+	// a.App.HTTP.Security to adjust them.
+	//
+	// Middleware goes here, above the first route: chi panics on a Use after
+	// one.
+
+	// Public routes
+	a.App.HTTP.Router.Get("/", a.Handlers.Home)
+
+	// SaaS dashboard, billing, and verified Stripe webhooks. Billing endpoints
+	// fail closed with 503 when Stripe keys are unset so migrations and fresh
+	// checkouts still boot cleanly.
+	if a.App.Data.DB.Pool != nil {
+		if _, err := saasRoutes(a.App, a.App.HTTP.Router, a.Handlers.Models); err != nil {
+			log.Fatalf("saas routes: %v", err)
+		}
+	}
+
+	// Static files
+	fileServer := http.FileServer(http.Dir("./public"))
+	a.App.HTTP.Router.Handle("/public/*", http.StripPrefix("/public", fileServer))
+
+	// Mail previews at /_mail, in debug only: register samples with
+	// a.App.MailPreview. Outside debug every path under it is a 404.
+	a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())
+
+	return a.App.HTTP.Router
+}

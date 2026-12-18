@@ -20,11 +20,14 @@ CREATE TABLE IF NOT EXISTS team_members (
 -- Subscriptions table
 CREATE TABLE IF NOT EXISTS subscriptions (
     id SERIAL PRIMARY KEY,
-    team_id INT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    team_id INT NOT NULL UNIQUE REFERENCES teams(id) ON DELETE CASCADE,
     plan_id character varying(50) NOT NULL DEFAULT 'free',
-    status character varying(50) NOT NULL DEFAULT 'active',
-    stripe_customer_id character varying(255) DEFAULT '',
-    stripe_subscription_id character varying(255) DEFAULT '',
+    pending_plan_id character varying(50) NOT NULL DEFAULT '',
+    pending_intent_id character varying(255) NOT NULL DEFAULT '',
+    active_intent_id character varying(255) NOT NULL DEFAULT '',
+    status character varying(50) NOT NULL DEFAULT 'free',
+    stripe_customer_id character varying(255) NOT NULL DEFAULT '',
+    stripe_subscription_id character varying(255) NOT NULL DEFAULT '',
     current_period_end TIMESTAMP,
     canceled_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
@@ -39,3 +42,4 @@ CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_unique ON team_members(team_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_team ON subscriptions(team_id);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON subscriptions(status);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_pending_intent ON subscriptions(pending_intent_id);

@@ -1,0 +1,28 @@
+{{define "browserTitle"}}Complete Payment{{end}}
+
+{{define "pageContent"}}
+<div class="container mx-auto px-4 py-8 max-w-lg">
+    <a href="/team/{{.Data.Team.Slug}}/billing" class="text-blue-500 hover:text-blue-700">&larr; Back to plans</a>
+    <h1 class="text-2xl font-bold mt-4 mb-2">Upgrade {{.Data.Team.Name}} to {{.Data.Plan.Name}}</h1>
+    <p class="text-gray-600 mb-6">${{.Data.Plan.MonthlyDollars}}/month. Your plan activates as soon as Stripe confirms your payment.</p>
+
+    <div class="bg-white shadow-md rounded-lg p-6">
+        <form id="billing-confirm-form" action="/team/{{.Data.Team.Slug}}/billing/confirm" method="POST"
+              data-client-secret="{{.Data.ClientSecret}}"
+              data-publishable-key="{{.Data.PublishableKey}}"
+              data-return-url="/team/{{.Data.Team.Slug}}/billing">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="intent_id" value="{{.Data.IntentID}}">
+            <div id="payment-element" class="mb-4"></div>
+            <div id="payment-error" role="alert" class="text-red-600 text-sm mb-4 hidden"></div>
+            <button id="payment-submit" type="submit" class="w-full bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">
+                Pay ${{.Data.Plan.MonthlyDollars}}
+            </button>
+        </form>
+    </div>
+</div>
+{{if .Data.PublishableKey}}
+<script src="https://js.stripe.com/v3/"></script>
+<script src="/public/js/billing-checkout.js" defer></script>
+{{end}}
+{{end}}
