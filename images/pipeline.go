@@ -225,6 +225,10 @@ func (p *Pipeline) Upload(ctx context.Context, folder, filename string, r io.Rea
 	if err != nil {
 		return UploadResult{}, err
 	}
+	originalKey, err := cleanStorageKey(path.Join(cleanFolder, baseName))
+	if err != nil {
+		return UploadResult{}, err
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(r, p.maxSourceBytes+1))
 	if err != nil {
@@ -264,7 +268,6 @@ func (p *Pipeline) Upload(ctx context.Context, folder, filename string, r io.Rea
 		return UploadResult{}, err
 	}
 
-	originalKey := path.Join(cleanFolder, baseName)
 	if p.jobs != nil && len(p.variants) > 0 {
 		if err := p.Enqueue(ctx, originalKey); err != nil {
 			_ = p.fs.Delete(ctx, []string{originalKey})
@@ -503,7 +506,7 @@ func cleanStorageFolder(folder string) (string, error) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("%w: invalid folder %q", ErrInvalidKey, folder)
 	}
-	if clean == variantKeyPrefix || strings.HasPrefix(clean, variantKeyPrefix+"/") {
+	if isReservedVariantPath(clean) {
 		return "", fmt.Errorf("%w: folder %q uses reserved variant prefix %q", ErrInvalidKey, folder, variantKeyPrefix)
 	}
 	return clean, nil
@@ -539,7 +542,22 @@ func cleanStorageKey(key string) (string, error) {
 	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("%w: invalid key %q", ErrInvalidKey, key)
 	}
+	if isReservedVariantPath(clean) {
+		return "", fmt.Errorf("%w: key %q uses reserved variant prefix %q", ErrInvalidKey, key, variantKeyPrefix)
+	}
 	return clean, nil
+}
+
+// isReservedVariantPath reports whether a cleaned relative path sits at or
+// under the reserved "_v" variant directory (compared case-insensitively so
+// case-insensitive filesystems such as macOS APFS and Windows NTFS cannot
+// collide a root file named "_V" with the "_v/" variant tree).
+func isReservedVariantPath(clean string) bool {
+	if clean == "" {
+		return false
+	}
+	first, _, _ := strings.Cut(clean, "/")
+	return strings.EqualFold(first, variantKeyPrefix)
 }
 
 func normalizeDecodedFormat(name string) Format {

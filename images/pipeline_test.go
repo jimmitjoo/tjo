@@ -405,6 +405,35 @@ func TestVariantKeysNoCollisionAndActualSrcsetWidths(t *testing.T) {
 	if _, err := pipe.Upload(ctx, "_v/products", "shoe.jpg", bytes.NewReader(pngBytes)); !errors.Is(err, images.ErrInvalidKey) {
 		t.Fatalf("upload to reserved _v prefix = %v, want ErrInvalidKey", err)
 	}
+	for _, tc := range []struct {
+		folder   string
+		filename string
+	}{
+		{"", "_v"},
+		{"", "_V"},
+		{"/", "_v"},
+		{"_V", "shoe.jpg"},
+		{"_V/products", "shoe.jpg"},
+	} {
+		if _, err := pipe.Upload(ctx, tc.folder, tc.filename, bytes.NewReader(pngBytes)); !errors.Is(err, images.ErrInvalidKey) {
+			t.Fatalf("Upload(%q, %q) = %v, want ErrInvalidKey", tc.folder, tc.filename, err)
+		}
+	}
+	for _, key := range []string{"_v", "_V", "_v/products/shoe.jpg", "_V/products/shoe.jpg"} {
+		if _, err := pipe.Process(ctx, key); !errors.Is(err, images.ErrInvalidKey) {
+			t.Fatalf("Process(%q) = %v, want ErrInvalidKey", key, err)
+		}
+	}
+	jm := newTestJobManager(t)
+	pipeWithJobs, err := images.New(fs, jm, images.WithVariants(variants...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"_v", "_V", "_v/products/shoe.jpg", "_V/products/shoe.jpg"} {
+		if err := pipeWithJobs.Enqueue(ctx, key); !errors.Is(err, images.ErrInvalidKey) {
+			t.Fatalf("Enqueue(%q) = %v, want ErrInvalidKey", key, err)
+		}
+	}
 
 	resJPG, err := pipe.Process(ctx, upJPG.OriginalKey)
 	if err != nil {
