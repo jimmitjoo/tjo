@@ -89,7 +89,9 @@ func TestMakeAuthGeneratedTestsRun(t *testing.T) {
 	_ = os.Remove(filepath.Join(appDir, "handlers/totp-handlers.go"))
 
 	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
-	cmd := exec.Command("go", "test", "-race", "-count=1", "-v", "./handlers")
+	// Run with -count=2 so multiple test apps in one process verify ResetTokens,
+	// Identities, and rememberStore do not cache a closed *sql.DB across apps (#262).
+	cmd := exec.Command("go", "test", "-race", "-count=2", "-v", "./handlers", "./middleware")
 	cmd.Dir = appDir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()

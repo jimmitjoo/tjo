@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -91,22 +92,38 @@ func (m *Middleware) rememberCookieName() string {
 	return fmt.Sprintf("_%s_remember", m.App.AppName)
 }
 
+type rememberStoreEntry struct {
+	once  sync.Once
+	store *auth.SQLResetStore
+}
+
 var (
-	rememberStore     *auth.SQLResetStore
-	rememberStoreOnce sync.Once
+	rememberStoresMu sync.Mutex
+	rememberStores   = map[*sql.DB]*rememberStoreEntry{}
 )
 
 // rememberStore is the same single-use token store the password-reset flow
 // uses. A remember token is a single-use, expiring, user-bound secret consumed
 // atomically, which is exactly what that store was written to get right.
+// Keyed by *sql.DB so multiple test apps in one process never reuse a closed
+// database handle.
 func (m *Middleware) rememberStore() *auth.SQLResetStore {
-	rememberStoreOnce.Do(func() {
-		rememberStore = auth.NewSQLResetStore(m.App.Data.DB.Pool, rememberDialect(m.App.Config.Database.Type))
-		if err := rememberStore.Migrate(context.Background()); err != nil {
+	db := m.App.Data.DB.Pool
+	rememberStoresMu.Lock()
+	entry, ok := rememberStores[db]
+	if !ok {
+		entry = &rememberStoreEntry{}
+		rememberStores[db] = entry
+	}
+	rememberStoresMu.Unlock()
+
+	entry.once.Do(func() {
+		entry.store = auth.NewSQLResetStore(db, rememberDialect(m.App.Config.Database.Type))
+		if err := entry.store.Migrate(context.Background()); err != nil {
 			m.App.Logging.Logger.Error("error preparing the token table", map[string]interface{}{"error": err.Error()})
 		}
 	})
-	return rememberStore
+	return entry.store
 }
 
 func rememberDialect(dbType string) auth.Dialect {
