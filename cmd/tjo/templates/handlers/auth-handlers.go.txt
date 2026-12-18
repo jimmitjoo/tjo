@@ -15,6 +15,7 @@ import (
 	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/urlsigner"
+	"github.com/jimmitjoo/tjo/validate"
 )
 
 func (h *Handlers) UserRegister(w http.ResponseWriter, r *http.Request) {
@@ -29,44 +30,55 @@ func (h *Handlers) UserRegister(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// registerForm is what the register page posts. The rules are checked by
+// validate.Bind; the password's strength is checked by the auth password
+// policy below, which also knows its upper limit.
+type registerForm struct {
+	FirstName      string `form:"first_name" validate:"required,max=255"`
+	LastName       string `form:"last_name" validate:"required,max=255"`
+	Email          string `form:"email" validate:"required,email,max=255,unique=users.email"`
+	Password       string `form:"password" validate:"required"`
+	VerifyPassword string `form:"verify_password" validate:"required,same=password"`
+}
+
 func (h *Handlers) PostUserRegister(w http.ResponseWriter, r *http.Request) {
 
 	h.isAuthenticated(w, r)
 
-	err := r.ParseForm()
-	if err != nil {
-		h.App.Logging.Logger.Error("error parsing register form", map[string]interface{}{"error": err.Error()})
-	}
-
-	emailAddress := r.Form.Get("email")
-	password := r.Form.Get("password")
-	verifyPassword := r.Form.Get("verify_password")
-	firstName := r.Form.Get("first_name")
-	lastName := r.Form.Get("last_name")
-
-	user := data.User{
-		FirstName:      firstName,
-		LastName:       lastName,
-		Email:          emailAddress,
-		Password:       password,
-		VerifyPassword: verifyPassword,
-	}
-
-	validator := h.App.Validator(nil)
-	user.Validate(validator)
-
-	if !validator.Valid() {
-		h.App.Logging.Logger.Error("error validating register form", map[string]interface{}{"errors": validator.Errors})
-		h.App.HTTP.Session.Put(r.Context(), "errors", validator.Errors)
-
-		http.Redirect(w, r, "/register", http.StatusSeeOther)
+	form, err := validate.Bind[registerForm](h.App.Validate, r)
+	var invalid validate.Errors
+	switch {
+	case errors.As(err, &invalid):
+		h.App.RedirectWithErrors(w, r, "/register", invalid)
+		return
+	case errors.Is(err, validate.ErrBadRequest):
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	case err != nil:
+		h.App.Logging.Logger.Error("error validating register form", map[string]interface{}{"error": err.Error()})
+		h.App.Error500(w, r)
 		return
 	}
 
-	_, err = h.Models.Users.Create(r.Context(), user)
-	if err != nil {
+	if err := auth.DefaultPasswordPolicy().Validate(form.Password); err != nil {
+		h.App.RedirectWithErrors(w, r, "/register", validate.Errors{"password": err.Error()})
+		return
+	}
+
+	user := data.User{
+		FirstName: form.FirstName,
+		LastName:  form.LastName,
+		Email:     form.Email,
+		Password:  form.Password,
+	}
+
+	// unique=users.email above gives the friendly message; two sign-ups with
+	// the same address at the same moment can both pass it, and the column's
+	// UNIQUE constraint stops the second here.
+	if _, err := h.Models.Users.Create(r.Context(), user); err != nil {
 		h.App.Logging.Logger.Error("error creating user", map[string]interface{}{"error": err.Error()})
-		w.Write([]byte(err.Error()))
+		h.App.HTTP.Session.Put(r.Context(), "error", i18n.From(r.Context()).T("auth.register_failed"))
+		http.Redirect(w, r, "/register", http.StatusSeeOther)
 		return
 	}
 

@@ -38,6 +38,7 @@
   "auth.invalid_credentials": "These credentials do not match our records.",
   "auth.not_activated": "Your account is not active. Please check your email for an activation link.",
   "auth.recovery_invalid": "Invalid recovery code.",
+  "auth.register_failed": "We could not create your account. Please try again.",
   "auth.registered": "You have been registered. Please check your email for an activation link.",
   "auth.reset_done": "Password reset. You can now log in.",
   "auth.reset_invalid": "That reset link is invalid or has expired, or the password is too short.",

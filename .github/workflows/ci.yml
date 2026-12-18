@@ -347,3 +347,39 @@ jobs:
           go build ./...
           go vet ./...
           go test ./...
+
+      # The generated register handler once stored its errors under a session
+      # key nothing read, so a failed sign-up came back blank (#147). This
+      # posts one through the real app and reads the page it is sent back to.
+      - name: A failed registration comes back with its errors
+        if: matrix.template == 'default'
+        working-directory: ${{ runner.temp }}/demo
+        run: |
+          # Run from a generated app with auth. A registration that fails validation
+          # must come back with the field message and what was typed, minus the password.
+          set -euo pipefail
+          port=${PORT:-4118}
+          jar=$(mktemp)
+          go build -o ./regapp .
+          ./regapp migrate >/dev/null
+          PORT=$port ./regapp > regapp.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do curl -sf -o /dev/null "http://localhost:$port/register" && break; sleep 1; done
+
+          token=$(curl -s -c "$jar" -b "$jar" "http://localhost:$port/register" | grep -o 'name="csrf_token" value="[^"]*"' | head -1 | cut -d'"' -f4)
+          [ -n "$token" ] || { echo "::error::no CSRF token on /register"; exit 1; }
+
+          code=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" -b "$jar" \
+            --data-urlencode "csrf_token=$token" --data-urlencode "first_name=Ada" --data-urlencode "last_name=" \
+            --data-urlencode "email=not-an-email" --data-urlencode "password=hunter2hunter2" \
+            --data-urlencode "verify_password=hunter2hunter2" "http://localhost:$port/register")
+          echo "POST /register -> $code"
+          case "$code" in "303 "*"/register") ;; *) echo "::error::expected 303 back to /register"; exit 1;; esac
+
+          page=$(curl -s -c "$jar" -b "$jar" "http://localhost:$port/register")
+          for want in 'value="Ada"' 'value="not-an-email"' 'Invalid email address' 'This field cannot be blank'; do
+            grep -qF "$want" <<<"$page" || { echo "::error::register page lacks: $want"; exit 1; }
+          done
+          if grep -qF 'hunter2' <<<"$page"; then echo "::error::the password was sent back into the page"; exit 1; fi
+          echo "registration errors and old input: ok"
