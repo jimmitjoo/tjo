@@ -27,17 +27,6 @@ major version is 0, breaking changes may land in a minor release.
 
 - **SaaS starter billing (`#167`)**: wired the `saas` starter template
   (`tjo new -t saas`) to `payments.StripeDriver`, `webhook.Inbound`,
-  `statemachine`, and `app.Background.Jobs`. Startup fails closed when
-  `STRIPE_SECRET_KEY` or `STRIPE_WEBHOOK_SECRET` is missing (no `FakeDriver`
-  fallback), exempts `/webhooks/stripe` from token CSRF while keeping browser
-  billing forms CSRF-protected, stages paid upgrades in
-  `pending_plan_id`/`pending_intent_id` until a verified
-  `payment_intent.succeeded` webhook promotes the plan, supports idempotent
-  checkout and server-side `/team/{team}/billing/confirm`, fails closed on
-  expired periods (`IsActiveAt`/`IsProAt`) and full refunds, and expires
-  overdue subscriptions to `past_due` via `ExpireOverdue`. Replaced the legacy
-  broken `001_`/`002_` SQL files with SQLite, PostgreSQL, and MySQL migrations.
-
   `statemachine`, and `app.Background.Jobs`. `billing.NewHandlers` fails closed
   with `ErrNotConfigured` when `STRIPE_SECRET_KEY` or `STRIPE_WEBHOOK_SECRET`
   is missing (never falling back to `FakeDriver`), while `saasRoutes` mounts
@@ -53,6 +42,7 @@ major version is 0, breaking changes may land in a minor release.
   `ExpireOverdue` (canceling revokes access immediately without an automatic
   refund; off-session renewal is tracked separately). Replaced legacy
   `001_`/`002_` SQL files with SQLite, PostgreSQL, and MySQL migrations.
+
 - **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
   provider-neutral intents, server-side confirmation (`Confirm`),
   reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic
