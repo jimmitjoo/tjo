@@ -142,7 +142,8 @@ func subNRGBA(src *image.NRGBA, r image.Rectangle) *image.NRGBA {
 }
 
 // resizeNRGBA performs high-quality separable 2-pass Catmull-Rom resampling
-// in premultiplied RGBA space so transparent edges never darken.
+// in premultiplied RGBA space using float32 intermediates to keep per-job
+// memory low while preventing dark fringes on transparent edges.
 func resizeNRGBA(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 	srcW, srcH := src.Bounds().Dx(), src.Bounds().Dy()
 	if srcW == dstW && srcH == dstH {
@@ -150,44 +151,46 @@ func resizeNRGBA(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 	}
 
 	// Pass 1: horizontal (srcW x srcH -> dstW x srcH).
-	tmp := make([]float64, dstW*srcH*4)
+	tmp := make([]float32, dstW*srcH*4)
 	xRatio := float64(srcW) / float64(dstW)
 	xScale := math.Max(1.0, xRatio)
 	xSupport := 2.0 * xScale
+	weights := make([]float32, 0, int(math.Ceil(2*xSupport))+2)
 
 	for x := 0; x < dstW; x++ {
 		center := (float64(x)+0.5)*xRatio - 0.5
 		left := max(0, int(math.Floor(center-xSupport)))
 		right := min(srcW-1, int(math.Ceil(center+xSupport)))
 
-		weights := make([]float64, right-left+1)
+		weights = weights[:0]
 		var sumW float64
 		for i := left; i <= right; i++ {
 			w := catmullRom((float64(i) - center) / xScale)
-			weights[i-left] = w
+			weights = append(weights, float32(w))
 			sumW += w
 		}
-		if sumW == 0 {
-			sumW = 1
+		invSum := float32(1.0)
+		if sumW != 0 {
+			invSum = float32(1.0 / sumW)
 		}
 
 		for y := 0; y < srcH; y++ {
-			var r, g, b, a float64
+			var r, g, b, a float32
 			rowOff := y * src.Stride
 			for i := left; i <= right; i++ {
 				w := weights[i-left]
 				off := rowOff + i*4
-				pa := float64(src.Pix[off+3]) / 255.0
-				r += float64(src.Pix[off]) * pa * w
-				g += float64(src.Pix[off+1]) * pa * w
-				b += float64(src.Pix[off+2]) * pa * w
-				a += float64(src.Pix[off+3]) * w
+				pa := float32(src.Pix[off+3]) * (1.0 / 255.0)
+				r += float32(src.Pix[off]) * pa * w
+				g += float32(src.Pix[off+1]) * pa * w
+				b += float32(src.Pix[off+2]) * pa * w
+				a += float32(src.Pix[off+3]) * w
 			}
 			dOff := (y*dstW + x) * 4
-			tmp[dOff] = r / sumW
-			tmp[dOff+1] = g / sumW
-			tmp[dOff+2] = b / sumW
-			tmp[dOff+3] = a / sumW
+			tmp[dOff] = r * invSum
+			tmp[dOff+1] = g * invSum
+			tmp[dOff+2] = b * invSum
+			tmp[dOff+3] = a * invSum
 		}
 	}
 
@@ -202,19 +205,20 @@ func resizeNRGBA(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 		top := max(0, int(math.Floor(center-ySupport)))
 		bottom := min(srcH-1, int(math.Ceil(center+ySupport)))
 
-		weights := make([]float64, bottom-top+1)
+		weights = weights[:0]
 		var sumW float64
 		for j := top; j <= bottom; j++ {
 			w := catmullRom((float64(j) - center) / yScale)
-			weights[j-top] = w
+			weights = append(weights, float32(w))
 			sumW += w
 		}
-		if sumW == 0 {
-			sumW = 1
+		invSum := float32(1.0)
+		if sumW != 0 {
+			invSum = float32(1.0 / sumW)
 		}
 
 		for x := 0; x < dstW; x++ {
-			var r, g, b, a float64
+			var r, g, b, a float32
 			for j := top; j <= bottom; j++ {
 				w := weights[j-top]
 				off := (j*dstW + x) * 4
@@ -223,7 +227,7 @@ func resizeNRGBA(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 				b += tmp[off+2] * w
 				a += tmp[off+3] * w
 			}
-			a /= sumW
+			a *= invSum
 			dOff := y*dst.Stride + x*4
 			if a <= 0.5 {
 				dst.Pix[dOff] = 0
@@ -232,11 +236,11 @@ func resizeNRGBA(src *image.NRGBA, dstW, dstH int) *image.NRGBA {
 				dst.Pix[dOff+3] = 0
 				continue
 			}
-			pa := a / 255.0
-			dst.Pix[dOff] = clampByte((r / sumW) / pa)
-			dst.Pix[dOff+1] = clampByte((g / sumW) / pa)
-			dst.Pix[dOff+2] = clampByte((b / sumW) / pa)
-			dst.Pix[dOff+3] = clampByte(a)
+			invPA := 255.0 / a
+			dst.Pix[dOff] = clampByte(float64(r * invSum * invPA))
+			dst.Pix[dOff+1] = clampByte(float64(g * invSum * invPA))
+			dst.Pix[dOff+2] = clampByte(float64(b * invSum * invPA))
+			dst.Pix[dOff+3] = clampByte(float64(a))
 		}
 	}
 

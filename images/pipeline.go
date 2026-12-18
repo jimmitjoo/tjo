@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 const (
 	defaultQueueName       = "default"
 	defaultMaxSourceBytes  = 20 << 20   // 20 MiB
-	defaultMaxSourcePixels = 50_000_000 // ~7071x7071 px decompression bomb guard
+	defaultMaxSourcePixels = 25_000_000 // 25 MP decompression bomb and memory guard
 	processJobType         = "images.process"
 )
 
@@ -177,7 +178,7 @@ func New(fs filesystems.FS, jm *jobs.JobManager, opts ...Option) (*Pipeline, err
 		queueName:       defaultQueueName,
 		maxSourceBytes:  defaultMaxSourceBytes,
 		maxSourcePixels: defaultMaxSourcePixels,
-		webpEncoder:     EncodeWebPLossless,
+		webpEncoder:     DefaultWebPEncoder(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -232,6 +233,10 @@ func (p *Pipeline) Upload(ctx context.Context, folder, filename string, r io.Rea
 		return UploadResult{}, err
 	}
 	srcFormat := normalizeDecodedFormat(formatName)
+	width, height := cfg.Width, cfg.Height
+	if orient := readEXIFOrientation(raw); orient >= 5 {
+		width, height = height, width
+	}
 
 	tmpDir, err := os.MkdirTemp("", "tjo-img-up-*")
 	if err != nil {
@@ -262,8 +267,8 @@ func (p *Pipeline) Upload(ctx context.Context, folder, filename string, r io.Rea
 
 	return UploadResult{
 		OriginalKey: originalKey,
-		Width:       cfg.Width,
-		Height:      cfg.Height,
+		Width:       width,
+		Height:      height,
 		Format:      srcFormat,
 		VariantKeys: variantKeys,
 	}, nil
@@ -288,9 +293,16 @@ func (p *Pipeline) Enqueue(ctx context.Context, sourceKey string) error {
 func (p *Pipeline) handleProcessJob(ctx context.Context, job *jobs.Job) error {
 	sourceKey, _ := job.Payload["source_key"].(string)
 	if sourceKey == "" {
-		return errors.New("images: process job missing source_key")
+		slog.Warn("images: process job missing source_key; dropping permanently", "job", job.ID)
+		return nil
 	}
 	_, err := p.Process(ctx, sourceKey)
+	if errors.Is(err, ErrInvalidSource) || errors.Is(err, ErrInvalidKey) {
+		// Corrupt uploads or invalid keys will never succeed on retry; fail
+		// permanently instead of re-downloading and re-decoding three times.
+		slog.Warn("images: permanently skipping invalid source", "source_key", sourceKey, "error", err)
+		return nil
+	}
 	return err
 }
 
@@ -321,29 +333,28 @@ func (p *Pipeline) Process(ctx context.Context, sourceKey string) (Result, error
 		return Result{}, fmt.Errorf("%w: source size %d bytes out of range", ErrInvalidSource, info.Size())
 	}
 
-	f, err := os.Open(srcPath)
+	rawBytes, err := os.ReadFile(srcPath)
 	if err != nil {
 		return Result{}, err
 	}
-	cfg, formatName, err := image.DecodeConfig(f)
-	_ = f.Close()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(rawBytes))
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrInvalidSource, err)
 	}
 	if err := p.checkDimensions(cfg.Width, cfg.Height); err != nil {
 		return Result{}, err
 	}
-	srcFormat := normalizeDecodedFormat(formatName)
+	orientation := readEXIFOrientation(rawBytes)
 
-	f, err = os.Open(srcPath)
-	if err != nil {
-		return Result{}, err
-	}
-	srcImg, _, err := image.Decode(f)
-	_ = f.Close()
+	srcImg, _, err := image.Decode(bytes.NewReader(rawBytes))
+	rawBytes = nil // release compressed upload bytes before allocating variants
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrInvalidSource, err)
 	}
+	// Convert to NRGBA and apply EXIF orientation ONCE per job so each variant
+	// reads from the same normalized buffer instead of re-allocating it.
+	srcNRGBA := applyOrientation(toNRGBA(srcImg), orientation)
+	srcImg = nil
 
 	outDir := filepath.Join(tmpDir, "variants")
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
@@ -358,14 +369,11 @@ func (p *Pipeline) Process(ctx context.Context, sourceKey string) (Result, error
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
-		derived, err := Transform(srcImg, v)
+		derived, err := Transform(srcNRGBA, v)
 		if err != nil {
 			return Result{}, fmt.Errorf("images: variant %q: %w", v.Name, err)
 		}
-		outFmt := v.Format
-		if outFmt == FormatOriginal {
-			outFmt = srcFormat
-		}
+		outFmt := resolvedFormat(cleanKey, v.Format)
 		varKey := VariantKeyForFormat(cleanKey, v.Name, outFmt)
 		varFolder := path.Dir(varKey)
 		if varFolder == "." {
@@ -400,14 +408,19 @@ func (p *Pipeline) Process(ctx context.Context, sourceKey string) (Result, error
 }
 
 // VariantKey returns the deterministic storage key for variant v derived from
-// sourceKey (for example, "products/42/shoe.jpg" + Variant{Name:"thumb", Format:FormatWebP}
-// -> "products/42/shoe_thumb.webp").
+// sourceKey. The source extension is preserved in the stem so shoe.jpg and
+// shoe.png in the same folder never collide (for example,
+// "products/42/shoe.jpg" + Variant{Name:"thumb", Format:FormatWebP} ->
+// "products/42/shoe-jpg_thumb.webp").
 func VariantKey(sourceKey string, v Variant) string {
-	outFmt := v.Format
-	if outFmt == FormatOriginal {
-		outFmt = formatFromExt(path.Ext(sourceKey))
+	return VariantKeyForFormat(sourceKey, v.Name, resolvedFormat(sourceKey, v.Format))
+}
+
+func resolvedFormat(sourceKey string, requested Format) Format {
+	if requested != FormatOriginal {
+		return requested
 	}
-	return VariantKeyForFormat(sourceKey, v.Name, outFmt)
+	return formatFromExt(path.Ext(sourceKey))
 }
 
 // VariantKeyForFormat builds the storage key for a named variant and output format.
@@ -417,6 +430,9 @@ func VariantKeyForFormat(sourceKey, variantName string, format Format) string {
 	base := path.Base(clean)
 	ext := path.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
+	if extTag := strings.ToLower(strings.TrimPrefix(ext, ".")); extTag != "" {
+		stem = stem + "-" + extTag
+	}
 	outName := stem + "_" + variantName + formatExtension(format)
 	if dir == "." || dir == "" {
 		return outName
@@ -522,12 +538,8 @@ func normalizeDecodedFormat(name string) Format {
 	switch strings.ToLower(name) {
 	case "jpeg", "jpg":
 		return FormatJPEG
-	case "png", "gif":
-		// GIFs re-encode cleanly to PNG when FormatOriginal is requested.
-		return FormatPNG
-	case "webp":
-		return FormatWebP
 	default:
+		// PNG and GIF (first frame) normalize to PNG.
 		return FormatPNG
 	}
 }

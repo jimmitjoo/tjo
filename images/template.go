@@ -11,7 +11,10 @@ import (
 // VariantURL builds the public URL for a variant key under baseURL, escaping
 // each path segment cleanly.
 func VariantURL(baseURL, sourceKey string, v Variant) string {
-	key := VariantKey(sourceKey, v)
+	return keyURL(baseURL, VariantKey(sourceKey, v))
+}
+
+func keyURL(baseURL, key string) string {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	parts := strings.Split(strings.TrimPrefix(key, "/"), "/")
 	escaped := make([]string, len(parts))
@@ -22,6 +25,32 @@ func VariantURL(baseURL, sourceKey string, v Variant) string {
 		return "/" + strings.Join(escaped, "/")
 	}
 	return base + "/" + strings.Join(escaped, "/")
+}
+
+// Srcset builds an HTML srcset string from the actual generated widths recorded
+// in r.Variants (sorted by ascending width), optionally filtered by Format.
+// Unlike the stateless Srcset(baseURL, sourceKey, variants...) helper, this
+// emits exact widths even when a FitContain variant came out narrower than its
+// configured target width.
+func (r Result) Srcset(baseURL string, formatFilter ...Format) string {
+	var matched []StoredVariant
+	for _, sv := range r.Variants {
+		if sv.Width <= 0 {
+			continue
+		}
+		if len(formatFilter) > 0 && formatFilter[0] != "" && sv.Format != formatFilter[0] {
+			continue
+		}
+		matched = append(matched, sv)
+	}
+	slices.SortStableFunc(matched, func(a, b StoredVariant) int {
+		return a.Width - b.Width
+	})
+	entries := make([]string, len(matched))
+	for i, sv := range matched {
+		entries[i] = fmt.Sprintf("%s %dw", keyURL(baseURL, sv.Key), sv.Width)
+	}
+	return strings.Join(entries, ", ")
 }
 
 // Srcset builds a standard HTML srcset attribute value (sorted by ascending

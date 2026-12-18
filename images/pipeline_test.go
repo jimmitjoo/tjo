@@ -49,6 +49,36 @@ func makeTestPNG(t *testing.T, w, h int, withAlpha bool) []byte {
 	return buf.Bytes()
 }
 
+func makeJPEGWithEXIFOrientation(t *testing.T, img image.Image, orientation uint16) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	if err := jpeg.Encode(&raw, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	b := raw.Bytes()
+	// Build a minimal valid APP1 EXIF segment (little-endian TIFF with IFD0 tag 0x0112).
+	var tiff bytes.Buffer
+	tiff.WriteString("Exif\x00\x00")
+	tiff.WriteString("II")                                   // little-endian
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(42)) // TIFF magic
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(8))  // IFD0 offset
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(1))  // 1 IFD entry
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x0112))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(3)) // SHORT
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1)) // count 1
+	_ = binary.Write(&tiff, binary.LittleEndian, orientation)
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0)) // padding
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(0)) // next IFD = 0
+
+	var out bytes.Buffer
+	out.Write(b[:2]) // SOI (FF D8)
+	out.Write([]byte{0xFF, 0xE1})
+	_ = binary.Write(&out, binary.BigEndian, uint16(tiff.Len()+2))
+	out.Write(tiff.Bytes())
+	out.Write(b[2:])
+	return out.Bytes()
+}
+
 func newTestJobManager(t *testing.T) *jobs.JobManager {
 	t.Helper()
 	db, err := sql.Open("sqlite", ":memory:")
@@ -91,6 +121,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 
 	pipe, err := images.New(fs, jm,
 		images.WithVariants(variants...),
+		images.WithWebPEncoder(images.EncodeWebPLossless),
 		images.WithOnProcessed(func(_ context.Context, res images.Result) {
 			mu.Lock()
 			cp := res
@@ -142,7 +173,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 
 	// 1. thumb: 80x80 center-cropped JPEG.
-	thumbBytes := fs.File("products/42/shoe_thumb.jpg")
+	thumbBytes := fs.File("products/42/shoe-png_thumb.jpg")
 	if len(thumbBytes) == 0 {
 		t.Fatalf("missing thumb variant in memfs (keys=%v)", fs.Keys())
 	}
@@ -155,7 +186,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 
 	// 2. card: 200x100 aspect-preserved WebP (valid RIFF/WEBP/VP8L container).
-	cardBytes := fs.File("products/42/shoe_card.webp")
+	cardBytes := fs.File("products/42/shoe-png_card.webp")
 	if len(cardBytes) < 25 {
 		t.Fatalf("missing or tiny WebP variant (%d bytes)", len(cardBytes))
 	}
@@ -173,7 +204,7 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 
 	// 3. hero: 300x150 aspect-preserved PNG.
-	heroBytes := fs.File("products/42/shoe_hero.png")
+	heroBytes := fs.File("products/42/shoe-png_hero.png")
 	if len(heroBytes) == 0 {
 		t.Fatal("missing hero PNG variant")
 	}
@@ -186,30 +217,43 @@ func TestUploadProducesVariantsViaQueueAndMemFS(t *testing.T) {
 	}
 }
 
-// Verify pure-Go VP8L WebP output decodes cleanly pixel-for-pixel via ffmpeg
-// when available (both opaque and alpha-channel images).
-func TestPureGoWebPEncoderDecodesPixelForPixelWithFFmpeg(t *testing.T) {
+// Verify pure-Go VP8L WebP actually compresses (not 3-4 bytes/pixel raw) and
+// decodes pixel-for-pixel via ffmpeg across edge dimensions and alpha images.
+func TestPureGoWebPEncoderCompressesAndDecodesPixelForPixel(t *testing.T) {
+	// 1. A blank 1200x1200 image must compress to a few KB, not 4.3 MB!
+	blank := image.NewNRGBA(image.Rect(0, 0, 1200, 1200))
+	for i := 0; i < len(blank.Pix); i += 4 {
+		blank.Pix[i], blank.Pix[i+1], blank.Pix[i+2], blank.Pix[i+3] = 240, 245, 250, 255
+	}
+	var blankBuf bytes.Buffer
+	if err := images.EncodeWebPLossless(context.Background(), &blankBuf, blank, 100); err != nil {
+		t.Fatalf("EncodeWebPLossless(blank 1200x1200) error = %v", err)
+	}
+	if blankBuf.Len() > 10*1024 {
+		t.Fatalf("blank 1200x1200 WebP = %d bytes, want < 10 KiB (LZ77 compression failed)", blankBuf.Len())
+	}
+
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not installed; skipping external WebP decoder check")
 	}
 
-	for _, tc := range []struct {
+	cases := []struct {
 		name      string
+		img       image.Image
 		withAlpha bool
 	}{
-		{"opaque", false},
-		{"alpha", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srcPNG := makeTestPNG(t, 37, 29, tc.withAlpha)
-			srcImg, err := png.Decode(bytes.NewReader(srcPNG))
-			if err != nil {
-				t.Fatal(err)
-			}
+		{"1x1_opaque", mustDecodePNG(t, makeTestPNG(t, 1, 1, false)), false},
+		{"3x7_alpha", mustDecodePNG(t, makeTestPNG(t, 3, 7, true)), true},
+		{"37x29_opaque", mustDecodePNG(t, makeTestPNG(t, 37, 29, false)), false},
+		{"37x29_alpha", mustDecodePNG(t, makeTestPNG(t, 37, 29, true)), true},
+		{"1200x1200_blank", blank, false},
+	}
 
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			var webpBuf bytes.Buffer
-			if err := images.EncodeWebPLossless(context.Background(), &webpBuf, srcImg, 100); err != nil {
+			if err := images.EncodeWebPLossless(context.Background(), &webpBuf, tc.img, 100); err != nil {
 				t.Fatalf("EncodeWebPLossless error = %v", err)
 			}
 
@@ -233,14 +277,19 @@ func TestPureGoWebPEncoderDecodesPixelForPixelWithFFmpeg(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if decImg.Bounds().Dx() != 37 || decImg.Bounds().Dy() != 29 {
-				t.Fatalf("decoded dims = %dx%d, want 37x29", decImg.Bounds().Dx(), decImg.Bounds().Dy())
+			wantB := tc.img.Bounds()
+			if decImg.Bounds().Dx() != wantB.Dx() || decImg.Bounds().Dy() != wantB.Dy() {
+				t.Fatalf("decoded dims = %dx%d, want %dx%d", decImg.Bounds().Dx(), decImg.Bounds().Dy(), wantB.Dx(), wantB.Dy())
 			}
 
-			// Verify every pixel matches the original losslessly!
-			for y := 0; y < 29; y++ {
-				for x := 0; x < 37; x++ {
-					sr, sg, sb, sa := srcImg.At(x, y).RGBA()
+			// Verify pixel-exact match (spot-check corners/stride on 1200x1200, full on smaller).
+			step := 1
+			if wantB.Dx() > 200 {
+				step = 19
+			}
+			for y := 0; y < wantB.Dy(); y += step {
+				for x := 0; x < wantB.Dx(); x += step {
+					sr, sg, sb, sa := tc.img.At(x, y).RGBA()
 					dr, dg, db, da := decImg.At(x, y).RGBA()
 					if sr != dr || sg != dg || sb != db || sa != da {
 						t.Fatalf("pixel (%d,%d) mismatch: got (%d,%d,%d,%d), want (%d,%d,%d,%d)",
@@ -249,6 +298,126 @@ func TestPureGoWebPEncoderDecodesPixelForPixelWithFFmpeg(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func mustDecodePNG(t *testing.T, b []byte) image.Image {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// Portrait phone photos with EXIF Orientation=6 (90 deg CW) are rotated upright
+// in both Upload dimensions and generated variants.
+func TestEXIFOrientationPortraitIsRotatedUpright(t *testing.T) {
+	ctx := context.Background()
+	fs := memfs.New()
+	pipe, err := images.New(fs, nil, images.WithVariants(
+		images.Variant{Name: "card", Width: 100, Format: images.FormatPNG},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Raw sensor data is landscape 80x40: left half pure red, right half pure blue.
+	// With EXIF Orientation=6 (rotate 90 deg CW), upright output is 40x80 with
+	// red on the TOP half and blue on the BOTTOM half.
+	raw := image.NewNRGBA(image.Rect(0, 0, 80, 40))
+	for y := 0; y < 40; y++ {
+		for x := 0; x < 80; x++ {
+			if x < 40 {
+				raw.SetNRGBA(x, y, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+			} else {
+				raw.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 255, A: 255})
+			}
+		}
+	}
+	jpgBytes := makeJPEGWithEXIFOrientation(t, raw, 6)
+
+	up, err := pipe.Upload(ctx, "photos", "portrait.jpg", bytes.NewReader(jpgBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.Width != 40 || up.Height != 80 {
+		t.Fatalf("UploadResult dims = %dx%d, want upright 40x80", up.Width, up.Height)
+	}
+
+	res, err := pipe.Process(ctx, up.OriginalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Variants) != 1 || res.Variants[0].Width != 40 || res.Variants[0].Height != 80 {
+		t.Fatalf("processed variant = %+v, want upright 40x80", res.Variants)
+	}
+
+	outImg, err := png.Decode(bytes.NewReader(fs.File(res.Variants[0].Key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, _, tb, _ := outImg.At(20, 10).RGBA()
+	br, _, bb, _ := outImg.At(20, 70).RGBA()
+	if tr <= tb || bb <= br {
+		t.Fatalf("image was not rotated 90 CW: top=(R=%d,B=%d) bottom=(R=%d,B=%d)", tr>>8, tb>>8, br>>8, bb>>8)
+	}
+}
+
+// Variant keys never collide across shoe.jpg/shoe.png in the same folder,
+// FormatOriginal always agrees between VariantKey and Process, and Result.Srcset
+// reports actual generated widths.
+func TestVariantKeysNoCollisionAndActualSrcsetWidths(t *testing.T) {
+	ctx := context.Background()
+	fs := memfs.New()
+	variants := []images.Variant{
+		{Name: "orig", Width: 200, Height: 100, Fit: images.FitContain, Format: images.FormatOriginal},
+		{Name: "thumb", Width: 40, Format: images.FormatWebP},
+	}
+	pipe, err := images.New(fs, nil,
+		images.WithVariants(variants...),
+		images.WithWebPEncoder(images.EncodeWebPLossless),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. shoe.jpg and shoe.png in the same folder produce distinct variant keys.
+	// Also upload PNG bytes named "shoe.jpg" to verify FormatOriginal stores at
+	// the exact key VariantKey predicts.
+	pngBytes := makeTestPNG(t, 100, 200, false) // 1:2 portrait
+	upJPG, err := pipe.Upload(ctx, "products", "shoe.jpg", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upPNG, err := pipe.Upload(ctx, "products", "shoe.png", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upJPG.VariantKeys["thumb"] == upPNG.VariantKeys["thumb"] {
+		t.Fatalf("shoe.jpg and shoe.png collided on variant key %q", upJPG.VariantKeys["thumb"])
+	}
+
+	resJPG, err := pipe.Process(ctx, upJPG.OriginalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipe.Process(ctx, upPNG.OriginalKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// FormatOriginal stored at exact predicted key!
+	wantOrigKey := images.VariantKey("products/shoe.jpg", variants[0])
+	if fs.File(wantOrigKey) == nil {
+		t.Fatalf("Process did not store FormatOriginal at VariantKey %q (keys=%v)", wantOrigKey, fs.Keys())
+	}
+
+	// Result.Srcset emits the actual generated width (50w for 100x200 contained
+	// in 200x100, not the configured max 200w!).
+	gotSrcset := resJPG.Srcset("https://cdn.example", images.FormatJPEG)
+	wantSrcset := "https://cdn.example/products/shoe-jpg_orig.jpg 50w"
+	if gotSrcset != wantSrcset {
+		t.Fatalf("Result.Srcset = %q, want %q", gotSrcset, wantSrcset)
 	}
 }
 
@@ -311,7 +480,7 @@ func TestSrcsetAndTemplateFuncs(t *testing.T) {
 	}
 
 	got := images.Srcset("https://cdn.example/media", "products/42/my shoe.jpg", variants[:2]...)
-	want := "https://cdn.example/media/products/42/my%20shoe_sm.webp 400w, https://cdn.example/media/products/42/my%20shoe_lg.webp 1200w"
+	want := "https://cdn.example/media/products/42/my%20shoe-jpg_sm.webp 400w, https://cdn.example/media/products/42/my%20shoe-jpg_lg.webp 1200w"
 	if got != want {
 		t.Fatalf("Srcset = %q, want %q", got, want)
 	}
@@ -327,9 +496,9 @@ func TestSrcsetAndTemplateFuncs(t *testing.T) {
 	}
 	html := out.String()
 	for _, sub := range []string{
-		`srcset="https://cdn.example/media/products/42/shoe_sm.webp 400w, https://cdn.example/media/products/42/shoe_lg.webp 1200w"`,
-		`src="https://cdn.example/media/products/42/shoe_thumb.jpg"`,
-		`srcset="https://cdn.example/media/products/42/shoe_thumb.jpg 160w, https://cdn.example/media/products/42/shoe_fallback_md.jpg 800w"`,
+		`srcset="https://cdn.example/media/products/42/shoe-jpg_sm.webp 400w, https://cdn.example/media/products/42/shoe-jpg_lg.webp 1200w"`,
+		`src="https://cdn.example/media/products/42/shoe-jpg_thumb.jpg"`,
+		`srcset="https://cdn.example/media/products/42/shoe-jpg_thumb.jpg 160w, https://cdn.example/media/products/42/shoe-jpg_fallback_md.jpg 800w"`,
 	} {
 		if !strings.Contains(html, sub) {
 			t.Errorf("rendered HTML missing %s:\n%s", sub, html)

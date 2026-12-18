@@ -29,10 +29,10 @@ if err != nil {
 // Store original and enqueue variant generation:
 res, err := pipe.Upload(r.Context(), "products/"+productID, header.Filename, file)
 // res.OriginalKey == "products/42/shoe.jpg"
-// res.VariantKeys["thumb"] == "products/42/shoe_thumb.webp"
+// res.VariantKeys["thumb"] == "products/42/shoe-jpg_thumb.webp"
 ```
 
-## Resizing, cropping and formats
+## Resizing, cropping, orientation and formats
 
 - **`FitContain`** (default): scales down proportionally to fit inside
   `Width x Height` (never upscales unless `AllowUpscale: true`). Passing only
@@ -40,30 +40,37 @@ res, err := pipe.Upload(r.Context(), "products/"+productID, header.Filename, fil
 - **`FitCover`**: scales and center-crops to exact `Width x Height` (ideal for
   square thumbnails and cards).
 - Resampling uses a pure-Go 2-pass Catmull-Rom filter in premultiplied RGBA
-  space so transparent edges stay clean.
-- Re-encoding through Go's image decoders strips EXIF metadata (such as GPS
-  coordinates) automatically.
-- Standard library JPEG, PNG, and GIF uploads are decoded out of the box. To
-  also accept WebP uploads as inputs, blank-import `golang.org/x/image/webp`
-  in your application.
-- `Upload` and `Process` enforce `MaxSourceBytes` (default 20 MiB) and
-  `MaxSourcePixels` (default 50,000,000 px via `image.DecodeConfig` before full
-  decode) to guard against decompression bombs.
+  space with `float32` intermediates so transparent edges stay clean and
+  per-job memory stays low.
+- **EXIF orientation**: JPEG EXIF Orientation tags (`1..8`) are applied
+  automatically before resizing so portrait phone photos come out upright.
+  EXIF metadata (including GPS coordinates) is stripped on re-encode.
+- **Color space and input formats**: JPEG, PNG, and GIF (first frame only) are
+  decoded with Go's standard library. Output assumes sRGB (Display P3 ICC
+  profiles are not converted). To accept WebP uploads as inputs, blank-import
+  `golang.org/x/image/webp` in your application.
+- **Safety limits**: `Upload` and `Process` enforce `MaxSourceBytes` (default
+  20 MiB) and `MaxSourcePixels` (default 25,000,000 px via `image.DecodeConfig`
+  before full decode) to guard against decompression bombs. Corrupt files fail
+  permanently in the job worker without wasting retries.
+- **Collision-free keys**: derived variant keys include the source extension
+  (`shoe-jpg_thumb.webp` vs `shoe-png_thumb.webp`) so files sharing a stem in
+  the same folder never overwrite each other.
 
-## WebP encoding (pure Go vs `cwebp`)
+## WebP encoding (`cwebp` vs pure Go)
 
-- By default, `images.EncodeWebPLossless` writes standard RFC 9649 WebP
-  lossless (VP8L) files in pure Go with zero cgo and zero external binary
-  dependencies.
-- For smaller lossy WebP files on servers that have `cwebp` (from `libwebp`)
-  installed, opt into `images.WithWebPEncoder(images.CWebPEncoder(""))`:
-
-```go
-pipe, err := images.New(disk, app.Background.Jobs,
-    images.WithVariants(variants...),
-    images.WithWebPEncoder(images.CWebPEncoder("")), // invokes cwebp -q <quality>
-)
-```
+- By default (`images.DefaultWebPEncoder()`), `Pipeline` uses `cwebp` (from
+  `libwebp`) when it is installed on `PATH` to produce compact lossy WebP
+  files honoring `Variant.Quality`.
+- When `cwebp` is not installed, `Pipeline` falls back automatically to
+  `images.EncodeWebPLossless`, a pure-Go RFC 9649 VP8L lossless WebP encoder
+  using SubtractGreen, LZ77 backward references, and canonical Huffman coding
+  with zero cgo or external dependencies.
+- Note: lossless VP8L compresses UI graphics, icons, and flat regions heavily,
+  while photographic images are smaller as lossy WebP (with `cwebp` installed)
+  or `FormatJPEG`. Pass `images.WithWebPEncoder(images.CWebPEncoder("/path/to/cwebp"))`
+  or `images.WithWebPEncoder(images.EncodeWebPLossless)` to force a specific
+  encoder.
 
 ## Responsive `srcset` template helpers
 
@@ -88,6 +95,12 @@ Then render `<picture>` / `srcset` markup in templates:
 </picture>
 ```
 
+Note that the stateless `imgSrcset` / `images.Srcset` helpers emit each
+variant's configured `Width`. If you store `images.Result` from `OnProcessed`,
+call `result.Srcset(baseURL, images.FormatWebP)` to emit the exact generated
+widths (useful when a portrait `FitContain` variant is narrower than its
+configured maximum width).
+
 ## Testing
 
 Combine `filesystems/memfs` with `jobs.JobManager` to test upload and variant
@@ -97,5 +110,5 @@ generation without touching disk or S3:
 fs := memfs.New()
 pipe, err := images.New(fs, jm, images.WithVariants(...))
 _, err = pipe.Upload(ctx, "products/42", "shoe.png", reader)
-// Start jm, wait for processing, then inspect fs.File("products/42/shoe_thumb.webp").
+// Start jm, wait for processing, then inspect fs.File("products/42/shoe-png_thumb.webp").
 ```
