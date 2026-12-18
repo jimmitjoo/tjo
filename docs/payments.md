@@ -142,8 +142,8 @@ off-session renewals:
    `metadata[tjo_idempotency_key]` so an ambiguous 5xx/timeout/409 still leaves
    a durable local row that the settlement webhook adopts. Klarna and Swish
    fail closed with `payments.ErrUnsupported` when `OffSession` is set.
-4. Use `mgr.ListOrphanPendingRefunds(ctx, limit)` in a periodic sweep to retry
-   any refund whose initial attempt hit an ambiguous error.
+4. Use `mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep
+   to retry any refund whose initial attempt hit an ambiguous error.
 
 ```go
 pm, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{

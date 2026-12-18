@@ -663,3 +663,116 @@ func TestKlarnaAndSwishRejectOffSession(t *testing.T) {
 		t.Fatalf("Swish Confirm(OffSession) = %v, want ErrUnsupported", err)
 	}
 }
+
+// Regression (#236 Blocker G): when an off-session CreateIntent never reached
+// Stripe (e.g. 429 rate limit or network error), Reconcile on the reserved
+// pending:<id> row must re-POST CreateIntent with the exact same
+// Idempotency-Key ("create:<key>") so Stripe either replays a saved charge
+// (within 24h) or executes/declines it cleanly instead of wedging the row.
+func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
+	for _, eng := range testEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				mode     = "429"
+				idemKeys []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
+					mu.Lock()
+					m := mode
+					idemKeys = append(idemKeys, r.Header.Get("Idempotency-Key"))
+					mu.Unlock()
+					switch m {
+					case "429":
+						w.WriteHeader(http.StatusTooManyRequests)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "rate_limit", "message": "too many requests"}})
+					case "succeed":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"id": "pi_reconciled_429", "status": "succeeded",
+							"amount": 4900, "amount_received": 4900, "currency": "usd",
+							"payment_method": "pm_g",
+						})
+					case "decline":
+						w.WriteHeader(http.StatusPaymentRequired)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "card_error", "code": "card_declined", "message": "declined"}})
+					}
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			db := eng.open(t)
+			mgr, err := payments.NewManager(db, eng.dialect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			sd, err := payments.NewStripeDriver("sk_test_g",
+				payments.WithStripeBaseURL(srv.URL),
+				payments.WithStripeHTTPClient(&http.Client{}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.RegisterDriver(sd); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+
+			// Case 1: 429 -> Reconcile replays same Idempotency-Key and succeeds.
+			res1, err1 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
+				OffSession: true, IdempotencyKey: "renew-g-1",
+			})
+			if err1 == nil || res1 == nil {
+				t.Fatalf("429 CreateIntent = (%+v, %v), want (reserved, err)", res1, err1)
+			}
+			mu.Lock()
+			mode = "succeed"
+			mu.Unlock()
+			rec1, err := mgr.Reconcile(ctx, res1.ID)
+			if err != nil {
+				t.Fatalf("Reconcile after 429: %v", err)
+			}
+			if rec1.Status != payments.StatusSucceeded || rec1.ProviderID != "pi_reconciled_429" {
+				t.Fatalf("Reconcile after 429 = %+v, want succeeded / pi_reconciled_429", rec1)
+			}
+			mu.Lock()
+			if len(idemKeys) < 2 || idemKeys[0] != "create:renew-g-1" || idemKeys[len(idemKeys)-1] != "create:renew-g-1" {
+				mu.Unlock()
+				t.Fatalf("Idempotency-Keys = %v, want create:renew-g-1 on both create and reconcile", idemKeys)
+			}
+			mode = "429"
+			mu.Unlock()
+
+			// Case 2: 429 -> Reconcile hits permanent 402 decline -> marks failed and unblocks Cancel.
+			res2, err2 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
+				OffSession: true, IdempotencyKey: "renew-g-2",
+			})
+			if err2 == nil || res2 == nil {
+				t.Fatalf("429 CreateIntent #2 = (%+v, %v), want (reserved, err)", res2, err2)
+			}
+			mu.Lock()
+			mode = "decline"
+			mu.Unlock()
+			rec2, err := mgr.Reconcile(ctx, res2.ID)
+			if err != nil {
+				t.Fatalf("Reconcile decline: %v", err)
+			}
+			if rec2.Status != payments.StatusFailed {
+				t.Fatalf("Reconcile decline status = %q, want failed", rec2.Status)
+			}
+			canceled, err := mgr.Cancel(ctx, res2.ID)
+			if err != nil || canceled.Status != payments.StatusCanceled {
+				t.Fatalf("Cancel after failed pending: (%+v, %v), want canceled", canceled, err)
+			}
+		})
+	}
+}
