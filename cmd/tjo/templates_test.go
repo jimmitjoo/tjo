@@ -734,9 +734,15 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			}
 			for _, m := range rePublicAsset.FindAllStringSubmatch(body, -1) {
 				rel := m[1]
+				// A starter's views ship with that starter's public assets:
+				// shop/* views with the shop starter, the rest with saas.
+				starter := "saas"
+				if strings.HasPrefix(tc.view, "shop/") {
+					starter = "shop"
+				}
 				if _, err := fs.Stat(skeletonFS, "skeleton/public/"+rel); err != nil {
-					if _, err2 := fs.Stat(templateFS, "templates/starters/saas/public/"+rel); err2 != nil {
-						t.Errorf("Page(%q) references /public/%s which does not exist in skeleton/public or starter public assets", tc.view, rel)
+					if _, err2 := fs.Stat(templateFS, "templates/starters/"+starter+"/public/"+rel); err2 != nil {
+						t.Errorf("Page(%q) references /public/%s which does not exist in skeleton/public or the %s starter's public assets", tc.view, rel, starter)
 					}
 				}
 			}
