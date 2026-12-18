@@ -88,6 +88,12 @@ type Tjo struct {
 	Views      fs.FS
 	Migrations fs.FS
 
+	// Env, when set before New, is where configuration is read instead of
+	// .env and the process environment, with the signature of os.LookupEnv.
+	// Two applications in one process can then be configured differently,
+	// which is how tjotest runs them in parallel tests.
+	Env func(key string) (string, bool)
+
 	mailPreviewsOnce sync.Once
 	mailPreviews     *mailPreviews
 }
@@ -120,13 +126,23 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// on a read-only root filesystem (issue #95). The skeleton ships the
 	// layout and each tjo make command creates the folder it writes into; a
 	// missing .env just means the environment is the configuration.
-	err := godotenv.Load(filepath.Join(rootPath, ".env"))
+	// An application given its configuration as Env reads nothing from the
+	// process: not .env, which godotenv would load into the process
+	// environment, and not the environment itself.
+	var err error
+	if g.Env == nil {
+		err = godotenv.Load(filepath.Join(rootPath, ".env"))
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
 	// Load and validate configuration
-	g.Config, err = config.Load()
+	if g.Env != nil {
+		g.Config, err = config.LoadFrom(g.Env)
+	} else {
+		g.Config, err = config.Load()
+	}
 	if err != nil {
 		return fmt.Errorf("configuration error: %w", err)
 	}
@@ -265,7 +281,7 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	}
 	g.EncryptionKey = g.Config.App.EncryptionKey
 
-	g.HTTP.Security = defaultSecurityConfig(g.Debug)
+	g.HTTP.Security = defaultSecurityConfig(g.Debug, g.getenv("CORS_ALLOWED_ORIGINS"))
 
 	// Setup HTTP router. Must come after InitSession: routes() gates
 	// SessionLoad and CSRF behind a non-nil g.HTTP.Session, so building the
@@ -804,4 +820,13 @@ func (g *Tjo) setupSQLCache() error {
 	g.Data.sqlCache = sqlCache
 	g.Data.Cache = sqlCache
 	return nil
+}
+
+// getenv reads a variable from Env when it is set, else from the process.
+func (g *Tjo) getenv(key string) string {
+	if g.Env != nil {
+		v, _ := g.Env(key)
+		return v
+	}
+	return os.Getenv(key)
 }
