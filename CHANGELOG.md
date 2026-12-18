@@ -9,6 +9,12 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Starter migration rollback (#257)**: generated up and down files now
+  share one version per migration, in starter order. For existing projects
+  with mismatched filenames, rename each `.down.sql` file to use the same
+  numeric prefix as its matching `.up.sql` file. If a rollback has already
+  been attempted, back up and verify the recorded migration version and
+  actual schema before running migrations again.
 - **Admin audit trail on MySQL, and at concurrent starts**: `Audit.Migrate`
   ran `CREATE INDEX IF NOT EXISTS`, which MySQL does not have, so it failed on
   MySQL every time (after creating the table) and an application that

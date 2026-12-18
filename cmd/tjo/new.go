@@ -225,6 +225,11 @@ func applyStarterTemplate(template, appname string) error {
 		color.Yellow("\t  Warning: Could not inject models: %v", err)
 	}
 
+	// WalkDir visits names in lexical order. Give each migration one version
+	// in that order so its up and down files are paired by golang-migrate.
+	baseVersion := time.Now().UnixMicro()
+	versions := make(map[string]int64)
+
 	return fs.WalkDir(templateFS, templateDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -286,8 +291,13 @@ func applyStarterTemplate(template, appname string) error {
 				migrationName = strings.Join(newParts, ".")
 			}
 
-			// Add timestamp prefix
-			targetPath = fmt.Sprintf("migrations/%d_%s", time.Now().UnixMicro(), migrationName)
+			stem := strings.TrimSuffix(strings.TrimSuffix(migrationName, ".up.sql"), ".down.sql")
+			version, ok := versions[stem]
+			if !ok {
+				version = baseVersion + int64(len(versions))
+				versions[stem] = version
+			}
+			targetPath = fmt.Sprintf("migrations/%d_%s", version, migrationName)
 		}
 
 		if d.IsDir() {
