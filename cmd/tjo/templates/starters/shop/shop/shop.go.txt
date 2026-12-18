@@ -22,7 +22,9 @@ import (
 	"github.com/jimmitjoo/tjo/inventory"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/search"
+	"github.com/jimmitjoo/tjo/statemachine"
 	"github.com/jimmitjoo/tjo/tax"
 )
 
@@ -181,9 +183,16 @@ type Shop struct {
 	Config    Config
 	// DBType is the DATABASE_TYPE the database was opened as.
 	DBType string
+	// Payments takes the orders' payments, once EnablePayments has run. Nil
+	// means checkout is closed.
+	Payments *payments.Manager
 
-	dialect  database.Dialect
-	searcher *search.SQLDriver
+	dialect     database.Dialect
+	jobsDialect jobs.Dialect
+	searcher    *search.SQLDriver
+	orders      *statemachine.Machine[OrderStatus]
+	driver      string
+	now         func() time.Time
 }
 
 // New builds a Shop on db, whose DATABASE_TYPE is dbType. jm runs the image
@@ -227,27 +236,41 @@ func New(db *sql.DB, dbType string, cfg Config, jm *jobs.JobManager, now func() 
 		return nil, err
 	}
 
+	orders := OrderMachine(dialect)
+	clock := time.Now
+	if now != nil {
+		orders.SetClock(now)
+		clock = now
+	}
+
 	return &Shop{
-		DB:        db,
-		Inventory: stock,
-		Search:    searcher,
-		Media:     media,
-		Images:    pipeline,
-		Config:    cfg,
-		DBType:    dbType,
-		dialect:   database.DialectFor(dbType),
-		searcher:  searcher,
+		DB:          db,
+		Inventory:   stock,
+		Search:      searcher,
+		Media:       media,
+		Images:      pipeline,
+		Config:      cfg,
+		DBType:      dbType,
+		dialect:     database.DialectFor(dbType),
+		jobsDialect: dialect,
+		searcher:    searcher,
+		orders:      orders,
+		now:         clock,
 	}, nil
 }
 
-// Prepare creates the inventory and search tables when they are missing.
-// The products tables come from the application's migrations.
+// Prepare creates the inventory, search and state history tables when they
+// are missing. The products and orders tables come from the application's
+// migrations.
 func (s *Shop) Prepare(ctx context.Context) error {
 	if err := s.Inventory.Migrate(ctx); err != nil {
 		return fmt.Errorf("shop: inventory tables: %w", err)
 	}
 	if err := s.searcher.Migrate(ctx); err != nil {
 		return fmt.Errorf("shop: search tables: %w", err)
+	}
+	if err := statemachine.MigrateHistory(ctx, s.DB, s.jobsDialect); err != nil {
+		return fmt.Errorf("shop: order history table: %w", err)
 	}
 	return nil
 }

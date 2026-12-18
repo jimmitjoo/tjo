@@ -1,0 +1,772 @@
+package shop
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/mail"
+	"strings"
+	"time"
+
+	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/inventory"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/statemachine"
+)
+
+// OrderStatus is where an order is in its life.
+type OrderStatus string
+
+const (
+	OrderPending     OrderStatus = "pending"      // placed, stock held, not paid
+	OrderPaid        OrderStatus = "paid"         // paid, stock sold
+	OrderFulfilled   OrderStatus = "fulfilled"    // sent
+	OrderCancelled   OrderStatus = "cancelled"    // not paid, stock back
+	OrderRefunded    OrderStatus = "refunded"     // paid, then refunded in full
+	OrderNeedsReview OrderStatus = "needs_review" // paid, but not as the order says: a person decides
+)
+
+// OrderMachine is the orders' allowed transitions. Each is a compare and set
+// on the status column, so two webhooks for one payment cannot both move an
+// order, and each is recorded in tjo_state_history.
+//
+// A cancelled order can still become paid: a payment that succeeds after the
+// order was cancelled is money taken, so the order is revived if its stock
+// can be held again, and goes to review if it cannot.
+func OrderMachine(dialect jobs.Dialect) *statemachine.Machine[OrderStatus] {
+	return statemachine.New(statemachine.Config{
+		Entity: "order", Table: "orders", ID: "public_id", State: "status", Dialect: dialect,
+	}, map[OrderStatus][]OrderStatus{
+		OrderPending:     {OrderPaid, OrderCancelled, OrderNeedsReview},
+		OrderPaid:        {OrderFulfilled, OrderRefunded},
+		OrderFulfilled:   {OrderRefunded},
+		OrderCancelled:   {OrderPaid, OrderNeedsReview},
+		OrderNeedsReview: {OrderRefunded},
+	})
+}
+
+// HoldFor is how long a placed order holds its stock while it is paid for.
+// The expiry sweep renews it while a payment is still in flight.
+const HoldFor = 30 * time.Minute
+
+var (
+	// ErrEmptyCart is a checkout with nothing in the cart that is for sale.
+	ErrEmptyCart = errors.New("shop: the cart is empty")
+	// ErrCartChanged is a checkout of a cart holding items that are no
+	// longer for sale: the customer should see the cart as it is first.
+	ErrCartChanged = errors.New("shop: the cart has changed")
+	// ErrEmail is a checkout without a usable email address.
+	ErrEmail = errors.New("shop: an email address is needed for the receipt")
+	// ErrCheckoutClosed is a checkout while no payment driver is configured.
+	ErrCheckoutClosed = errors.New("shop: checkout is closed: no payment driver is configured")
+	// ErrPaymentUncertain is a payment the provider did not clearly accept
+	// or refuse (a timeout, a 5xx, a 409): it may exist there. Trying again
+	// sends the same idempotency key, so it can never become a second one.
+	ErrPaymentUncertain = errors.New("shop: the payment provider did not answer clearly; try again")
+	// ErrPaymentRefused is a payment the provider refused to create. The
+	// order is cancelled and its stock returned.
+	ErrPaymentRefused = errors.New("shop: the payment provider refused the payment")
+	// ErrPaymentInFlight is a cancel the provider did not confirm: the
+	// payment may still complete, so the order and its stock are kept.
+	ErrPaymentInFlight = errors.New("shop: the payment is still in progress and cannot be cancelled now")
+	// ErrAlreadyPaid is a cancel of an order whose payment went through.
+	ErrAlreadyPaid = errors.New("shop: the order is paid")
+	// ErrOrderState is an action the order's status does not allow.
+	ErrOrderState = errors.New("shop: the order cannot do that in its current state")
+)
+
+// Order is a row of orders. Amounts are minor units of Currency, VAT
+// included. PublicID is the order's name outside the shop: 128 random bits,
+// in URLs and as the payment and stock reference; ID stays inside.
+type Order struct {
+	ID              int64       `db:"id"`
+	PublicID        string      `db:"public_id"`
+	CheckoutKey     string      `db:"checkout_key"`
+	Status          OrderStatus `db:"status"`
+	Email           string      `db:"email"`
+	Currency        string      `db:"currency"`
+	TotalMinor      int64       `db:"total_minor"`
+	VATMinor        int64       `db:"vat_minor"`
+	PaymentProvider string      `db:"payment_provider"`
+	PaymentAttempt  int64       `db:"payment_attempt"`
+	PaymentIntentID string      `db:"payment_intent_id"`
+	ReviewReason    string      `db:"review_reason"`
+	ExpiresAt       int64       `db:"expires_at"` // Unix milliseconds
+	CreatedAt       time.Time   `db:"created_at"`
+	UpdatedAt       time.Time   `db:"updated_at"`
+}
+
+// OrderLine is what one line of an order bought, as it was when bought.
+type OrderLine struct {
+	ID             int64  `db:"id"`
+	OrderID        int64  `db:"order_id"`
+	VariantID      int64  `db:"variant_id"`
+	SKU            string `db:"sku"`
+	ProductName    string `db:"product_name"`
+	VariantName    string `db:"variant_name"`
+	Quantity       int64  `db:"quantity"`
+	UnitPriceMinor int64  `db:"unit_price_minor"`
+	VATRate        int64  `db:"vat_rate"`
+	TotalMinor     int64  `db:"total_minor"`
+	VATMinor       int64  `db:"vat_minor"`
+}
+
+// OrderReference is an order's reference for its stock reservation and its
+// payments.
+func OrderReference(publicID string) string { return "order:" + publicID }
+
+// paymentKey is the idempotency key of an order's payment attempt. It is
+// the same every time the attempt is tried, so a retry after an unclear
+// answer is the same request to the provider, never a second payment.
+func paymentKey(o *Order) string {
+	return fmt.Sprintf("order:%s:%d", o.PublicID, o.PaymentAttempt)
+}
+
+// refundKey is the idempotency key of an order's refund: one per order, so
+// a second click finds the first refund.
+func refundKey(o *Order) string { return "refund:" + OrderReference(o.PublicID) }
+
+// NewCheckoutKey returns a fresh key for one checkout form. Placing an order
+// with a key that was used already returns that order, so a double submit
+// places one order.
+func NewCheckoutKey() string { return randomHex(16) }
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand does not fail on a supported platform
+	}
+	return hex.EncodeToString(b)
+}
+
+// Money returns an order amount as money.
+func (o *Order) Money(minor int64) money.Money { return money.New(minor, o.Currency) }
+
+// PlaceOrder turns cart into a pending order for email, pricing it from the
+// database, and holds its stock for HoldFor. Nothing the client sent is a
+// price: the cart holds ids and quantities only.
+//
+// The stock is reserved first in the order's transaction, so the order and
+// its hold commit or roll back together. A key used before returns the order
+// placed with it.
+func (s *Shop) PlaceOrder(ctx context.Context, cart Cart, email, checkoutKey string) (*Order, error) {
+	if s.Payments == nil {
+		return nil, ErrCheckoutClosed
+	}
+	if checkoutKey == "" || len(checkoutKey) > 64 {
+		return nil, errors.New("shop: a checkout key is needed")
+	}
+	if o, err := s.orderBy(ctx, "checkout_key", checkoutKey); err == nil {
+		return o, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	email = strings.TrimSpace(email)
+	if addr, err := mail.ParseAddress(email); err != nil || addr.Address != email || len(email) > 255 {
+		return nil, ErrEmail
+	}
+
+	priced, err := s.PriceCart(ctx, cart)
+	if err != nil {
+		return nil, err
+	}
+	if len(priced.Removed) > 0 {
+		return nil, ErrCartChanged
+	}
+	if priced.Empty() {
+		return nil, ErrEmptyCart
+	}
+	items := make([]inventory.Item, 0, len(priced.Lines))
+	for _, l := range priced.Lines {
+		if !l.InStock() {
+			return nil, ErrOutOfStock
+		}
+		items = append(items, inventory.Item{SKU: StockKey(l.Variant.ID), Quantity: l.Quantity})
+	}
+
+	pid := randomHex(16)
+	now := s.now()
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		// First write of the transaction: on SQLite it takes the write lock
+		// here and waits for it, instead of failing later.
+		if err := s.Inventory.ReserveTx(ctx, tx, OrderReference(pid), items, HoldFor); err != nil {
+			return err
+		}
+		id, err := s.tx(tx, "orders").InsertGetID(ctx, map[string]any{
+			"public_id":    pid,
+			"checkout_key": checkoutKey,
+			"status":       string(OrderPending),
+			"email":        email,
+			"currency":     s.Config.Currency,
+			"total_minor":  priced.Breakdown.Gross.Amount,
+			"vat_minor":    priced.Breakdown.VAT.Amount,
+			"expires_at":   now.Add(HoldFor).UnixMilli(),
+		})
+		if err != nil {
+			return err
+		}
+		for i, l := range priced.Lines {
+			b := priced.Breakdown.Lines[i]
+			if _, err := s.tx(tx, "order_lines").InsertGetID(ctx, map[string]any{
+				"order_id":         id,
+				"variant_id":       l.Variant.ID,
+				"sku":              l.Variant.SKU,
+				"product_name":     l.Product.Name,
+				"variant_name":     l.Variant.Name,
+				"quantity":         l.Quantity,
+				"unit_price_minor": l.UnitPrice.Amount,
+				"vat_rate":         l.VATRate,
+				"total_minor":      b.Gross.Amount,
+				"vat_minor":        b.VAT.Amount,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, inventory.ErrInsufficientStock) {
+		return nil, ErrOutOfStock
+	}
+	if err != nil {
+		// Two submits of one form race to insert the same key; the loser
+		// finds the winner's order.
+		if o, again := s.orderBy(ctx, "checkout_key", checkoutKey); again == nil {
+			return o, nil
+		}
+		return nil, err
+	}
+	return s.OrderByPublicID(ctx, pid)
+}
+
+// OrderByPublicID returns an order, or ErrNotFound.
+func (s *Shop) OrderByPublicID(ctx context.Context, pid string) (*Order, error) {
+	return s.orderBy(ctx, "public_id", pid)
+}
+
+func (s *Shop) orderBy(ctx context.Context, column, value string) (*Order, error) {
+	o, err := database.One[*Order](ctx, s.Table("orders").Where(column, "=", value))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return o, err
+}
+
+// OrderLines returns an order's lines.
+func (s *Shop) OrderLines(ctx context.Context, orderID int64) ([]*OrderLine, error) {
+	return database.All[*OrderLine](ctx, s.Table("order_lines").Where("order_id", "=", orderID).OrderBy("id", "ASC"))
+}
+
+// RecentOrders returns the newest orders, for the admin panel.
+func (s *Shop) RecentOrders(ctx context.Context, limit int) ([]*Order, error) {
+	return database.All[*Order](ctx, s.Table("orders").OrderBy("id", "DESC").Limit(limit))
+}
+
+func (s *Shop) items(ctx context.Context, o *Order) ([]inventory.Item, error) {
+	lines, err := s.OrderLines(ctx, o.ID)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]inventory.Item, len(lines))
+	for i, l := range lines {
+		items[i] = inventory.Item{SKU: StockKey(l.VariantID), Quantity: l.Quantity}
+	}
+	return items, nil
+}
+
+// StartPayment creates the payment for a pending order at the provider, if
+// it has none yet, and returns the order as it is after. It writes to the
+// provider, so only a POST, never a page view, calls it.
+//
+// The attempt is claimed first with a compare and set on payment_attempt,
+// so the order always says a payment may exist before the provider is
+// asked. An unclear answer leaves it claimed: ErrPaymentUncertain, and the
+// next try, or the expiry sweep, sends the same idempotency key, which the
+// provider answers with the payment it made the first time, if it made one.
+// A refusal cancels the order.
+func (s *Shop) StartPayment(ctx context.Context, pid string) (*Order, error) {
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+	if o.Status != OrderPending || o.PaymentIntentID != "" {
+		return o, nil
+	}
+	if s.Payments == nil {
+		return o, ErrCheckoutClosed
+	}
+	if o.PaymentAttempt == 0 {
+		if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_attempt = 1, payment_provider = ?
+			WHERE public_id = ? AND status = ? AND payment_attempt = 0`), s.driver, pid, string(OrderPending)); err != nil {
+			return o, err
+		}
+		if o, err = s.OrderByPublicID(ctx, pid); err != nil {
+			return nil, err
+		}
+		if o.Status != OrderPending || o.PaymentIntentID != "" {
+			return o, nil
+		}
+	}
+
+	in, err := s.createIntent(ctx, o)
+	if err != nil {
+		if permanent(err) {
+			// Refused for good: nothing was created, and the same key
+			// would be refused again. The order cannot be paid.
+			slog.WarnContext(ctx, "shop: the payment provider refused an order's payment", "order", pid, "error", err)
+			if cerr := s.cancelLocally(ctx, o); cerr != nil {
+				return o, cerr
+			}
+			o, _ = s.OrderByPublicID(ctx, pid)
+			return o, ErrPaymentRefused
+		}
+		slog.WarnContext(ctx, "shop: unclear answer creating an order's payment", "order", pid, "error", err)
+		return o, ErrPaymentUncertain
+	}
+	if err := s.attachIntent(ctx, o, in); err != nil {
+		return o, err
+	}
+	if err := s.ApplyIntent(ctx, in); err != nil {
+		return o, err
+	}
+	return s.OrderByPublicID(ctx, pid)
+}
+
+func (s *Shop) createIntent(ctx context.Context, o *Order) (*payments.Intent, error) {
+	provider := o.PaymentProvider
+	if provider == "" {
+		provider = s.driver
+	}
+	return s.Payments.CreateIntent(ctx, provider, payments.CreateIntentRequest{
+		Amount:         o.Money(o.TotalMinor),
+		Reference:      OrderReference(o.PublicID),
+		Description:    fmt.Sprintf("Order %d", o.ID),
+		IdempotencyKey: paymentKey(o),
+		Metadata:       map[string]string{"order": o.PublicID},
+	})
+}
+
+// attachIntent records the order's payment, once: a compare and set on the
+// empty column and the attempt it was made for.
+func (s *Shop) attachIntent(ctx context.Context, o *Order, in *payments.Intent) error {
+	_, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_intent_id = ?, updated_at = ?
+		WHERE public_id = ? AND payment_intent_id = '' AND payment_attempt = ?`),
+		in.ID, s.now().UTC(), o.PublicID, o.PaymentAttempt)
+	return err
+}
+
+// ApplyIntent moves the order a payment belongs to as the payment says. It
+// is how every payment event reaches its order, and it may see the same
+// event twice, or events out of order: each move is a compare and set on
+// the order's status, and a payment that changes nothing is a no-op.
+func (s *Shop) ApplyIntent(ctx context.Context, in *payments.Intent) error {
+	pid, ok := strings.CutPrefix(in.Reference, "order:")
+	if !ok {
+		return nil // not an order's payment
+	}
+	switch in.Status {
+	case payments.StatusSucceeded:
+		if err := s.settlePaid(ctx, pid, in); err != nil {
+			return err
+		}
+		if in.CapturedAmount.Amount > 0 && in.RefundedAmount.Amount >= in.CapturedAmount.Amount {
+			return s.settleRefunded(ctx, pid)
+		}
+	case payments.StatusCanceled:
+		return s.settleCancelled(ctx, pid, in)
+	}
+	// Pending, requiring action, authorized, failed: nothing to do. A failed
+	// payment keeps the order and its stock; the customer may try another
+	// card on the same payment.
+	return nil
+}
+
+// settlePaid marks the order paid and sells its stock, or sends it to
+// review when the payment does not match the order or its stock is gone.
+func (s *Shop) settlePaid(ctx context.Context, pid string, in *payments.Intent) error {
+	for range 3 {
+		o, err := s.OrderByPublicID(ctx, pid)
+		if errors.Is(err, ErrNotFound) {
+			slog.ErrorContext(ctx, "shop: a payment for an order that does not exist", "reference", in.Reference, "intent", in.ID)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch o.Status {
+		case OrderPaid, OrderFulfilled, OrderRefunded, OrderNeedsReview:
+			if o.PaymentIntentID != "" && o.PaymentIntentID != in.ID {
+				// Paid twice. Not refunded automatically: a person looks.
+				slog.ErrorContext(ctx, "shop: a second payment succeeded for an order", "order", pid, "intent", in.ID, "paid_with", o.PaymentIntentID)
+			}
+			return nil
+		}
+		from := o.Status
+		if reason := mismatch(o, in); reason != "" {
+			err = s.toReview(ctx, o, from, reason, in.ID)
+		} else {
+			err = s.toPaid(ctx, o, from, in)
+			if errors.Is(err, inventory.ErrInsufficientStock) {
+				err = s.toReview(ctx, o, from, "paid after its stock was released, and the stock is gone", in.ID)
+			}
+		}
+		if errors.Is(err, statemachine.ErrStale) {
+			continue // moved meanwhile: look again
+		}
+		return err
+	}
+	return fmt.Errorf("shop: order %s kept changing while it was paid", pid)
+}
+
+// mismatch says why a payment does not pay for o, or "" when it does.
+func mismatch(o *Order, in *payments.Intent) string {
+	if in.Amount.Currency != o.Currency || in.Amount.Amount != o.TotalMinor {
+		return fmt.Sprintf("the payment is %d %s, the order %d %s", in.Amount.Amount, in.Amount.Currency, o.TotalMinor, o.Currency)
+	}
+	if c := in.CapturedAmount.Amount; c != 0 && c != o.TotalMinor {
+		return fmt.Sprintf("%d %s was captured, the order is %d", c, in.Amount.Currency, o.TotalMinor)
+	}
+	return ""
+}
+
+func (s *Shop) toPaid(ctx context.Context, o *Order, from OrderStatus, in *payments.Intent) error {
+	ref := OrderReference(o.PublicID)
+	items, err := s.items(ctx, o)
+	if err != nil {
+		return err
+	}
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		err := s.Inventory.CommitTx(ctx, tx, ref)
+		if errors.Is(err, inventory.ErrReservationReleased) || errors.Is(err, inventory.ErrNoReservation) {
+			// The hold expired or the order was cancelled before the money
+			// came. Hold the stock again if it is still there.
+			if err = s.Inventory.ReserveTx(ctx, tx, ref, items, HoldFor); err == nil {
+				err = s.Inventory.CommitTx(ctx, tx, ref)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.orders.Transition(ctx, tx, o.PublicID, from, OrderPaid); err != nil {
+			return err
+		}
+		return s.setPayment(ctx, tx, o.PublicID, in.ID, "")
+	})
+}
+
+func (s *Shop) toReview(ctx context.Context, o *Order, from OrderStatus, reason, intentID string) error {
+	slog.WarnContext(ctx, "shop: order needs review", "order", o.PublicID, "reason", reason)
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.orders.Transition(ctx, tx, o.PublicID, from, OrderNeedsReview); err != nil {
+			return err
+		}
+		// Its stock goes back: the order is not sold as it stands, and a
+		// review ends in a refund.
+		if err := s.Inventory.ReleaseTx(ctx, tx, OrderReference(o.PublicID)); err != nil && !errors.Is(err, inventory.ErrNoReservation) {
+			return err
+		}
+		return s.setPayment(ctx, tx, o.PublicID, intentID, reason)
+	})
+}
+
+// setPayment records the payment an order was settled with, if it has none,
+// and why it needs review.
+func (s *Shop) setPayment(ctx context.Context, tx *sql.Tx, pid, intentID, reason string) error {
+	_, err := tx.ExecContext(ctx, s.q(`UPDATE orders SET
+		payment_intent_id = CASE WHEN payment_intent_id = '' THEN ? ELSE payment_intent_id END,
+		review_reason = ?, updated_at = ? WHERE public_id = ?`),
+		intentID, reason, s.now().UTC(), pid)
+	return err
+}
+
+// settleCancelled cancels a pending order whose payment the provider
+// cancelled.
+func (s *Shop) settleCancelled(ctx context.Context, pid string, in *payments.Intent) error {
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if o.Status != OrderPending || (o.PaymentIntentID != "" && o.PaymentIntentID != in.ID) {
+		return nil
+	}
+	return s.cancelLocally(ctx, o)
+}
+
+// cancelLocally cancels a pending order and returns its stock. Only call it
+// when no payment for it can still succeed.
+func (s *Shop) cancelLocally(ctx context.Context, o *Order) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.orders.Transition(ctx, tx, o.PublicID, OrderPending, OrderCancelled); err != nil {
+			return err
+		}
+		if err := s.Inventory.ReleaseTx(ctx, tx, OrderReference(o.PublicID)); err != nil && !errors.Is(err, inventory.ErrNoReservation) {
+			return err
+		}
+		return nil
+	})
+	if errors.Is(err, statemachine.ErrStale) {
+		return nil // cancelled or paid meanwhile; the caller looks again
+	}
+	return err
+}
+
+func (s *Shop) settleRefunded(ctx context.Context, pid string) error {
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return err
+	}
+	switch o.Status {
+	case OrderPaid, OrderFulfilled, OrderNeedsReview:
+	default:
+		return nil
+	}
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		return s.orders.Transition(ctx, tx, pid, o.Status, OrderRefunded)
+	})
+	if errors.Is(err, statemachine.ErrStale) {
+		return nil
+	}
+	return err
+}
+
+// CancelOrder cancels a pending order, but only once its payment, if it has
+// one, is cancelled at the provider: the provider is asked for the
+// payment's state first, and then to cancel it. A payment that cannot be
+// cancelled now keeps the order and its stock: ErrPaymentInFlight. One that
+// went through makes the order paid: ErrAlreadyPaid.
+func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return err
+	}
+	if o.Status != OrderPending {
+		if o.Status == OrderCancelled {
+			return nil
+		}
+		return ErrOrderState
+	}
+
+	if o.PaymentIntentID == "" && o.PaymentAttempt > 0 {
+		// A payment was asked for and the answer was unclear: it may exist.
+		// Ask again with the same key, which returns it if it does.
+		if s.Payments == nil {
+			return ErrPaymentInFlight
+		}
+		in, err := s.createIntent(ctx, o)
+		if err != nil {
+			if !permanent(err) {
+				return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+			}
+			return s.cancelLocally(ctx, o)
+		}
+		if err := s.attachIntent(ctx, o, in); err != nil {
+			return err
+		}
+		if o, err = s.OrderByPublicID(ctx, pid); err != nil {
+			return err
+		}
+	}
+	if o.PaymentIntentID == "" {
+		return s.cancelLocally(ctx, o) // never sent to a provider
+	}
+
+	if s.Payments == nil {
+		return ErrPaymentInFlight
+	}
+	in, err := s.Payments.Reconcile(ctx, o.PaymentIntentID)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+	}
+	if err := s.ApplyIntent(ctx, in); err != nil {
+		return err
+	}
+	if in.Status == payments.StatusSucceeded {
+		return ErrAlreadyPaid
+	}
+	if in.Status != payments.StatusCanceled {
+		if in, err = s.Payments.Cancel(ctx, o.PaymentIntentID); err != nil {
+			return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+		}
+		if in.Status != payments.StatusCanceled {
+			return ErrPaymentInFlight
+		}
+	}
+	if err := s.settleCancelled(ctx, pid, in); err != nil {
+		return err
+	}
+	if o, err = s.OrderByPublicID(ctx, pid); err != nil {
+		return err
+	}
+	switch o.Status {
+	case OrderCancelled:
+		return nil
+	case OrderPending:
+		return ErrPaymentInFlight
+	default:
+		return ErrAlreadyPaid
+	}
+}
+
+// FulfilOrder marks a paid order as sent.
+func (s *Shop) FulfilOrder(ctx context.Context, pid string) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		return s.orders.Transition(ctx, tx, pid, OrderPaid, OrderFulfilled)
+	})
+	if errors.Is(err, statemachine.ErrStale) {
+		return ErrOrderState
+	}
+	return err
+}
+
+// RefundOrder refunds an order's payment in full. The refund's
+// idempotency key is the order's, so a second click, or a retry after an
+// unclear answer, finds the first refund instead of making another. The
+// order becomes refunded when the provider confirms it.
+func (s *Shop) RefundOrder(ctx context.Context, pid string) error {
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return err
+	}
+	switch o.Status {
+	case OrderPaid, OrderFulfilled, OrderNeedsReview:
+	case OrderRefunded:
+		return nil
+	default:
+		return ErrOrderState
+	}
+	if s.Payments == nil || o.PaymentIntentID == "" {
+		return ErrOrderState
+	}
+	if _, err := s.Payments.Refund(ctx, o.PaymentIntentID, payments.RefundRequest{
+		Reason:         "requested_by_customer",
+		IdempotencyKey: refundKey(o),
+	}); err != nil {
+		return err
+	}
+	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
+	if err != nil {
+		return err
+	}
+	return s.ApplyIntent(ctx, in)
+}
+
+// SweepResult is what one run of SweepOrders did.
+type SweepResult struct {
+	Paid, Cancelled, Renewed, Released int
+}
+
+// sweepBatch bounds one sweep; the next minute takes the rest.
+const sweepBatch = 100
+
+// SweepOrders runs every minute. Each pending order past its hold is synced
+// with the provider first (a payment that went through makes it paid), then
+// cancelled at the provider and here. When the provider will not cancel
+// it, the payment is in flight and the hold is renewed. Stock holds past
+// their expiry that no order renewed are released last, as a backstop.
+//
+// It is safe to run on several instances at once: every move is a compare
+// and set.
+func (s *Shop) SweepOrders(ctx context.Context) (SweepResult, error) {
+	var res SweepResult
+	due, err := database.All[*Order](ctx, s.Table("orders").
+		Where("status", "=", string(OrderPending)).
+		Where("expires_at", "<=", s.now().UnixMilli()).
+		OrderBy("expires_at", "ASC").
+		Limit(sweepBatch))
+	if err != nil {
+		return res, err
+	}
+	var errs []error
+	for _, o := range due {
+		err := s.CancelOrder(ctx, o.PublicID)
+		switch {
+		case err == nil:
+			res.Cancelled++
+		case errors.Is(err, ErrAlreadyPaid):
+			res.Paid++
+		case errors.Is(err, ErrPaymentInFlight):
+			if err := s.renewHold(ctx, o); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			res.Renewed++
+		default:
+			errs = append(errs, fmt.Errorf("order %s: %w", o.PublicID, err))
+		}
+	}
+	n, err := s.Inventory.ReleaseExpired(ctx)
+	res.Released = n
+	if err != nil {
+		errs = append(errs, err)
+	}
+	return res, errors.Join(errs...)
+}
+
+// renewHold keeps a pending order's stock for another HoldFor while its
+// payment is in flight. If the stock went back meanwhile and is sold, the
+// order keeps going without it: should the payment succeed, it goes to
+// review.
+func (s *Shop) renewHold(ctx context.Context, o *Order) error {
+	items, err := s.items(ctx, o)
+	if err != nil {
+		return err
+	}
+	if err := s.Inventory.Reserve(ctx, OrderReference(o.PublicID), items, HoldFor); err != nil {
+		if !errors.Is(err, inventory.ErrInsufficientStock) && !errors.Is(err, inventory.ErrAlreadyCommitted) {
+			return err
+		}
+		slog.WarnContext(ctx, "shop: could not hold a pending order's stock again", "order", o.PublicID, "error", err)
+	}
+	_, err = s.DB.ExecContext(ctx, s.q(`UPDATE orders SET expires_at = ?, updated_at = ? WHERE public_id = ? AND status = ?`),
+		s.now().Add(HoldFor).UnixMilli(), s.now().UTC(), o.PublicID, string(OrderPending))
+	return err
+}
+
+// tx starts a query on table inside tx.
+func (s *Shop) tx(tx *sql.Tx, table string) *database.QueryBuilder {
+	return database.NewQueryBuilder(s.DB).WithDialect(s.dialect).WithTx(tx).Table(table)
+}
+
+// inTx runs fn in a transaction: READ COMMITTED on MySQL and MariaDB, as the
+// inventory needs (see docs/inventory.md), the default elsewhere.
+func (s *Shop) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	var opts *sql.TxOptions
+	if s.jobsDialect == jobs.DialectMySQL {
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// q rewrites ? placeholders for PostgreSQL.
+func (s *Shop) q(query string) string {
+	if s.jobsDialect != jobs.DialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+			continue
+		}
+		b.WriteByte(query[i])
+	}
+	return b.String()
+}

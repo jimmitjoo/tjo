@@ -461,6 +461,14 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestAddToCartChecksSaleAndStock",
 				"--- PASS: TestSearchShowsOnlyPublishedProducts",
 				"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
+				"--- PASS: TestPlaceOrderPricesFromTheDatabaseAndHoldsStock",
+				"--- PASS: TestAnUnclearCreateNeverMakesASecondPayment",
+				"--- PASS: TestASuccessDeliveredTwicePaysOnce",
+				"--- PASS: TestALateSuccessRevivesACancelledOrderOrSendsItToReview",
+				"--- PASS: TestAPaymentThatDoesNotMatchTheOrderGoesToReview",
+				"--- PASS: TestCancelWaitsForTheProviderToConfirm",
+				"--- PASS: TestTheSweepSyncsCancelsAndRenews",
+				"--- PASS: TestARefundIsMadeOnceAndRefundsTheOrder",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)
