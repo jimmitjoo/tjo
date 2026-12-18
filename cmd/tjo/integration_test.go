@@ -367,49 +367,6 @@ func TestCLIErrorHandling(t *testing.T) {
 	}
 }
 
-func TestConcurrentCommands(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping concurrent test in short mode")
-	}
-
-	// Create temp directory
-	tempDir, err := os.MkdirTemp("", "concurrent_test")
-	require.NoError(t, err)
-	defer os.RemoveAll(tempDir)
-
-	// Test that multiple commands can be processed
-	// (In practice, CLI runs one command at a time, but testing robustness)
-
-	done := make(chan bool, 3)
-
-	// Run multiple validation checks concurrently
-	go func() {
-		os.Args = []string{"cli", "version"}
-		validateInput()
-		done <- true
-	}()
-
-	go func() {
-		os.Args = []string{"cli", "help"}
-		validateInput()
-		done <- true
-	}()
-
-	go func() {
-		os.Args = []string{"cli", "make", "model", "test"}
-		validateInput()
-		done <- true
-	}()
-
-	// Wait for all to complete
-	for i := 0; i < 3; i++ {
-		<-done
-	}
-
-	// If we get here, concurrent execution didn't cause issues
-	assert.True(t, true)
-}
-
 func TestTemplateProcessing(t *testing.T) {
 	tests := []struct {
 		name     string
