@@ -69,6 +69,12 @@ major version is 0, breaking changes may land in a minor release.
   per-invocation key (`"cancel:"+intent.ID+":"+newID("cn")`, still reused across
   HTTP transport retries inside that call) and reconciles read-only on error so
   an intent already canceled by a lost earlier response succeeds idempotently.
+- **Admin audit trail at concurrent starts, again**: when several instances
+  started at once, a `CREATE INDEX` on MySQL could lose a deadlock (1213) to
+  another instance's DDL before that index was visible, and `Audit.Migrate`
+  gave up after one look-again, so the instance failed to start. It now
+  looks and tries again a few times, with short waits, when a look or a
+  create fails for a passing reason.
 - **Admin audit trail on MySQL, and at concurrent starts**: `Audit.Migrate`
   ran `CREATE INDEX IF NOT EXISTS`, which MySQL does not have, so it failed on
   MySQL every time (after creating the table) and an application that
