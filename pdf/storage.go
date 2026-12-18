@@ -48,30 +48,33 @@ var (
 
 func backendIdentity(fsBackend filesystems.FS) any {
 	v := reflect.ValueOf(fsBackend)
-	if v.IsValid() && v.Type().Comparable() {
+	if v.IsValid() && v.Comparable() {
 		return fsBackend
 	}
-	return fmt.Sprintf("%T:%p", fsBackend, fsBackend)
+	return reflect.TypeOf(fsBackend)
 }
 
 func acquireStoreGuard(fsBackend filesystems.FS, key string) (*storeKeyGuard, func()) {
 	gk := storeGuardKey{backend: backendIdentity(fsBackend), key: key}
-	storeGuardsMu.Lock()
-	g, ok := storeGuards[gk]
-	if !ok {
-		g = &storeKeyGuard{}
-		storeGuards[gk] = g
-	}
-	g.refs++
-	storeGuardsMu.Unlock()
+	g := func() *storeKeyGuard {
+		storeGuardsMu.Lock()
+		defer storeGuardsMu.Unlock()
+		entry, ok := storeGuards[gk]
+		if !ok {
+			entry = &storeKeyGuard{}
+			storeGuards[gk] = entry
+		}
+		entry.refs++
+		return entry
+	}()
 
 	return g, func() {
 		storeGuardsMu.Lock()
+		defer storeGuardsMu.Unlock()
 		g.refs--
 		if g.refs == 0 {
 			delete(storeGuards, gk)
 		}
-		storeGuardsMu.Unlock()
 	}
 }
 

@@ -739,6 +739,31 @@ func (b barrierFS) List(ctx context.Context, prefix string) ([]filesystems.Listi
 	return l, err
 }
 
+// nonComparableFS is a value-type filesystems.FS holding a slice (unhashable).
+// Embedding it in a wrapper struct produces a type whose static
+// reflect.Type.Comparable() is true while its dynamic value panics if hashed.
+type nonComparableFS struct {
+	inner *memfs.FS
+	tags  []string
+}
+
+func (n nonComparableFS) Put(ctx context.Context, fileName, folder string) error {
+	return n.inner.Put(ctx, fileName, folder)
+}
+func (n nonComparableFS) List(ctx context.Context, prefix string) ([]filesystems.Listing, error) {
+	return n.inner.List(ctx, prefix)
+}
+func (n nonComparableFS) Delete(ctx context.Context, items []string) error {
+	return n.inner.Delete(ctx, items)
+}
+func (n nonComparableFS) Get(ctx context.Context, dest string, items ...string) error {
+	return n.inner.Get(ctx, dest, items...)
+}
+
+type wrappedNonComparableFS struct {
+	filesystems.FS
+}
+
 func TestStoreAndAttachHelpers(t *testing.T) {
 	ctx := context.Background()
 	raw, err := pdf.RenderReceipt(pdf.Receipt{
@@ -817,6 +842,18 @@ func TestStoreAndAttachHelpers(t *testing.T) {
 		}
 		if ok != 1 {
 			t.Fatalf("concurrent barrierFS Store successes = %d, want 1", ok)
+		}
+	}
+
+	// Non-comparable value-type wrapper (struct embedding filesystems.FS whose
+	// dynamic value holds a slice) must NOT panic or deadlock storeGuardsMu.
+	{
+		w := wrappedNonComparableFS{FS: nonComparableFS{inner: memfs.New(), tags: []string{"a"}}}
+		if _, err := pdf.Store(ctx, w, "invoices", "NON-COMP.pdf", raw); err != nil {
+			t.Fatalf("Store on wrapped non-comparable FS failed: %v", err)
+		}
+		if _, err := pdf.Store(ctx, w, "invoices", "NON-COMP.pdf", raw); !errors.Is(err, pdf.ErrAlreadyExists) {
+			t.Fatalf("duplicate Store on wrapped non-comparable FS err = %v, want ErrAlreadyExists", err)
 		}
 	}
 

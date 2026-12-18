@@ -98,7 +98,7 @@ func (s *S3) PutExclusive(ctx context.Context, fileName, folder string) error {
 	})
 	if err != nil {
 		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "PreconditionFailed" || apiErr.ErrorCode() == "ConditionalRequestConflict") {
 			return fmt.Errorf("s3: %s: %w", key, fs.ErrExist)
 		}
 		return err
