@@ -141,7 +141,7 @@ _, err = out.CreateEndpoint(ctx, webhook.EndpointInput{
 _, err = out.DispatchTx(ctx, tx, tenantID, "order.paid", map[string]any{"order_id": id})
 ```
 
-### Delivery signing and retries
+### Delivery signing, retries and recovery
 
 - Every delivery signs `<delivery_id>.<unix_seconds>.<raw_body>` using
   `webhook.Sign` and sends `X-Tjo-Webhook-Id`, `X-Tjo-Event` and
@@ -151,23 +151,34 @@ _, err = out.DispatchTx(ctx, tx, tenantID, "order.paid", map[string]any{"order_i
   `X-Tjo-Webhook-Id`, so retries pass the receiver's 5-minute replay tolerance
   and still deduplicate cleanly if an earlier attempt timed out after
   processing.
-- Consecutive failures increment `consecutive_failures` on the endpoint; once
-  `WithDisableAfterFailures` (default 5) is reached, the endpoint is disabled
-  automatically. Any `2xx` response resets `consecutive_failures` to 0 so a
-  recovering endpoint delivers its queued backlog without losing events. Call
-  `EnableEndpoint` after the subscriber fixes their receiver.
+- `RotateSecret(ctx, id, newSecret, grace)` retains the previous signing secret
+  for `grace` and dual-signs deliveries with `webhook.SignMulti` during the
+  window so in-flight retries verify under either key.
+- Failed deliveries are scheduled across hours by default (`1m`, `5m`, `15m`,
+  `1h`, `3h`, `6h`, `12h`, configurable via `WithRetryDelays`). An endpoint is
+  disabled only after failing continuously without a `2xx` response for
+  `WithDisableAfter` (default `24h`), never by a brief blip or worker shutdown.
+- Events dispatched to a disabled endpoint (and the delivery that triggered
+  auto-disable) are recorded as `held` and never pruned by `PruneDeliveries`.
+  Calling `EnableEndpoint` re-enables the endpoint and atomically requeues the
+  held backlog in chronological order. Use `Redeliver(ctx, deliveryID)` to
+  replay an individual failed delivery.
 
 ### Ops visibility and SSRF defenses
 
 - Wire `ops.Config{Webhooks: out}` to display the **Webhook deliveries** card
-  in the ops dashboard (event, endpoint URL, status, HTTP status, attempts,
-  response/error excerpt, timestamp; signing secrets are never rendered).
-- By default, outbound endpoints require `https://`, reject URL userinfo,
-  reject loopback/private/link-local addresses (both at registration and during
-  DNS resolution), and never follow HTTP redirects. Use
-  `WithAllowInsecureHTTP()` / `WithAllowPrivateURLs()` only in local
-  development or tests, and `WithOutboundHTTPClient(httpclient.New(httpclient.WithTransport(fake), httpclient.WithRetries(0)))`
-  with `httpclient.NewFake()` in unit tests.
+  in the ops dashboard (event, redacted endpoint URL without query strings,
+  status, HTTP status, attempts, response/error excerpt, timestamp; signing
+  secrets and raw payloads are never loaded or rendered).
+- By default, outbound endpoints require `https://` on port `443` (customize
+  with `WithAllowedPorts`), reject URL userinfo, block loopback, private,
+  link-local, CGNAT, `0.0.0.0/8`, `240.0.0.0/4`, and NAT64 (`64:ff9b::/96`)
+  addresses at both registration and DNS dial time, clear `Proxy` so
+  `HTTP_PROXY`/`HTTPS_PROXY` cannot bypass the IP check, and never follow HTTP
+  redirects. Use `WithAllowInsecureHTTP()` / `WithAllowPrivateURLs()` only in
+  local development or tests, and `WithOutboundHTTPClient` with
+  `httpclient.NewFake()` in unit tests (custom non-`*http.Transport`
+  `RoundTripper`s bypass the dial-time IP check and are intended for tests).
 - Schedule `out.PruneDeliveries(ctx, 30*24*time.Hour)` to remove old
   `delivered` and `disabled` log rows while keeping `pending` and `failed`
   deliveries for investigation.

@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,17 +26,29 @@ import (
 )
 
 const (
-	defaultOutboundQueue       = "default"
-	defaultOutboundMaxAttempts = 5
-	defaultDisableAfter        = 5
-	defaultOutboundTimeout     = 10 * time.Second
-	maxResponseExcerptBytes    = 1024
-	outboundJobType            = "webhook.outbound.deliver"
+	defaultOutboundQueue     = "default"
+	defaultDisableAfter      = 24 * time.Hour
+	defaultOutboundTimeout   = 10 * time.Second
+	maxResponseExcerptBytes  = 1024
+	outboundJobType          = "webhook.outbound.deliver"
+	deliveryJobCrashAttempts = 3
 
 	endpointsSubscriberIndex = "tjo_webhook_endpoints_subscriber"
 	deliveriesCreatedIndex   = "tjo_webhook_deliveries_created"
 	deliveriesEndpointIndex  = "tjo_webhook_deliveries_endpoint"
 )
+
+// defaultRetryDelays spans more than 22 hours across 8 total attempts (1 initial
+// attempt + 7 scheduled retries) so brief outages recover without giving up.
+var defaultRetryDelays = []time.Duration{
+	1 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	1 * time.Hour,
+	3 * time.Hour,
+	6 * time.Hour,
+	12 * time.Hour,
+}
 
 // DeliveryStatus describes the state of an outbound webhook delivery.
 type DeliveryStatus string
@@ -44,31 +57,38 @@ const (
 	DeliveryStatusPending   DeliveryStatus = "pending"
 	DeliveryStatusDelivered DeliveryStatus = "delivered"
 	DeliveryStatusFailed    DeliveryStatus = "failed"
-	DeliveryStatusDisabled  DeliveryStatus = "disabled"
+	DeliveryStatusHeld      DeliveryStatus = "held"
 )
 
 var (
 	// ErrEndpointNotFound is returned when no outbound endpoint matches the ID.
 	ErrEndpointNotFound = errors.New("webhook: endpoint not found")
 
-	// ErrInvalidEndpointURL is returned when an endpoint URL fails scheme or
-	// SSRF host validation.
+	// ErrInvalidEndpointURL is returned when an endpoint URL fails scheme,
+	// port, or SSRF host validation.
 	ErrInvalidEndpointURL = errors.New("webhook: invalid endpoint URL")
+
+	// ErrEndpointDisabled is returned when Redeliver is called for a delivery
+	// whose endpoint is still disabled.
+	ErrEndpointDisabled = errors.New("webhook: endpoint is disabled")
 )
 
 // Endpoint is a subscriber's registered outbound webhook target.
+// Secret fields carry json:"-" so accidental JSON marshaling never leaks them.
 type Endpoint struct {
-	ID                  string
-	SubscriberID        string
-	URL                 string
-	Secret              string
-	Events              []string
-	Disabled            bool
-	DisabledReason      string
-	ConsecutiveFailures int
-	DisabledAt          *time.Time
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID                      string     `json:"id"`
+	SubscriberID            string     `json:"subscriber_id"`
+	URL                     string     `json:"url"`
+	Secret                  string     `json:"-"`
+	PreviousSecret          string     `json:"-"`
+	PreviousSecretExpiresAt *time.Time `json:"previous_secret_expires_at,omitempty"`
+	Events                  []string   `json:"events"`
+	Disabled                bool       `json:"disabled"`
+	DisabledReason          string     `json:"disabled_reason,omitempty"`
+	FailingSince            *time.Time `json:"failing_since,omitempty"`
+	DisabledAt              *time.Time `json:"disabled_at,omitempty"`
+	CreatedAt               time.Time  `json:"created_at"`
+	UpdatedAt               time.Time  `json:"updated_at"`
 }
 
 // EndpointInput describes a new outbound webhook endpoint to register.
@@ -83,7 +103,7 @@ type EndpointInput struct {
 type Delivery struct {
 	ID             string
 	EndpointID     string
-	EndpointURL    string
+	EndpointURL    string // redacted (no query string or fragment) in RecentDeliveries
 	SubscriberID   string
 	EventType      string
 	Payload        []byte
@@ -115,17 +135,20 @@ func GenerateSecret() (string, error) {
 }
 
 // Outbound manages subscriber webhook endpoints, signed delivery via the job
-// queue, automatic disabling after repeated failure, and the delivery log.
+// queue, time-based auto-disabling with held backlog replay, and the delivery log.
 type Outbound struct {
 	db                *sql.DB
 	dialect           jobs.Dialect
 	jobs              *jobs.JobManager
 	client            *http.Client
+	customClient      *http.Client
 	queueName         string
-	maxAttempts       int
-	disableAfter      int
+	retryDelays       []time.Duration
+	disableAfter      time.Duration
 	allowInsecureHTTP bool
 	allowPrivateURLs  bool
+	allowedPorts      []int
+	lookupIP          func(ctx context.Context, host string) ([]net.IPAddr, error)
 	now               func() time.Time
 	logger            *slog.Logger
 }
@@ -134,14 +157,15 @@ type Outbound struct {
 type OutboundOption func(*Outbound)
 
 // WithOutboundHTTPClient injects a custom *http.Client (for example one backed
-// by httpclient.NewFake() in tests). Redirects are still disabled so a remote
-// endpoint cannot redirect onto internal addresses.
+// by httpclient.NewFake() in tests). Redirects are always disabled. When the
+// client uses nil or *http.Transport and private URLs are not allowed, its
+// transport is cloned with Proxy cleared and the SSRF-checking dialer installed.
+// Custom non-*http.Transport RoundTrippers (such as httpclient.Fake) bypass the
+// dial-time IP check and are intended for tests.
 func WithOutboundHTTPClient(c *http.Client) OutboundOption {
 	return func(o *Outbound) {
 		if c != nil {
-			cp := *c
-			cp.CheckRedirect = noRedirects
-			o.client = &cp
+			o.customClient = c
 		}
 	}
 }
@@ -155,22 +179,22 @@ func WithOutboundQueue(name string) OutboundOption {
 	}
 }
 
-// WithOutboundMaxAttempts sets how many attempts each delivery job makes before
-// failing permanently (default 5).
-func WithOutboundMaxAttempts(n int) OutboundOption {
+// WithRetryDelays overrides the delay schedule between failed delivery attempts.
+// The default schedule spans more than 22 hours (1m, 5m, 15m, 1h, 3h, 6h, 12h).
+// Pass no arguments to disable retries (single attempt only).
+func WithRetryDelays(delays ...time.Duration) OutboundOption {
 	return func(o *Outbound) {
-		if n > 0 {
-			o.maxAttempts = n
-		}
+		o.retryDelays = slices.Clone(delays)
 	}
 }
 
-// WithDisableAfterFailures sets how many consecutive failed delivery attempts
-// automatically disable an endpoint (default 5). Pass 0 to disable auto-disable.
-func WithDisableAfterFailures(n int) OutboundOption {
+// WithDisableAfter sets how long an endpoint must fail continuously (without
+// any 2xx response) before it is automatically disabled (default 24h).
+// Pass 0 to disable automatic disabling.
+func WithDisableAfter(d time.Duration) OutboundOption {
 	return func(o *Outbound) {
-		if n >= 0 {
-			o.disableAfter = n
+		if d >= 0 {
+			o.disableAfter = d
 		}
 	}
 }
@@ -181,13 +205,29 @@ func WithAllowInsecureHTTP() OutboundOption {
 	return func(o *Outbound) { o.allowInsecureHTTP = true }
 }
 
-// WithAllowPrivateURLs allows loopback and RFC 1918 private endpoint addresses
-// (for local development or tests; disabled by default to prevent SSRF).
+// WithAllowPrivateURLs allows loopback and private endpoint addresses as well
+// as ephemeral ports (for local development or tests; disabled by default to
+// prevent SSRF).
 func WithAllowPrivateURLs() OutboundOption {
 	return func(o *Outbound) { o.allowPrivateURLs = true }
 }
 
-// WithOutboundClock overrides the clock used for signing timestamps and records.
+// WithAllowedPorts overrides the set of destination ports allowed when private
+// URLs are disallowed (defaults to 443, plus 80 when WithAllowInsecureHTTP is set).
+func WithAllowedPorts(ports ...int) OutboundOption {
+	return func(o *Outbound) {
+		out := make([]int, 0, len(ports))
+		for _, p := range ports {
+			if p > 0 && p <= 65535 {
+				out = append(out, p)
+			}
+		}
+		o.allowedPorts = out
+	}
+}
+
+// WithOutboundClock overrides the clock used for signing timestamps, failing
+// windows, secret rotation grace periods, and records.
 func WithOutboundClock(now func() time.Time) OutboundOption {
 	return func(o *Outbound) { o.now = now }
 }
@@ -199,6 +239,11 @@ func WithOutboundLogger(l *slog.Logger) OutboundOption {
 			o.logger = l
 		}
 	}
+}
+
+// withOutboundResolver overrides DNS resolution in tests for dial-time SSRF checks.
+func withOutboundResolver(fn func(ctx context.Context, host string) ([]net.IPAddr, error)) OutboundOption {
+	return func(o *Outbound) { o.lookupIP = fn }
 }
 
 func noRedirects(*http.Request, []*http.Request) error {
@@ -219,7 +264,7 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 		dialect:      dialect,
 		jobs:         jm,
 		queueName:    defaultOutboundQueue,
-		maxAttempts:  defaultOutboundMaxAttempts,
+		retryDelays:  slices.Clone(defaultRetryDelays),
 		disableAfter: defaultDisableAfter,
 		logger:       slog.Default(),
 	}
@@ -228,11 +273,24 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 			opt(o)
 		}
 	}
-	if o.client == nil {
-		// Job retries handle backoff across minutes/hours, so the HTTP client
-		// itself does one attempt per job run with SSRF-checked dialing and no
-		// redirects.
-		rt := newSafeTransport(o.allowPrivateURLs)
+
+	if o.customClient != nil {
+		cp := *o.customClient
+		cp.CheckRedirect = noRedirects
+		if !o.allowPrivateURLs {
+			switch tr := cp.Transport.(type) {
+			case nil:
+				cp.Transport = newSafeTransport(nil, false, o.lookupIP)
+			case *http.Transport:
+				cp.Transport = newSafeTransport(tr, false, o.lookupIP)
+			}
+		}
+		o.client = &cp
+	} else {
+		// Scheduled retry jobs handle backoff across hours, so the HTTP client
+		// itself does one attempt per job run with SSRF-checked dialing, no
+		// proxy bypass, and no redirects.
+		rt := newSafeTransport(nil, o.allowPrivateURLs, o.lookupIP)
 		c := httpclient.New(
 			httpclient.WithTimeout(defaultOutboundTimeout),
 			httpclient.WithRetries(0),
@@ -247,19 +305,30 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 	return o, nil
 }
 
-func newSafeTransport(allowPrivate bool) http.RoundTripper {
+func newSafeTransport(base *http.Transport, allowPrivate bool, lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) *http.Transport {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var tr *http.Transport
+	if base != nil {
+		tr = base.Clone()
+	} else {
+		tr = http.DefaultTransport.(*http.Transport).Clone()
+	}
 	if allowPrivate {
 		tr.DialContext = dialer.DialContext
 		return tr
+	}
+	// Never inherit ProxyFromEnvironment: an HTTP(S)_PROXY bypasses the dialer
+	// IP check because the proxy resolves the target host itself.
+	tr.Proxy = nil
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
 	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		ips, err := lookup(ctx, host)
 		if err != nil {
 			return nil, err
 		}
@@ -285,8 +354,12 @@ func newSafeTransport(allowPrivate bool) http.RoundTripper {
 }
 
 var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	thisNetPrefix        = netip.MustParsePrefix("0.0.0.0/8")
+	cgnatPrefix          = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix      = netip.MustParsePrefix("198.18.0.0/15")
+	reservedV4Prefix     = netip.MustParsePrefix("240.0.0.0/4")
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
 )
 
 func isBlockedIP(ip net.IP) bool {
@@ -301,8 +374,28 @@ func isBlockedIP(ip net.IP) bool {
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
 		addr.IsUnspecified() ||
+		thisNetPrefix.Contains(addr) ||
 		cgnatPrefix.Contains(addr) ||
-		benchmarkPrefix.Contains(addr)
+		benchmarkPrefix.Contains(addr) ||
+		reservedV4Prefix.Contains(addr) ||
+		nat64WellKnownPrefix.Contains(addr) ||
+		nat64LocalPrefix.Contains(addr)
+}
+
+func (o *Outbound) isPortAllowed(scheme string, port int) bool {
+	if o.allowPrivateURLs {
+		return true
+	}
+	if len(o.allowedPorts) > 0 {
+		return slices.Contains(o.allowedPorts, port)
+	}
+	if port == 443 {
+		return true
+	}
+	if port == 80 && o.allowInsecureHTTP && scheme == "http" {
+		return true
+	}
+	return false
 }
 
 func (o *Outbound) validateURL(raw string) error {
@@ -317,14 +410,30 @@ func (o *Outbound) validateURL(raw string) error {
 	if u.User != nil {
 		return fmt.Errorf("%w: userinfo is not allowed in webhook URLs", ErrInvalidEndpointURL)
 	}
-	switch strings.ToLower(u.Scheme) {
+	scheme := strings.ToLower(u.Scheme)
+	var defaultPort int
+	switch scheme {
 	case "https":
+		defaultPort = 443
 	case "http":
 		if !o.allowInsecureHTTP {
 			return fmt.Errorf("%w: scheme must be https", ErrInvalidEndpointURL)
 		}
+		defaultPort = 80
 	default:
 		return fmt.Errorf("%w: unsupported scheme %q", ErrInvalidEndpointURL, u.Scheme)
+	}
+
+	port := defaultPort
+	if ps := u.Port(); ps != "" {
+		p, err := strconv.Atoi(ps)
+		if err != nil || p <= 0 || p > 65535 {
+			return fmt.Errorf("%w: invalid port %q", ErrInvalidEndpointURL, ps)
+		}
+		port = p
+	}
+	if !o.isPortAllowed(scheme, port) {
+		return fmt.Errorf("%w: port %d is not allowed", ErrInvalidEndpointURL, port)
 	}
 
 	if !o.allowPrivateURLs {
@@ -338,6 +447,39 @@ func (o *Outbound) validateURL(raw string) error {
 		}
 	}
 	return nil
+}
+
+// redactURL strips query parameters and fragments from raw URLs so tokens in
+// query strings never reach logs, last_error, or the ops dashboard.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func sanitizeTransportError(err error, endpointURL string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	redacted := redactURL(endpointURL)
+	if endpointURL != "" && endpointURL != redacted {
+		msg = strings.ReplaceAll(msg, endpointURL, redacted)
+	}
+	// Also strip any query string embedded in net/http *url.Error wrappers.
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.URL != "" {
+		ueRedacted := redactURL(ue.URL)
+		if ue.URL != ueRedacted {
+			msg = strings.ReplaceAll(msg, ue.URL, ueRedacted)
+		}
+	}
+	return msg
 }
 
 func (o *Outbound) clock() time.Time {
@@ -372,17 +514,19 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 	switch o.dialect {
 	case jobs.DialectPostgres:
 		endpointsDDL = `CREATE TABLE tjo_webhook_endpoints (
-			id                   TEXT PRIMARY KEY,
-			subscriber_id        TEXT NOT NULL,
-			url                  TEXT NOT NULL,
-			secret               TEXT NOT NULL,
-			events               TEXT NOT NULL,
-			disabled             INTEGER NOT NULL DEFAULT 0,
-			disabled_reason      TEXT,
-			consecutive_failures INTEGER NOT NULL DEFAULT 0,
-			disabled_at          TIMESTAMPTZ,
-			created_at           TIMESTAMPTZ NOT NULL,
-			updated_at           TIMESTAMPTZ NOT NULL
+			id                         TEXT PRIMARY KEY,
+			subscriber_id              TEXT NOT NULL,
+			url                        TEXT NOT NULL,
+			secret                     TEXT NOT NULL,
+			previous_secret            TEXT,
+			previous_secret_expires_at TIMESTAMPTZ,
+			events                     TEXT NOT NULL,
+			disabled                   INTEGER NOT NULL DEFAULT 0,
+			disabled_reason            TEXT,
+			failing_since              TIMESTAMPTZ,
+			disabled_at                TIMESTAMPTZ,
+			created_at                 TIMESTAMPTZ NOT NULL,
+			updated_at                 TIMESTAMPTZ NOT NULL
 		)`
 		deliveriesDDL = `CREATE TABLE tjo_webhook_deliveries (
 			id              TEXT PRIMARY KEY,
@@ -401,22 +545,24 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 		)`
 	case jobs.DialectMySQL:
 		endpointsDDL = `CREATE TABLE tjo_webhook_endpoints (
-			id                   VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-			subscriber_id        VARCHAR(191) NOT NULL,
-			url                  TEXT NOT NULL,
-			secret               TEXT NOT NULL,
-			events               TEXT NOT NULL,
-			disabled             INT NOT NULL DEFAULT 0,
-			disabled_reason      TEXT NULL,
-			consecutive_failures INT NOT NULL DEFAULT 0,
-			disabled_at          DATETIME(6) NULL,
-			created_at           DATETIME(6) NOT NULL,
-			updated_at           DATETIME(6) NOT NULL
+			id                         VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+			subscriber_id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+			url                        TEXT NOT NULL,
+			secret                     TEXT NOT NULL,
+			previous_secret            TEXT NULL,
+			previous_secret_expires_at DATETIME(6) NULL,
+			events                     TEXT NOT NULL,
+			disabled                   INT NOT NULL DEFAULT 0,
+			disabled_reason            TEXT NULL,
+			failing_since              DATETIME(6) NULL,
+			disabled_at                DATETIME(6) NULL,
+			created_at                 DATETIME(6) NOT NULL,
+			updated_at                 DATETIME(6) NOT NULL
 		)`
 		deliveriesDDL = `CREATE TABLE tjo_webhook_deliveries (
 			id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
 			endpoint_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-			subscriber_id   VARCHAR(191) NOT NULL,
+			subscriber_id   VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
 			event_type      TEXT NOT NULL,
 			payload         LONGBLOB NOT NULL,
 			status          VARCHAR(32) NOT NULL,
@@ -430,17 +576,19 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 		)`
 	default:
 		endpointsDDL = `CREATE TABLE tjo_webhook_endpoints (
-			id                   TEXT PRIMARY KEY,
-			subscriber_id        TEXT NOT NULL,
-			url                  TEXT NOT NULL,
-			secret               TEXT NOT NULL,
-			events               TEXT NOT NULL,
-			disabled             INTEGER NOT NULL DEFAULT 0,
-			disabled_reason      TEXT,
-			consecutive_failures INTEGER NOT NULL DEFAULT 0,
-			disabled_at          DATETIME,
-			created_at           DATETIME NOT NULL,
-			updated_at           DATETIME NOT NULL
+			id                         TEXT PRIMARY KEY,
+			subscriber_id              TEXT NOT NULL,
+			url                        TEXT NOT NULL,
+			secret                     TEXT NOT NULL,
+			previous_secret            TEXT,
+			previous_secret_expires_at DATETIME,
+			events                     TEXT NOT NULL,
+			disabled                   INTEGER NOT NULL DEFAULT 0,
+			disabled_reason            TEXT,
+			failing_since              DATETIME,
+			disabled_at                DATETIME,
+			created_at                 DATETIME NOT NULL,
+			updated_at                 DATETIME NOT NULL
 		)`
 		deliveriesDDL = `CREATE TABLE tjo_webhook_deliveries (
 			id              TEXT PRIMARY KEY,
@@ -531,8 +679,8 @@ func (o *Outbound) CreateEndpoint(ctx context.Context, in EndpointInput) (*Endpo
 
 	if _, err := o.db.ExecContext(ctx, o.rebind(
 		`INSERT INTO tjo_webhook_endpoints
-		 (id, subscriber_id, url, secret, events, disabled, consecutive_failures, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)`),
+		 (id, subscriber_id, url, secret, events, disabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`),
 		id, sub, strings.TrimSpace(in.URL), in.Secret, string(eventsJSON), now, now); err != nil {
 		return nil, err
 	}
@@ -551,8 +699,8 @@ func (o *Outbound) CreateEndpoint(ctx context.Context, in EndpointInput) (*Endpo
 // FindEndpoint returns an outbound endpoint by ID, or ErrEndpointNotFound.
 func (o *Outbound) FindEndpoint(ctx context.Context, id string) (*Endpoint, error) {
 	row := o.db.QueryRowContext(ctx, o.rebind(
-		`SELECT id, subscriber_id, url, secret, events, disabled, disabled_reason,
-		        consecutive_failures, disabled_at, created_at, updated_at
+		`SELECT id, subscriber_id, url, secret, previous_secret, previous_secret_expires_at,
+		        events, disabled, disabled_reason, failing_since, disabled_at, created_at, updated_at
 		 FROM tjo_webhook_endpoints WHERE id = ?`), id)
 	ep, err := scanEndpoint(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -577,7 +725,8 @@ func (o *Outbound) endpointExists(ctx context.Context, id string) (bool, error) 
 	return true, nil
 }
 
-// DisableEndpoint manually disables an endpoint so no further deliveries are sent to it.
+// DisableEndpoint manually disables an endpoint. Events dispatched while an
+// endpoint is disabled are recorded as held and replayed on EnableEndpoint.
 func (o *Outbound) DisableEndpoint(ctx context.Context, id, reason string) error {
 	now := o.clock()
 	res, err := o.db.ExecContext(ctx, o.rebind(
@@ -600,39 +749,160 @@ func (o *Outbound) DisableEndpoint(ctx context.Context, id, reason string) error
 	return nil
 }
 
-// EnableEndpoint re-enables a disabled endpoint and resets its failure counter.
+// EnableEndpoint re-enables a disabled endpoint, clears its failing window,
+// and atomically requeues every held delivery in chronological order so the
+// recovering endpoint receives its backlog.
 func (o *Outbound) EnableEndpoint(ctx context.Context, id string) error {
+	tx, err := o.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	now := o.clock()
-	res, err := o.db.ExecContext(ctx, o.rebind(
+	res, err := tx.ExecContext(ctx, o.rebind(
 		`UPDATE tjo_webhook_endpoints
 		 SET disabled = 0, disabled_reason = NULL, disabled_at = NULL,
-		     consecutive_failures = 0, updated_at = ?
+		     failing_since = NULL, updated_at = ?
 		 WHERE id = ?`),
 		now, id)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		exists, existsErr := o.endpointExists(ctx, id)
-		if existsErr != nil {
-			return existsErr
-		}
-		if !exists {
+		var one int
+		err := tx.QueryRowContext(ctx, o.rebind(
+			`SELECT 1 FROM tjo_webhook_endpoints WHERE id = ?`), id).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrEndpointNotFound
 		}
+		if err != nil {
+			return err
+		}
 	}
-	return nil
+
+	rows, err := tx.QueryContext(ctx, o.rebind(
+		`SELECT id, event_type
+		 FROM tjo_webhook_deliveries
+		 WHERE endpoint_id = ? AND status = ?
+		 ORDER BY created_at ASC, id ASC`),
+		id, string(DeliveryStatusHeld))
+	if err != nil {
+		return err
+	}
+	type heldItem struct {
+		id        string
+		eventType string
+	}
+	var held []heldItem
+	for rows.Next() {
+		var h heldItem
+		if err := rows.Scan(&h.id, &h.eventType); err != nil {
+			rows.Close()
+			return err
+		}
+		held = append(held, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, h := range held {
+		if _, err := tx.ExecContext(ctx, o.rebind(
+			`UPDATE tjo_webhook_deliveries
+			 SET status = ?, last_error = NULL, updated_at = ?
+			 WHERE id = ? AND status = ?`),
+			string(DeliveryStatusPending), now, h.id, string(DeliveryStatusHeld)); err != nil {
+			return err
+		}
+		if err := o.jobs.EnqueueTx(ctx, tx, o.newDeliveryJob(h.id, id, h.eventType, 0)); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
 }
 
-// RotateSecret replaces an endpoint's signing secret.
-func (o *Outbound) RotateSecret(ctx context.Context, id, newSecret string) error {
+// Redeliver manually requeues a single failed or held delivery for an active
+// endpoint. Returns ErrEndpointDisabled if the endpoint is still disabled.
+func (o *Outbound) Redeliver(ctx context.Context, deliveryID string) error {
+	tx, err := o.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var (
+		endpointID string
+		eventType  string
+		status     string
+		disabled   int
+	)
+	err = tx.QueryRowContext(ctx, o.rebind(
+		`SELECT d.endpoint_id, d.event_type, d.status, e.disabled
+		 FROM tjo_webhook_deliveries d
+		 JOIN tjo_webhook_endpoints e ON e.id = d.endpoint_id
+		 WHERE d.id = ?`), deliveryID).Scan(&endpointID, &eventType, &status, &disabled)
+	if err != nil {
+		return err
+	}
+	if disabled != 0 {
+		return ErrEndpointDisabled
+	}
+	if DeliveryStatus(status) == DeliveryStatusDelivered {
+		return nil
+	}
+
+	now := o.clock()
+	if _, err := tx.ExecContext(ctx, o.rebind(
+		`UPDATE tjo_webhook_deliveries
+		 SET status = ?, last_error = NULL, updated_at = ?
+		 WHERE id = ?`),
+		string(DeliveryStatusPending), now, deliveryID); err != nil {
+		return err
+	}
+	if err := o.jobs.EnqueueTx(ctx, tx, o.newDeliveryJob(deliveryID, endpointID, eventType, 0)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RotateSecret replaces an endpoint's signing secret. When grace > 0, the
+// previous secret is retained until now + grace and deliveries are dual-signed
+// with SignMulti during the window so in-flight retries verify under either key.
+func (o *Outbound) RotateSecret(ctx context.Context, id, newSecret string, grace time.Duration) error {
 	if newSecret == "" {
 		return ErrNoSigningSecret
 	}
 	now := o.clock()
-	res, err := o.db.ExecContext(ctx, o.rebind(
-		`UPDATE tjo_webhook_endpoints SET secret = ?, updated_at = ? WHERE id = ?`),
-		newSecret, now, id)
+	var (
+		res sql.Result
+		err error
+	)
+	if grace > 0 {
+		expiresAt := now.Add(grace)
+		// Put previous_secret = secret BEFORE secret = ? so MySQL/MariaDB
+		// left-to-right SET evaluation preserves the old secret.
+		res, err = o.db.ExecContext(ctx, o.rebind(
+			`UPDATE tjo_webhook_endpoints
+			 SET previous_secret = secret,
+			     previous_secret_expires_at = ?,
+			     secret = ?,
+			     updated_at = ?
+			 WHERE id = ?`),
+			expiresAt, newSecret, now, id)
+	} else {
+		res, err = o.db.ExecContext(ctx, o.rebind(
+			`UPDATE tjo_webhook_endpoints
+			 SET previous_secret = NULL,
+			     previous_secret_expires_at = NULL,
+			     secret = ?,
+			     updated_at = ?
+			 WHERE id = ?`),
+			newSecret, now, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -648,8 +918,10 @@ func (o *Outbound) RotateSecret(ctx context.Context, id, newSecret string) error
 	return nil
 }
 
-// Dispatch serializes an event and enqueues signed delivery jobs for every
-// active endpoint belonging to subscriberID that subscribes to eventType.
+// Dispatch serializes an event and records deliveries for every endpoint
+// belonging to subscriberID that subscribes to eventType. Active endpoints are
+// queued for immediate delivery; disabled endpoints hold the delivery until
+// EnableEndpoint is called.
 func (o *Outbound) Dispatch(ctx context.Context, subscriberID, eventType string, data any) ([]Delivery, error) {
 	tx, err := o.beginTx(ctx)
 	if err != nil {
@@ -687,7 +959,7 @@ func (o *Outbound) DispatchTx(ctx context.Context, tx *sql.Tx, subscriberID, eve
 		return nil, fmt.Errorf("webhook: encode event data: %w", err)
 	}
 
-	endpoints, err := o.activeEndpointsTx(ctx, tx, subscriberID)
+	endpoints, err := o.subscriberEndpointsTx(ctx, tx, subscriberID)
 	if err != nil {
 		return nil, err
 	}
@@ -712,37 +984,47 @@ func (o *Outbound) DispatchTx(ctx context.Context, tx *sql.Tx, subscriberID, eve
 			return nil, err
 		}
 
+		status := DeliveryStatusPending
+		if ep.Disabled {
+			status = DeliveryStatusHeld
+		}
+
 		if _, err := tx.ExecContext(ctx, o.rebind(
 			`INSERT INTO tjo_webhook_deliveries
 			 (id, endpoint_id, subscriber_id, event_type, payload, status, attempts, response_status, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
-			delivID, ep.ID, subscriberID, eventType, payload, string(DeliveryStatusPending), now, now); err != nil {
+			delivID, ep.ID, subscriberID, eventType, payload, string(status), now, now); err != nil {
 			return nil, err
 		}
 
-		job := jobs.NewJob(outboundJobType, o.queueName, map[string]interface{}{
-			"delivery_id": delivID,
-			"endpoint_id": ep.ID,
-			"event_type":  eventType,
-		}).WithMaxAttempts(o.maxAttempts)
-
-		if err := o.jobs.EnqueueTx(ctx, tx, job); err != nil {
-			return nil, err
+		if !ep.Disabled {
+			if err := o.jobs.EnqueueTx(ctx, tx, o.newDeliveryJob(delivID, ep.ID, eventType, 0)); err != nil {
+				return nil, err
+			}
 		}
 
 		created = append(created, Delivery{
 			ID:           delivID,
 			EndpointID:   ep.ID,
-			EndpointURL:  ep.URL,
+			EndpointURL:  redactURL(ep.URL),
 			SubscriberID: subscriberID,
 			EventType:    eventType,
 			Payload:      payload,
-			Status:       DeliveryStatusPending,
+			Status:       status,
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		})
 	}
 	return created, nil
+}
+
+func (o *Outbound) newDeliveryJob(delivID, endpointID, eventType string, retryIndex int) *jobs.Job {
+	return jobs.NewJob(outboundJobType, o.queueName, map[string]interface{}{
+		"delivery_id": delivID,
+		"endpoint_id": endpointID,
+		"event_type":  eventType,
+		"retry_index": retryIndex,
+	}).WithMaxAttempts(deliveryJobCrashAttempts)
 }
 
 func (o *Outbound) beginTx(ctx context.Context) (*sql.Tx, error) {
@@ -752,12 +1034,12 @@ func (o *Outbound) beginTx(ctx context.Context) (*sql.Tx, error) {
 	return o.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
-func (o *Outbound) activeEndpointsTx(ctx context.Context, tx *sql.Tx, subscriberID string) ([]Endpoint, error) {
+func (o *Outbound) subscriberEndpointsTx(ctx context.Context, tx *sql.Tx, subscriberID string) ([]Endpoint, error) {
 	rows, err := tx.QueryContext(ctx, o.rebind(
-		`SELECT id, subscriber_id, url, secret, events, disabled, disabled_reason,
-		        consecutive_failures, disabled_at, created_at, updated_at
+		`SELECT id, subscriber_id, url, secret, previous_secret, previous_secret_expires_at,
+		        events, disabled, disabled_reason, failing_since, disabled_at, created_at, updated_at
 		 FROM tjo_webhook_endpoints
-		 WHERE subscriber_id = ? AND disabled = 0`), subscriberID)
+		 WHERE subscriber_id = ?`), subscriberID)
 	if err != nil {
 		return nil, err
 	}
@@ -804,11 +1086,25 @@ func marshalEventData(data any) (json.RawMessage, error) {
 	}
 }
 
+func payloadInt(payload map[string]interface{}, key string) int {
+	switch v := payload[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
 func (o *Outbound) deliverJob(ctx context.Context, job *jobs.Job) error {
 	delivID, _ := job.Payload["delivery_id"].(string)
 	if delivID == "" {
 		return errors.New("webhook: delivery job missing delivery_id")
 	}
+	retryIndex := payloadInt(job.Payload, "retry_index")
 
 	deliv, err := o.FindDelivery(ctx, delivID)
 	if err != nil {
@@ -824,122 +1120,205 @@ func (o *Outbound) deliverJob(ctx context.Context, job *jobs.Job) error {
 	}
 	if ep.Disabled {
 		now := o.clock()
-		_, _ = o.db.ExecContext(ctx, o.rebind(
+		_, err := o.db.ExecContext(ctx, o.rebind(
 			`UPDATE tjo_webhook_deliveries
-			 SET status = ?, last_error = ?, updated_at = ?
-			 WHERE id = ?`),
-			string(DeliveryStatusDisabled), "endpoint disabled", now, deliv.ID)
-		return nil
+			 SET status = ?, updated_at = ?
+			 WHERE id = ? AND status != ?`),
+			string(DeliveryStatusHeld), now, deliv.ID, string(DeliveryStatusDelivered))
+		return err
 	}
 
 	// Re-validate URL before sending (defense in depth if URL was altered in DB).
 	if err := o.validateURL(ep.URL); err != nil {
 		now := o.clock()
-		_, _ = o.db.ExecContext(ctx, o.rebind(
+		_, updateErr := o.db.ExecContext(ctx, o.rebind(
 			`UPDATE tjo_webhook_deliveries
 			 SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
 			 WHERE id = ?`),
-			string(DeliveryStatusFailed), err.Error(), now, deliv.ID)
-		return nil
+			string(DeliveryStatusFailed), sanitizeTransportError(err, ep.URL), now, deliv.ID)
+		return updateErr
 	}
 
 	// Sign with a fresh timestamp on every attempt while keeping the same
 	// delivery ID in X-Tjo-Webhook-Id so retries pass timestamp tolerance and
-	// still deduplicate cleanly on the receiver.
+	// still deduplicate cleanly on the receiver. During a rotation grace period,
+	// sign with both current and previous secrets via SignMulti.
 	attemptTime := o.clock()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.URL, bytes.NewReader(deliv.Payload))
 	if err != nil {
-		return o.recordFailure(ctx, deliv, ep, job, 0, "", err)
+		return o.recordFailure(ctx, deliv, ep, retryIndex, 0, "", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(EventIDHeader, deliv.ID)
 	req.Header.Set(EventTypeHeader, deliv.EventType)
-	req.Header.Set(SignatureHeader, Sign(deliv.ID, deliv.Payload, ep.Secret, attemptTime))
+	req.Header.Set(SignatureHeader, signForEndpoint(deliv.ID, deliv.Payload, ep, attemptTime))
 
 	res, err := o.client.Do(req)
 	if err != nil {
-		return o.recordFailure(ctx, deliv, ep, job, 0, "", err)
+		// Shutdown or lease loss cancels the handler context: do not blame the
+		// endpoint or advance its failing window. Return ctx.Err() so the job
+		// queue can re-deliver once another worker takes over.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return o.recordFailure(ctx, deliv, ep, retryIndex, 0, "", err)
 	}
 	excerpt := readBodyExcerpt(res.Body)
 	_ = res.Body.Close()
 
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		now := o.clock()
-		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := o.db.ExecContext(saveCtx, o.rebind(
-			`UPDATE tjo_webhook_deliveries
-			 SET status = ?, attempts = attempts + 1, response_status = ?, response_body = ?,
-			     last_error = NULL, delivered_at = ?, updated_at = ?
-			 WHERE id = ?`),
-			string(DeliveryStatusDelivered), res.StatusCode, excerpt, now, now, deliv.ID); err != nil {
-			o.logger.Error("webhook: could not mark delivery succeeded", "delivery", deliv.ID, "error", err)
-		}
-		if _, err := o.db.ExecContext(saveCtx, o.rebind(
-			`UPDATE tjo_webhook_endpoints
-			 SET consecutive_failures = 0, updated_at = ?
-			 WHERE id = ? AND consecutive_failures > 0`),
-			now, ep.ID); err != nil {
-			o.logger.Warn("webhook: could not reset endpoint failure counter", "endpoint", ep.ID, "error", err)
-		}
-		return nil
+		return o.recordSuccess(deliv.ID, ep.ID, res.StatusCode, excerpt)
 	}
 
-	return o.recordFailure(ctx, deliv, ep, job, res.StatusCode, excerpt,
+	return o.recordFailure(ctx, deliv, ep, retryIndex, res.StatusCode, excerpt,
 		fmt.Errorf("webhook endpoint answered HTTP %d", res.StatusCode))
 }
 
-func (o *Outbound) recordFailure(ctx context.Context, deliv *Delivery, ep *Endpoint, job *jobs.Job, respStatus int, excerpt string, cause error) error {
+func signForEndpoint(deliveryID string, payload []byte, ep *Endpoint, attemptTime time.Time) string {
+	if ep.PreviousSecret != "" && ep.PreviousSecretExpiresAt != nil && attemptTime.Before(*ep.PreviousSecretExpiresAt) {
+		return SignMulti(deliveryID, payload, attemptTime, ep.Secret, ep.PreviousSecret)
+	}
+	return Sign(deliveryID, payload, ep.Secret, attemptTime)
+}
+
+// recordSuccess persists a 2xx delivery outcome with brief in-process retries
+// so transient DB errors retry only the bookkeeping and never leave a delivered
+// row stuck in pending.
+func (o *Outbound) recordSuccess(deliveryID, endpointID string, respStatus int, excerpt string) error {
 	now := o.clock()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		}
+		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := o.commitSuccessTx(saveCtx, deliveryID, endpointID, respStatus, excerpt, now)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+	return fmt.Errorf("webhook: mark delivery %s succeeded: %w", deliveryID, lastErr)
+}
+
+func (o *Outbound) commitSuccessTx(ctx context.Context, deliveryID, endpointID string, respStatus int, excerpt string, now time.Time) error {
+	tx, err := o.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, o.rebind(
+		`UPDATE tjo_webhook_deliveries
+		 SET status = ?, attempts = attempts + 1, response_status = ?, response_body = ?,
+		     last_error = NULL, delivered_at = ?, updated_at = ?
+		 WHERE id = ?`),
+		string(DeliveryStatusDelivered), respStatus, excerpt, now, now, deliveryID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, o.rebind(
+		`UPDATE tjo_webhook_endpoints
+		 SET failing_since = NULL, updated_at = ?
+		 WHERE id = ? AND failing_since IS NOT NULL`),
+		now, endpointID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (o *Outbound) recordFailure(ctx context.Context, deliv *Delivery, ep *Endpoint, retryIndex int, respStatus int, excerpt string, cause error) error {
+	now := o.clock()
+	cleanCause := sanitizeTransportError(cause, ep.URL)
+	redacted := redactURL(ep.URL)
+
 	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	tx, err := o.beginTx(saveCtx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	endpointDisabled := false
+	if _, err := tx.ExecContext(saveCtx, o.rebind(
+		`UPDATE tjo_webhook_endpoints
+		 SET failing_since = COALESCE(failing_since, ?), updated_at = ?
+		 WHERE id = ?`),
+		now, now, ep.ID); err != nil {
+		return err
+	}
+
 	if o.disableAfter > 0 {
-		reason := fmt.Sprintf("disabled after %d consecutive failures (last: %s)", o.disableAfter, cause.Error())
-		// Put disabled BEFORE consecutive_failures, and disabled_at/disabled_reason
-		// BEFORE disabled, so MySQL/MariaDB's left-to-right SET evaluation reads
-		// pre-update values just like PostgreSQL and SQLite.
-		if _, err := o.db.ExecContext(saveCtx, o.rebind(
-			`UPDATE tjo_webhook_endpoints
-			 SET disabled_at = CASE WHEN consecutive_failures + 1 >= ? AND disabled = 0 THEN ? ELSE disabled_at END,
-			     disabled_reason = CASE WHEN consecutive_failures + 1 >= ? AND disabled = 0 THEN ? ELSE disabled_reason END,
-			     disabled = CASE WHEN consecutive_failures + 1 >= ? THEN 1 ELSE disabled END,
-			     consecutive_failures = consecutive_failures + 1,
-			     updated_at = ?
-			 WHERE id = ?`),
-			o.disableAfter, now, o.disableAfter, reason, o.disableAfter, now, ep.ID); err != nil {
-			o.logger.Error("webhook: could not increment endpoint failure counter", "endpoint", ep.ID, "error", err)
-		} else {
-			var dis int
-			if err := o.db.QueryRowContext(saveCtx, o.rebind(
-				`SELECT disabled FROM tjo_webhook_endpoints WHERE id = ?`), ep.ID).Scan(&dis); err == nil && dis != 0 {
-				endpointDisabled = true
+		var (
+			failingSince sql.NullTime
+			dis          int
+		)
+		if err := tx.QueryRowContext(saveCtx, o.rebind(
+			`SELECT failing_since, disabled FROM tjo_webhook_endpoints WHERE id = ?`),
+			ep.ID).Scan(&failingSince, &dis); err != nil {
+			return err
+		}
+		if dis != 0 {
+			endpointDisabled = true
+		} else if failingSince.Valid && now.Sub(failingSince.Time.UTC()) >= o.disableAfter {
+			reason := fmt.Sprintf("disabled after failing continuously for %s (last: %s)", o.disableAfter, cleanCause)
+			if _, err := tx.ExecContext(saveCtx, o.rebind(
+				`UPDATE tjo_webhook_endpoints
+				 SET disabled_at = CASE WHEN disabled = 0 THEN ? ELSE disabled_at END,
+				     disabled_reason = CASE WHEN disabled = 0 THEN ? ELSE disabled_reason END,
+				     disabled = 1,
+				     updated_at = ?
+				 WHERE id = ?`),
+				now, reason, now, ep.ID); err != nil {
+				return err
 			}
+			endpointDisabled = true
 		}
 	}
 
-	nextStatus := DeliveryStatusPending
-	if endpointDisabled || job.Attempts >= job.MaxAttempts {
+	var nextStatus DeliveryStatus
+	scheduleRetry := false
+	switch {
+	case endpointDisabled:
+		// Hold the delivery so EnableEndpoint replays it once the endpoint recovers.
+		nextStatus = DeliveryStatusHeld
+	case retryIndex < len(o.retryDelays):
+		nextStatus = DeliveryStatusPending
+		scheduleRetry = true
+	default:
 		nextStatus = DeliveryStatusFailed
 	}
 
-	if _, err := o.db.ExecContext(saveCtx, o.rebind(
+	if _, err := tx.ExecContext(saveCtx, o.rebind(
 		`UPDATE tjo_webhook_deliveries
 		 SET status = ?, attempts = attempts + 1, response_status = ?, response_body = ?,
 		     last_error = ?, updated_at = ?
 		 WHERE id = ?`),
-		string(nextStatus), respStatus, excerpt, cause.Error(), now, deliv.ID); err != nil {
-		o.logger.Error("webhook: could not record delivery failure", "delivery", deliv.ID, "error", err)
+		string(nextStatus), respStatus, excerpt, cleanCause, now, deliv.ID); err != nil {
+		return err
+	}
+
+	if scheduleRetry {
+		nextJob := o.newDeliveryJob(deliv.ID, ep.ID, deliv.EventType, retryIndex+1)
+		if delay := o.retryDelays[retryIndex]; delay > 0 {
+			nextJob = nextJob.WithScheduledAt(time.Now().UTC().Add(delay))
+		}
+		if err := o.jobs.EnqueueTx(saveCtx, tx, nextJob); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 
 	if endpointDisabled {
-		o.logger.Warn("webhook: disabled endpoint after repeated failures",
-			"endpoint", ep.ID, "subscriber", ep.SubscriberID, "url", ep.URL, "error", cause)
-		// Stop retrying once the endpoint is auto-disabled.
-		return nil
+		o.logger.Warn("webhook: disabled endpoint after continuous failures",
+			"endpoint", ep.ID, "subscriber", ep.SubscriberID, "url", redacted, "error", cleanCause)
 	}
-	return cause
+	return nil
 }
 
 // FindDelivery returns one delivery record by ID, or sql.ErrNoRows.
@@ -951,7 +1330,7 @@ func (o *Outbound) FindDelivery(ctx context.Context, id string) (*Delivery, erro
 		 FROM tjo_webhook_deliveries d
 		 LEFT JOIN tjo_webhook_endpoints e ON e.id = d.endpoint_id
 		 WHERE d.id = ?`), id)
-	d, err := scanDelivery(row)
+	d, err := scanDelivery(row, true)
 	if err != nil {
 		return nil, err
 	}
@@ -959,18 +1338,20 @@ func (o *Outbound) FindDelivery(ctx context.Context, id string) (*Delivery, erro
 }
 
 // RecentDeliveries returns the most recent outbound webhook deliveries, newest
-// first (used by ops.Config.Webhooks). Endpoint secrets are never returned.
+// first (used by ops.Config.Webhooks). Endpoint secrets, raw payloads, and URL
+// query strings are never returned.
 func (o *Outbound) RecentDeliveries(ctx context.Context, limit int) ([]Delivery, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	rows, err := o.db.QueryContext(ctx, o.rebind(
 		`SELECT d.id, d.endpoint_id, COALESCE(e.url, ''), d.subscriber_id, d.event_type,
-		        d.payload, d.status, d.attempts, d.response_status, d.response_body,
+		        d.status, d.attempts, d.response_status, d.response_body,
 		        d.last_error, d.delivered_at, d.created_at, d.updated_at
 		 FROM tjo_webhook_deliveries d
 		 LEFT JOIN tjo_webhook_endpoints e ON e.id = d.endpoint_id
-		 ORDER BY d.created_at DESC LIMIT ?`), limit)
+		 ORDER BY d.created_at DESC, d.id DESC
+		 LIMIT ?`), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -978,10 +1359,11 @@ func (o *Outbound) RecentDeliveries(ctx context.Context, limit int) ([]Delivery,
 
 	var out []Delivery
 	for rows.Next() {
-		d, err := scanDelivery(rows)
+		d, err := scanDelivery(rows, false)
 		if err != nil {
 			return nil, err
 		}
+		d.EndpointURL = redactURL(d.EndpointURL)
 		out = append(out, d)
 	}
 	return out, rows.Err()
@@ -999,7 +1381,8 @@ func (o *Outbound) DeliveriesForEndpoint(ctx context.Context, endpointID string,
 		 FROM tjo_webhook_deliveries d
 		 LEFT JOIN tjo_webhook_endpoints e ON e.id = d.endpoint_id
 		 WHERE d.endpoint_id = ?
-		 ORDER BY d.created_at DESC LIMIT ?`), endpointID, limit)
+		 ORDER BY d.created_at DESC, d.id DESC
+		 LIMIT ?`), endpointID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1007,7 +1390,7 @@ func (o *Outbound) DeliveriesForEndpoint(ctx context.Context, endpointID string,
 
 	var out []Delivery
 	for rows.Next() {
-		d, err := scanDelivery(rows)
+		d, err := scanDelivery(rows, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1016,17 +1399,14 @@ func (o *Outbound) DeliveriesForEndpoint(ctx context.Context, endpointID string,
 	return out, rows.Err()
 }
 
-// PruneDeliveries deletes delivered or disabled delivery logs older than
-// olderThan, keeping pending and failed rows for investigation.
+// PruneDeliveries deletes completed/failed delivery log entries older than
+// olderThan. Pending and held deliveries are never pruned.
 func (o *Outbound) PruneDeliveries(ctx context.Context, olderThan time.Duration) (int64, error) {
-	if olderThan <= 0 {
-		return 0, errors.New("webhook: PruneDeliveries requires a positive duration")
-	}
 	cutoff := o.clock().Add(-olderThan)
 	res, err := o.db.ExecContext(ctx, o.rebind(
 		`DELETE FROM tjo_webhook_deliveries
 		 WHERE status IN (?, ?) AND created_at < ?`),
-		string(DeliveryStatusDelivered), string(DeliveryStatusDisabled), cutoff)
+		string(DeliveryStatusDelivered), string(DeliveryStatusFailed), cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -1035,53 +1415,86 @@ func (o *Outbound) PruneDeliveries(ctx context.Context, olderThan time.Duration)
 
 func scanEndpoint(s rowScanner) (Endpoint, error) {
 	var (
-		ep          Endpoint
-		eventsJSON  string
-		disabled    int
-		disabledRsn sql.NullString
-		disabledAt  sql.NullTime
+		ep           Endpoint
+		prevSecret   sql.NullString
+		prevExp      sql.NullTime
+		eventsRaw    string
+		disabled     int
+		reason       sql.NullString
+		failingSince sql.NullTime
+		disabledAt   sql.NullTime
 	)
 	if err := s.Scan(
-		&ep.ID, &ep.SubscriberID, &ep.URL, &ep.Secret, &eventsJSON,
-		&disabled, &disabledRsn, &ep.ConsecutiveFailures,
-		&disabledAt, &ep.CreatedAt, &ep.UpdatedAt,
+		&ep.ID, &ep.SubscriberID, &ep.URL, &ep.Secret, &prevSecret, &prevExp,
+		&eventsRaw, &disabled, &reason, &failingSince, &disabledAt, &ep.CreatedAt, &ep.UpdatedAt,
 	); err != nil {
 		return Endpoint{}, err
 	}
 	ep.Disabled = disabled != 0
-	ep.DisabledReason = disabledRsn.String
+	if prevSecret.Valid {
+		ep.PreviousSecret = prevSecret.String
+	}
+	if prevExp.Valid {
+		t := prevExp.Time.UTC()
+		ep.PreviousSecretExpiresAt = &t
+	}
+	if reason.Valid {
+		ep.DisabledReason = reason.String
+	}
+	if failingSince.Valid {
+		t := failingSince.Time.UTC()
+		ep.FailingSince = &t
+	}
 	if disabledAt.Valid {
-		t := disabledAt.Time
+		t := disabledAt.Time.UTC()
 		ep.DisabledAt = &t
 	}
-	if eventsJSON != "" {
-		_ = json.Unmarshal([]byte(eventsJSON), &ep.Events)
+	ep.CreatedAt = ep.CreatedAt.UTC()
+	ep.UpdatedAt = ep.UpdatedAt.UTC()
+	if eventsRaw != "" {
+		_ = json.Unmarshal([]byte(eventsRaw), &ep.Events)
 	}
 	return ep, nil
 }
 
-func scanDelivery(s rowScanner) (Delivery, error) {
+func scanDelivery(s rowScanner, withPayload bool) (Delivery, error) {
 	var (
-		d         Delivery
-		statusStr string
-		respBody  sql.NullString
-		lastErr   sql.NullString
-		delivered sql.NullTime
+		d           Delivery
+		status      string
+		respBody    sql.NullString
+		lastErr     sql.NullString
+		deliveredAt sql.NullTime
+		err         error
 	)
-	if err := s.Scan(
-		&d.ID, &d.EndpointID, &d.EndpointURL, &d.SubscriberID, &d.EventType,
-		&d.Payload, &statusStr, &d.Attempts, &d.ResponseStatus,
-		&respBody, &lastErr, &delivered, &d.CreatedAt, &d.UpdatedAt,
-	); err != nil {
+	if withPayload {
+		err = s.Scan(
+			&d.ID, &d.EndpointID, &d.EndpointURL, &d.SubscriberID, &d.EventType,
+			&d.Payload, &status, &d.Attempts, &d.ResponseStatus, &respBody,
+			&lastErr, &deliveredAt, &d.CreatedAt, &d.UpdatedAt,
+		)
+	} else {
+		err = s.Scan(
+			&d.ID, &d.EndpointID, &d.EndpointURL, &d.SubscriberID, &d.EventType,
+			&status, &d.Attempts, &d.ResponseStatus, &respBody,
+			&lastErr, &deliveredAt, &d.CreatedAt, &d.UpdatedAt,
+		)
+	}
+	if err != nil {
 		return Delivery{}, err
 	}
-	d.Status = DeliveryStatus(statusStr)
-	d.ResponseBody = respBody.String
-	d.LastError = lastErr.String
-	if delivered.Valid {
-		t := delivered.Time
+	d.Status = DeliveryStatus(status)
+	if respBody.Valid {
+		d.ResponseBody = respBody.String
+	}
+	if lastErr.Valid {
+		d.LastError = lastErr.String
+	}
+	if deliveredAt.Valid {
+		t := deliveredAt.Time.UTC()
 		d.DeliveredAt = &t
 	}
+	d.CreatedAt = d.CreatedAt.UTC()
+	d.UpdatedAt = d.UpdatedAt.UTC()
 	return d, nil
 }
 
@@ -1090,16 +1503,12 @@ func readBodyExcerpt(r io.Reader) string {
 		return ""
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r, maxResponseExcerptBytes))
-	_, _ = io.Copy(io.Discard, io.LimitReader(r, 64<<10))
 	if len(raw) == 0 {
 		return ""
 	}
-	// Strip NUL bytes and invalid UTF-8 so PostgreSQL TEXT and strict MySQL
-	// always accept the excerpt cleanly.
-	raw = bytes.ReplaceAll(raw, []byte{0}, nil)
-	s := string(raw)
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "")
+	// Trim trailing partial UTF-8 bytes and strip NULs so PostgreSQL TEXT accepts it.
+	for len(raw) > 0 && !utf8.Valid(raw) {
+		raw = raw[:len(raw)-1]
 	}
-	return s
+	return strings.ReplaceAll(string(raw), "\x00", "")
 }

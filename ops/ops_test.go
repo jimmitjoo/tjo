@@ -456,12 +456,12 @@ func TestWebhookDeliveriesAreShownInOpsDashboardWithoutSecrets(t *testing.T) {
 	jm := jobs.NewJobManager(cfg)
 
 	fake := httpclient.NewFake()
-	fake.On(http.MethodPost, "https://hooks.customer.example/events").Respond(http.StatusBadGateway, "upstream gateway down")
+	fake.On(http.MethodPost, "https://hooks.customer.example/events?token=ops_query_secret").Respond(http.StatusBadGateway, "upstream gateway down")
 
 	out, err := webhook.NewOutbound(db, jobs.DialectSQLite, jm,
 		webhook.WithOutboundHTTPClient(httpclient.New(httpclient.WithTransport(fake), httpclient.WithRetries(0))),
-		webhook.WithOutboundMaxAttempts(1),
-		webhook.WithDisableAfterFailures(0),
+		webhook.WithRetryDelays(),
+		webhook.WithDisableAfter(0),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -473,7 +473,7 @@ func TestWebhookDeliveriesAreShownInOpsDashboardWithoutSecrets(t *testing.T) {
 	const secret = "whsec_super_secret_never_show_in_ops"
 	if _, err := out.CreateEndpoint(ctx, webhook.EndpointInput{
 		SubscriberID: "cust-1",
-		URL:          "https://hooks.customer.example/events",
+		URL:          "https://hooks.customer.example/events?token=ops_query_secret",
 		Secret:       secret,
 	}); err != nil {
 		t.Fatal(err)
@@ -515,5 +515,8 @@ func TestWebhookDeliveriesAreShownInOpsDashboardWithoutSecrets(t *testing.T) {
 	}
 	if strings.Contains(body, secret) {
 		t.Fatalf("ops page leaked webhook signing secret!")
+	}
+	if strings.Contains(body, "ops_query_secret") {
+		t.Fatalf("ops page leaked URL query token!")
 	}
 }
