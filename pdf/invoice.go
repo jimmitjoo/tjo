@@ -377,10 +377,19 @@ func prepareBillingDoc(b *billingDoc) error {
 	if !b.isReceipt && hasZeroRate && !b.taxOpts.ReverseCharge && strings.TrimSpace(b.vatExemptionReason) == "" {
 		return errors.New("pdf: Invoice.VATExemptionReason is required for 0% VAT lines without ReverseCharge")
 	}
+	if !b.isReceipt {
+		hasCreditRef := strings.TrimSpace(b.creditNoteFor) != ""
+		if breakdown.Gross.Amount < 0 && !hasCreditRef {
+			return errors.New("pdf: Invoice.CreditNoteFor is required for credit notes (negative total)")
+		}
+		if breakdown.Gross.Amount >= 0 && hasCreditRef {
+			return errors.New("pdf: Invoice.CreditNoteFor is only allowed on credit notes (negative total)")
+		}
+	}
 
 	b.breakdown = breakdown
 	b.currency = b.lines[0].UnitPrice.Currency
-	b.isCredit = !b.isReceipt && (breakdown.Gross.Amount < 0 || strings.TrimSpace(b.creditNoteFor) != "")
+	b.isCredit = !b.isReceipt && breakdown.Gross.Amount < 0
 
 	return validateBillingDocText(b)
 }
@@ -463,37 +472,28 @@ func formatQuantity(qty int64, unit string) string {
 
 // formatNetUnitPrice formats the exact per-unit price excluding VAT for a line
 // whose Net total was derived from VAT-inclusive pricing. When Net divides
-// evenly by qty it delegates to money.Money.Format; otherwise it formats to 4
-// decimal places (half-up via math/big.Rat) using the locale's decimal mark
-// and currency label so unit price x qty agrees with the net line amount.
+// evenly by qty it delegates directly to money.Money.Format; otherwise it
+// formats to 4 decimal places (half-up via math/big.Rat) while deriving exact
+// minor-unit digits, thousands grouping, decimal separator, and currency symbol
+// placement from money.Money so it never disagrees with money.Format for any
+// currency or locale (such as DKK "kr." or unknown locales).
 func formatNetUnitPrice(net money.Money, qty int64, locale string) string {
 	if net.Amount%qty == 0 {
 		return money.New(net.Amount/qty, net.Currency).Format(locale)
 	}
-	// Derive decimal places from money.Format of zero in this currency.
-	zeroStr := money.New(0, net.Currency).Format(locale)
-	// Extract prefix and suffix around the formatted zero ("0,00 kr" -> "", " kr"; "€0.00" -> "€", "").
-	prefix, suffix := extractCurrencyAffixes(zeroStr)
-	decSep := ","
-	base, _, _ := strings.Cut(strings.ToLower(strings.ReplaceAll(locale, "_", "-")), "-")
-	if base == "en" || base == "ja" {
-		decSep = "."
-	}
-	// Compute major-unit rational = net.Amount / (10^minorDigits * qty).
-	minorDigits := countMinorDigits(zeroStr)
-	den := big.NewInt(1)
+	minorDigits := currencyMinorDigits(net.Currency)
+	powMinor := int64(1)
 	for i := 0; i < minorDigits; i++ {
-		den.Mul(den, big.NewInt(10))
+		powMinor *= 10
 	}
-	den.Mul(den, big.NewInt(qty))
 
+	den := new(big.Int).Mul(big.NewInt(powMinor), big.NewInt(qty))
 	rat := new(big.Rat).SetFrac(big.NewInt(net.Amount), den)
 	neg := rat.Sign() < 0
 	if neg {
 		rat.Abs(rat)
 	}
 	// Round half-up to 4 fractional digits: floor(rat * 10000 + 1/2).
-	const fracDigits = 4
 	scale := big.NewInt(10000)
 	scaled := new(big.Rat).Mul(rat, new(big.Rat).SetInt(scale))
 	scaled.Add(scaled, big.NewRat(1, 2))
@@ -503,42 +503,69 @@ func formatNetUnitPrice(net money.Money, qty int64, locale string) string {
 	frac := new(big.Int)
 	whole.QuoRem(rounded, scale, frac)
 
-	var out strings.Builder
-	if neg {
-		out.WriteByte('-')
-	}
-	out.WriteString(prefix)
-	out.WriteString(whole.String())
-	out.WriteString(decSep)
-	fmt.Fprintf(&out, "%04d", frac.Int64())
-	out.WriteString(suffix)
-	return out.String()
-}
+	// Delegate whole-part grouping, decimal separator, and currency symbol
+	// placement to money.Format(locale). Because qty != 1 here, whole*powMinor
+	// fits safely within int64.
+	wholeMoney := money.New(whole.Int64()*powMinor, net.Currency)
+	formatted := wholeMoney.Format(locale)
+	frac4 := fmt.Sprintf("%04d", frac.Int64())
 
-func extractCurrencyAffixes(zeroFormatted string) (prefix, suffix string) {
-	firstDigit := strings.IndexByte(zeroFormatted, '0')
-	lastDigit := strings.LastIndexByte(zeroFormatted, '0')
-	if firstDigit < 0 || lastDigit < firstDigit {
-		return "", ""
-	}
-	return zeroFormatted[:firstDigit], zeroFormatted[lastDigit+1:]
-}
-
-func countMinorDigits(zeroFormatted string) int {
-	for i := len(zeroFormatted) - 1; i >= 0; i-- {
-		if zeroFormatted[i] == ',' || zeroFormatted[i] == '.' {
-			n := 0
-			for j := i + 1; j < len(zeroFormatted); j++ {
-				if zeroFormatted[j] >= '0' && zeroFormatted[j] <= '9' {
-					n++
-				} else {
-					break
-				}
-			}
-			return n
+	var result string
+	if minorDigits > 0 {
+		// Replace the trailing minorDigits zeros of the numeric portion (right
+		// before any currency suffix) with the 4-digit fraction.
+		lastDigit := strings.LastIndexAny(formatted, "0123456789")
+		if lastDigit >= minorDigits {
+			result = formatted[:lastDigit-minorDigits+1] + frac4 + formatted[lastDigit+1:]
+		} else {
+			result = formatted
+		}
+	} else {
+		// Zero-decimal currency (e.g. JPY, ISK): derive the locale's decimal
+		// separator from money.Format of a 2-decimal currency and insert after
+		// the last digit of formatted.
+		decSep := localeDecimalSeparator(locale)
+		lastDigit := strings.LastIndexAny(formatted, "0123456789")
+		if lastDigit >= 0 {
+			result = formatted[:lastDigit+1] + decSep + frac4 + formatted[lastDigit+1:]
+		} else {
+			result = formatted
 		}
 	}
-	return 0
+	if neg {
+		return "\u2212" + result
+	}
+	return result
+}
+
+// currencyMinorDigits extracts the exact minor-unit digit count from
+// money.Money.String() ("0.00 DKK" -> 2, "0 JPY" -> 0, "0.000 KWD" -> 3).
+func currencyMinorDigits(currency string) int {
+	num, _, _ := strings.Cut(money.New(0, currency).String(), " ")
+	_, frac, ok := strings.Cut(num, ".")
+	if !ok {
+		return 0
+	}
+	return len(frac)
+}
+
+func localeDecimalSeparator(locale string) string {
+	sample := money.New(0, "EUR").Format(locale)
+	lastDigit := strings.LastIndexAny(sample, "0123456789")
+	if lastDigit >= 2 {
+		sep := sample[lastDigit-2]
+		if sep == ',' || sep == '.' {
+			return string(sep)
+		}
+	}
+	return "."
+}
+
+func formatAbsoluteMoney(m money.Money, locale string) string {
+	s := m.Format(locale)
+	s = strings.TrimPrefix(s, "\u2212")
+	s = strings.TrimPrefix(s, "-")
+	return s
 }
 
 // formatBasisPoints formats a VAT rate in basis points (2500 -> "25%",
@@ -563,23 +590,38 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	rightEdge := pageWidthPt - marginRight
 	contentWidth := rightEdge - marginLeft
 
-	// Compute wrapped legal footer up front, capped at 4 lines so an extremely
-	// long seller address can never crowd out the printable page body.
+	// Compute wrapped legal footer up front. Legal fields (org.nr, VAT number,
+	// seat, F-skatt) are never truncated: if the seller's address is very long,
+	// the full address is placed in the paginated top header and the repeating
+	// footer carries the seller's name and all legal identifiers.
 	const (
 		pageLabelW     = 68.0
 		footerLineH    = 10.5
-		maxFooterLines = 4
+		maxFooterLines = 6
 	)
 	footerTextMaxW := contentWidth - pageLabelW - 8.0
-	var footerLines []string
+	var footerAddrLines, footerLegalLines []string
 	if l1 := buildSellerFooterLine1(b.seller); l1 != "" {
-		footerLines = append(footerLines, wrapText(fontRegular, 8, footerTextMaxW, l1)...)
+		footerAddrLines = wrapText(fontRegular, 8, footerTextMaxW, l1)
 	}
 	if l2 := buildSellerFooterLine2(b.seller, lbl); l2 != "" {
-		footerLines = append(footerLines, wrapText(fontRegular, 8, footerTextMaxW, l2)...)
+		footerLegalLines = wrapText(fontRegular, 8, footerTextMaxW, l2)
 	}
-	if len(footerLines) > maxFooterLines {
-		footerLines = footerLines[:maxFooterLines]
+	var footerLines []string
+	sellerAddressInHeader := false
+	if len(footerAddrLines)+len(footerLegalLines) <= maxFooterLines {
+		footerLines = append(footerLines, footerAddrLines...)
+		footerLines = append(footerLines, footerLegalLines...)
+	} else {
+		sellerAddressInHeader = true
+		if b.seller.Name != "" {
+			nameWrapped := wrapText(fontRegular, 8, footerTextMaxW, b.seller.Name)
+			if len(nameWrapped) > 2 {
+				nameWrapped = nameWrapped[:2]
+			}
+			footerLines = append(footerLines, nameWrapped...)
+		}
+		footerLines = append(footerLines, footerLegalLines...)
 	}
 	footerBandH := float64(max(1, len(footerLines)))*footerLineH + 14.0
 	bodyBottomY := marginBottom + footerBandH + 8.0
@@ -587,7 +629,8 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	doc := newDocument(lbl.docTitle+" "+b.number, b.seller.Name)
 	y := pageHeightPt - marginTop
 
-	// Header: Title left, Seller name wrapped & right-aligned with page-space checks.
+	// Header: Title left, Seller name (and overflow address if moved out of
+	// footer) wrapped & right-aligned with page-space checks.
 	doc.drawText(fontBold, 22, marginLeft, y, lbl.docTitle)
 	titleW := estimateTextWidth(fontBold, 22, lbl.docTitle)
 	sellerMaxW := rightEdge - (marginLeft + titleW + 18.0)
@@ -611,6 +654,18 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		}
 		doc.drawRightText(fontBold, 13, rightEdge, sy, sl)
 		sy -= 15
+	}
+	if sellerAddressInHeader {
+		for _, addrLine := range b.seller.Address {
+			for _, al := range wrapText(fontRegular, 8.5, sellerMaxW, addrLine) {
+				if sy-11 < bodyBottomY {
+					doc.addPage()
+					sy = pageHeightPt - marginTop
+				}
+				doc.drawRightTextColor(fontRegular, 8.5, rightEdge, sy, 0.42, 0.46, 0.52, al)
+				sy -= 11
+			}
+		}
 	}
 	if doc.pageIdx == sellerStartPage {
 		y = min(leftHeaderY, sy) - 6
@@ -670,6 +725,9 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		if b.buyer.Email != "" {
 			drawBuyerWrapped(fontRegular, 9, 12.5, b.buyer.Email)
 		}
+		if b.buyer.Phone != "" {
+			drawBuyerWrapped(fontRegular, 9, 12.5, b.buyer.Phone)
+		}
 	}
 
 	rightPage := metaStartPage
@@ -718,7 +776,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		if !b.issueDate.IsZero() {
 			drawMeta(lbl.issueDate, b.issueDate.Format("2006-01-02"))
 		}
-		if !b.dueDate.IsZero() {
+		if !b.isCredit && !b.dueDate.IsZero() {
 			drawMeta(lbl.dueDate, b.dueDate.Format("2006-01-02"))
 		}
 		if b.deliveryDate != nil && !b.deliveryDate.IsZero() {
@@ -882,8 +940,12 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 	if b.isReceipt {
 		grandLabel = lbl.totalPaid
 	}
+	grandAmount := b.breakdown.Gross.Format(b.locale)
+	if b.isCredit {
+		grandAmount = formatAbsoluteMoney(b.breakdown.Gross, b.locale)
+	}
 	doc.drawText(fontBold, 11.5, totLabelX, totY, grandLabel)
-	doc.drawRightTextFit(fontBold, 11.5, totLabelX+82, rightEdge, totY, b.breakdown.Gross.Format(b.locale))
+	doc.drawRightTextFit(fontBold, 11.5, totLabelX+82, rightEdge, totY, grandAmount)
 	totY -= 18
 
 	y = min(vatY, totY) - 8
@@ -942,13 +1004,12 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 		if b.payment.BIC != "" {
 			parts = append(parts, "BIC: "+b.payment.BIC)
 		}
-		if b.payment.Reference != "" {
-			parts = append(parts, lbl.reference+": "+b.payment.Reference)
-		}
-		for _, pl := range wrapText(fontRegular, 9, contentWidth, strings.Join(parts, "   ")) {
-			ensureSpace(14, false)
-			doc.drawText(fontRegular, 9, marginLeft, y, pl)
-			y -= 13
+		if len(parts) > 0 {
+			for _, pl := range wrapText(fontRegular, 9, contentWidth, strings.Join(parts, "   ")) {
+				ensureSpace(14, false)
+				doc.drawText(fontRegular, 9, marginLeft, y, pl)
+				y -= 13
+			}
 		}
 	}
 
@@ -971,7 +1032,7 @@ func renderBillingDoc(b billingDoc) ([]byte, error) {
 }
 
 func hasPaymentInfo(p PaymentInfo) bool {
-	return p.Bankgiro != "" || p.Plusgiro != "" || p.Swish != "" || p.IBAN != "" || p.BIC != "" || p.Reference != ""
+	return p.Bankgiro != "" || p.Plusgiro != "" || p.Swish != "" || p.IBAN != "" || p.BIC != ""
 }
 
 func buildSellerFooterLine1(s Party) string {

@@ -58,6 +58,7 @@ major version is 0, breaking changes may land in a minor release.
 - **Mail API drivers dropped attachments (`#224`)**: with mailgun, sparkpost
   or sendgrid, attachments were added to a copy of the message and never
   sent, with no error. SMTP was not affected.
+
 ## [0.21.0] - 2026-12-18
 
 Files, search and realtime: images resized and converted to WebP as queued

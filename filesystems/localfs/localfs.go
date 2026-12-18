@@ -11,6 +11,8 @@ package localfs
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -103,35 +105,76 @@ func (d *Disk) Put(ctx context.Context, fileName, folder string) error {
 	return dst.Close()
 }
 
-// PutExclusive copies fileName to folder/<its base name> using O_CREATE|O_EXCL
-// so concurrent callers (across goroutines or OS processes) cannot overwrite an
-// existing file. Returns an error wrapping fs.ErrExist when the key exists.
+// PutExclusive copies fileName to folder/<its base name> atomically and
+// crash-safely: it writes to a hidden temporary file inside the root, syncs and
+// closes it, and hard-links it to the final key. Link fails with fs.ErrExist if
+// the destination already exists, so a crash mid-copy never leaves a truncated
+// file blocking retries.
 func (d *Disk) PutExclusive(ctx context.Context, fileName, folder string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	src, err := os.Open(fileName)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
 	key := strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")
-	if dir := path.Dir(key); dir != "." {
+	dir := path.Dir(key)
+	if dir != "." {
 		if err := d.root.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	dst, err := d.root.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmpName := ".tmp-" + hex.EncodeToString(rnd[:])
+	tmpKey := tmpName
+	if dir != "." {
+		tmpKey = path.Join(dir, tmpName)
+	}
+	dst, err := d.root.OpenFile(tmpKey, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(dst, src); err != nil {
-		dst.Close()
-		_ = d.root.Remove(key)
+	defer d.root.Remove(tmpKey)
+
+	if err := copyWithContext(ctx, dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
 		return err
 	}
 	if err := dst.Close(); err != nil {
-		_ = d.root.Remove(key)
 		return err
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return d.root.Link(tmpKey, key)
+}
+
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) error {
+	buf := make([]byte, 32*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
 }
 
 // Get copies each key into destination under its base name.

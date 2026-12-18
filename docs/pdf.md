@@ -80,13 +80,16 @@ before rendering:
 - On invoices with `Tax.Inclusive: true`, each line's displayed unit price and
   line amount are converted to excluding VAT (ML 17 kap. 24 § p.9), using up to
   4 decimal places when the net total does not divide evenly by quantity.
-- Invoices with a negative grand total or a non-empty `CreditNoteFor` render as
-  `"KREDITFAKTURA"` / `"CREDIT NOTE"` and display `"Avser faktura"` /
-  `"Credits invoice"` when `CreditNoteFor` is set.
+- Invoices with a negative grand total require `CreditNoteFor` (referencing the
+  original invoice number, ML 17 kap. 22 §), render as `"KREDITFAKTURA"` /
+  `"CREDIT NOTE"` with `"Avser faktura"` / `"Credits invoice"` and the absolute
+  refund amount under `"Att återbetala"` / `"Total credit"`, and omit
+  `DueDate`. Setting `CreditNoteFor` on a non-negative invoice is refused.
 
 `RenderReceipt` enforces `Number`, `PaidAt`, `Seller.Name`, valid `Lines`, and
-the same VAT number rules (`Buyer.Name` and addresses are optional on retail
-receipts).
+the same VAT number rules. For retail convenience, `Buyer.Name`, addresses,
+negative totals (refund receipts), and `0%` lines without `VATExemptionReason`
+are allowed on receipts.
 
 **Application responsibilities:** generating unique sequential invoice numbers
 (`Invoice.Number`) and populating the delivery/supply date
@@ -98,8 +101,13 @@ application.
 Store a rendered PDF through any `filesystems.FS` backend (`localfs`, S3,
 MinIO, or `memfs` in tests). `Store` refuses to overwrite an existing key
 (returning `pdf.ErrAlreadyExists`) so archived legal invoices remain immutable.
-`localfs.Disk` (`O_CREATE|O_EXCL`) and `memfs.FS` perform this atomically via
-`PutExclusive` without walking the directory tree:
+`localfs.Disk` (crash-safe temp file + atomic `Link`), `memfs.FS`,
+`s3filesystem.S3` (`If-None-Match: *`), and `miniofilesystem.Minio`
+(`SetMatchETagExcept("*")`) all implement `PutExclusive` so concurrent writers
+across processes or app instances cannot overwrite an archived invoice and no
+directory tree walk is needed. Custom `filesystems.FS` wrappers without
+`PutExclusive` fall back to `List` + per-process serialized `Put` (single
+process only):
 
 ```go
 key, err := pdf.Store(ctx, disk, "invoices/2026", "INV-2026-0042.pdf", raw)

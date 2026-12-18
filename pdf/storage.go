@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -23,31 +24,66 @@ type exclusivePutter interface {
 	PutExclusive(ctx context.Context, fileName, folder string) error
 }
 
+// storeGuardKey scopes the fallback concurrency guard to both the backend
+// instance and the target key so identical paths on different backends never
+// interfere with each other.
+type storeGuardKey struct {
+	backend any
+	key     string
+}
+
 // storeKeyGuard serializes fallback List+Put writes for backends that do not
-// implement PutExclusive and detects concurrent writers via a per-key epoch.
+// implement PutExclusive and detects concurrent writers via an epoch counter.
+// Entries are reference-counted and deleted when idle so memory never grows.
 type storeKeyGuard struct {
 	mu    sync.Mutex
 	epoch uint64
+	refs  int
 }
 
-var storeGuards sync.Map // map[string]*storeKeyGuard
+var (
+	storeGuardsMu sync.Mutex
+	storeGuards   = map[storeGuardKey]*storeKeyGuard{}
+)
 
-func getStoreGuard(key string) *storeKeyGuard {
-	if v, ok := storeGuards.Load(key); ok {
-		return v.(*storeKeyGuard)
+func backendIdentity(fsBackend filesystems.FS) any {
+	v := reflect.ValueOf(fsBackend)
+	if v.IsValid() && v.Type().Comparable() {
+		return fsBackend
 	}
-	g := &storeKeyGuard{}
-	actual, _ := storeGuards.LoadOrStore(key, g)
-	return actual.(*storeKeyGuard)
+	return fmt.Sprintf("%T:%p", fsBackend, fsBackend)
 }
 
-// Store saves pdfBytes into fs under folder/<filename> and returns the stored
-// key. It refuses to overwrite an existing document (returning ErrAlreadyExists)
-// so archived legal invoices remain immutable.
+func acquireStoreGuard(fsBackend filesystems.FS, key string) (*storeKeyGuard, func()) {
+	gk := storeGuardKey{backend: backendIdentity(fsBackend), key: key}
+	storeGuardsMu.Lock()
+	g, ok := storeGuards[gk]
+	if !ok {
+		g = &storeKeyGuard{}
+		storeGuards[gk] = g
+	}
+	g.refs++
+	storeGuardsMu.Unlock()
+
+	return g, func() {
+		storeGuardsMu.Lock()
+		g.refs--
+		if g.refs == 0 {
+			delete(storeGuards, gk)
+		}
+		storeGuardsMu.Unlock()
+	}
+}
+
+// Store saves pdfBytes into fsBackend under folder/<filename> and returns the
+// stored key. It refuses to overwrite an existing document (returning
+// ErrAlreadyExists) so archived legal invoices remain immutable.
 //
-// Backends implementing PutExclusive (such as localfs.Disk and memfs.FS) use
-// atomic exclusive creation without walking the directory tree. Other
-// filesystems.FS implementations fall back to List + serialized Put.
+// Backends implementing PutExclusive (localfs.Disk via atomic temp+link,
+// memfs.FS, s3filesystem.S3 via If-None-Match: *, and miniofilesystem.Minio via
+// SetMatchETagExcept("*")) enforce exclusivity atomically without walking the
+// directory tree. Custom filesystems.FS implementations without PutExclusive
+// fall back to List + per-process serialized Put.
 func Store(ctx context.Context, fsBackend filesystems.FS, folder, filename string, pdfBytes []byte) (string, error) {
 	if fsBackend == nil {
 		return "", errors.New("pdf: Store requires a non-nil filesystems.FS")
@@ -87,7 +123,9 @@ func Store(ctx context.Context, fsBackend filesystems.FS, folder, filename strin
 		return targetKey, nil
 	}
 
-	guard := getStoreGuard(targetKey)
+	guard, release := acquireStoreGuard(fsBackend, targetKey)
+	defer release()
+
 	guard.mu.Lock()
 	startEpoch := guard.epoch
 	guard.mu.Unlock()

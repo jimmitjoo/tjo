@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/jimmitjoo/tjo/filesystems"
 )
 
@@ -75,6 +77,33 @@ func (s *S3) Put(ctx context.Context, fileName, folder string) error {
 	})
 
 	return err
+}
+
+// PutExclusive uploads fileName to folder/<base name> only when the key does
+// not already exist (using S3 conditional PutObject If-None-Match: *). Returns
+// an error wrapping fs.ErrExist if the object already exists.
+func (s *S3) PutExclusive(ctx context.Context, fileName, folder string) error {
+	file, err := os.Open(fileName)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	key := strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")
+	_, err = s.client().PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(s.Bucket),
+		Key:         aws.String(key),
+		Body:        file,
+		IfNoneMatch: aws.String("*"),
+	})
+	if err != nil {
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+			return fmt.Errorf("s3: %s: %w", key, fs.ErrExist)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *S3) List(ctx context.Context, prefix string) ([]filesystems.Listing, error) {

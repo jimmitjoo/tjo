@@ -283,8 +283,8 @@ func TestInclusiveAndPerOrderTaxCalculation(t *testing.T) {
 	}
 	validateWithExternalTools(t, raw, "80,00 kr", "240,00 kr", "60,00 kr", "300,00 kr")
 
-	// Non-divisible reverse charge + inclusive (3 x 100,01 kr incl. 25% -> net 240,02 kr):
-	// unit price must NOT print 100,01 kr next to 240,02 kr; prints 80,0067 kr ex-VAT.
+	// Non-divisible reverse charge + inclusive across currencies and locales:
+	// 1. sv-SE SEK: 3 x 100,01 kr incl. 25% -> 80,0067 kr ex-VAT, 240,02 kr net.
 	buyerDE := defaultBuyer()
 	buyerDE.VATNumber = "DE123456789"
 	rawRC, err := pdf.RenderInvoice(pdf.Invoice{
@@ -305,6 +305,60 @@ func TestInclusiveAndPerOrderTaxCalculation(t *testing.T) {
 	}
 	if !strings.Contains(rcTxt, "80,0067 kr") || !strings.Contains(rcTxt, "240,02 kr") {
 		t.Fatalf("expected ex-VAT unit price 80,0067 kr and net 240,02 kr, got:\n%s", rcTxt)
+	}
+
+	// 2. da-DK DKK (symbol "kr." has a dot!): 3 x 100,01 DKK incl. 25% -> 80,0067 kr., NOT 8000,6667 kr.
+	rawDKK, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "da-DK",
+		Number:    "INV-DKK-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    defaultSeller(),
+		Buyer:     buyerDE,
+		Lines:     []pdf.LineItem{{Description: "Vare", Quantity: 3, UnitPrice: money.New(10001, "DKK"), VATRate: 2500}},
+		Tax:       tax.Options{Inclusive: true, ReverseCharge: true},
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice(DKK) error = %v", err)
+	}
+	dkkTxt := extractPDFText(t, rawDKK)
+	if !strings.Contains(dkkTxt, "80,0067 kr.") || !strings.Contains(dkkTxt, "240,02 kr.") {
+		t.Fatalf("DKK da-DK ex-VAT unit price mismatch, want 80,0067 kr. and 240,02 kr., got:\n%s", dkkTxt)
+	}
+
+	// 3. Unknown locale ("et-EE") falls back to English in money.Format -> "SEK 80.0067" (dot decimal, matching "SEK 240.02").
+	rawET, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "et-EE",
+		Number:    "INV-ET-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    defaultSeller(),
+		Buyer:     buyerDE,
+		Lines:     []pdf.LineItem{{Description: "Service", Quantity: 3, UnitPrice: sek(10001), VATRate: 2500}},
+		Tax:       tax.Options{Inclusive: true, ReverseCharge: true},
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice(et-EE) error = %v", err)
+	}
+	etTxt := extractPDFText(t, rawET)
+	if !strings.Contains(etTxt, "SEK 80.0067") || !strings.Contains(etTxt, "SEK 240.02") {
+		t.Fatalf("unknown locale et-EE mismatch, want SEK 80.0067 and SEK 240.02, got:\n%s", etTxt)
+	}
+
+	// 4. Thousands grouping on 4-decimal path: 3 x 12 345,67 kr incl. 25% -> net 29 629,61 kr, unit 9 876,5367 kr.
+	rawGrp, err := pdf.RenderInvoice(pdf.Invoice{
+		Locale:    "sv-SE",
+		Number:    "INV-GRP-1",
+		IssueDate: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		Seller:    defaultSeller(),
+		Buyer:     buyerDE,
+		Lines:     []pdf.LineItem{{Description: "Maskin", Quantity: 3, UnitPrice: sek(1234567), VATRate: 2500}},
+		Tax:       tax.Options{Inclusive: true, ReverseCharge: true},
+	})
+	if err != nil {
+		t.Fatalf("RenderInvoice(grouping) error = %v", err)
+	}
+	grpTxt := extractPDFText(t, rawGrp)
+	if !strings.Contains(grpTxt, "9 876,5367 kr") || !strings.Contains(grpTxt, "29 629,61 kr") {
+		t.Fatalf("4-decimal thousands grouping mismatch, want 9 876,5367 kr and 29 629,61 kr, got:\n%s", grpTxt)
 	}
 }
 
@@ -349,12 +403,14 @@ func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
 		t.Errorf("Swedish reverse charge PDF missing 'Omvänd betalningsskyldighet':\n%s", svRCText)
 	}
 
-	// 1c. Credit note (negative total + CreditNoteFor) renders as KREDITFAKTURA.
+	// 1c. Credit note (negative total + CreditNoteFor) renders as KREDITFAKTURA
+	// with positive absolute total under "Att återbetala" and no "Förfallodatum".
 	creditRaw, err := pdf.RenderInvoice(pdf.Invoice{
 		Locale:        "sv-SE",
 		Number:        "CRED-2026-01",
 		CreditNoteFor: "INV-2026-0042",
 		IssueDate:     time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		DueDate:       time.Date(2027, 1, 17, 0, 0, 0, 0, time.UTC),
 		Seller:        defaultSeller(),
 		Buyer:         defaultBuyer(),
 		Lines:         []pdf.LineItem{{Description: "Retur kaffekvarn", Quantity: 1, UnitPrice: sek(-10000), VATRate: 2500}},
@@ -363,10 +419,16 @@ func TestReverseChargeEnglishInvoiceAndReceiptAndPagination(t *testing.T) {
 		t.Fatalf("RenderInvoice(credit note): %v", err)
 	}
 	creditText := extractPDFText(t, creditRaw)
-	for _, want := range []string{"KREDITFAKTURA", "Avser faktura", "INV-2026-0042", "-125,00 kr"} {
+	for _, want := range []string{"KREDITFAKTURA", "Avser faktura", "INV-2026-0042", "Att återbetala", "125,00 kr"} {
 		if !strings.Contains(creditText, want) {
 			t.Errorf("credit note PDF missing %q:\n%s", want, creditText)
 		}
+	}
+	if strings.Contains(creditText, "Att återbetala\n-125,00 kr") {
+		t.Errorf("credit note printed double-negative total:\n%s", creditText)
+	}
+	if strings.Contains(creditText, "Förfallodatum") {
+		t.Errorf("credit note should not print Förfallodatum:\n%s", creditText)
 	}
 
 	// 2. Receipt PDF with fractional VAT basis points (5.5% -> 5,5% in sv-SE), no buyer name/address required.
@@ -528,6 +590,14 @@ func TestValidationRefusesMixedCurrenciesAndMissingLegalFields(t *testing.T) {
 			name: "negative VAT rate",
 			inv:  pdf.Invoice{Number: "INV-1", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{{Description: "X", Quantity: 1, UnitPrice: sek(100), VATRate: -500}}},
 		},
+		{
+			name: "negative total without CreditNoteFor",
+			inv:  pdf.Invoice{Number: "CRED-NO-REF", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{{Description: "Retur", Quantity: 1, UnitPrice: sek(-10000), VATRate: 2500}}},
+		},
+		{
+			name: "positive total with CreditNoteFor",
+			inv:  pdf.Invoice{Number: "INV-BAD-REF", CreditNoteFor: "INV-0", IssueDate: validDate, Seller: validSeller, Buyer: validBuyer, Lines: []pdf.LineItem{validLine}},
+		},
 	}
 	for _, tc := range cases {
 		if _, err := pdf.RenderInvoice(tc.inv); err == nil {
@@ -609,6 +679,7 @@ func TestUTF16MetadataAndFullWinAnsiAndExtremeAmounts(t *testing.T) {
 	rawHuge, err := pdf.RenderInvoice(pdf.Invoice{
 		Locale:             "sv-SE",
 		Number:             "INV-HUGE-1",
+		CreditNoteFor:      "INV-HUGE-0",
 		IssueDate:          time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
 		Seller:             defaultSeller(),
 		Buyer:              defaultBuyer(),
@@ -924,6 +995,12 @@ func TestLayoutNeverOverflowsOrOverlapsPageBounds(t *testing.T) {
 		if qtyEnd > priceStart {
 			t.Fatalf("quantity text ends at x=%.1f, unit price starts at x=%.1f: they overlap", qtyEnd, priceStart)
 		}
+	}
+
+	// Long seller address must NOT silently drop Seller.VATNumber from the PDF!
+	overflowText := extractPDFText(t, raw)
+	if !strings.Contains(overflowText, "SE559123456701") {
+		t.Fatalf("long seller address silently dropped Seller.VATNumber from PDF")
 	}
 
 	validateWithExternalTools(t, raw, "INV-2026-OVERFLOW-0001")
