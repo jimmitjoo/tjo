@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -52,7 +53,8 @@ const StripeCheckoutCSP = "default-src 'self'; " +
 	"base-uri 'self'"
 
 // CheckoutCSPMiddleware overrides the response Content-Security-Policy header
-// on billing routes so Stripe.js Payment Element and 3DS frames are permitted.
+// on checkout responses so Stripe.js Payment Element and 3DS frames are permitted
+// without relaxing CSP on plans, invoices, or the rest of the application.
 func CheckoutCSPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", StripeCheckoutCSP)
@@ -711,11 +713,11 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 		}
 		intentID = strings.TrimSpace(body.IntentID)
 		methodID = strings.TrimSpace(body.PaymentMethodID)
-		returnURL = strings.TrimSpace(body.ReturnURL)
+		returnURL = body.ReturnURL
 	} else {
 		intentID = strings.TrimSpace(r.FormValue("intent_id"))
 		methodID = strings.TrimSpace(r.FormValue("payment_method_id"))
-		returnURL = strings.TrimSpace(r.FormValue("return_url"))
+		returnURL = r.FormValue("return_url")
 	}
 
 	ctx := r.Context()
@@ -728,9 +730,10 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 		return
 	}
-	if returnURL != "" && (!strings.HasPrefix(returnURL, "/") || strings.HasPrefix(returnURL, "//")) {
+	absReturnURL, err := h.resolveReturnURL(returnURL)
+	if err != nil {
 		if wantsJSON(r) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "return_url must be a relative same-origin path"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		h.App.HTTP.Session.Put(ctx, "error", "Invalid return URL")
@@ -751,7 +754,7 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := h.Payments.Confirm(ctx, intentID, payments.ConfirmRequest{
 		MethodID:  methodID,
-		ReturnURL: returnURL,
+		ReturnURL: absReturnURL,
 	})
 	// Rotate checkout keys on both success and failure (such as a 402 card
 	// decline) so a subsequent Subscribe starts cleanly.
@@ -782,6 +785,57 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 	}
 	h.App.HTTP.Session.Put(ctx, "flash", "Payment submitted; your plan will activate as soon as Stripe confirms it.")
 	http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
+}
+
+// resolveReturnURL validates that raw is an empty string or a safe same-origin
+// relative path (rejecting schemes, hosts, backslashes, and control characters
+// that WHATWG URL parsers normalize into cross-origin redirects), and resolves
+// it against the configured APP_URL (h.App.Server.URL) because Stripe requires
+// an absolute return_url for 3-D Secure redirects.
+func (h *Handlers) resolveReturnURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for _, r := range raw {
+		if r == '\\' || r < 0x20 || r == 0x7f {
+			return "", errors.New("return_url must be a relative same-origin path")
+		}
+	}
+	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return "", errors.New("return_url must be a relative same-origin path")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil {
+		return "", errors.New("return_url must be a relative same-origin path")
+	}
+	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return "", errors.New("return_url must be a relative same-origin path")
+	}
+	for _, r := range u.Path {
+		if r == '\\' || r < 0x20 || r == 0x7f {
+			return "", errors.New("return_url must be a relative same-origin path")
+		}
+	}
+
+	baseRaw := ""
+	if h.App != nil {
+		baseRaw = strings.TrimSpace(h.App.Server.URL)
+	}
+	if baseRaw == "" {
+		baseRaw = strings.TrimSpace(h.getenv("APP_URL"))
+	}
+	if baseRaw == "" {
+		return "", errors.New("APP_URL must be configured to use return_url")
+	}
+	base, err := url.Parse(baseRaw)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+		return "", errors.New("APP_URL must be a valid http(s) URL")
+	}
+	resolved := base.ResolveReference(u)
+	if resolved.Scheme != base.Scheme || resolved.Host != base.Host {
+		return "", errors.New("return_url must be a relative same-origin path")
+	}
+	return resolved.String(), nil
 }
 
 // Cancel transitions the team's subscription to canceled through the state

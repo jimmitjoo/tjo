@@ -62,15 +62,14 @@ func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.
 		r.Get("/", dashboardHandlers.TeamDashboard)
 		r.Get("/settings", dashboardHandlers.Settings)
 
-		// Billing routes (with Stripe Payment Element CSP on checkout responses)
-		r.Group(func(br chi.Router) {
-			br.Use(billing.CheckoutCSPMiddleware)
-			br.Get("/billing", billingHandlers.Plans)
-			br.Post("/billing/subscribe/{plan}", billingHandlers.Subscribe)
-			br.Post("/billing/confirm", billingHandlers.Confirm)
-			br.Post("/billing/cancel", billingHandlers.Cancel)
-			br.Get("/billing/invoices", billingHandlers.Invoices)
-		})
+		// Billing routes. Only the checkout page rendered by Subscribe needs
+		// the Stripe Payment Element CSP; plans and invoices keep the strict
+		// framework CSP.
+		r.Get("/billing", billingHandlers.Plans)
+		r.With(billing.CheckoutCSPMiddleware).Post("/billing/subscribe/{plan}", billingHandlers.Subscribe)
+		r.Post("/billing/confirm", billingHandlers.Confirm)
+		r.Post("/billing/cancel", billingHandlers.Cancel)
+		r.Get("/billing/invoices", billingHandlers.Invoices)
 	})
 
 	return billingHandlers, nil

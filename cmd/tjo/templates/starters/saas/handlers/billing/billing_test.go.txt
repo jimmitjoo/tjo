@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,9 +38,10 @@ type fakeStripeServer struct {
 	createCalls  int
 	confirmCalls int
 	cancelCalls  int
-	lastCustomer string
-	lastMethod   string
-	nextIntent   int
+	lastCustomer  string
+	lastMethod    string
+	lastReturnURL string
+	nextIntent    int
 	confirmMode  string // "", "decline", "3ds"
 	intents      map[string]map[string]any
 }
@@ -81,6 +83,7 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 			fs.mu.Lock()
 			fs.confirmCalls++
 			fs.lastMethod = r.FormValue("payment_method")
+			fs.lastReturnURL = r.FormValue("return_url")
 			mode := fs.confirmMode
 			obj, ok := fs.intents[id]
 			if !ok {
@@ -144,6 +147,21 @@ func (fs *fakeStripeServer) counts() (creates, confirms, cancels int, lastCustom
 	return fs.createCalls, fs.confirmCalls, fs.cancelCalls, fs.lastCustomer, fs.lastMethod
 }
 
+func (fs *fakeStripeServer) lastConfirmReturnURL() string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return fs.lastReturnURL
+}
+
+func waitWebhookProcessed(t *testing.T, db *sql.DB, providerEventID string) {
+	t.Helper()
+	waitUntil(t, "webhook "+providerEventID+" processed", func() bool {
+		var status string
+		err := db.QueryRow(`SELECT status FROM tjo_inbound_webhooks WHERE provider_event_id = ?`, providerEventID).Scan(&status)
+		return err == nil && status == "processed"
+	})
+}
+
 func signStripePayload(ts time.Time, secret string, payload []byte) string {
 	tStr := strconv.FormatInt(ts.Unix(), 10)
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -191,6 +209,9 @@ func setupBillingApp(t *testing.T, stripeSrv *fakeStripeServer) (*tjotest.App, *
 	app := tjotest.New(t, func(g *tjo.Tjo) {
 		g.Migrations = os.DirFS("../../migrations")
 	})
+	if app.Server.URL == "" {
+		app.Server.URL = "https://app.example.test"
+	}
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -293,6 +314,9 @@ func TestFailClosedWithoutStripeCredentials(t *testing.T) {
 	app := tjotest.New(t, func(g *tjo.Tjo) {
 		g.Migrations = os.DirFS("../../migrations")
 	})
+	if app.Server.URL == "" {
+		app.Server.URL = "https://app.example.test"
+	}
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -570,10 +594,16 @@ func TestTransientActivationFailureHealsViaSync(t *testing.T) {
 	if res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, payload); res.Code != http.StatusAccepted {
 		t.Fatalf("webhook = %d", res.Code)
 	}
-	waitUntil(t, "intent marked succeeded", func() bool {
-		cur, err := h.Payments.GetIntent(ctx, id)
-		return err == nil && cur.Status == payments.StatusSucceeded
-	})
+	// Wait until the inbound webhook handler (including the OnEvent activation
+	// callback that hits test_fail_act) has finished processing before dropping
+	// the fault trigger.
+	waitWebhookProcessed(t, db, "evt_heal_1")
+	if cur, err := h.Payments.GetIntent(ctx, id); err != nil || cur.Status != payments.StatusSucceeded {
+		t.Fatalf("intent after webhook = (%+v, %v), want succeeded", cur, err)
+	}
+	if sub, err := models.Subscriptions.GetByTeam(ctx, team.ID); err != nil || sub.IsProAt(app.Now()) || sub.Status != string(data.SubStatusPending) {
+		t.Fatalf("expected subscription to remain pending while fault trigger active, got %+v (err=%v)", sub, err)
+	}
 	if _, err := db.Exec(`DROP TRIGGER test_fail_act`); err != nil {
 		t.Fatal(err)
 	}
@@ -620,26 +650,47 @@ func TestRetryAfterDeclineResubscribeAfterCancelAnd3DSRedirect(t *testing.T) {
 	}
 	id2 := out2["intent_id"].(string)
 
-	// External return_url must be rejected (same-origin relative paths only).
-	badRet := httptest.NewRequest(http.MethodPost, "/team/acme/billing/confirm",
-		strings.NewReader(fmt.Sprintf(`{"intent_id":%q,"payment_method_id":"pm_card_visa","return_url":"https://evil.example/steal"}`, id2)))
-	badRet.Header.Set("Content-Type", "application/json")
-	badRet.Header.Set("Accept", "application/json")
-	badRet.Header.Set("X-CSRF-Token", app.CSRFToken())
-	if res := app.Do(badRet); res.Code != http.StatusBadRequest {
-		t.Fatalf("external return_url = %d, want 400", res.Code)
+	// Off-origin and WHATWG parser-bypass return_url strings must be rejected.
+	for _, badURL := range []string{
+		"https://evil.example/steal",
+		"https:evil.example",
+		"//evil.example",
+		`/\evil.example`,
+		"/\t/evil.example",
+		`/\/evil.example`,
+		`/%5Cevil.example`,
+		"%2F%2Fevil.example",
+	} {
+		payload, _ := json.Marshal(map[string]string{
+			"intent_id":         id2,
+			"payment_method_id": "pm_card_visa",
+			"return_url":        badURL,
+		})
+		badRet := httptest.NewRequest(http.MethodPost, "/team/acme/billing/confirm", bytes.NewReader(payload))
+		badRet.Header.Set("Content-Type", "application/json")
+		badRet.Header.Set("Accept", "application/json")
+		badRet.Header.Set("X-CSRF-Token", app.CSRFToken())
+		if res := app.Do(badRet); res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "return_url must be") {
+			t.Fatalf("return_url %q = %d %s, want 400 with return_url error", badURL, res.Code, res.Body.String())
+		}
 	}
 
-	// 3. HTML Confirm with 3DS next_action follows RedirectURL with 303.
+	// 3. HTML Confirm with a valid relative return_url resolves it to an absolute
+	// URL using APP_URL for Stripe and follows the 3DS RedirectURL with 303.
 	stripeSrv.mu.Lock()
 	stripeSrv.confirmMode = "3ds"
 	stripeSrv.mu.Unlock()
 	res3DS := app.Post("/team/acme/billing/confirm", url.Values{
 		"intent_id":         {id2},
 		"payment_method_id": {"pm_card_3ds"},
+		"return_url":        {"/team/acme/billing?paid=1"},
 	})
 	if res3DS.Code != http.StatusSeeOther || res3DS.Header().Get("Location") != "https://hooks.stripe.com/3ds/challenge" {
 		t.Fatalf("3DS HTML confirm = %d location=%q, want 303 to 3DS challenge", res3DS.Code, res3DS.Header().Get("Location"))
+	}
+	wantReturn := strings.TrimRight(app.Server.URL, "/") + "/team/acme/billing?paid=1"
+	if got := stripeSrv.lastConfirmReturnURL(); got != wantReturn {
+		t.Fatalf("return_url forwarded to Stripe = %q, want %q", got, wantReturn)
 	}
 	stripeSrv.mu.Lock()
 	stripeSrv.confirmMode = ""
@@ -804,6 +855,15 @@ func TestCheckoutPageSetsStripeCSPAndNoInlineScript(t *testing.T) {
 	if strings.Contains(body, "<script>") {
 		t.Errorf("checkout HTML must not contain inline <script> blocks:\n%s", body)
 	}
+
+	// Plans page must NOT receive Stripe's checkout CSP.
+	plansRes := app.Get("/team/acme/billing")
+	if plansRes.Code != http.StatusOK {
+		t.Fatalf("GET /team/acme/billing = %d", plansRes.Code)
+	}
+	if strings.Contains(plansRes.Header().Get("Content-Security-Policy"), "js.stripe.com") {
+		t.Errorf("plans page should not receive Stripe checkout CSP: %q", plansRes.Header().Get("Content-Security-Policy"))
+	}
 }
 
 // Regression (Blocker A): an abandoned never-confirmed checkout (Stripe
@@ -923,11 +983,14 @@ func TestSyncPendingActivationsContinuesPastRowError(t *testing.T) {
 		p := []byte(fmt.Sprintf(`{"id":"evt_sync_c_%d","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd"}}}`, i, provID))
 		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, p)
 	}
-	waitUntil(t, "both intents succeeded", func() bool {
-		a, _ := h.Payments.GetIntent(ctx, id1)
-		b, _ := h.Payments.GetIntent(ctx, id2)
-		return a != nil && a.Status == payments.StatusSucceeded && b != nil && b.Status == payments.StatusSucceeded
-	})
+	waitWebhookProcessed(t, db, "evt_sync_c_0")
+	waitWebhookProcessed(t, db, "evt_sync_c_1")
+	if s1, _ := models.Subscriptions.GetByTeam(ctx, team1.ID); s1 == nil || s1.IsProAt(app.Now()) {
+		t.Fatalf("expected team1 to remain pending while block_both active, got %+v", s1)
+	}
+	if s2, _ := models.Subscriptions.GetByTeam(ctx, team2.ID); s2 == nil || s2.IsProAt(app.Now()) {
+		t.Fatalf("expected team2 to remain pending while block_both active, got %+v", s2)
+	}
 	_, _ = db.Exec(`DROP TRIGGER block_both`)
 
 	// Now fail ONLY team1's row; SyncPendingActivations must still heal team2!
