@@ -9,12 +9,23 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
+  provider-neutral intents, server-side confirmation (`Confirm`),
+  reconciliation (`Reconcile` via `Driver.FetchIntent`), manual/automatic
+  capture, cancel, full and partial refunds (atomically reserved in SQL,
+  keeping pending reservations across ambiguous timeouts for safe same-key
+  retries, with totals derived from `tjo_payment_refunds`), saved payment
+  methods, strictly ordered status transitions, SQL state across SQLite,
+  PostgreSQL, MySQL and MariaDB, and verified/deduplicated inbound webhook
+  processing via `webhook.Inbound`. Ships `payments.StripeDriver` (zero
+  third-party SDKs, built on `httpclient`, pinned `Stripe-Version`, ISK/UGX
+  minor-unit conversion, account-scoped idempotency keys) and
+  `payments.FakeDriver`. See [docs/payments.md](docs/payments.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse
   charge and a breakdown per rate for receipts. Rates are the application's
   data (`tax.Rates.Find(country, category)`), not built in.
   `money.Money.Ratio(num, den, rounding)` divides exactly. See docs/tax.md.
-
 - **Stock reservation and order states (`#169`)**: package `inventory`
   reserves stock with one conditional update per item (all or nothing,
   idempotent per reference, SKU-ordered so carts never deadlock), commits on

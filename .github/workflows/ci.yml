@@ -125,6 +125,7 @@ jobs:
           TJO_TEST_MARIADB_DSN: ${{ matrix.module == '.' && 'root:secret@tcp(127.0.0.1:3307)/tjotest?parseTime=true&loc=UTC' || '' }}
           TJO_TEST_MEILISEARCH_URL: ${{ matrix.module == '.' && 'http://127.0.0.1:7700' || '' }}
           TJO_TEST_MEILISEARCH_KEY: ${{ matrix.module == '.' && 'secret' || '' }}
+          TJO_TEST_STRIPE_KEY: ${{ secrets.TJO_TEST_STRIPE_KEY }}
         run: go test -short -race -timeout 5m ./...
 
   # Scorecard rates the repository against automated supply-chain checks and
