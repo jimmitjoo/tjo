@@ -7,6 +7,33 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-18
+
+Requests and permissions, the first release on the road to v1.0: declarative
+validation with errors that reach the form or the API client, typed API
+handlers whose OpenAPI description comes from their own types, authorization
+policies shared by handlers, templates, API and admin, and cache locks that
+work on Redis or on the database alone.
+
+### Upgrading from v0.17.x
+
+1. **Framework and CLI together.** `go get github.com/jimmitjoo/tjo@v0.18.0`
+   and `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.18.0`. The v0.18.0 CLI
+   generates code that uses `app.Validate` and `RedirectWithErrors`, and
+   refuses to generate into a project on an older framework.
+2. **Cache calls take a context (`#150`).** Pass `r.Context()` (or the job's
+   `ctx`) as the first argument to `Has`, `Get`, `Set`, `Forget`,
+   `EmptyByMatch`, `Flush`, `GetTyped` and `MustGet`, and check misses with
+   `errors.Is(err, cache.ErrNotFound)`.
+3. **Registration that shows its errors (`#147`).** A register handler
+   generated before v0.18.0 drops its validation errors. Take
+   `PostUserRegister` and `register.html` from a project generated with
+   v0.18.0, or follow docs/validation.md. Nothing else has to change; the old
+   `app.Validator(...)` keeps working.
+4. **Optional.** Move handlers to `validate.Bind` and `api.Handle`, and
+   authorization checks to the `authz` package (docs/validation.md,
+   docs/openapi.md, docs/authorization.md).
+
 ### Breaking Changes
 
 - **`cache.Cache` methods now take `context.Context` (`#150`)**: `Has`, `Get`,
