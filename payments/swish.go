@@ -40,6 +40,11 @@ type SwishError struct {
 	HTTPStatus int
 	ErrorCode  string
 	Message    string
+
+	// confirmedNotCreated is set when Swish returned RP09/RF09 and GET
+	// /api/v1/refunds/{uuid} returned 404 Not Found, proving no refund was
+	// created at Swish for any attempted instructionUUID.
+	confirmedNotCreated bool
 }
 
 func (e *SwishError) Error() string {
@@ -51,9 +56,12 @@ func (e *SwishError) Error() string {
 
 // Permanent reports whether Swish definitely rejected the request (HTTP 4xx
 // except 408 Request Timeout, 409 Conflict, 429 Too Many Requests, and
-// instructionUUID-already-used codes RP09 / RF09 which are ambiguous because
-// the earlier PUT may have succeeded with a lost response).
+// instructionUUID-already-used codes RP09 / RF09 which are ambiguous until
+// verified absent via GET /api/v1/refunds/{id}).
 func (e *SwishError) Permanent() bool {
+	if e.confirmedNotCreated {
+		return true
+	}
 	if strings.EqualFold(e.ErrorCode, "RP09") || strings.EqualFold(e.ErrorCode, "RF09") {
 		return false
 	}
@@ -61,6 +69,26 @@ func (e *SwishError) Permanent() bool {
 		e.HTTPStatus != http.StatusRequestTimeout &&
 		e.HTTPStatus != http.StatusConflict &&
 		e.HTTPStatus != http.StatusTooManyRequests
+}
+
+// ConfirmedNotCreated reports whether Swish positively confirmed via
+// RP09/RF09 plus GET /api/v1/refunds/{uuid} == 404 that no refund resource
+// exists for any attempted instructionUUID.
+func (e *SwishError) ConfirmedNotCreated() bool {
+	return e.confirmedNotCreated
+}
+
+func isSwishRP09OrRF09(err error) bool {
+	var se *SwishError
+	if errors.As(err, &se) {
+		return strings.EqualFold(se.ErrorCode, "RP09") || strings.EqualFold(se.ErrorCode, "RF09")
+	}
+	return false
+}
+
+func isSwishNotFound(err error) bool {
+	var se *SwishError
+	return errors.As(err, &se) && se.HTTPStatus == http.StatusNotFound
 }
 
 func isValidSwishReference(ref string) bool {
@@ -286,6 +314,13 @@ func (d *SwishDriver) CreateIntent(ctx context.Context, req CreateIntentRequest,
 					parseSwishAmount(existing.Amount, existing.Currency) == req.Amount.Amount &&
 					(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) &&
 					(ref == "" || existing.PayeePaymentReference == ref) {
+					// An m-commerce request (no payerAlias) adopted via GET has
+					// no PaymentRequestToken, so the frontend cannot open the
+					// Swish app. Cancel it if still CREATED and return an error.
+					if payerAlias == "" && strings.EqualFold(existing.Status, "CREATED") {
+						_, _ = d.Cancel(ctx, instructionUUID, "")
+						return ProviderIntent{}, fmt.Errorf("payments/swish: m-commerce request %s lost PaymentRequestToken and was canceled for retry: %w", instructionUUID, err)
+					}
 					st := mapSwishPaymentStatus(existing.Status)
 					if st == "" {
 						st = StatusRequiresAction
@@ -366,7 +401,6 @@ func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amoun
 	if refIdem == "" {
 		refIdem = newID("swishref")
 	}
-	refundUUID := swishUUID("ref:" + providerIntentID + ":" + refIdem)
 	body := map[string]any{
 		"originalPaymentReference": orig.PaymentReference,
 		"payerPaymentReference":    providerIntentID,
@@ -379,35 +413,65 @@ func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amoun
 		body["message"] = truncateRunes(reason, 50)
 	}
 
-	if _, err := d.doJSON(ctx, http.MethodPut, "/api/v2/refunds/"+refundUUID, "application/json", body, nil); err != nil {
-		// On an ambiguous error (such as 504 followed by retry getting 422 RP09/RF09),
-		// check Swish's v1 GET refund endpoint first. If the refund already exists
-		// with matching originalPaymentReference and amount, adopt it. Otherwise
-		// return the non-permanent error so Manager keeps the reservation pending
-		// and never pays out twice.
-		if isSwishAmbiguous(err) {
-			var existing swishCallbackPayload
-			if _, getErr := d.doJSON(ctx, http.MethodGet, "/api/v1/refunds/"+url.PathEscape(refundUUID), "", nil, &existing); getErr == nil {
-				if existing.OriginalPaymentReference == orig.PaymentReference &&
-					parseSwishAmount(existing.Amount, existing.Currency) == amount.Amount &&
-					(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) {
-					return ProviderRefund{
-						ProviderRefundID: refundUUID,
-						Status:           mapSwishRefundStatus(existing.Status),
-						Amount:           amount.Amount,
-						FailureMessage:   existing.ErrorMessage,
-					}, nil
-				}
+	// Swish consumes an instructionUUID even when the previous PUT failed with
+	// 500 without creating a refund. On an ambiguous error (504 / 500 / RP09 /
+	// RF09), check GET /api/v1/refunds/{uuid} first:
+	//   - 200 OK matching originalPaymentReference and amount: adopt it.
+	//   - 404 Not Found after RP09/RF09: the UUID was consumed without creating
+	//     a refund, so retry once with a fresh generation UUID. If the fresh
+	//     UUID also returns RP09/RF09 + GET 404, mark the error confirmedNotCreated
+	//     so Manager releases the pending reservation instead of stranding it.
+	//   - Any other GET error: outcome is unknown, return ambiguous error so
+	//     Manager keeps the reservation held and never pays out twice.
+	const maxGenerations = 2
+	for gen := 0; gen < maxGenerations; gen++ {
+		seed := "ref:" + providerIntentID + ":" + refIdem
+		if gen > 0 {
+			seed = fmt.Sprintf("%s:g%d", seed, gen)
+		}
+		refundUUID := swishUUID(seed)
+
+		_, err := d.doJSON(ctx, http.MethodPut, "/api/v2/refunds/"+refundUUID, "application/json", body, nil)
+		if err == nil {
+			return ProviderRefund{
+				ProviderRefundID: refundUUID,
+				Status:           RefundStatusPending,
+				Amount:           amount.Amount,
+			}, nil
+		}
+		if !isSwishAmbiguous(err) {
+			return ProviderRefund{}, err
+		}
+
+		var existing swishCallbackPayload
+		_, getErr := d.doJSON(ctx, http.MethodGet, "/api/v1/refunds/"+url.PathEscape(refundUUID), "", nil, &existing)
+		if getErr == nil {
+			if existing.OriginalPaymentReference == orig.PaymentReference &&
+				parseSwishAmount(existing.Amount, existing.Currency) == amount.Amount &&
+				(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) {
+				return ProviderRefund{
+					ProviderRefundID: refundUUID,
+					Status:           mapSwishRefundStatus(existing.Status),
+					Amount:           amount.Amount,
+					FailureMessage:   existing.ErrorMessage,
+				}, nil
+			}
+			return ProviderRefund{}, err
+		}
+		if isSwishNotFound(getErr) && isSwishRP09OrRF09(err) {
+			if gen+1 < maxGenerations {
+				continue
+			}
+			var se *SwishError
+			if errors.As(err, &se) {
+				confirmed := *se
+				confirmed.confirmedNotCreated = true
+				return ProviderRefund{}, &confirmed
 			}
 		}
 		return ProviderRefund{}, err
 	}
-
-	return ProviderRefund{
-		ProviderRefundID: refundUUID,
-		Status:           RefundStatusPending,
-		Amount:           amount.Amount,
-	}, nil
+	return ProviderRefund{}, errors.New("payments/swish: refund exhausted retry generations")
 }
 
 func (d *SwishDriver) SaveMethod(context.Context, SaveMethodRequest) (ProviderMethod, error) {

@@ -558,10 +558,16 @@ func (d *KlarnaDriver) Cancel(ctx context.Context, providerIntentID string, idem
 // CancelIntent implements intentAwareCanceler. An unconfirmed Klarna Payments
 // session (StatusRequiresAction with no confirmed order in ProviderReference)
 // has no Order Management order yet, so it is canceled locally without posting
-// session_id to Order Management (which 404s). Placed orders (including
-// fraud-PENDING orders) still cancel through Order Management.
+// session_id to Order Management (which 404s). Once a Confirm attempt has been
+// started whose outcome is unknown (e.g. lost 504 response), local cancel is
+// refused so a captured Klarna order cannot be orphaned; callers must retry
+// Confirm with the same AuthorizationToken to recover the order_id first.
+// Placed orders (including fraud-PENDING orders) cancel through Order Management.
 func (d *KlarnaDriver) CancelIntent(ctx context.Context, intent *Intent, idempotencyKey string) (ProviderIntent, error) {
 	if intent != nil && intent.Status == StatusRequiresAction && intent.ProviderReference == "" {
+		if intent.confirmAttempted {
+			return ProviderIntent{}, fmt.Errorf("%w: Klarna Confirm outcome is unknown; retry Confirm with the same AuthorizationToken to recover the order_id before canceling or refunding", ErrInvalidState)
+		}
 		return ProviderIntent{
 			ProviderID: intent.ProviderID,
 			Status:     StatusCanceled,

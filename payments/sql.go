@@ -12,7 +12,7 @@ import (
 	"github.com/jimmitjoo/tjo/money"
 )
 
-const intentColumns = `id, provider, provider_id, provider_reference, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, reported_refunded_amount, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
+const intentColumns = `id, provider, provider_id, provider_reference, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, reported_refunded_amount, confirm_attempted, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
 
 func (m *Manager) rebind(query string) string {
 	if m.dialect != jobs.DialectPostgres {
@@ -62,6 +62,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					captured_amount          BIGINT NOT NULL DEFAULT 0,
 					refunded_amount          BIGINT NOT NULL DEFAULT 0,
 					reported_refunded_amount BIGINT NOT NULL DEFAULT 0,
+					confirm_attempted        INTEGER NOT NULL DEFAULT 0,
 					capture_mode             TEXT NOT NULL,
 					status                   TEXT NOT NULL,
 					client_secret            TEXT NOT NULL DEFAULT '',
@@ -179,6 +180,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					captured_amount          BIGINT NOT NULL DEFAULT 0,
 					refunded_amount          BIGINT NOT NULL DEFAULT 0,
 					reported_refunded_amount BIGINT NOT NULL DEFAULT 0,
+					confirm_attempted        TINYINT NOT NULL DEFAULT 0,
 					capture_mode             VARCHAR(32) NOT NULL,
 					status                   VARCHAR(32) NOT NULL,
 					client_secret            TEXT NOT NULL,
@@ -293,6 +295,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					captured_amount          INTEGER NOT NULL DEFAULT 0,
 					refunded_amount          INTEGER NOT NULL DEFAULT 0,
 					reported_refunded_amount INTEGER NOT NULL DEFAULT 0,
+					confirm_attempted        INTEGER NOT NULL DEFAULT 0,
 					capture_mode             TEXT NOT NULL,
 					status                   TEXT NOT NULL,
 					client_secret            TEXT NOT NULL DEFAULT '',
@@ -406,7 +409,53 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			return fmt.Errorf("payments: create %s: %w", obj.name, err)
 		}
 	}
+	if err := m.ensureIntentColumn(ctx, "confirm_attempted", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (m *Manager) ensureIntentColumn(ctx context.Context, col, colDef string) error {
+	var exists bool
+	switch m.dialect {
+	case jobs.DialectPostgres:
+		var n int
+		if err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tjo_payment_intents' AND column_name = $1`,
+			col).Scan(&n); err != nil {
+			return err
+		}
+		exists = n > 0
+	case jobs.DialectMySQL:
+		var n int
+		if err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'tjo_payment_intents' AND column_name = ?`,
+			col).Scan(&n); err != nil {
+			return err
+		}
+		exists = n > 0
+	default:
+		rows, err := m.db.QueryContext(ctx, `PRAGMA table_info(tjo_payment_intents)`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err == nil && name == col {
+				exists = true
+			}
+		}
+		_ = rows.Close()
+	}
+	if exists {
+		return nil
+	}
+	_, err := m.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE tjo_payment_intents ADD COLUMN %s %s`, col, colDef))
+	return err
 }
 
 func (m *Manager) objectExists(ctx context.Context, obj ddlObject) (bool, error) {
@@ -450,7 +499,7 @@ func (m *Manager) insertIntent(ctx context.Context, in *Intent) error {
 	_, err := m.db.ExecContext(ctx, m.rebind(`
 		INSERT INTO tjo_payment_intents
 			(`+intentColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		in.ID, in.Provider, in.ProviderID, in.ProviderReference, in.IdempotencyKey, in.CustomerID, in.Reference,
 		in.Amount.Amount, in.Amount.Currency, in.CapturedAmount.Amount, in.RefundedAmount.Amount,
 		string(in.CaptureMode), string(in.Status), in.ClientSecret, in.RedirectURL,
@@ -501,18 +550,20 @@ func scanIntent(s rowScanner) (*Intent, error) {
 	var (
 		in                                  Intent
 		amt, capAmt, refAmt, reportedRefAmt int64
+		confirmAttempted                    int
 		currency, capMode, status           string
 		metaJSON                            string
 	)
 	if err := s.Scan(
 		&in.ID, &in.Provider, &in.ProviderID, &in.ProviderReference, &in.IdempotencyKey, &in.CustomerID, &in.Reference,
-		&amt, &currency, &capAmt, &refAmt, &reportedRefAmt, &capMode, &status,
+		&amt, &currency, &capAmt, &refAmt, &reportedRefAmt, &confirmAttempted, &capMode, &status,
 		&in.ClientSecret, &in.RedirectURL, &in.MethodID, &in.Description,
 		&in.FailureCode, &in.FailureMessage, &metaJSON, &in.CreatedAt, &in.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
 	_ = reportedRefAmt
+	in.confirmAttempted = confirmAttempted != 0
 	currency = strings.TrimSpace(currency)
 	in.Amount = money.New(amt, currency)
 	in.CapturedAmount = money.New(capAmt, currency)

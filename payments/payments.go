@@ -103,6 +103,20 @@ func isPermanentProviderError(err error) bool {
 	return errors.As(err, &pe) && pe.Permanent()
 }
 
+// confirmedAbsentError is an internal marker for providers (such as Swish
+// after RP09/RF09 + GET /api/v1/refunds/{uuid} == 404) that have positively
+// verified via a read API that no refund resource exists for any attempted
+// provider instruction UUID, making reservation release safe even on retries.
+type confirmedAbsentError interface {
+	error
+	ConfirmedNotCreated() bool
+}
+
+func isConfirmedNotCreatedError(err error) bool {
+	var ca confirmedAbsentError
+	return errors.As(err, &ca) && ca.ConfirmedNotCreated()
+}
+
 var (
 	// ErrNotFound is returned when an intent, refund, or saved payment method
 	// does not exist in the database.
@@ -176,6 +190,7 @@ type Intent struct {
 	Metadata          map[string]string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+	confirmAttempted  bool
 }
 
 // Refund records one full or partial refund against a succeeded Intent.
@@ -610,8 +625,32 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		req.IdempotencyKey = "confirm:" + intent.ID + ":" + req.IdempotencyKey
 	}
 
+	wasConfirmAttempted := intent.confirmAttempted
+	if !wasConfirmAttempted {
+		if _, err := m.db.ExecContext(ctx, m.rebind(`
+			UPDATE tjo_payment_intents
+			SET confirm_attempted = 1, updated_at = ?
+			WHERE id = ?`),
+			m.clock(), intent.ID,
+		); err != nil {
+			return nil, err
+		}
+	}
+
 	pi, err := d.Confirm(ctx, intent.ProviderID, req)
 	if err != nil {
+		// If the provider definitively rejected the first Confirm attempt
+		// (permanent error, e.g. invalid Klarna authorization_token) and no
+		// prior ambiguous Confirm occurred, reset confirm_attempted so an
+		// unconfirmed session can still be canceled locally.
+		if !wasConfirmAttempted && isPermanentProviderError(err) {
+			_, _ = m.db.ExecContext(ctx, m.rebind(`
+				UPDATE tjo_payment_intents
+				SET confirm_attempted = 0, updated_at = ?
+				WHERE id = ? AND status = ? AND provider_reference = ''`),
+				m.clock(), intent.ID, string(StatusRequiresAction),
+			)
+		}
 		return nil, err
 	}
 
@@ -1019,11 +1058,13 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	providerIdemKey := "refund:" + intent.ID + ":" + refund.IdempotencyKey
 	pr, err := d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
 	if err != nil {
-		if !retrying && isPermanentProviderError(err) {
-			// Definitive provider rejection on the initial attempt: release the
-			// reservation safely even if the caller's context is canceled. Never
-			// release on a retry, because the original call may still be running
-			// or may have just succeeded at the provider.
+		if (!retrying && isPermanentProviderError(err)) || isConfirmedNotCreatedError(err) {
+			// Definitive provider rejection on the initial attempt, or a
+			// provider-verified absence (e.g. Swish RP09 + GET 404 for every
+			// tried UUID): release the reservation safely even if the caller's
+			// context is canceled. Never release on an unverified retry error,
+			// because the original call may still be running or may have just
+			// succeeded at the provider.
 			m.releaseFailedRefund(context.WithoutCancel(ctx), refund, err.Error())
 			return nil, err
 		}
