@@ -7,6 +7,18 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **Declarative validation (`#147`)**: package `validate` checks structs
+  against rules on a `validate` tag (`required`, `required_if`,
+  `required_with`, `accepted`, `email`, `url`, `date`, `min`, `max`, `in`,
+  `same`, `unique`, `exists`, plus custom rules with `WithRule`). Errors are
+  keyed by the name the client sent and translated through `i18n`. `min` and
+  `max` count characters, not bytes. `unique` takes `table.column:IDField` so
+  an update does not collide with its own row; it is a pre-check for a
+  friendly message, so keep the column's UNIQUE constraint. A database that
+  cannot answer is returned as an error, never as "already taken".
+
 ## [0.17.1] - 2026-12-18
 
 ### Fixed
