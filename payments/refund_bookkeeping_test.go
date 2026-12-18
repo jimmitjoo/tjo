@@ -577,3 +577,86 @@ func TestBookkeeping_ReleaseGuardSuccessRecomputeAndFakeIdempotency(t *testing.T
 		}
 	}
 }
+
+// Regression (#230): our full refund of 1000 times out before reaching Stripe
+// (staying pending with provider_refund_id NULL). The operator refunds 1000 in
+// the Stripe dashboard (no Tjo metadata). On same-key retry, Reconcile succeeds
+// and records the dashboard refund without adopting our row, and the retry POST
+// returns permanent 400 (already fully refunded). Manager must release our
+// orphan reservation so refunded_amount equals 1000 (not 2000) and our row is
+// marked failed instead of staying pending forever.
+func TestBookkeeping_RetryPermanent4xxAfterReconcileReleasesReservation(t *testing.T) {
+	forAllEngines(t, func(t *testing.T, eng testEngine) {
+		var dashRefunded atomic.Bool
+		e := newBookkeepingEnv(t, eng, nil, func(e *bookkeepingEnv) {
+			e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+				if n == 1 {
+					// First attempt times out before reaching Stripe.
+					bkWriteJSON(w, 504, map[string]any{"error": map[string]any{"message": "timeout"}})
+					return
+				}
+				// Retry POST sees the charge is already fully refunded via dashboard.
+				bkWriteJSON(w, 400, map[string]any{"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "charge_already_refunded",
+					"message": "Charge has already been refunded.",
+				}})
+			}
+			e.onGet = func(w http.ResponseWriter, r *http.Request) {
+				var refunds []any
+				var amtRef int64
+				if dashRefunded.Load() {
+					amtRef = 1000
+					refunds = []any{bkRefundObj("re_dash_230", 1000, "succeeded", e.piID)}
+				}
+				bkWriteJSON(w, 200, map[string]any{
+					"id": e.piID, "status": "succeeded", "amount": 1000, "amount_received": 1000, "currency": "sek",
+					"latest_charge": map[string]any{
+						"payment_intent": e.piID, "currency": "sek", "amount_refunded": amtRef,
+						"refunds": map[string]any{"data": refunds},
+					},
+				})
+			}
+		})
+		ctx := context.Background()
+
+		// 1. Initial full refund times out -> row stays pending, 1000 reserved.
+		r1, err1 := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230"})
+		if err1 == nil || r1 == nil || r1.Status != payments.RefundStatusPending {
+			t.Fatalf("first Refund = (%+v, %v), want pending + error", r1, err1)
+		}
+
+		// 2. Operator refunds 1000 in the Stripe dashboard (no Tjo metadata).
+		dashRefunded.Store(true)
+
+		// 3. Same-key retry: Reconcile succeeds (records re_dash_230, does not
+		// adopt k-230), retry POST gets permanent 400 -> reservation MUST be released.
+		r2, err2 := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(1000), IdempotencyKey: "k-230"})
+		if err2 == nil {
+			t.Fatalf("retry Refund succeeded unexpectedly: %+v", r2)
+		}
+
+		if got := e.refunded(); got != 1000 {
+			t.Fatalf("RefundedAmount = %d, want 1000 (not 2000 from leaked pending reservation)", got)
+		}
+		rs, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawLocalFailed, sawDashSucceeded bool
+		for _, r := range rs {
+			if r.IdempotencyKey == "k-230" {
+				if r.Status != payments.RefundStatusFailed {
+					t.Fatalf("local refund k-230 status = %s, want failed", r.Status)
+				}
+				sawLocalFailed = true
+			}
+			if r.ProviderRefundID == "re_dash_230" && r.Status == payments.RefundStatusSucceeded {
+				sawDashSucceeded = true
+			}
+		}
+		if !sawLocalFailed || !sawDashSucceeded {
+			t.Fatalf("refund rows = %+v; want failed k-230 and succeeded re_dash_230", rs)
+		}
+	})
+}

@@ -1142,8 +1142,9 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 	}
 
 	var (
-		refund   *Refund
-		retrying bool
+		refund            *Refund
+		retrying          bool
+		reconciledOnRetry bool
 	)
 	if req.IdempotencyKey != "" {
 		existing, err := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey)
@@ -1161,8 +1162,11 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 					if !errors.Is(recErr, ErrUnsupported) {
 						return cloneRefund(existing), fmt.Errorf("payments: reconcile pending refund before retry: %w", recErr)
 					}
-				} else if refreshed, rErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); rErr == nil {
-					existing = refreshed
+				} else {
+					reconciledOnRetry = true
+					if refreshed, rErr := m.getRefundByIdempotencyKey(ctx, intent.ID, req.IdempotencyKey); rErr == nil {
+						existing = refreshed
+					}
 				}
 			}
 			switch existing.Status {
@@ -1277,13 +1281,14 @@ func (m *Manager) Refund(ctx context.Context, intentID string, req RefundRequest
 		pr, err = d.Refund(ctx, intent.ProviderID, refund.Amount, refund.Reason, providerIdemKey)
 	}
 	if err != nil {
-		if (!retrying && isPermanentProviderError(err)) || isConfirmedNotCreatedError(err) {
-			// Definitive provider rejection on the initial attempt, or a
-			// provider-verified absence (e.g. Swish RP09 + GET 404 for every
-			// tried UUID): release the reservation safely even if the caller's
-			// context is canceled. Never release on an unverified retry error,
-			// because the original call may still be running or may have just
-			// succeeded at the provider.
+		if ((!retrying || reconciledOnRetry) && isPermanentProviderError(err)) || isConfirmedNotCreatedError(err) {
+			// Definitive provider rejection on the initial attempt, a permanent
+			// 4xx on a retry immediately after a successful Reconcile found no
+			// provider refund carrying our key (#230), or a provider-verified
+			// absence (e.g. Swish RP09 + GET 404 after settle window): release
+			// the reservation safely even if the caller's context is canceled.
+			// Never release on an unverified retry error (e.g. when FetchIntent
+			// is unsupported or the error is ambiguous like 409/5xx/timeout).
 			failMsg := err.Error()
 			if isConfirmedNotCreatedError(err) {
 				failMsg = refundSettleWindowReleasePrefix + failMsg
