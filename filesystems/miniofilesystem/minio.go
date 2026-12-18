@@ -3,10 +3,13 @@ package miniofilesystem
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/jimmitjoo/tjo/filesystems"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"io/fs"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"path"
 	"strings"
@@ -59,6 +62,26 @@ func (m *Minio) Put(ctx context.Context, fileName, folder string) error {
 		return err
 	}
 
+	return nil
+}
+
+// PutExclusive uploads fileName to folder/<base name> only when the key does
+// not already exist (If-None-Match: * via SetMatchETagExcept("*")). Returns an
+// error wrapping fs.ErrExist if the object already exists.
+func (m *Minio) PutExclusive(ctx context.Context, fileName, folder string) error {
+	key := strings.TrimPrefix(path.Join(folder, path.Base(fileName)), "/")
+	client := m.getCredentials()
+	opts := minio.PutObjectOptions{}
+	opts.SetMatchETagExcept("*")
+	_, err := client.FPutObject(ctx, m.Bucket, key, fileName, opts)
+	if err != nil {
+		resp := minio.ToErrorResponse(err)
+		if resp.Code == "PreconditionFailed" || resp.StatusCode == http.StatusPreconditionFailed {
+			return fmt.Errorf("minio: %s: %w", key, fs.ErrExist)
+		}
+		slog.Error("minio: could not upload file", "file", fileName)
+		return err
+	}
 	return nil
 }
 

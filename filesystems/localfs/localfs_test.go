@@ -2,6 +2,7 @@ package localfs_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,5 +194,51 @@ func TestALeadingSlashInTheFolder(t *testing.T) {
 	}
 	if list, _ := disk.List(ctx, "docs/"); len(list) != 1 || list[0].Key != "docs/a.txt" {
 		t.Fatalf("list = %+v", list)
+	}
+}
+
+func TestPutExclusiveAtomicAndCrashSafe(t *testing.T) {
+	dir := t.TempDir()
+	disk, err := localfs.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+
+	ctx := context.Background()
+	src1 := upload(t, "inv.pdf", "%PDF-one")
+	if err := disk.PutExclusive(ctx, src1, "invoices/2026"); err != nil {
+		t.Fatalf("first PutExclusive: %v", err)
+	}
+	// Mode must match Put (0644).
+	info, err := os.Stat(filepath.Join(dir, "invoices/2026/inv.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("PutExclusive file perm = %#o, want 0644", perm)
+	}
+
+	// Second PutExclusive to same key must fail with fs.ErrExist and leave original untouched.
+	src2 := upload(t, "inv.pdf", "%PDF-two")
+	if err := disk.PutExclusive(ctx, src2, "invoices/2026"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second PutExclusive err = %v, want fs.ErrExist", err)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "invoices/2026/inv.pdf"))
+	if string(got) != "%PDF-one" {
+		t.Fatalf("original file overwritten: got %q", got)
+	}
+
+	// Canceled context must be honored before writing.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := disk.PutExclusive(cctx, upload(t, "canceled.pdf", "%PDF-c"), "invoices/2026"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PutExclusive err = %v, want context.Canceled", err)
+	}
+
+	// No temp files left behind.
+	entries, _ := os.ReadDir(filepath.Join(dir, "invoices/2026"))
+	if len(entries) != 1 || entries[0].Name() != "inv.pdf" {
+		t.Fatalf("unexpected files in dir: %+v", entries)
 	}
 }

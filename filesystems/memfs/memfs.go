@@ -43,6 +43,23 @@ func (m *FS) Put(ctx context.Context, fileName, folder string) error {
 	return nil
 }
 
+// PutExclusive stores fileName under folder only when the destination key does
+// not already exist, returning fs.ErrExist otherwise.
+func (m *FS) PutExclusive(ctx context.Context, fileName, folder string) error {
+	b, err := os.ReadFile(fileName)
+	if err != nil {
+		return err
+	}
+	key := strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.files[key]; exists {
+		return fmt.Errorf("memfs: %s: %w", key, fs.ErrExist)
+	}
+	m.files[key], m.times[key] = b, time.Now()
+	return nil
+}
+
 func (m *FS) Get(ctx context.Context, destination string, items ...string) error {
 	for _, key := range items {
 		b := m.File(key)

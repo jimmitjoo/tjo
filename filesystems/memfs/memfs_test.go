@@ -2,6 +2,8 @@ package memfs_test
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -47,5 +49,25 @@ func TestMemfsBehavesLikeTheOthers(t *testing.T) {
 	}
 	if len(m.Keys()) != 0 {
 		t.Fatalf("after delete: %v", m.Keys())
+	}
+}
+
+func TestPutExclusive(t *testing.T) {
+	m := memfs.New()
+	ctx := context.Background()
+
+	f1 := filepath.Join(t.TempDir(), "inv.pdf")
+	_ = os.WriteFile(f1, []byte("%PDF-1"), 0o644)
+	f2 := filepath.Join(t.TempDir(), "inv.pdf")
+	_ = os.WriteFile(f2, []byte("%PDF-2"), 0o644)
+
+	if err := m.PutExclusive(ctx, f1, "invoices"); err != nil {
+		t.Fatalf("first PutExclusive: %v", err)
+	}
+	if err := m.PutExclusive(ctx, f2, "invoices"); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("second PutExclusive err = %v, want fs.ErrExist", err)
+	}
+	if got := string(m.File("invoices/inv.pdf")); got != "%PDF-1" {
+		t.Fatalf("file overwritten: got %q", got)
 	}
 }
