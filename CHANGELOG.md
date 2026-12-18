@@ -31,6 +31,15 @@ major version is 0, breaking changes may land in a minor release.
   (`imgURL`, `imgSrcset`) for `render.Render.Funcs`. See
   [docs/images.md](docs/images.md).
 
+### Fixed
+
+- **Idempotency lock renewed too late under load**: the renewer timed the
+  lock's lifetime from when the handler started, not from when the lock was
+  taken, and waited a full period before its first renewal. A slow store read
+  in between let the lock expire while the handler ran, which cancelled the
+  handler and could let a duplicate through. Renewal now counts from the lock
+  request.
+
 ## [0.20.0] - 2026-12-18
 
 Integrations and testing: an HTTP client that retries safely, inbound and

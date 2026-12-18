@@ -451,7 +451,7 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 
 	// Acquire the distributed lock for this (caller, key) pair, waiting up to
 	// concurrentWait if another request is currently executing.
-	lk, rec, handled := c.acquireOrWait(w, r, resKey, lockKey)
+	lk, takenAt, rec, handled := c.acquireOrWait(w, r, resKey, lockKey)
 	if handled {
 		return
 	}
@@ -480,7 +480,7 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	defer cancelHandler(nil)
 
 	var lockLost atomic.Bool
-	stopExtender := startIdempotencyLockExtender(lk, c.lockTTL, func(cause error) {
+	stopExtender := startIdempotencyLockExtender(lk, takenAt, c.lockTTL, func(cause error) {
 		lockLost.Store(true)
 		cancelHandler(cause)
 	})
@@ -545,22 +545,26 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	}
 }
 
-func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request, resKey, lockKey string) (*cache.Lock, *idempotencyRecord, bool) {
+// acquireOrWait also returns when the lock was asked for: its TTL runs from
+// then (the store stamps expiry at that moment or later), so renewal is timed
+// from it and not from whenever the handler happens to start.
+func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request, resKey, lockKey string) (*cache.Lock, time.Time, *idempotencyRecord, bool) {
 	ctx := r.Context()
+	takenAt := time.Now()
 	lk, err := c.locker.Lock(ctx, lockKey, c.lockTTL)
 	if err == nil {
-		return lk, nil, false
+		return lk, takenAt, nil, false
 	}
 	if !errors.Is(err, cache.ErrLockNotAcquired) {
 		slog.Error("api: idempotency lock failed", "error", err)
 		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
-		return nil, nil, true
+		return nil, time.Time{}, nil, true
 	}
 
 	if c.concurrentWait <= 0 {
 		w.Header().Set("Retry-After", "1")
 		Error(w, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
-		return nil, nil, true
+		return nil, time.Time{}, nil, true
 	}
 
 	deadline := time.NewTimer(c.concurrentWait)
@@ -571,30 +575,31 @@ func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, nil, true
+			return nil, time.Time{}, nil, true
 		case <-deadline.C:
 			w.Header().Set("Retry-After", "1")
 			Error(w, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
-			return nil, nil, true
+			return nil, time.Time{}, nil, true
 		case <-ticker.C:
 			if rec, ok, err := c.loadRecord(ctx, resKey); err != nil {
 				slog.Error("api: idempotency store read failed while waiting", "error", err)
 				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
-				return nil, nil, true
+				return nil, time.Time{}, nil, true
 			} else if ok {
-				return nil, rec, false
+				return nil, time.Time{}, rec, false
 			}
 
 			// The first holder may have failed with 5xx or panicked and released
 			// the lock without caching a response; try taking ownership now.
+			takenAt := time.Now()
 			lk, err := c.locker.Lock(ctx, lockKey, c.lockTTL)
 			if err == nil {
-				return lk, nil, false
+				return lk, takenAt, nil, false
 			}
 			if !errors.Is(err, cache.ErrLockNotAcquired) {
 				slog.Error("api: idempotency lock retry failed", "error", err)
 				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
-				return nil, nil, true
+				return nil, time.Time{}, nil, true
 			}
 		}
 	}
@@ -779,7 +784,7 @@ func (b *responseBuffer) flushTo(dst http.ResponseWriter) {
 	}
 }
 
-func startIdempotencyLockExtender(lk *cache.Lock, ttl time.Duration, onLost func(error)) func() {
+func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Duration, onLost func(error)) func() {
 	every := ttl / 3
 	if every <= 0 {
 		return func() {}
@@ -798,8 +803,8 @@ func startIdempotencyLockExtender(lk *cache.Lock, ttl time.Duration, onLost func
 	go func() {
 		defer close(done)
 
-		confirmed := time.Now()
-		wait := every
+		confirmed := takenAt
+		wait := max(time.Until(confirmed.Add(every)), 0)
 
 		for {
 			timer := time.NewTimer(wait)
