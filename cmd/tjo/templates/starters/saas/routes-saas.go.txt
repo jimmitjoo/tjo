@@ -12,6 +12,11 @@ func saasRoutes(mux *chi.Mux, dashboardHandlers *dashboard.Handlers, billingHand
 	// Dashboard routes
 	mux.Get("/dashboard", dashboardHandlers.Index)
 
+	// Verified payment webhook endpoint (CSRF-exempt: authenticated via provider signature)
+	if billingHandlers != nil && billingHandlers.Webhook != nil {
+		mux.Post("/webhooks/stripe", billingHandlers.Webhook.ServeHTTP)
+	}
+
 	// Team routes
 	mux.Route("/team/{team}", func(r chi.Router) {
 		r.Get("/", dashboardHandlers.TeamDashboard)

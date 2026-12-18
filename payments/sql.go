@@ -1,0 +1,596 @@
+package payments
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+)
+
+const intentColumns = `id, provider, provider_id, idempotency_key, customer_id, reference, amount, currency, captured_amount, refunded_amount, capture_mode, status, client_secret, redirect_url, method_id, description, failure_code, failure_message, metadata, created_at, updated_at`
+
+func (m *Manager) rebind(query string) string {
+	if m.dialect != jobs.DialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range query {
+		if r == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+type ddlObject struct {
+	name    string
+	indexOn string
+	ddl     string
+}
+
+// Migrate creates tjo_payment_intents, tjo_payment_refunds, tjo_payment_methods
+// and their indexes when missing. It checks the database catalogue first so a
+// rows-only production role starts cleanly once tables exist, and re-checks
+// after an error so concurrent boots on a fresh database all succeed.
+func (m *Manager) Migrate(ctx context.Context) error {
+	var objects []ddlObject
+
+	switch m.dialect {
+	case jobs.DialectPostgres:
+		objects = []ddlObject{
+			{
+				name: "tjo_payment_intents",
+				ddl: `CREATE TABLE tjo_payment_intents (
+					id              TEXT PRIMARY KEY,
+					provider        TEXT NOT NULL,
+					provider_id     TEXT NOT NULL,
+					idempotency_key TEXT NOT NULL,
+					customer_id     TEXT NOT NULL DEFAULT '',
+					reference       TEXT NOT NULL DEFAULT '',
+					amount          BIGINT NOT NULL,
+					currency        CHAR(3) NOT NULL,
+					captured_amount BIGINT NOT NULL DEFAULT 0,
+					refunded_amount BIGINT NOT NULL DEFAULT 0,
+					capture_mode    TEXT NOT NULL,
+					status          TEXT NOT NULL,
+					client_secret   TEXT NOT NULL DEFAULT '',
+					redirect_url    TEXT NOT NULL DEFAULT '',
+					method_id       TEXT NOT NULL DEFAULT '',
+					description     TEXT NOT NULL DEFAULT '',
+					failure_code    TEXT NOT NULL DEFAULT '',
+					failure_message TEXT NOT NULL DEFAULT '',
+					metadata        TEXT NOT NULL DEFAULT '{}',
+					created_at      TIMESTAMPTZ NOT NULL,
+					updated_at      TIMESTAMPTZ NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_intents_provider_uid",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_provider_uid ON tjo_payment_intents (provider, provider_id)`,
+			},
+			{
+				name:    "tjo_payment_intents_idem_uid",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_idem_uid ON tjo_payment_intents (provider, idempotency_key)`,
+			},
+			{
+				name:    "tjo_payment_intents_customer_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_customer_idx ON tjo_payment_intents (customer_id, created_at)`,
+			},
+			{
+				name:    "tjo_payment_intents_ref_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_ref_idx ON tjo_payment_intents (reference)`,
+			},
+			{
+				name: "tjo_payment_refunds",
+				ddl: `CREATE TABLE tjo_payment_refunds (
+					id                 TEXT PRIMARY KEY,
+					intent_id          TEXT NOT NULL,
+					provider           TEXT NOT NULL,
+					provider_refund_id TEXT,
+					idempotency_key    TEXT NOT NULL,
+					amount             BIGINT NOT NULL,
+					currency           CHAR(3) NOT NULL,
+					reason             TEXT NOT NULL DEFAULT '',
+					status             TEXT NOT NULL,
+					failure_message    TEXT NOT NULL DEFAULT '',
+					created_at         TIMESTAMPTZ NOT NULL,
+					updated_at         TIMESTAMPTZ NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_refunds_idem_uid",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_refunds_idem_uid ON tjo_payment_refunds (intent_id, idempotency_key)`,
+			},
+			{
+				name:    "tjo_payment_refunds_prov_uid",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_refunds_prov_uid ON tjo_payment_refunds (provider, provider_refund_id)`,
+			},
+			{
+				name:    "tjo_payment_refunds_intent_idx",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE INDEX tjo_payment_refunds_intent_idx ON tjo_payment_refunds (intent_id)`,
+			},
+			{
+				name: "tjo_payment_methods",
+				ddl: `CREATE TABLE tjo_payment_methods (
+					id                 TEXT PRIMARY KEY,
+					provider           TEXT NOT NULL,
+					provider_method_id TEXT NOT NULL,
+					customer_id        TEXT NOT NULL,
+					type               TEXT NOT NULL DEFAULT '',
+					brand              TEXT NOT NULL DEFAULT '',
+					last4              TEXT NOT NULL DEFAULT '',
+					exp_month          INTEGER NOT NULL DEFAULT 0,
+					exp_year           INTEGER NOT NULL DEFAULT 0,
+					created_at         TIMESTAMPTZ NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_methods_prov_uid",
+				indexOn: "tjo_payment_methods",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_methods_prov_uid ON tjo_payment_methods (provider, provider_method_id)`,
+			},
+			{
+				name:    "tjo_payment_methods_customer_idx",
+				indexOn: "tjo_payment_methods",
+				ddl:     `CREATE INDEX tjo_payment_methods_customer_idx ON tjo_payment_methods (customer_id)`,
+			},
+		}
+
+	case jobs.DialectMySQL:
+		// Binary collation on identifier/key columns prevents case- or
+		// accent-insensitive collisions (e.g. pi_AbC vs pi_abc) on MySQL and
+		// MariaDB.
+		objects = []ddlObject{
+			{
+				name: "tjo_payment_intents",
+				ddl: `CREATE TABLE tjo_payment_intents (
+					id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+					provider        VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					provider_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					idempotency_key VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					customer_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					reference       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					amount          BIGINT NOT NULL,
+					currency        CHAR(3) NOT NULL,
+					captured_amount BIGINT NOT NULL DEFAULT 0,
+					refunded_amount BIGINT NOT NULL DEFAULT 0,
+					capture_mode    VARCHAR(32) NOT NULL,
+					status          VARCHAR(32) NOT NULL,
+					client_secret   TEXT NOT NULL,
+					redirect_url    TEXT NOT NULL,
+					method_id       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					description     TEXT NOT NULL,
+					failure_code    VARCHAR(128) NOT NULL DEFAULT '',
+					failure_message TEXT NOT NULL,
+					metadata        TEXT NOT NULL,
+					created_at      DATETIME(6) NOT NULL,
+					updated_at      DATETIME(6) NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_intents_provider_uid",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_provider_uid ON tjo_payment_intents (provider, provider_id)`,
+			},
+			{
+				name:    "tjo_payment_intents_idem_uid",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_idem_uid ON tjo_payment_intents (provider, idempotency_key)`,
+			},
+			{
+				name:    "tjo_payment_intents_customer_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_customer_idx ON tjo_payment_intents (customer_id, created_at)`,
+			},
+			{
+				name:    "tjo_payment_intents_ref_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_ref_idx ON tjo_payment_intents (reference)`,
+			},
+			{
+				name: "tjo_payment_refunds",
+				ddl: `CREATE TABLE tjo_payment_refunds (
+					id                 VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+					intent_id          VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					provider           VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					provider_refund_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+					idempotency_key    VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					amount             BIGINT NOT NULL,
+					currency           CHAR(3) NOT NULL,
+					reason             VARCHAR(191) NOT NULL DEFAULT '',
+					status             VARCHAR(32) NOT NULL,
+					failure_message    TEXT NOT NULL,
+					created_at         DATETIME(6) NOT NULL,
+					updated_at         DATETIME(6) NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_refunds_idem_uid",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_refunds_idem_uid ON tjo_payment_refunds (intent_id, idempotency_key)`,
+			},
+			{
+				name:    "tjo_payment_refunds_prov_uid",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_refunds_prov_uid ON tjo_payment_refunds (provider, provider_refund_id)`,
+			},
+			{
+				name:    "tjo_payment_refunds_intent_idx",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE INDEX tjo_payment_refunds_intent_idx ON tjo_payment_refunds (intent_id)`,
+			},
+			{
+				name: "tjo_payment_methods",
+				ddl: `CREATE TABLE tjo_payment_methods (
+					id                 VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+					provider           VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					provider_method_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					customer_id        VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					type               VARCHAR(64) NOT NULL DEFAULT '',
+					brand              VARCHAR(64) NOT NULL DEFAULT '',
+					last4              VARCHAR(16) NOT NULL DEFAULT '',
+					exp_month          INT NOT NULL DEFAULT 0,
+					exp_year           INT NOT NULL DEFAULT 0,
+					created_at         DATETIME(6) NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_methods_prov_uid",
+				indexOn: "tjo_payment_methods",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_methods_prov_uid ON tjo_payment_methods (provider, provider_method_id)`,
+			},
+			{
+				name:    "tjo_payment_methods_customer_idx",
+				indexOn: "tjo_payment_methods",
+				ddl:     `CREATE INDEX tjo_payment_methods_customer_idx ON tjo_payment_methods (customer_id)`,
+			},
+		}
+
+	default: // SQLite
+		objects = []ddlObject{
+			{
+				name: "tjo_payment_intents",
+				ddl: `CREATE TABLE tjo_payment_intents (
+					id              TEXT PRIMARY KEY,
+					provider        TEXT NOT NULL,
+					provider_id     TEXT NOT NULL,
+					idempotency_key TEXT NOT NULL,
+					customer_id     TEXT NOT NULL DEFAULT '',
+					reference       TEXT NOT NULL DEFAULT '',
+					amount          INTEGER NOT NULL,
+					currency        TEXT NOT NULL,
+					captured_amount INTEGER NOT NULL DEFAULT 0,
+					refunded_amount INTEGER NOT NULL DEFAULT 0,
+					capture_mode    TEXT NOT NULL,
+					status          TEXT NOT NULL,
+					client_secret   TEXT NOT NULL DEFAULT '',
+					redirect_url    TEXT NOT NULL DEFAULT '',
+					method_id       TEXT NOT NULL DEFAULT '',
+					description     TEXT NOT NULL DEFAULT '',
+					failure_code    TEXT NOT NULL DEFAULT '',
+					failure_message TEXT NOT NULL DEFAULT '',
+					metadata        TEXT NOT NULL DEFAULT '{}',
+					created_at      DATETIME NOT NULL,
+					updated_at      DATETIME NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_intents_provider_uid",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_provider_uid ON tjo_payment_intents (provider, provider_id)`,
+			},
+			{
+				name:    "tjo_payment_intents_idem_uid",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_intents_idem_uid ON tjo_payment_intents (provider, idempotency_key)`,
+			},
+			{
+				name:    "tjo_payment_intents_customer_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_customer_idx ON tjo_payment_intents (customer_id, created_at)`,
+			},
+			{
+				name:    "tjo_payment_intents_ref_idx",
+				indexOn: "tjo_payment_intents",
+				ddl:     `CREATE INDEX tjo_payment_intents_ref_idx ON tjo_payment_intents (reference)`,
+			},
+			{
+				name: "tjo_payment_refunds",
+				ddl: `CREATE TABLE tjo_payment_refunds (
+					id                 TEXT PRIMARY KEY,
+					intent_id          TEXT NOT NULL,
+					provider           TEXT NOT NULL,
+					provider_refund_id TEXT,
+					idempotency_key    TEXT NOT NULL,
+					amount             INTEGER NOT NULL,
+					currency           TEXT NOT NULL,
+					reason             TEXT NOT NULL DEFAULT '',
+					status             TEXT NOT NULL,
+					failure_message    TEXT NOT NULL DEFAULT '',
+					created_at         DATETIME NOT NULL,
+					updated_at         DATETIME NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_refunds_idem_uid",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_refunds_idem_uid ON tjo_payment_refunds (intent_id, idempotency_key)`,
+			},
+			{
+				name:    "tjo_payment_refunds_prov_uid",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_refunds_prov_uid ON tjo_payment_refunds (provider, provider_refund_id)`,
+			},
+			{
+				name:    "tjo_payment_refunds_intent_idx",
+				indexOn: "tjo_payment_refunds",
+				ddl:     `CREATE INDEX tjo_payment_refunds_intent_idx ON tjo_payment_refunds (intent_id)`,
+			},
+			{
+				name: "tjo_payment_methods",
+				ddl: `CREATE TABLE tjo_payment_methods (
+					id                 TEXT PRIMARY KEY,
+					provider           TEXT NOT NULL,
+					provider_method_id TEXT NOT NULL,
+					customer_id        TEXT NOT NULL,
+					type               TEXT NOT NULL DEFAULT '',
+					brand              TEXT NOT NULL DEFAULT '',
+					last4              TEXT NOT NULL DEFAULT '',
+					exp_month          INTEGER NOT NULL DEFAULT 0,
+					exp_year           INTEGER NOT NULL DEFAULT 0,
+					created_at         DATETIME NOT NULL
+				)`,
+			},
+			{
+				name:    "tjo_payment_methods_prov_uid",
+				indexOn: "tjo_payment_methods",
+				ddl:     `CREATE UNIQUE INDEX tjo_payment_methods_prov_uid ON tjo_payment_methods (provider, provider_method_id)`,
+			},
+			{
+				name:    "tjo_payment_methods_customer_idx",
+				indexOn: "tjo_payment_methods",
+				ddl:     `CREATE INDEX tjo_payment_methods_customer_idx ON tjo_payment_methods (customer_id)`,
+			},
+		}
+	}
+
+	for _, obj := range objects {
+		exists, err := m.objectExists(ctx, obj)
+		if err != nil {
+			return fmt.Errorf("payments: check %s: %w", obj.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := m.db.ExecContext(ctx, obj.ddl); err != nil {
+			if ok, _ := m.objectExists(ctx, obj); ok {
+				continue
+			}
+			return fmt.Errorf("payments: create %s: %w", obj.name, err)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) objectExists(ctx context.Context, obj ddlObject) (bool, error) {
+	var n int
+	switch m.dialect {
+	case jobs.DialectPostgres:
+		if obj.indexOn == "" {
+			err := m.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`,
+				obj.name).Scan(&n)
+			return n > 0, err
+		}
+		err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2`,
+			obj.indexOn, obj.name).Scan(&n)
+		return n > 0, err
+	case jobs.DialectMySQL:
+		if obj.indexOn == "" {
+			err := m.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`,
+				obj.name).Scan(&n)
+			return n > 0, err
+		}
+		err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
+			obj.indexOn, obj.name).Scan(&n)
+		return n > 0, err
+	default:
+		kind := "table"
+		if obj.indexOn != "" {
+			kind = "index"
+		}
+		err := m.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?`,
+			kind, obj.name).Scan(&n)
+		return n > 0, err
+	}
+}
+
+func (m *Manager) insertIntent(ctx context.Context, in *Intent) error {
+	_, err := m.db.ExecContext(ctx, m.rebind(`
+		INSERT INTO tjo_payment_intents
+			(`+intentColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		in.ID, in.Provider, in.ProviderID, in.IdempotencyKey, in.CustomerID, in.Reference,
+		in.Amount.Amount, in.Amount.Currency, in.CapturedAmount.Amount, in.RefundedAmount.Amount,
+		string(in.CaptureMode), string(in.Status), in.ClientSecret, in.RedirectURL,
+		in.MethodID, in.Description, in.FailureCode, in.FailureMessage,
+		encodeMetadata(in.Metadata), in.CreatedAt, in.UpdatedAt,
+	)
+	return err
+}
+
+func (m *Manager) getIntentByIdempotencyKey(ctx context.Context, provider, key string) (*Intent, error) {
+	return m.queryOneIntent(ctx,
+		`SELECT `+intentColumns+` FROM tjo_payment_intents WHERE provider = ? AND idempotency_key = ?`,
+		provider, key)
+}
+
+func (m *Manager) queryOneIntent(ctx context.Context, query string, args ...any) (*Intent, error) {
+	row := m.db.QueryRowContext(ctx, m.rebind(query), args...)
+	in, err := scanIntent(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return in, err
+}
+
+func (m *Manager) queryManyIntents(ctx context.Context, query string, args ...any) ([]Intent, error) {
+	rows, err := m.db.QueryContext(ctx, m.rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Intent
+	for rows.Next() {
+		in, err := scanIntent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *in)
+	}
+	return out, rows.Err()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanIntent(s rowScanner) (*Intent, error) {
+	var (
+		in                            Intent
+		amt, capAmt, refAmt           int64
+		currency, capMode, status     string
+		metaJSON                      string
+	)
+	if err := s.Scan(
+		&in.ID, &in.Provider, &in.ProviderID, &in.IdempotencyKey, &in.CustomerID, &in.Reference,
+		&amt, &currency, &capAmt, &refAmt, &capMode, &status,
+		&in.ClientSecret, &in.RedirectURL, &in.MethodID, &in.Description,
+		&in.FailureCode, &in.FailureMessage, &metaJSON, &in.CreatedAt, &in.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	currency = strings.TrimSpace(currency)
+	in.Amount = money.New(amt, currency)
+	in.CapturedAmount = money.New(capAmt, currency)
+	in.RefundedAmount = money.New(refAmt, currency)
+	in.CaptureMode = CaptureMode(capMode)
+	in.Status = Status(status)
+	in.Metadata = decodeMetadata(metaJSON)
+	return &in, nil
+}
+
+func scanRefund(s rowScanner) (*Refund, error) {
+	var (
+		r                  Refund
+		provRefID          sql.NullString
+		amt                int64
+		currency, status   string
+	)
+	if err := s.Scan(
+		&r.ID, &r.IntentID, &r.Provider, &provRefID, &r.IdempotencyKey,
+		&amt, &currency, &r.Reason, &status, &r.FailureMessage,
+		&r.CreatedAt, &r.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	r.ProviderRefundID = provRefID.String
+	r.Amount = money.New(amt, strings.TrimSpace(currency))
+	r.Status = RefundStatus(status)
+	return &r, nil
+}
+
+func (m *Manager) getRefundByIdempotencyKey(ctx context.Context, intentID, key string) (*Refund, error) {
+	row := m.db.QueryRowContext(ctx, m.rebind(`
+		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		FROM tjo_payment_refunds
+		WHERE intent_id = ? AND idempotency_key = ?`), intentID, key)
+	r, err := scanRefund(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (m *Manager) getRefundByProviderID(ctx context.Context, provider, provRefundID string) (*Refund, error) {
+	row := m.db.QueryRowContext(ctx, m.rebind(`
+		SELECT id, intent_id, provider, provider_refund_id, idempotency_key, amount, currency, reason, status, failure_message, created_at, updated_at
+		FROM tjo_payment_refunds
+		WHERE provider = ? AND provider_refund_id = ?`), provider, provRefundID)
+	r, err := scanRefund(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (m *Manager) getMethod(ctx context.Context, id string) (*SavedMethod, error) {
+	return m.queryOneMethod(ctx, `
+		SELECT id, provider, provider_method_id, customer_id, type, brand, last4, exp_month, exp_year, created_at
+		FROM tjo_payment_methods
+		WHERE id = ?`, id)
+}
+
+func (m *Manager) getMethodByProviderID(ctx context.Context, provider, providerMethodID string) (*SavedMethod, error) {
+	return m.queryOneMethod(ctx, `
+		SELECT id, provider, provider_method_id, customer_id, type, brand, last4, exp_month, exp_year, created_at
+		FROM tjo_payment_methods
+		WHERE provider = ? AND provider_method_id = ?`, provider, providerMethodID)
+}
+
+func (m *Manager) queryOneMethod(ctx context.Context, query string, args ...any) (*SavedMethod, error) {
+	var sm SavedMethod
+	err := m.db.QueryRowContext(ctx, m.rebind(query), args...).Scan(
+		&sm.ID, &sm.Provider, &sm.ProviderMethodID, &sm.CustomerID,
+		&sm.Type, &sm.Brand, &sm.Last4, &sm.ExpMonth, &sm.ExpYear, &sm.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sm, nil
+}
+
+func nullString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
+}
+
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") ||
+		strings.Contains(msg, "duplicate key value violates unique constraint") ||
+		strings.Contains(msg, "23505")
+}

@@ -1,16 +1,151 @@
 package billing
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"${APP_NAME}/data"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/webhook"
 )
 
 type Handlers struct {
-	App    *tjo.Tjo
-	Models data.Models
+	App      *tjo.Tjo
+	Models   data.Models
+	Payments *payments.Manager
+	Provider string
+	Webhook  http.Handler
+}
+
+// NewHandlers configures billing handlers backed by Tjo's payments package.
+// When STRIPE_SECRET_KEY is set, it registers payments.StripeDriver (with
+// STRIPE_WEBHOOK_SECRET for verified webhooks). Otherwise it falls back to
+// payments.FakeDriver so local development and tests work out of the box.
+func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager) (*Handlers, error) {
+	h := &Handlers{
+		App:      app,
+		Models:   models,
+		Provider: "stripe",
+	}
+
+	mgr, err := payments.NewManager(db, dialect, payments.WithOnEvent(h.handlePaymentEvent))
+	if err != nil {
+		return nil, err
+	}
+	if err := mgr.Migrate(ctx); err != nil {
+		return nil, err
+	}
+
+	stripeKey := strings.TrimSpace(os.Getenv("STRIPE_SECRET_KEY"))
+	webhookSecret := strings.TrimSpace(os.Getenv("STRIPE_WEBHOOK_SECRET"))
+	if stripeKey != "" {
+		var opts []payments.StripeOption
+		if webhookSecret != "" {
+			opts = append(opts, payments.WithStripeWebhookSecrets(webhookSecret))
+		}
+		driver, err := payments.NewStripeDriver(stripeKey, opts...)
+		if err != nil {
+			return nil, err
+		}
+		if err := mgr.RegisterDriver(driver); err != nil {
+			return nil, err
+		}
+	} else {
+		var opts []payments.FakeOption
+		opts = append(opts, payments.WithFakeName("stripe"))
+		if webhookSecret != "" {
+			opts = append(opts, payments.WithFakeWebhookSecret(webhookSecret))
+		}
+		if err := mgr.RegisterDriver(payments.NewFakeDriver(opts...)); err != nil {
+			return nil, err
+		}
+	}
+	h.Payments = mgr
+
+	if jm != nil && (stripeKey == "" || webhookSecret != "") {
+		inbound, err := webhook.NewInbound(db, dialect, jm)
+		if err != nil {
+			return nil, err
+		}
+		if err := inbound.Migrate(ctx); err != nil {
+			return nil, err
+		}
+		wh, err := mgr.WebhookHandler(h.Provider, inbound)
+		if err != nil {
+			return nil, err
+		}
+		h.Webhook = wh
+	}
+
+	return h, nil
+}
+
+func (h *Handlers) providerName() string {
+	if h.Provider != "" {
+		return h.Provider
+	}
+	return "stripe"
+}
+
+func teamReference(teamID int) string {
+	return fmt.Sprintf("team:%d", teamID)
+}
+
+func findPlan(planID string) (data.Plan, bool) {
+	for _, p := range data.AvailablePlans() {
+		if p.ID == planID {
+			return p, true
+		}
+	}
+	return data.Plan{}, false
+}
+
+// handlePaymentEvent activates a team's subscription when its payment intent is
+// confirmed by a verified provider webhook.
+func (h *Handlers) handlePaymentEvent(ctx context.Context, ev payments.Event) {
+	if ev.Intent == nil || ev.Intent.Status != payments.StatusSucceeded {
+		return
+	}
+	teamID, err := strconv.Atoi(ev.Intent.Metadata["team_id"])
+	if err != nil || teamID <= 0 {
+		return
+	}
+	planID := ev.Intent.Metadata["plan_id"]
+	if planID == "" {
+		return
+	}
+	periodEnd := time.Now().UTC().AddDate(0, 1, 0)
+	currentSub, err := h.Models.Subscriptions.GetByTeam(ctx, teamID)
+	if err != nil {
+		_, err = h.Models.Subscriptions.Insert(ctx, data.Subscription{
+			TeamID:           teamID,
+			PlanID:           planID,
+			Status:           "active",
+			StripeCustomerID: ev.Intent.CustomerID,
+			StripeSubID:      ev.Intent.ID,
+			CurrentPeriodEnd: periodEnd,
+		})
+	} else {
+		currentSub.PlanID = planID
+		currentSub.Status = "active"
+		currentSub.StripeSubID = ev.Intent.ID
+		currentSub.CurrentPeriodEnd = periodEnd
+		currentSub.CanceledAt = nil
+		err = h.Models.Subscriptions.Update(ctx, *currentSub)
+	}
+	if err != nil && h.App != nil {
+		h.App.Logging.Logger.Error(err.Error())
+	}
 }
 
 // Plans displays available subscription plans
@@ -28,7 +163,6 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get current subscription
 	currentSub, _ := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 
 	err = h.App.HTTP.Render.Page(w, r, "billing/plans", struct {
@@ -46,7 +180,9 @@ func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Subscribe handles plan subscription
+// Subscribe creates a payment intent for paid plans and records the team's
+// subscription state. Paid plans transition to active once the provider
+// confirms the payment via the verified webhook endpoint.
 func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 	teamSlug := r.PathValue("team")
 	planID := r.PathValue("plan")
@@ -58,25 +194,67 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO: Integrate with Stripe
-	// For now, just update the subscription in the database
+	plan, ok := findPlan(planID)
+	if !ok {
+		h.App.HTTP.Session.Put(r.Context(), "error", "Unknown subscription plan")
+		http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
+		return
+	}
+	if plan.ID == "enterprise" {
+		h.App.HTTP.Session.Put(r.Context(), "error", "Please contact sales for the Enterprise plan")
+		http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
+		return
+	}
+
+	status := "active"
+	var intentID string
+	if plan.PriceMonth > 0 && h.Payments != nil {
+		intent, err := h.Payments.CreateIntent(r.Context(), h.providerName(), payments.CreateIntentRequest{
+			Amount:      money.New(int64(plan.PriceMonth), "USD"),
+			CustomerID:  teamReference(team.ID),
+			Reference:   teamReference(team.ID),
+			Description: plan.Name + " monthly subscription",
+			Metadata: map[string]string{
+				"team_id": strconv.Itoa(team.ID),
+				"plan_id": plan.ID,
+			},
+		})
+		if err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			h.App.HTTP.Session.Put(r.Context(), "error", "Failed to start payment for subscription")
+			http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
+			return
+		}
+		intentID = intent.ID
+		if intent.Status != payments.StatusSucceeded {
+			status = "pending"
+		}
+	}
+
 	currentSub, err := h.Models.Subscriptions.GetByTeam(r.Context(), team.ID)
 	if err != nil {
-		// Create new subscription
 		_, err = h.Models.Subscriptions.Insert(r.Context(), data.Subscription{
-			TeamID: team.ID,
-			PlanID: planID,
-			Status: "active",
+			TeamID:           team.ID,
+			PlanID:           planID,
+			Status:           status,
+			StripeCustomerID: teamReference(team.ID),
+			StripeSubID:      intentID,
+			CurrentPeriodEnd: time.Now().UTC().AddDate(0, 1, 0),
 		})
 	} else {
-		// Update existing subscription
 		currentSub.PlanID = planID
+		currentSub.Status = status
+		if intentID != "" {
+			currentSub.StripeSubID = intentID
+		}
 		err = h.Models.Subscriptions.Update(r.Context(), *currentSub)
 	}
 
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
 		h.App.HTTP.Session.Put(r.Context(), "error", "Failed to update subscription")
+	} else if status == "pending" {
+		h.App.HTTP.Session.Put(r.Context(), "flash", "Payment initiated. Your subscription will activate once confirmed.")
 	} else {
 		h.App.HTTP.Session.Put(r.Context(), "flash", "Subscription updated successfully!")
 	}
@@ -84,7 +262,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
 }
 
-// Cancel handles subscription cancellation
+// Cancel cancels any pending payment intent and marks the subscription canceled.
 func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 	teamSlug := r.PathValue("team")
 
@@ -102,7 +280,14 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO: Cancel with Stripe
+	if h.Payments != nil && currentSub.StripeSubID != "" {
+		if intent, getErr := h.Payments.GetIntent(r.Context(), currentSub.StripeSubID); getErr == nil && !intent.Status.IsTerminal() {
+			if _, cancelErr := h.Payments.Cancel(r.Context(), intent.ID); cancelErr != nil {
+				h.App.Logging.Logger.Error(cancelErr.Error())
+			}
+		}
+	}
+
 	err = h.Models.Subscriptions.Cancel(r.Context(), currentSub.ID)
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
@@ -114,7 +299,7 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/team/"+teamSlug+"/billing", http.StatusSeeOther)
 }
 
-// Invoices displays billing history
+// Invoices displays the team's payment history recorded in payments.Manager.
 func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 	teamSlug := r.PathValue("team")
 
@@ -125,13 +310,21 @@ func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO: Fetch invoices from Stripe
+	var intents []payments.Intent
+	if h.Payments != nil {
+		intents, err = h.Payments.ListIntentsByReference(r.Context(), teamReference(team.ID))
+		if err != nil {
+			h.App.Logging.Logger.Error(err.Error())
+			intents = nil
+		}
+	}
+
 	err = h.App.HTTP.Render.Page(w, r, "billing/invoices", struct {
 		Team     *data.Team
-		Invoices []any
+		Invoices []payments.Intent
 	}{
 		Team:     team,
-		Invoices: []any{},
+		Invoices: intents,
 	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())

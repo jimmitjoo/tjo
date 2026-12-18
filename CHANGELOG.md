@@ -9,12 +9,19 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Added
 
+- **Payments and Stripe driver (`#167`)**: opt-in `payments` package with
+  provider-neutral intents, manual/automatic capture, cancel, full and partial
+  refunds (atomically guarded against concurrent over-refunds), saved payment
+  methods, SQL state across SQLite, PostgreSQL, MySQL and MariaDB, and
+  verified/deduplicated inbound webhook processing via `webhook.Inbound`.
+  Ships `payments.StripeDriver` (zero third-party SDKs, built on `httpclient`),
+  `payments.FakeDriver`, and wired billing + webhook handling in the `saas`
+  starter template. See [docs/payments.md](docs/payments.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse
   charge and a breakdown per rate for receipts. Rates are the application's
   data (`tax.Rates.Find(country, category)`), not built in.
   `money.Money.Ratio(num, den, rounding)` divides exactly. See docs/tax.md.
-
 - **Stock reservation and order states (`#169`)**: package `inventory`
   reserves stock with one conditional update per item (all or nothing,
   idempotent per reference, SKU-ordered so carts never deadlock), commits on

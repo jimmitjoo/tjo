@@ -1,0 +1,127 @@
+# Payments
+
+Package `payments` provides a provider-neutral payment workflow (payment
+intents, manual or automatic capture, cancel, full and partial refunds, saved
+payment methods, and verified inbound webhooks) stored in your application's
+SQL database.
+
+It is an opt-in package: applications that do not import
+`github.com/jimmitjoo/tjo/payments` do not link it.
+
+## Quick start
+
+```go
+mgr, err := payments.NewManager(db, jobs.DialectPostgres,
+    payments.WithOnEvent(func(ctx context.Context, ev payments.Event) {
+        if ev.Intent != nil && ev.Intent.Status == payments.StatusSucceeded {
+            // Fulfill order or activate subscription using ev.Intent.Reference.
+        }
+    }),
+)
+if err := mgr.Migrate(ctx); err != nil {
+    return err
+}
+
+stripeDriver, err := payments.NewStripeDriver(
+    os.Getenv("STRIPE_SECRET_KEY"),
+    payments.WithStripeWebhookSecrets(os.Getenv("STRIPE_WEBHOOK_SECRET")),
+)
+if err != nil {
+    return err
+}
+if err := mgr.RegisterDriver(stripeDriver); err != nil {
+    return err
+}
+```
+
+### Mount the verified webhook endpoint
+
+Webhooks run through `webhook.Inbound`, which verifies provider signatures,
+deduplicates deliveries in SQL, and processes state transitions inside
+`jobs.JobManager`:
+
+```go
+wh, err := mgr.WebhookHandler("stripe", inbound)
+if err != nil {
+    return err
+}
+r.Post("/webhooks/stripe", wh.ServeHTTP)
+```
+
+Mount `/webhooks/stripe` outside CSRF middleware (it is authenticated by the
+provider's HMAC signature, not a browser session cookie).
+
+### Create an intent, capture, cancel, and refund
+
+```go
+intent, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+    Amount:         money.New(19950, "SEK"),
+    CustomerID:     customer.StripeID,
+    Reference:      order.ID,
+    Description:    "Order " + order.Number,
+    IdempotencyKey: "order-" + order.ID,
+})
+// Return intent.ClientSecret to your frontend payment sheet.
+```
+
+For manual capture (`CaptureMode: payments.CaptureManual`), wait until the
+intent reaches `payments.StatusAuthorized`, then call `Capture`:
+
+```go
+captured, err := mgr.Capture(ctx, intent.ID, nil) // nil captures the full amount
+```
+
+Issue full or partial refunds after capture (`payments.StatusSucceeded`):
+
+```go
+part := money.New(5000, "SEK")
+refund, err := mgr.Refund(ctx, intent.ID, payments.RefundRequest{
+    Amount:         &part, // nil refunds the entire remaining captured amount
+    Reason:         "requested_by_customer",
+    IdempotencyKey: "refund-" + order.ID + "-1",
+})
+```
+
+`Refund` atomically reserves the refund amount in SQL before calling the
+provider, so concurrent partial refunds can never exceed `CapturedAmount`
+(`payments.ErrRefundExceedsCaptured`). If the provider rejects the refund, the
+reservation is rolled back automatically.
+
+## Saved payment methods
+
+```go
+pm, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{
+    CustomerID:       customer.StripeID,
+    ProviderMethodID: paymentMethodIDFromClient,
+})
+methods, err := mgr.ListMethods(ctx, customer.StripeID)
+err = mgr.DeleteMethod(ctx, pm.ID)
+```
+
+## Testing
+
+Use `payments.NewFakeDriver()` in unit and integration tests (and in local
+development when `STRIPE_SECRET_KEY` is unset). `FakeDriver.NewWebhookRequest`
+builds signed HTTP requests you can post directly through your `chi` router
+into `mgr.WebhookHandler`.
+
+To run the live Stripe test-mode smoke test, set a Stripe test key
+(`sk_test_...`):
+
+```bash
+TJO_TEST_STRIPE_KEY=sk_test_... go test -v -race -run TestStripeLiveTestMode ./payments/...
+```
+
+## Database tables
+
+`Manager.Migrate(ctx)` creates three tables (`tjo_payment_intents`,
+`tjo_payment_refunds`, `tjo_payment_methods`) and their indexes across SQLite,
+PostgreSQL, MySQL 8.4, and MariaDB 11. It inspects the database catalogue first
+so a rows-only production role boots cleanly once tables exist.
+
+## Providers
+
+| Provider | Intents | Manual capture | Cancel | Partial refund | Saved methods | Webhooks |
+|---|---|---|---|---|---|---|
+| `stripe` | Yes | Yes | Yes | Yes | Yes | `Stripe-Signature` (`webhook.StripeVerifier`) |
+| `fake` | Yes | Yes | Yes | Yes | Yes | `X-Tjo-Signature` (`webhook.HMACVerifier`) |

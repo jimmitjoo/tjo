@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/core"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/render"
 )
 
@@ -602,6 +604,7 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		addFromTemplates("templates/starters/blog/views/posts/"+name, "posts/"+name)
 	}
 	addFromTemplates("templates/starters/saas/views/billing/plans.html", "billing/plans.html")
+	addFromTemplates("templates/starters/saas/views/billing/invoices.html", "billing/invoices.html")
 	addFromTemplates("templates/starters/saas/views/dashboard/index.html", "dashboard/index.html")
 
 	renderer := &render.Render{Views: fsys}
@@ -643,6 +646,18 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 			Plans:               []samplePlan{{ID: "pro", Name: "Pro", Description: "Grow", PriceMonth: 4900, Features: []string{"Unlimited"}}},
 			CurrentSubscription: &struct{ PlanID string }{PlanID: "pro"},
 		}, "$49"},
+		{"billing/invoices", struct {
+			Team     struct{ Name, Slug string }
+			Invoices []payments.Intent
+		}{
+			Team: struct{ Name, Slug string }{Name: "Acme", Slug: "acme"},
+			Invoices: []payments.Intent{{
+				Description: "Pro monthly subscription",
+				Amount:      money.New(4900, "USD"),
+				Status:      payments.StatusSucceeded,
+				CreatedAt:   now,
+			}},
+		}, "$49.00"},
 		{"dashboard/index", struct {
 			Teams []struct {
 				Slug      string

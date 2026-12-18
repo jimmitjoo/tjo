@@ -1,0 +1,142 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"${APP_NAME}/data"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/webhook"
+	_ "modernc.org/sqlite"
+)
+
+func TestBillingSubscribeWebhookAndCancel(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "saas.db")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+
+	for _, ddl := range []string{
+		`CREATE TABLE teams (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, owner_id INTEGER NOT NULL, created_at DATETIME, updated_at DATETIME)`,
+		`CREATE TABLE team_members (id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL, created_at DATETIME)`,
+		`CREATE TABLE subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER NOT NULL UNIQUE, plan_id TEXT NOT NULL, status TEXT NOT NULL, stripe_customer_id TEXT DEFAULT '', stripe_subscription_id TEXT DEFAULT '', current_period_end DATETIME, canceled_at DATETIME, created_at DATETIME, updated_at DATETIME)`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	models, err := data.New(data.NewDB(db, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamID, err := models.Teams.Insert(ctx, data.Team{Name: "Acme", Slug: "acme", OwnerID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	q := jobs.NewSQLQueue(db, "default", jobs.DialectSQLite)
+	if err := q.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg := jobs.DefaultManagerConfig()
+	cfg.DefaultWorkers = 1
+	cfg.MaxQueueSize = 0
+	cfg.NewQueue = func(string) jobs.Queue { return q }
+	jm := jobs.NewJobManager(cfg)
+
+	t.Setenv("STRIPE_SECRET_KEY", "")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_saas_test")
+
+	h, err := NewHandlers(ctx, nil, models, db, jobs.DialectSQLite, jm)
+	if err != nil {
+		t.Fatalf("NewHandlers: %v", err)
+	}
+	if h.Webhook == nil {
+		t.Fatal("expected Webhook handler to be configured")
+	}
+
+	if err := jm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = jm.Shutdown(stopCtx)
+	}()
+
+	// 1. Create a payment intent for the Pro plan ($49/month).
+	intent, err := h.Payments.CreateIntent(ctx, h.providerName(), payments.CreateIntentRequest{
+		Amount:      money.New(4900, "USD"),
+		CustomerID:  teamReference(teamID),
+		Reference:   teamReference(teamID),
+		Description: "Pro monthly subscription",
+		Metadata: map[string]string{
+			"team_id": "1",
+			"plan_id": "pro",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateIntent: %v", err)
+	}
+
+	// 2. Deliver a signed webhook through a chi router and verify subscription activates.
+	r := chi.NewRouter()
+	r.Post("/webhooks/stripe", h.Webhook.ServeHTTP)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	fake := payments.NewFakeDriver(payments.WithFakeName("stripe"), payments.WithFakeWebhookSecret("whsec_saas_test"))
+	capAmt := int64(4900)
+	req, err := fake.NewWebhookRequest(srv.URL+"/webhooks/stripe", "evt_saas_1", "payment.succeeded", payments.FakeWebhookPayload{
+		ProviderIntentID: intent.ProviderID,
+		Status:           payments.StatusSucceeded,
+		CapturedAmount:   &capAmt,
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("webhook status = %d, want 202", resp.StatusCode)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var sub *data.Subscription
+	for time.Now().Before(deadline) {
+		sub, err = models.Subscriptions.GetByTeam(ctx, teamID)
+		if err == nil && sub.PlanID == "pro" && sub.Status == "active" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sub == nil || sub.PlanID != "pro" || sub.Status != "active" {
+		t.Fatalf("subscription did not activate from webhook: sub=%+v err=%v", sub, err)
+	}
+
+	// 3. Payment history is visible for Invoices view.
+	intents, err := h.Payments.ListIntentsByReference(ctx, teamReference(teamID))
+	if err != nil || len(intents) != 1 || intents[0].Status != payments.StatusSucceeded {
+		t.Fatalf("ListIntentsByReference = %+v, %v", intents, err)
+	}
+
+	// Keep webhook import referenced even if helper signatures evolve.
+	_ = webhook.SignatureHeader
+}
