@@ -1075,4 +1075,44 @@ func TestUpdateEnvDatabaseSetsDatabaseName(t *testing.T) {
 		assert.Equal(t, "demo", cfg.Config.Database.Name)
 		assert.Equal(t, "sqlite://"+filepath.Join(dir, "data", "demo"), getDSN())
 	})
+
+	t.Run("promptForDatabase preserves shell-exported env vars", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "demo")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), skeletonEnv, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n"), 0o644))
+
+		t.Chdir(dir)
+		for _, k := range []string{"DATABASE_TYPE", "DATABASE_NAME", "DATABASE_PORT", "DATABASE_USER", "DATABASE_SSL_MODE"} {
+			t.Setenv(k, "")
+		}
+		t.Setenv("DATABASE_HOST", "db.internal")
+		t.Setenv("DATABASE_PASS", "secret")
+
+		loaded, err := core.LoadCLIConfig()
+		require.NoError(t, err)
+		origCfg := cfg
+		cfg = loaded
+		t.Cleanup(func() { cfg = origCfg })
+
+		rPipe, wPipe, err := os.Pipe()
+		require.NoError(t, err)
+		_, err = wPipe.WriteString("1\n")
+		require.NoError(t, err)
+		require.NoError(t, wPipe.Close())
+
+		origStdin := os.Stdin
+		os.Stdin = rPipe
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = rPipe.Close()
+		})
+
+		dbType, err := promptForDatabase()
+		require.NoError(t, err)
+		assert.Equal(t, "postgres", dbType)
+		assert.Equal(t, "secret", cfg.Config.Database.Password)
+		assert.Equal(t, "db.internal", cfg.Config.Database.Host)
+		assert.Equal(t, "demo", cfg.Config.Database.Name)
+	})
 }

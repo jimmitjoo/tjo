@@ -58,10 +58,17 @@ func promptForDatabase() (string, error) {
 		color.Yellow("Warning: Could not update .env file: %v", err)
 	} else {
 		color.Green("Updated .env with DATABASE_TYPE=%s", dbType)
-		// Reload .env so subsequent steps in this command (such as doAuth's
-		// doMigrate) see the new DATABASE_TYPE and DATABASE_NAME rather than
-		// the empty values loaded at startup.
-		_ = godotenv.Overload(filepath.Join(getRootPath(), ".env"))
+		// Fill only empty process env vars from .env so subsequent steps in
+		// this command (such as doAuth's doMigrate) see the new DATABASE_TYPE
+		// and DATABASE_NAME without clobbering shell-exported values like
+		// DATABASE_PASS or DATABASE_HOST.
+		if vals, err := godotenv.Read(filepath.Join(getRootPath(), ".env")); err == nil {
+			for k, v := range vals {
+				if os.Getenv(k) == "" && v != "" {
+					_ = os.Setenv(k, v)
+				}
+			}
+		}
 		if reloaded, err := core.LoadCLIConfig(); err == nil {
 			cfg = reloaded
 		}
