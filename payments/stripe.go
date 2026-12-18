@@ -123,6 +123,8 @@ func NewStripeDriver(secretKey string, opts ...StripeOption) (*StripeDriver, err
 // Name returns "stripe".
 func (d *StripeDriver) Name() string { return "stripe" }
 
+func (*StripeDriver) supportsRefundList() bool { return true }
+
 // stripeAmountMultiplier returns the conversion factor between money.Money's
 // ISO 4217 minor units and Stripe's wire amount. Stripe treats ISK and UGX as
 // two-decimal currencies ("to charge 5 ISK, provide 500") even though ISO 4217

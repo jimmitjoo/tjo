@@ -1634,7 +1634,154 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	if err != nil {
 		return err
 	}
+	// When a total-only refund snapshot (e.g. Stripe charge.refunded without
+	// expanded refunds.data, removed from the charge object in API version
+	// 2022-11-15) arrives for an intent that has previously failed/canceled
+	// provider refunds, the cumulative total alone cannot distinguish a stale
+	// snapshot (N1) from a fresh total after Stripe lowered amount_refunded
+	// and a new out-of-band refund occurred (#231). Disambiguate via
+	// FetchIntent's authoritative per-refund list outside the SQL transaction.
+	if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
+		hasFailed, fErr := m.hasFailedProviderRefund(ctx, intent.ID)
+		if fErr != nil {
+			return fErr
+		}
+		if hasFailed {
+			pi, ok, fetchErr := m.fetchIntentForRefundDisambiguation(ctx, d, intent)
+			if fetchErr != nil {
+				return fmt.Errorf("payments: disambiguate total-only refund webhook via FetchIntent: %w", fetchErr)
+			}
+			if ok && len(pi.Refunds) > 0 {
+				upd.Refunds = pi.Refunds
+				upd.TotalRefundedAmount = nil
+			}
+		}
+	} else if hasFailingRefund(upd.Refunds) {
+		// Reverse delivery order (#231): a total-only charge.refunded may have
+		// been folded against this refund while it was still active locally
+		// (either populating reported_refunded_amount or being absorbed by
+		// trackedSum). When the refund now transitions to failed/canceled,
+		// fetch the provider's per-refund list so any out-of-band refund is
+		// recorded as its own row instead of being lost when this refund drops
+		// out of trackedSum.
+		needsFetch, fErr := m.failingRefundNeedsDisambiguation(ctx, intent.ID, upd.Refunds)
+		if fErr != nil {
+			return fErr
+		}
+		if needsFetch {
+			pi, ok, fetchErr := m.fetchIntentForRefundDisambiguation(ctx, d, intent)
+			if fetchErr != nil {
+				return fmt.Errorf("payments: disambiguate failed refund webhook via FetchIntent: %w", fetchErr)
+			}
+			if ok && len(pi.Refunds) > 0 {
+				upd.Refunds = append(upd.Refunds, pi.Refunds...)
+			}
+		}
+	}
 	return m.applyUpdate(ctx, intent, upd)
+}
+
+type refundListProvider interface {
+	supportsRefundList() bool
+}
+
+func (m *Manager) fetchIntentForRefundDisambiguation(ctx context.Context, d Driver, intent *Intent) (ProviderIntent, bool, error) {
+	if rlp, ok := d.(refundListProvider); !ok || !rlp.supportsRefundList() {
+		return ProviderIntent{}, false, nil
+	}
+	var (
+		pi       ProviderIntent
+		fetchErr error
+	)
+	if iaf, ok := d.(intentAwareFetcher); ok {
+		pi, fetchErr = iaf.FetchIntentState(ctx, intent)
+	} else {
+		pi, fetchErr = d.FetchIntent(ctx, intent.ProviderID)
+	}
+	if fetchErr != nil {
+		if errors.Is(fetchErr, ErrUnsupported) {
+			return ProviderIntent{}, false, nil
+		}
+		if isPermanentProviderError(fetchErr) {
+			m.logger.Warn("payments: permanent FetchIntent error while disambiguating refund webhook; falling back to local total",
+				"provider", intent.Provider, "intent_id", intent.ID, "error", fetchErr)
+			return ProviderIntent{}, false, nil
+		}
+		return ProviderIntent{}, false, fetchErr
+	}
+	return pi, true, nil
+}
+
+func hasFailingRefund(refunds []WebhookRefund) bool {
+	for _, r := range refunds {
+		if r.Status == RefundStatusFailed || r.Status == RefundStatusCanceled {
+			return true
+		}
+	}
+	return false
+}
+
+// failingRefundNeedsDisambiguation returns true when an incoming failed or
+// canceled refund webhook may need FetchIntent to surface out-of-band refunds:
+// either reported_refunded_amount is non-zero or at least one failing refund
+// in the webhook is not yet terminal failed/canceled locally (avoiding extra
+// FetchIntent calls on duplicate replays of an already-failed refund).
+func (m *Manager) failingRefundNeedsDisambiguation(ctx context.Context, intentID string, refunds []WebhookRefund) (bool, error) {
+	var reported int64
+	if err := m.db.QueryRowContext(ctx, m.rebind(`
+		SELECT reported_refunded_amount FROM tjo_payment_intents WHERE id = ?`),
+		intentID,
+	).Scan(&reported); err != nil {
+		return false, err
+	}
+	if reported > 0 {
+		return true, nil
+	}
+	for _, wr := range refunds {
+		if wr.Status != RefundStatusFailed && wr.Status != RefundStatusCanceled {
+			continue
+		}
+		if wr.ProviderRefundID == "" {
+			return true, nil
+		}
+		var status string
+		err := m.db.QueryRowContext(ctx, m.rebind(`
+			SELECT status FROM tjo_payment_refunds
+			WHERE intent_id = ? AND provider_refund_id = ?
+			LIMIT 1`),
+			intentID, wr.ProviderRefundID,
+		).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if RefundStatus(status) != RefundStatusFailed && RefundStatus(status) != RefundStatusCanceled {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (m *Manager) hasFailedProviderRefund(ctx context.Context, intentID string) (bool, error) {
+	var one int
+	err := m.db.QueryRowContext(ctx, m.rebind(`
+		SELECT 1
+		FROM tjo_payment_refunds
+		WHERE intent_id = ?
+		  AND status IN ('failed', 'canceled')
+		  AND provider_refund_id IS NOT NULL
+		LIMIT 1`),
+		intentID,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 const sqlStatusRankExpr = `CASE status
