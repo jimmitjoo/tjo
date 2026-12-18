@@ -1442,12 +1442,26 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	if err != nil {
 		return nil, err
 	}
+	// Use a fresh idempotency key per Manager.Cancel invocation so transport
+	// retries within one call share a key, while a subsequent retry after a
+	// provider refusal (for example Stripe caching a 400 while a PaymentIntent
+	// is processing) is never stuck behind a 24h cached error (#264).
+	cancelKey := "cancel:" + intent.ID + ":" + newID("cn")
+	var cancelErr error
 	if ic, ok := unwrapDriver[intentAwareCanceler](d); ok {
-		if _, err := ic.CancelIntent(ctx, intent, "cancel:"+intent.ID); err != nil {
-			return nil, err
+		_, cancelErr = ic.CancelIntent(ctx, intent, cancelKey)
+	} else {
+		_, cancelErr = d.Cancel(ctx, intent.ProviderID, cancelKey)
+	}
+	if cancelErr != nil {
+		// If an earlier cancel attempt actually succeeded at the provider (e.g.
+		// its response was lost before local bookkeeping committed), retrying
+		// with a fresh key may be refused as already canceled. Reconcile
+		// read-only so an already-canceled intent succeeds idempotently.
+		if reconciled, recErr := m.Reconcile(ctx, intent.ID); recErr == nil && reconciled != nil && reconciled.Status == StatusCanceled {
+			return reconciled, nil
 		}
-	} else if _, err := d.Cancel(ctx, intent.ProviderID, "cancel:"+intent.ID); err != nil {
-		return nil, err
+		return nil, cancelErr
 	}
 
 	now := m.clock()

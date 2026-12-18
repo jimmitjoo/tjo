@@ -1003,3 +1003,206 @@ func TestDriverUnwrapSafetyNonComparableAndCycles(t *testing.T) {
 		t.Fatalf("cyclic decorator unwrapped %d times, want bounded <= 32", a.hops+b.hops)
 	}
 }
+
+// Regression (#264): Stripe caches idempotent responses (including 4xx errors)
+// for 24h per Idempotency-Key. If Manager.Cancel is refused while a
+// PaymentIntent is processing, a subsequent Manager.Cancel call after the
+// intent becomes cancelable must use a fresh Idempotency-Key instead of
+// receiving the cached 400 refusal, while transport retries within one Cancel
+// call keep the same key and an already-canceled intent recovers via Reconcile.
+func TestStripeCancelRetriesWithFreshKeyAfterCachedRefusal(t *testing.T) {
+	for _, eng := range testEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			type cachedResp struct {
+				status int
+				body   []byte
+			}
+			var (
+				mu             sync.Mutex
+				piStatus       = "processing"
+				failNext503    bool
+				cancelKeys     []string
+				cancelKeyCache = map[string]cachedResp{}
+				nextPI         int
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
+					mu.Lock()
+					nextPI++
+					id := fmt.Sprintf("pi_cancel_%d", nextPI)
+					st := piStatus
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":            id,
+						"status":        st,
+						"amount":        1900,
+						"currency":      "usd",
+						"client_secret": "cs_" + id,
+					})
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cancel"):
+					id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/payment_intents/"), "/cancel")
+					key := r.Header.Get("Idempotency-Key")
+					mu.Lock()
+					cancelKeys = append(cancelKeys, key)
+					if key != "" {
+						if cached, ok := cancelKeyCache[key]; ok {
+							mu.Unlock()
+							w.WriteHeader(cached.status)
+							_, _ = w.Write(cached.body)
+							return
+						}
+					}
+					if failNext503 {
+						failNext503 = false
+						mu.Unlock()
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "api_error", "message": "transient 503"}})
+						return
+					}
+					var resp cachedResp
+					if piStatus == "processing" || piStatus == "canceled" {
+						resp.status = http.StatusBadRequest
+						resp.body, _ = json.Marshal(map[string]any{"error": map[string]any{
+							"type":    "invalid_request_error",
+							"code":    "payment_intent_unexpected_state",
+							"message": "cannot cancel PaymentIntent in status " + piStatus,
+						}})
+					} else {
+						piStatus = "canceled"
+						resp.status = http.StatusOK
+						resp.body, _ = json.Marshal(map[string]any{
+							"id":       id,
+							"status":   "canceled",
+							"amount":   1900,
+							"currency": "usd",
+						})
+					}
+					if key != "" {
+						cancelKeyCache[key] = resp
+					}
+					mu.Unlock()
+					w.WriteHeader(resp.status)
+					_, _ = w.Write(resp.body)
+				case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/payment_intents/"):
+					id := strings.TrimPrefix(r.URL.Path, "/v1/payment_intents/")
+					mu.Lock()
+					st := piStatus
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":       id,
+						"status":   st,
+						"amount":   1900,
+						"currency": "usd",
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			db := eng.open(t)
+			mgr, err := payments.NewManager(db, eng.dialect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			sd, err := payments.NewStripeDriver("sk_test_cancel264",
+				payments.WithStripeBaseURL(srv.URL),
+				payments.WithStripeHTTPClient(&http.Client{}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.RegisterDriver(sd); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+
+			// 1. Create PI in processing -> first Cancel refused and cached by Stripe.
+			in1, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(1900, "USD"), IdempotencyKey: "cancel264-1",
+			})
+			if err != nil {
+				t.Fatalf("CreateIntent: %v", err)
+			}
+			if _, err := mgr.Cancel(ctx, in1.ID); err == nil {
+				t.Fatal("first Cancel while processing succeeded, want refusal")
+			}
+
+			// PI becomes cancelable -> second Cancel must use a fresh key and succeed.
+			mu.Lock()
+			piStatus = "requires_payment_method"
+			mu.Unlock()
+			canceled1, err := mgr.Cancel(ctx, in1.ID)
+			if err != nil || canceled1.Status != payments.StatusCanceled {
+				t.Fatalf("second Cancel after processing cleared = (%+v, %v), want canceled", canceled1, err)
+			}
+			mu.Lock()
+			if len(cancelKeys) < 2 || cancelKeys[0] == "" || cancelKeys[1] == "" || cancelKeys[0] == cancelKeys[1] {
+				mu.Unlock()
+				t.Fatalf("expected distinct non-empty cancel keys across calls, got %v", cancelKeys)
+			}
+			mu.Unlock()
+
+			// 2. Already canceled at Stripe (lost response) -> fresh-key Cancel gets
+			// 400 "already canceled" and recovers via read-only Reconcile.
+			mu.Lock()
+			piStatus = "requires_payment_method"
+			mu.Unlock()
+			in2, err := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(1900, "USD"), IdempotencyKey: "cancel264-2",
+			})
+			if err != nil {
+				t.Fatalf("CreateIntent #2: %v", err)
+			}
+			mu.Lock()
+			piStatus = "canceled"
+			mu.Unlock()
+			canceled2, err := mgr.Cancel(ctx, in2.ID)
+			if err != nil || canceled2.Status != payments.StatusCanceled {
+				t.Fatalf("Cancel on already-canceled remote PI = (%+v, %v), want canceled", canceled2, err)
+			}
+
+			// 3. Transport retry inside one Cancel call reuses the exact same key.
+			sdRetry, err := payments.NewStripeDriver("sk_test_cancel264_retry",
+				payments.WithStripeBaseURL(srv.URL),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgrRetry, err := payments.NewManager(db, eng.dialect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgrRetry.RegisterDriver(sdRetry); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			piStatus = "requires_payment_method"
+			cancelKeys = nil
+			failNext503 = true
+			mu.Unlock()
+			in3, err := mgrRetry.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(1900, "USD"), IdempotencyKey: "cancel264-3",
+			})
+			if err != nil {
+				t.Fatalf("CreateIntent #3: %v", err)
+			}
+			canceled3, err := mgrRetry.Cancel(ctx, in3.ID)
+			if err != nil || canceled3.Status != payments.StatusCanceled {
+				t.Fatalf("Cancel with transient 503 retry = (%+v, %v), want canceled", canceled3, err)
+			}
+			mu.Lock()
+			if len(cancelKeys) != 2 || cancelKeys[0] == "" || cancelKeys[0] != cancelKeys[1] {
+				mu.Unlock()
+				t.Fatalf("transport retry within one Cancel should reuse one key, got %v", cancelKeys)
+			}
+			mu.Unlock()
+		})
+	}
+}
