@@ -19,8 +19,10 @@ major version is 0, breaking changes may land in a minor release.
   `inventory` tables under `variant-<id>`. The panel admits only the users in
   `SHOP_ADMIN_USER_IDS`, refuses deletes, and gets its own CSP for its inline
   styles while the storefront keeps the strict one. `./myshop seed` creates
-  a demo catalogue and can be run again. The CI scaffold job builds, tests
-  and smoke-tests the starter. Checkout, orders and payments come next; see
+  a demo catalogue and can be run again. The generated `shop` package's
+  tests run on SQLite, and on PostgreSQL, MySQL or MariaDB with
+  `SHOP_TEST_DSN`. The CI scaffold job builds, tests and smoke-tests the
+  starter. Checkout, orders and payments come next; see
   docs/shop.md.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form

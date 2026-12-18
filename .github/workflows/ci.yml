@@ -357,7 +357,7 @@ jobs:
         working-directory: ${{ runner.temp }}/demo
         run: |
           go build -o "$RUNNER_TEMP/demo-app" .
-          "$GITHUB_WORKSPACE/.github/scripts/shop-smoke.sh" "$RUNNER_TEMP/demo-app" 4119
+          "$GITHUB_WORKSPACE/.github/scripts/shop-smoke.sh" "$RUNNER_TEMP/demo-app"
 
       # The committed CSS has no other alarm on it: its only regeneration step
       # lives in the skeleton Makefiles, which nothing else in CI runs.

@@ -2,14 +2,14 @@
 # Smoke test a project generated with `tjo new <name> -t shop`.
 #
 # Usage: shop-smoke.sh <app binary> [port]
-# Run it from the project directory. It migrates and seeds twice (the second
+# Without a port it takes a free one. Run it from the project directory. It migrates and seeds twice (the second
 # run of each has nothing to do and must still succeed), starts the app,
 # walks the storefront, adds a product to the cart through the real form
 # (CSRF token from the page, cookies in a jar) and reads the cart back.
 set -euo pipefail
 
 bin=$1
-port=${2:-4119}
+port=${2:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')}
 base="http://localhost:$port"
 work=$(mktemp -d)
 jar="$work/jar"
@@ -63,6 +63,10 @@ echo "GET $img -> $ctype"
 [ "$ctype" = "200 image/webp" ] || fail "the product image returned $ctype"
 orig=$(curl -s -o /dev/null -w '%{http_code}' "$base/media/products/stoneware-mug/stoneware-mug.png")
 [ "$orig" = 404 ] || fail "the original upload was served ($orig)"
+# It can carry a new visitor's session cookie, so no shared cache may keep it.
+cc=$(curl -s -D - -o /dev/null "$base$img" | tr -d '\r' | grep -i '^cache-control:' || true)
+echo "GET $img -> $cc"
+grep -qi 'private' <<<"$cc" || fail "the product image is not private to the browser: $cc"
 
 # price=1 is ignored: the cart prices from the database.
 code=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" -b "$jar" \
@@ -79,6 +83,8 @@ nocsrf=$(curl -s -o /dev/null -w '%{http_code}' -c "$jar" -b "$jar" --data "vari
 [ "$nocsrf" = 403 ] || fail "a cart post without a CSRF token returned $nocsrf"
 admin=$(curl -s -o /dev/null -w '%{http_code}' "$base/admin/")
 [ "$admin" = 404 ] || fail "the admin panel answered $admin to an anonymous visitor"
+slash=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$base/admin")
+[ "$slash" = "301 $base/admin/" ] || fail "/admin answered $slash, want 301 to /admin/"
 checkout=$(curl -s -o /dev/null -w '%{http_code}' "$base/checkout")
 [ "$checkout" = 404 ] || fail "/checkout answered $checkout; checkout is not built yet"
 

@@ -27,7 +27,7 @@ only for a variant it creates, so it is safe to run again.
 
 | Path | What |
 |---|---|
-| `shop/` | The domain: products, variants, prices with VAT, stock, search, the cart, the seed. Functions take their dependencies explicitly and are tested on SQLite through `tjotest`. |
+| `shop/` | The domain: products, variants, prices with VAT, stock, search, the cart, images, the seed. Functions take their dependencies explicitly and are tested on SQLite through `tjotest`, or on PostgreSQL, MySQL or MariaDB (see Tests). |
 | `handlers/storefront/` | The public pages, the cart and `/media`. |
 | `handlers/backoffice/` | The admin panel at `/admin`. |
 | `routes-shop.go` | Wires the three together. |
@@ -40,19 +40,26 @@ only for a variant it creates, so it is safe to run again.
   `tax.Calculate` and `tax.Options{Inclusive: true}`.
 - A product's `vat_category` (`standard`, `food`, `books`) picks its rate from
   `shop.DefaultRates()`, Sweden's rates. They are data the application owns.
+  Only Sweden's are there, so `SHOP_COUNTRY` must be `SE` until you add your
+  country's rates to `DefaultRates`; any other country stops the app at
+  start.
 - Stock is not a column. It lives in the `inventory` tables under the key
   `variant-<id>` (`shop.StockKey`), so the reservations checkout will make
   can never disagree with a count kept elsewhere. Set it on the admin
-  panel's Stock page.
+  panel's Stock page, which shows both numbers: on hand (what you count on
+  the shelf, `inventory.Store.OnHand`, the one you edit) and available (on
+  hand minus what checkouts hold, the one customers see).
 
 ## The cart
 
 The cart is a JSON object in the session, `{"<variant id>": quantity}`. It
 holds no prices: every time it is shown, prices, VAT and stock are read from
 the database, so a price posted with the form is never read and a price
-change applies at once. It holds at most 20 lines, each 1 to 99, and those
-bounds are checked whenever the session is read, since a cookie session
-lives on the client. Variants no longer for sale drop out of the cart.
+change applies at once. It holds at most 20 lines, each 1 to 99. Adding past
+99 adds what fits and says how many. The session is stored on the server
+(`SESSION_TYPE=cookie` is an in-memory store; the cookie holds only the
+session's id), but the bounds are checked whenever the cart is read, not
+only when it is written. Variants no longer for sale drop out of the cart.
 
 ## Search
 
@@ -65,15 +72,29 @@ rebuilds it too).
 
 ## Images
 
-An image uploaded in the admin panel goes through the `images` pipeline: it
-must decode as an image within the size and pixel limits, the original is
-stored under `SHOP_MEDIA_DIR`, and a job generates the `thumb` and `large`
-WebP variants. `/media` serves those generated variants and nothing else: not
-the originals, no directory listings, nothing outside the media directory.
+An image uploaded in the admin panel goes through `shop.UploadImage` and the
+`images` pipeline: it must decode whole as an image within 20 MB and 40
+million pixels (a file that is cut short is refused with the reason, rather
+than stored without variants), the original is stored under
+`SHOP_MEDIA_DIR`, and a job generates the `thumb` and `large` WebP variants.
+`/media` serves those generated variants and nothing else: not the
+originals, no directory listings, nothing outside the media directory.
+
+- `/media` is `Cache-Control: private`. Like every route it passes the
+  session and CSRF middleware, so a response can carry a new visitor's
+  session cookie, which a shared cache must not hand to the next visitor. To
+  serve images from a CDN, point it at `SHOP_MEDIA_DIR/_v` through your web
+  server, not at the application.
+- An image's variants stay served when its product is unpublished, and the
+  seed's image URLs are made from the slug
+  (`/media/_v/products/<slug>/<slug>.png/large.webp`), so they can be
+  guessed. Do not put anything in a product image that must stay secret
+  until the product is published. Uploads in the admin panel get a random
+  folder.
 
 ## The admin panel
 
-`/admin` is for the users listed in `SHOP_ADMIN_USER_IDS`, read from the
+`/admin` (or `/admin/`) is for the users listed in `SHOP_ADMIN_USER_IDS`, read from the
 session's `userID`, which `tjo make auth` sets (sign in at `/login`). Nobody
 signed in gets 404; anybody else signed in gets 403. It fails closed: with
 the variable empty, nobody gets in.
@@ -85,12 +106,31 @@ the variable empty, nobody gets in.
 
 ## Configuration
 
-`tjo new` adds these to `.env`:
+`tjo new` adds these to `.env` and `.env.example`, and `/storage/media/` to
+`.gitignore`:
 
 | Variable | Default | |
 |---|---|---|
 | `SHOP_ADMIN_USER_IDS` | empty | Comma-separated user ids. A malformed value stops the app. |
 | `SHOP_CURRENCY` | `SEK` | ISO 4217 code of every price. |
-| `SHOP_COUNTRY` | `SE` | Whose VAT rates apply. |
+| `SHOP_COUNTRY` | `SE` | Whose VAT rates apply. Only `SE` has rates so far. |
 | `SHOP_LOCALE` | `sv-SE` | How amounts are written. |
-| `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Add it to `.gitignore`. |
+| `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Outside `storage/media`, add it to `.gitignore` yourself. |
+
+## Tests
+
+`go test ./...` runs everything on SQLite. The `shop` package also runs on
+the database the project was generated for:
+
+```bash
+SHOP_TEST_DATABASE_TYPE=postgres \
+SHOP_TEST_DSN='postgres://user:pass@localhost:5432/db?sslmode=disable' go test ./shop/
+SHOP_TEST_DATABASE_TYPE=mysql \
+SHOP_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/db?parseTime=true&loc=UTC' go test ./shop/
+```
+
+Each test works in a schema (PostgreSQL) or database (MySQL, MariaDB) with a
+name of its own and drops only that, so a shared server is safe; the user
+needs the right to create them. The router tests in the project's root
+package use `tjotest`, which is SQLite only, so they skip on a project for
+another database.
