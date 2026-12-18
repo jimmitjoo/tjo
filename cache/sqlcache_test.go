@@ -54,8 +54,16 @@ func TestSQLCacheCRUDAndExpiry(t *testing.T) {
 		if has, err := c.Has(ctx, "short"); err != nil || has {
 			t.Fatalf("expired Has = (%v, %v), want (false, nil)", has, err)
 		}
-		if err := c.Sweep(ctx); err != nil {
-			t.Fatalf("Sweep: %v", err)
+		// Sweep is not scoped to a prefix: with the clock two seconds ahead it
+		// deletes every lock in tjo_cache_locks that expires within two
+		// seconds. On a shared PostgreSQL or MySQL database that includes the
+		// live locks of other packages' tests running at the same time (the
+		// api idempotency tests lost theirs in CI, #232), so sweep only the
+		// test's own SQLite file.
+		if c.dialect == DialectSQLite {
+			if err := c.Sweep(ctx); err != nil {
+				t.Fatalf("Sweep: %v", err)
+			}
 		}
 		c.now = nil
 
