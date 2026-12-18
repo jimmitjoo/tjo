@@ -315,12 +315,18 @@ func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
 		t0 := time.Now().UTC()
 		var firstWG sync.WaitGroup
 		firstWG.Add(1)
+		firstDone := make(chan struct{})
 		go func() {
 			defer firstWG.Done()
+			defer close(firstDone)
 			sA.execute(context.Background(), sA.entries["reindex"], t0)
 		}()
 
-		<-started
+		select {
+		case <-started:
+		case <-firstDone:
+			t.Fatal("the first execution returned without running the task (overlap lock not acquired?)")
+		}
 
 		// While A is still running (even past overlapTTL), neither A nor B may
 		// start an overlapping run.
