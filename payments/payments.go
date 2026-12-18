@@ -234,13 +234,27 @@ type CreateIntentRequest struct {
 
 // ConfirmRequest configures Manager.Confirm (for example, confirming a Stripe
 // PaymentIntent server-side or placing a Klarna order with an authorization token).
+// When called through Manager.Confirm, zero-valued Amount, CaptureMode,
+// Reference, Description, and missing Metadata keys are automatically inherited
+// from the stored Intent.
 type ConfirmRequest struct {
 	MethodID           string // optional local SavedMethod.ID or provider method ID
 	AuthorizationToken string // e.g. Klarna Payments authorization_token
 	ReturnURL          string
 	IdempotencyKey     string
+	Amount             money.Money
+	CaptureMode        CaptureMode
+	Reference          string
+	Description        string
 	Lines              []LineItem
 	Metadata           map[string]string
+}
+
+// intentAwareCanceler is an optional Driver capability for providers whose
+// unconfirmed intents exist only as checkout sessions (such as Klarna Payments)
+// and have no remote order to cancel before Confirm.
+type intentAwareCanceler interface {
+	CancelIntent(ctx context.Context, intent *Intent, idempotencyKey string) (ProviderIntent, error)
 }
 
 // RefundRequest configures Manager.Refund.
@@ -557,13 +571,41 @@ func (m *Manager) Confirm(ctx context.Context, intentID string, req ConfirmReque
 		}
 		req.MethodID = pmID
 	}
+	if req.Amount.Currency == "" && req.Amount.Amount == 0 {
+		req.Amount = intent.Amount
+	}
+	if req.CaptureMode == "" {
+		req.CaptureMode = intent.CaptureMode
+	}
+	if req.Reference == "" {
+		req.Reference = intent.Reference
+	}
+	if req.Description == "" {
+		req.Description = intent.Description
+	}
+	if len(intent.Metadata) > 0 {
+		merged := make(map[string]string, len(intent.Metadata)+len(req.Metadata))
+		for k, v := range intent.Metadata {
+			merged[k] = v
+		}
+		for k, v := range req.Metadata {
+			merged[k] = v
+		}
+		req.Metadata = merged
+	}
 	if req.IdempotencyKey == "" {
-		// Derive a deterministic key from intent + MethodID + AuthorizationToken
-		// so retrying the same Klarna authorization token or Stripe payment method
-		// after a timeout reuses the exact same key (preventing duplicate orders),
-		// while switching to a new payment method or token gets a fresh key.
-		sum := sha256.Sum256([]byte(intent.ID + "\x00" + req.MethodID + "\x00" + req.AuthorizationToken))
-		req.IdempotencyKey = "confirm:" + intent.ID + ":" + hex.EncodeToString(sum[:12])
+		if req.AuthorizationToken != "" {
+			// Klarna authorization tokens identify one authorization attempt;
+			// hashing (intent.ID, AuthorizationToken) keeps retries idempotent
+			// without replaying unrelated attempts.
+			sum := sha256.Sum256([]byte(intent.ID + "\x00" + req.AuthorizationToken))
+			req.IdempotencyKey = "confirm:" + intent.ID + ":" + hex.EncodeToString(sum[:12])
+		} else {
+			// For card/Stripe confirmations without a caller-supplied key, use
+			// a fresh key per attempt so retrying the same card after a decline
+			// or abandoned 3DS does not replay Stripe's 24h cached decline.
+			req.IdempotencyKey = "confirm:" + intent.ID + ":" + newID("att")
+		}
 	} else {
 		req.IdempotencyKey = "confirm:" + intent.ID + ":" + req.IdempotencyKey
 	}
@@ -795,7 +837,11 @@ func (m *Manager) Cancel(ctx context.Context, intentID string) (*Intent, error) 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := d.Cancel(ctx, intent.ProviderID, "cancel:"+intent.ID); err != nil {
+	if ic, ok := d.(intentAwareCanceler); ok {
+		if _, err := ic.CancelIntent(ctx, intent, "cancel:"+intent.ID); err != nil {
+			return nil, err
+		}
+	} else if _, err := d.Cancel(ctx, intent.ProviderID, "cancel:"+intent.ID); err != nil {
 		return nil, err
 	}
 

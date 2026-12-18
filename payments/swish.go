@@ -50,12 +50,42 @@ func (e *SwishError) Error() string {
 }
 
 // Permanent reports whether Swish definitely rejected the request (HTTP 4xx
-// except 408 Request Timeout, 409 Conflict, and 429 Too Many Requests).
+// except 408 Request Timeout, 409 Conflict, 429 Too Many Requests, and
+// instructionUUID-already-used codes RP09 / RF09 which are ambiguous because
+// the earlier PUT may have succeeded with a lost response).
 func (e *SwishError) Permanent() bool {
+	if strings.EqualFold(e.ErrorCode, "RP09") || strings.EqualFold(e.ErrorCode, "RF09") {
+		return false
+	}
 	return e.HTTPStatus >= 400 && e.HTTPStatus < 500 &&
 		e.HTTPStatus != http.StatusRequestTimeout &&
 		e.HTTPStatus != http.StatusConflict &&
 		e.HTTPStatus != http.StatusTooManyRequests
+}
+
+func isValidSwishReference(ref string) bool {
+	if len(ref) == 0 || len(ref) > 35 {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSwishAmbiguous(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *SwishError
+	if errors.As(err, &se) {
+		return !se.Permanent()
+	}
+	return true
 }
 
 // SwishConfig holds required merchant configuration for Swish Commerce.
@@ -213,6 +243,10 @@ func (d *SwishDriver) CreateIntent(ctx context.Context, req CreateIntentRequest,
 	if strings.ToUpper(req.Amount.Currency) != "SEK" {
 		return ProviderIntent{}, fmt.Errorf("%w: Swish supports SEK only, got %q", ErrInvalidAmount, req.Amount.Currency)
 	}
+	ref := strings.TrimSpace(req.Reference)
+	if ref != "" && !isValidSwishReference(ref) {
+		return ProviderIntent{}, fmt.Errorf("payments/swish: invalid payeePaymentReference %q (must be 1-35 chars of a-zA-Z0-9-)", ref)
+	}
 
 	idem := req.IdempotencyKey
 	if idem == "" {
@@ -220,11 +254,13 @@ func (d *SwishDriver) CreateIntent(ctx context.Context, req CreateIntentRequest,
 	}
 	instructionUUID := swishUUID("pay:" + idem)
 	body := map[string]any{
-		"payeePaymentReference": req.Reference,
-		"callbackUrl":           d.callbackURL,
-		"payeeAlias":            d.payeeAlias,
-		"amount":                swishDecimalAmount(req.Amount),
-		"currency":              "SEK",
+		"callbackUrl": d.callbackURL,
+		"payeeAlias":  d.payeeAlias,
+		"amount":      swishDecimalAmount(req.Amount),
+		"currency":    "SEK",
+	}
+	if ref != "" {
+		body["payeePaymentReference"] = ref
 	}
 	payerAlias := strings.TrimSpace(req.PayerPhone)
 	if payerAlias == "" {
@@ -239,6 +275,31 @@ func (d *SwishDriver) CreateIntent(ctx context.Context, req CreateIntentRequest,
 
 	headers, err := d.doJSON(ctx, http.MethodPut, "/api/v2/paymentrequests/"+instructionUUID, "application/json", body, nil)
 	if err != nil {
+		// On an ambiguous failure (such as 504 followed by retry getting 422 RP09),
+		// check Swish's v1 GET endpoint. If the payment request already exists at
+		// Swish with matching payee, amount, currency, and reference, adopt it so
+		// it is not orphaned.
+		if isSwishAmbiguous(err) {
+			var existing swishCallbackPayload
+			if _, getErr := d.doJSON(ctx, http.MethodGet, "/api/v1/paymentrequests/"+url.PathEscape(instructionUUID), "", nil, &existing); getErr == nil {
+				if existing.PayeeAlias == d.payeeAlias &&
+					parseSwishAmount(existing.Amount, existing.Currency) == req.Amount.Amount &&
+					(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) &&
+					(ref == "" || existing.PayeePaymentReference == ref) {
+					st := mapSwishPaymentStatus(existing.Status)
+					if st == "" {
+						st = StatusRequiresAction
+					}
+					return ProviderIntent{
+						ProviderID:        instructionUUID,
+						ProviderReference: existing.PaymentReference,
+						Status:            st,
+						FailureCode:       existing.ErrorCode,
+						FailureMessage:    existing.ErrorMessage,
+					}, nil
+				}
+			}
+		}
 		return ProviderIntent{}, err
 	}
 
@@ -255,7 +316,7 @@ func (d *SwishDriver) Confirm(context.Context, string, ConfirmRequest) (Provider
 
 func (d *SwishDriver) FetchIntent(ctx context.Context, providerIntentID string) (ProviderIntent, error) {
 	var resp swishCallbackPayload
-	if _, err := d.doJSON(ctx, http.MethodGet, "/api/v2/paymentrequests/"+url.PathEscape(providerIntentID), "", nil, &resp); err != nil {
+	if _, err := d.doJSON(ctx, http.MethodGet, "/api/v1/paymentrequests/"+url.PathEscape(providerIntentID), "", nil, &resp); err != nil {
 		return ProviderIntent{}, err
 	}
 	return ProviderIntent{
@@ -273,9 +334,9 @@ func (d *SwishDriver) Capture(context.Context, string, *money.Money, string) (Pr
 
 func (d *SwishDriver) Cancel(ctx context.Context, providerIntentID string, _ string) (ProviderIntent, error) {
 	patch := []map[string]string{
-		{"op": "replace", "path": "/status", "value": "CANCELLED"},
+		{"op": "replace", "path": "/status", "value": "cancelled"},
 	}
-	endpoint := "/api/v2/paymentrequests/" + url.PathEscape(providerIntentID)
+	endpoint := "/api/v1/paymentrequests/" + url.PathEscape(providerIntentID)
 	if _, err := d.doJSON(ctx, http.MethodPatch, endpoint, "application/json-patch+json", patch, nil); err != nil {
 		return ProviderIntent{}, err
 	}
@@ -294,7 +355,7 @@ func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amoun
 		PaymentReference string `json:"paymentReference"`
 		Status           string `json:"status"`
 	}
-	if _, err := d.doJSON(ctx, http.MethodGet, "/api/v2/paymentrequests/"+url.PathEscape(providerIntentID), "", nil, &orig); err != nil {
+	if _, err := d.doJSON(ctx, http.MethodGet, "/api/v1/paymentrequests/"+url.PathEscape(providerIntentID), "", nil, &orig); err != nil {
 		return ProviderRefund{}, err
 	}
 	if orig.PaymentReference == "" {
@@ -319,6 +380,26 @@ func (d *SwishDriver) Refund(ctx context.Context, providerIntentID string, amoun
 	}
 
 	if _, err := d.doJSON(ctx, http.MethodPut, "/api/v2/refunds/"+refundUUID, "application/json", body, nil); err != nil {
+		// On an ambiguous error (such as 504 followed by retry getting 422 RP09/RF09),
+		// check Swish's v1 GET refund endpoint first. If the refund already exists
+		// with matching originalPaymentReference and amount, adopt it. Otherwise
+		// return the non-permanent error so Manager keeps the reservation pending
+		// and never pays out twice.
+		if isSwishAmbiguous(err) {
+			var existing swishCallbackPayload
+			if _, getErr := d.doJSON(ctx, http.MethodGet, "/api/v1/refunds/"+url.PathEscape(refundUUID), "", nil, &existing); getErr == nil {
+				if existing.OriginalPaymentReference == orig.PaymentReference &&
+					parseSwishAmount(existing.Amount, existing.Currency) == amount.Amount &&
+					(existing.Currency == "" || strings.EqualFold(existing.Currency, "SEK")) {
+					return ProviderRefund{
+						ProviderRefundID: refundUUID,
+						Status:           mapSwishRefundStatus(existing.Status),
+						Amount:           amount.Amount,
+						FailureMessage:   existing.ErrorMessage,
+					}, nil
+				}
+			}
+		}
 		return ProviderRefund{}, err
 	}
 
@@ -370,6 +451,8 @@ func (d *SwishDriver) WebhookVerifier() webhook.Verifier {
 
 type swishCallbackPayload struct {
 	ID                       string          `json:"id"`
+	PayeeAlias               string          `json:"payeeAlias"`
+	PayerAlias               string          `json:"payerAlias"`
 	PayeePaymentReference    string          `json:"payeePaymentReference"`
 	PayerPaymentReference    string          `json:"payerPaymentReference"`
 	PaymentReference         string          `json:"paymentReference"`
@@ -414,7 +497,7 @@ func (d *SwishDriver) ParseWebhook(ctx context.Context, ev *webhook.InboundEvent
 		claimedStatus := mapSwishRefundStatus(cb.Status)
 		if d.verifyCallbacksViaAPI {
 			var auth swishCallbackPayload
-			if _, err := d.doJSON(ctx, http.MethodGet, "/api/v2/refunds/"+url.PathEscape(cb.ID), "", nil, &auth); err != nil {
+			if _, err := d.doJSON(ctx, http.MethodGet, "/api/v1/refunds/"+url.PathEscape(cb.ID), "", nil, &auth); err != nil {
 				return WebhookUpdate{}, fmt.Errorf("payments/swish: verify refund callback via API: %w", err)
 			}
 			authStatus := mapSwishRefundStatus(auth.Status)

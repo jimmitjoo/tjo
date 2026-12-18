@@ -162,17 +162,25 @@ klarna, err := payments.NewKlarnaDriver(
     os.Getenv("KLARNA_USERNAME"),
     os.Getenv("KLARNA_PASSWORD"),
     payments.WithKlarnaCountryAndLocale("SE", "sv-SE"),
-    payments.WithKlarnaWebhookSecrets(os.Getenv("KLARNA_WEBHOOK_SECRET")),
+    payments.WithKlarnaNotificationURL("https://shop.example/webhooks/klarna?token="+url.QueryEscape(notifToken)),
+    payments.WithKlarnaNotificationToken(notifToken),
 )
 ```
 
 1. Call `CreateIntent` (passing `Lines` with `TaxRateBP`, `TaxAmount`, and
-   `DiscountAmount`) to open a Klarna Payments session and pass
-   `intent.ClientSecret` (`client_token`) to Klarna's frontend widget.
+   `DiscountAmount`, summing to `Amount`) to open a Klarna Payments session and
+   pass `intent.ClientSecret` (`client_token`) to Klarna's frontend widget.
+   Negative line items are emitted with `type: "discount"`.
 2. Once the buyer authorizes, call `mgr.Confirm(ctx, intent.ID,
-   payments.ConfirmRequest{AuthorizationToken: token, Lines: lines})` to place
-   the Klarna order (`ProviderID` updates from `session_id` to `order_id`), then
-   call `Capture`, `Cancel`, `Refund`, or `Reconcile`.
+   payments.ConfirmRequest{AuthorizationToken: token})` (inheriting the intent's
+   amount, currency, country, locale, and capture mode). For
+   `CaptureAutomatic`, Klarna receives `auto_capture: true` and settles
+   immediately when fraud review accepts; for `CaptureManual`, the intent moves
+   to `StatusAuthorized`. Pending-order fraud notifications
+   (`FRAUD_RISK_ACCEPTED`, `FRAUD_RISK_REJECTED`, `FRAUD_RISK_STOPPED`) are
+   always verified against Klarna Order Management before updating state.
+   Canceling an unconfirmed session cancels locally without calling Order
+   Management.
 
 ### Swish Commerce
 
@@ -186,9 +194,15 @@ swish, err := payments.NewSwishDriver(payments.SwishConfig{
 )
 ```
 
-`CreateIntent` opens a Swish v2 payment request in `SEK` (using
-`CreateIntentRequest.PayerPhone` when provided) and returns
-`PaymentRequestToken` as `intent.ClientSecret`. By default, `ParseWebhook`
-verifies every unsigned Swish callback directly against Swish's mTLS GET API
-before trusting it, stores Swish's bank `paymentReference` on
-`Intent.ProviderReference`, and maps refund callbacks back cleanly.
+`CreateIntent` opens a Swish v2 payment request (`PUT /api/v2/paymentrequests/{id}`)
+in `SEK` (validating `Reference` against Swish's `[a-zA-Z0-9-]{1,35}` rule and
+omitting it when empty) and returns `PaymentRequestToken` as
+`intent.ClientSecret`. Reads and cancellations use Swish's documented v1 paths
+(`GET`/`PATCH /api/v1/paymentrequests/{id}` with lowercase `"cancelled"`, and
+`GET /api/v1/refunds/{id}`). `RP09` and `RF09` (reused `instructionUUID` after
+a lost 504 response) are treated as ambiguous and reconciled via v1 `GET` so
+payment requests are not orphaned and refunds are never paid out twice. By
+default, `ParseWebhook` verifies every unsigned Swish callback directly against
+Swish's mTLS v1 GET API before trusting it, stores Swish's bank
+`paymentReference` on `Intent.ProviderReference`, and maps refund callbacks back
+cleanly.

@@ -3,6 +3,7 @@ package payments
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/jimmitjoo/tjo/httpclient"
 	"github.com/jimmitjoo/tjo/money"
@@ -21,6 +23,10 @@ const (
 	KlarnaProductionEUURL = "https://api.klarna.com"
 	// KlarnaPlaygroundEUURL is Klarna's European sandbox/playground API base URL.
 	KlarnaPlaygroundEUURL = "https://api.playground.klarna.com"
+
+	// KlarnaNotificationTokenHeader is checked by KlarnaDriver's token verifier
+	// when WithKlarnaNotificationToken is configured (in addition to ?token=).
+	KlarnaNotificationTokenHeader = "X-Klarna-Notification-Token"
 
 	maxKlarnaResponse = 2 << 20 // 2 MiB
 )
@@ -87,8 +93,45 @@ func WithKlarnaCountryAndLocale(country, locale string) KlarnaOption {
 	}
 }
 
-// WithKlarnaWebhookSecrets configures one or more HMAC signing secrets used to
-// verify inbound Klarna callback/notification requests.
+// WithKlarnaNotificationURL sets merchant_urls.notification sent on Klarna
+// Payments sessions and order placement requests so Klarna posts pending-order
+// fraud review notifications (FRAUD_RISK_ACCEPTED / REJECTED / STOPPED) there.
+func WithKlarnaNotificationURL(notificationURL string) KlarnaOption {
+	return func(d *KlarnaDriver) {
+		if strings.TrimSpace(notificationURL) != "" {
+			d.notificationURL = strings.TrimSpace(notificationURL)
+		}
+	}
+}
+
+// WithKlarnaNotificationToken configures a shared token verified in constant
+// time via X-Klarna-Notification-Token or the ?token= query parameter on
+// merchant_urls.notification. Because Klarna does not HMAC-sign pending-order
+// notifications, ParseWebhook also fetches authoritative order state from
+// Klarna Order Management before applying any transition.
+func WithKlarnaNotificationToken(token string) KlarnaOption {
+	return func(d *KlarnaDriver) {
+		if strings.TrimSpace(token) != "" {
+			d.notificationToken = strings.TrimSpace(token)
+		}
+	}
+}
+
+// WithKlarnaWebhookVerifier configures a custom webhook.Verifier for Klarna
+// notifications.
+func WithKlarnaWebhookVerifier(v webhook.Verifier) KlarnaOption {
+	return func(d *KlarnaDriver) {
+		if v != nil {
+			d.customVerifier = v
+		}
+	}
+}
+
+// WithKlarnaWebhookSecrets configures one or more HMAC signing secrets for
+// deployments that front Klarna notifications with an HMAC-signing proxy.
+// Klarna itself does not HMAC-sign notifications; prefer
+// WithKlarnaNotificationToken plus merchant_urls.notification. ParseWebhook
+// always verifies authoritative order state against Order Management regardless.
 func WithKlarnaWebhookSecrets(secrets ...string) KlarnaOption {
 	return func(d *KlarnaDriver) {
 		for _, s := range secrets {
@@ -108,16 +151,21 @@ func WithKlarnaWebhookSecrets(secrets ...string) KlarnaOption {
 //     with StatusRequiresAction.
 //  2. Confirm places the Klarna order using the frontend authorization_token
 //     (POST /payments/v1/authorizations/{token}/order), replacing ProviderID
-//     with order_id and moving the intent to StatusAuthorized.
+//     with order_id. Automatic-capture intents set auto_capture: true and move
+//     directly to StatusSucceeded when accepted; manual-capture intents move to
+//     StatusAuthorized.
 //  3. Capture, Cancel, Refund, and FetchIntent call Klarna Order Management v1.
 type KlarnaDriver struct {
-	username        string
-	password        string
-	baseURL         string
-	purchaseCountry string
-	locale          string
-	client          *http.Client
-	webhookSecrets  []string
+	username          string
+	password          string
+	baseURL           string
+	purchaseCountry   string
+	locale            string
+	notificationURL   string
+	notificationToken string
+	customVerifier    webhook.Verifier
+	client            *http.Client
+	webhookSecrets    []string
 }
 
 // NewKlarnaDriver creates a KlarnaDriver authenticated with HTTP Basic Auth.
@@ -145,6 +193,7 @@ func NewKlarnaDriver(username, password string, opts ...KlarnaOption) (*KlarnaDr
 func (d *KlarnaDriver) Name() string { return "klarna" }
 
 type klarnaOrderLine struct {
+	Type                string `json:"type,omitempty"`
 	Name                string `json:"name"`
 	Quantity            int64  `json:"quantity"`
 	UnitPrice           int64  `json:"unit_price"`
@@ -154,14 +203,31 @@ type klarnaOrderLine struct {
 	TotalTaxAmount      int64  `json:"total_tax_amount,omitempty"`
 }
 
+type klarnaMerchantURLs struct {
+	Notification string `json:"notification,omitempty"`
+}
+
 type klarnaSessionRequest struct {
-	PurchaseCountry   string            `json:"purchase_country"`
-	PurchaseCurrency  string            `json:"purchase_currency"`
-	Locale            string            `json:"locale"`
-	OrderAmount       int64             `json:"order_amount"`
-	OrderTaxAmount    int64             `json:"order_tax_amount,omitempty"`
-	OrderLines        []klarnaOrderLine `json:"order_lines"`
-	MerchantReference string            `json:"merchant_reference1,omitempty"`
+	PurchaseCountry   string              `json:"purchase_country"`
+	PurchaseCurrency  string              `json:"purchase_currency"`
+	Locale            string              `json:"locale"`
+	OrderAmount       int64               `json:"order_amount"`
+	OrderTaxAmount    int64               `json:"order_tax_amount,omitempty"`
+	OrderLines        []klarnaOrderLine   `json:"order_lines"`
+	MerchantReference string              `json:"merchant_reference1,omitempty"`
+	MerchantURLs      *klarnaMerchantURLs `json:"merchant_urls,omitempty"`
+}
+
+type klarnaOrderRequest struct {
+	PurchaseCountry   string              `json:"purchase_country"`
+	PurchaseCurrency  string              `json:"purchase_currency"`
+	Locale            string              `json:"locale"`
+	OrderAmount       int64               `json:"order_amount"`
+	OrderTaxAmount    int64               `json:"order_tax_amount,omitempty"`
+	OrderLines        []klarnaOrderLine   `json:"order_lines"`
+	MerchantReference string              `json:"merchant_reference1,omitempty"`
+	MerchantURLs      *klarnaMerchantURLs `json:"merchant_urls,omitempty"`
+	AutoCapture       bool                `json:"auto_capture,omitempty"`
 }
 
 type klarnaSessionResponse struct {
@@ -175,33 +241,82 @@ type klarnaOrderResponse struct {
 	RedirectURL string `json:"redirect_url"`
 }
 
-func (d *KlarnaDriver) buildOrderLines(lines []LineItem, fallbackName string, fallbackAmt money.Money) ([]klarnaOrderLine, int64) {
+func (d *KlarnaDriver) merchantURLs(meta map[string]string) *klarnaMerchantURLs {
+	notif := d.notificationURL
+	if meta != nil {
+		if u := strings.TrimSpace(meta["notification_url"]); u != "" {
+			notif = u
+		}
+	}
+	if notif == "" {
+		return nil
+	}
+	return &klarnaMerchantURLs{Notification: notif}
+}
+
+func (d *KlarnaDriver) buildOrderLines(lines []LineItem, fallbackName string, expectedAmt money.Money) ([]klarnaOrderLine, int64, int64, error) {
 	if len(lines) == 0 {
+		if expectedAmt.Amount <= 0 {
+			return nil, 0, 0, fmt.Errorf("%w: Klarna order amount must be positive", ErrInvalidAmount)
+		}
 		if fallbackName == "" {
 			fallbackName = "Order"
 		}
 		return []klarnaOrderLine{{
 			Name:        fallbackName,
 			Quantity:    1,
-			UnitPrice:   fallbackAmt.Amount,
-			TotalAmount: fallbackAmt.Amount,
-		}}, 0
+			UnitPrice:   expectedAmt.Amount,
+			TotalAmount: expectedAmt.Amount,
+		}}, expectedAmt.Amount, 0, nil
 	}
 	out := make([]klarnaOrderLine, 0, len(lines))
-	var totalTax int64
+	var sumTotal, totalTax int64
+	expectedCur := strings.ToUpper(strings.TrimSpace(expectedAmt.Currency))
 	for _, l := range lines {
+		if expectedCur != "" {
+			for _, cur := range []string{l.Total.Currency, l.UnitPrice.Currency, l.DiscountAmount.Currency, l.TaxAmount.Currency} {
+				if c := strings.ToUpper(strings.TrimSpace(cur)); c != "" && c != expectedCur {
+					return nil, 0, 0, fmt.Errorf("%w: line %q currency %q does not match order currency %q", ErrInvalidAmount, l.Name, c, expectedCur)
+				}
+			}
+		}
 		qty := l.Quantity
 		if qty <= 0 {
 			qty = 1
 		}
 		disc := l.DiscountAmount.Amount
-		tot := l.Total.Amount
-		if tot == 0 && l.UnitPrice.Amount != 0 {
-			tot = l.UnitPrice.Amount*qty - disc
+		if disc < 0 {
+			return nil, 0, 0, fmt.Errorf("%w: line %q discount_amount cannot be negative", ErrInvalidAmount, l.Name)
 		}
 		unit := l.UnitPrice.Amount
-		if unit == 0 && tot != 0 {
-			unit = (tot + disc) / qty
+		tot := l.Total.Amount
+		switch {
+		case unit != 0 && tot != 0:
+			if qty*unit-disc != tot {
+				return nil, 0, 0, fmt.Errorf("%w: line %q totals do not match (%d*%d - %d != %d)", ErrInvalidAmount, l.Name, qty, unit, disc, tot)
+			}
+		case unit != 0:
+			tot = qty*unit - disc
+		case tot != 0:
+			gross := tot + disc
+			if gross%qty == 0 {
+				unit = gross / qty
+			} else {
+				// Klarna requires quantity * unit_price - total_discount_amount == total_amount.
+				// When total + discount is not evenly divisible by quantity (for example 3 for 100),
+				// express it as a single bundle line rather than truncating unit_price.
+				qty = 1
+				unit = gross
+			}
+		}
+		lineType := ""
+		if tot < 0 {
+			lineType = "discount"
+			if disc != 0 || qty*unit != tot {
+				qty = 1
+				unit = tot
+				disc = 0
+			}
 		}
 		lineTax := l.TaxAmount.Amount
 		if lineTax == 0 && l.TaxRateBP > 0 && tot != 0 {
@@ -213,8 +328,10 @@ func (d *KlarnaDriver) buildOrderLines(lines []LineItem, fallbackName string, fa
 				lineTax = (tot*l.TaxRateBP - den/2) / den
 			}
 		}
+		sumTotal += tot
 		totalTax += lineTax
 		out = append(out, klarnaOrderLine{
+			Type:                lineType,
 			Name:                l.Name,
 			Quantity:            qty,
 			UnitPrice:           unit,
@@ -224,7 +341,13 @@ func (d *KlarnaDriver) buildOrderLines(lines []LineItem, fallbackName string, fa
 			TotalTaxAmount:      lineTax,
 		})
 	}
-	return out, totalTax
+	if expectedAmt.Amount > 0 && sumTotal != expectedAmt.Amount {
+		return nil, 0, 0, fmt.Errorf("%w: Klarna order lines sum to %d, want %d", ErrInvalidAmount, sumTotal, expectedAmt.Amount)
+	}
+	if sumTotal <= 0 {
+		return nil, 0, 0, fmt.Errorf("%w: Klarna order amount must be positive", ErrInvalidAmount)
+	}
+	return out, sumTotal, totalTax, nil
 }
 
 func (d *KlarnaDriver) CreateIntent(ctx context.Context, req CreateIntentRequest, _ string) (ProviderIntent, error) {
@@ -236,15 +359,19 @@ func (d *KlarnaDriver) CreateIntent(ctx context.Context, req CreateIntentRequest
 	if l := strings.TrimSpace(req.Metadata["locale"]); l != "" {
 		locale = l
 	}
-	orderLines, orderTax := d.buildOrderLines(req.Lines, req.Description, req.Amount)
+	orderLines, orderAmt, orderTax, err := d.buildOrderLines(req.Lines, req.Description, req.Amount)
+	if err != nil {
+		return ProviderIntent{}, err
+	}
 
 	payload := klarnaSessionRequest{
 		PurchaseCountry:   country,
 		PurchaseCurrency:  strings.ToUpper(req.Amount.Currency),
 		Locale:            locale,
-		OrderAmount:       req.Amount.Amount,
+		OrderAmount:       orderAmt,
 		OrderTaxAmount:    orderTax,
 		MerchantReference: req.Reference,
+		MerchantURLs:      d.merchantURLs(req.Metadata),
 		OrderLines:        orderLines,
 	}
 
@@ -278,7 +405,10 @@ func (d *KlarnaDriver) Confirm(ctx context.Context, _ string, req ConfirmRequest
 	if l := strings.TrimSpace(req.Metadata["locale"]); l != "" {
 		locale = l
 	}
-	currency := strings.ToUpper(strings.TrimSpace(req.Metadata["currency"]))
+	currency := strings.ToUpper(strings.TrimSpace(req.Amount.Currency))
+	if currency == "" {
+		currency = strings.ToUpper(strings.TrimSpace(req.Metadata["currency"]))
+	}
 	if currency == "" && len(req.Lines) > 0 {
 		currency = strings.ToUpper(req.Lines[0].Total.Currency)
 		if currency == "" {
@@ -286,21 +416,28 @@ func (d *KlarnaDriver) Confirm(ctx context.Context, _ string, req ConfirmRequest
 		}
 	}
 	if currency == "" {
-		currency = "SEK"
+		return ProviderIntent{}, fmt.Errorf("%w: Klarna Confirm requires currency", ErrInvalidAmount)
 	}
 
-	orderLines, orderTax := d.buildOrderLines(req.Lines, "Order", money.New(0, currency))
-	var orderAmt int64
-	for _, ol := range orderLines {
-		orderAmt += ol.TotalAmount
+	expectedAmt := req.Amount
+	if expectedAmt.Currency == "" {
+		expectedAmt.Currency = currency
 	}
-	payload := klarnaSessionRequest{
-		PurchaseCountry:  country,
-		PurchaseCurrency: currency,
-		Locale:           locale,
-		OrderAmount:      orderAmt,
-		OrderTaxAmount:   orderTax,
-		OrderLines:       orderLines,
+	orderLines, orderAmt, orderTax, err := d.buildOrderLines(req.Lines, req.Description, expectedAmt)
+	if err != nil {
+		return ProviderIntent{}, err
+	}
+	autoCapture := req.CaptureMode == "" || req.CaptureMode == CaptureAutomatic
+	payload := klarnaOrderRequest{
+		PurchaseCountry:   country,
+		PurchaseCurrency:  currency,
+		Locale:            locale,
+		OrderAmount:       orderAmt,
+		OrderTaxAmount:    orderTax,
+		OrderLines:        orderLines,
+		MerchantReference: req.Reference,
+		MerchantURLs:      d.merchantURLs(req.Metadata),
+		AutoCapture:       autoCapture,
 	}
 
 	endpoint := "/payments/v1/authorizations/" + url.PathEscape(authToken) + "/order"
@@ -309,17 +446,27 @@ func (d *KlarnaDriver) Confirm(ctx context.Context, _ string, req ConfirmRequest
 		return ProviderIntent{}, err
 	}
 
-	status := StatusAuthorized
+	var status Status
+	var captured int64
 	switch strings.ToUpper(orderResp.FraudStatus) {
 	case "PENDING":
 		status = StatusPending
-	case "REJECTED":
+	case "REJECTED", "STOPPED":
 		status = StatusFailed
+	default:
+		if autoCapture {
+			status = StatusSucceeded
+			captured = orderAmt
+		} else {
+			status = StatusAuthorized
+		}
 	}
 	return ProviderIntent{
-		ProviderID:  orderResp.OrderID,
-		Status:      status,
-		RedirectURL: orderResp.RedirectURL,
+		ProviderID:        orderResp.OrderID,
+		ProviderReference: orderResp.OrderID,
+		Status:            status,
+		CapturedAmount:    captured,
+		RedirectURL:       orderResp.RedirectURL,
 	}, nil
 }
 
@@ -328,6 +475,7 @@ func (d *KlarnaDriver) FetchIntent(ctx context.Context, providerIntentID string)
 	var ord struct {
 		OrderID        string `json:"order_id"`
 		Status         string `json:"status"`
+		FraudStatus    string `json:"fraud_status"`
 		CapturedAmount int64  `json:"captured_amount"`
 		RefundedAmount int64  `json:"refunded_amount"`
 		Refunds        []struct {
@@ -338,9 +486,10 @@ func (d *KlarnaDriver) FetchIntent(ctx context.Context, providerIntentID string)
 	if err := d.doJSON(ctx, http.MethodGet, endpoint, nil, "", &ord); err != nil {
 		return ProviderIntent{}, err
 	}
+	status := mapKlarnaOrderStatus(ord.Status, ord.FraudStatus)
 	out := ProviderIntent{
 		ProviderID:     ord.OrderID,
-		Status:         mapKlarnaOrderStatus(ord.Status),
+		Status:         status,
 		CapturedAmount: ord.CapturedAmount,
 	}
 	if len(ord.Refunds) > 0 {
@@ -358,8 +507,14 @@ func (d *KlarnaDriver) FetchIntent(ctx context.Context, providerIntentID string)
 	return out, nil
 }
 
-func mapKlarnaOrderStatus(s string) Status {
-	switch strings.ToUpper(s) {
+func mapKlarnaOrderStatus(status, fraudStatus string) Status {
+	switch strings.ToUpper(fraudStatus) {
+	case "PENDING":
+		return StatusPending
+	case "REJECTED", "STOPPED":
+		return StatusFailed
+	}
+	switch strings.ToUpper(status) {
 	case "CAPTURED", "PART_CAPTURED":
 		return StatusSucceeded
 	case "AUTHORIZED":
@@ -400,6 +555,21 @@ func (d *KlarnaDriver) Cancel(ctx context.Context, providerIntentID string, idem
 	}, nil
 }
 
+// CancelIntent implements intentAwareCanceler. An unconfirmed Klarna Payments
+// session (StatusRequiresAction with no confirmed order in ProviderReference)
+// has no Order Management order yet, so it is canceled locally without posting
+// session_id to Order Management (which 404s). Placed orders (including
+// fraud-PENDING orders) still cancel through Order Management.
+func (d *KlarnaDriver) CancelIntent(ctx context.Context, intent *Intent, idempotencyKey string) (ProviderIntent, error) {
+	if intent != nil && intent.Status == StatusRequiresAction && intent.ProviderReference == "" {
+		return ProviderIntent{
+			ProviderID: intent.ProviderID,
+			Status:     StatusCanceled,
+		}, nil
+	}
+	return d.Cancel(ctx, intent.ProviderID, idempotencyKey)
+}
+
 func (d *KlarnaDriver) Refund(ctx context.Context, providerIntentID string, amount money.Money, reason, idempotencyKey string) (ProviderRefund, error) {
 	endpoint := "/ordermanagement/v1/orders/" + url.PathEscape(providerIntentID) + "/refunds"
 	body := map[string]any{
@@ -436,6 +606,29 @@ func (d *KlarnaDriver) DeleteMethod(context.Context, string) error {
 }
 
 func (d *KlarnaDriver) WebhookVerifier() webhook.Verifier {
+	if d.customVerifier != nil {
+		return d.customVerifier
+	}
+	if d.notificationToken != "" {
+		expected := []byte(d.notificationToken)
+		return webhook.VerifierFunc(func(r *http.Request, body []byte, _ time.Time) (webhook.VerifiedEvent, error) {
+			cand := r.Header.Get(KlarnaNotificationTokenHeader)
+			if cand == "" {
+				cand = r.URL.Query().Get("token")
+			}
+			if subtle.ConstantTimeCompare([]byte(cand), expected) != 1 {
+				return webhook.VerifiedEvent{}, webhook.ErrInvalidSignature
+			}
+			var p klarnaWebhookPayload
+			if err := json.Unmarshal(body, &p); err != nil || strings.TrimSpace(p.OrderID) == "" || strings.TrimSpace(p.EventType) == "" {
+				return webhook.VerifiedEvent{}, webhook.ErrMissingEventID
+			}
+			return webhook.VerifiedEvent{
+				ID:        p.OrderID + ":" + strings.ToUpper(p.EventType),
+				EventType: strings.ToUpper(p.EventType),
+			}, nil
+		})
+	}
 	if len(d.webhookSecrets) == 0 {
 		return nil
 	}
@@ -443,17 +636,16 @@ func (d *KlarnaDriver) WebhookVerifier() webhook.Verifier {
 }
 
 type klarnaWebhookPayload struct {
-	EventType      string `json:"event_type"`
-	OrderID        string `json:"order_id"`
-	SessionID      string `json:"session_id"`
-	CapturedAmount *int64 `json:"captured_amount,omitempty"`
-	RefundID       string `json:"refund_id,omitempty"`
-	RefundAmount   int64  `json:"refunded_amount,omitempty"`
-	ErrorCode      string `json:"error_code,omitempty"`
-	ErrorMessage   string `json:"error_message,omitempty"`
+	EventType string `json:"event_type"`
+	OrderID   string `json:"order_id"`
 }
 
-func (d *KlarnaDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent) (WebhookUpdate, error) {
+// ParseWebhook handles Klarna's documented pending-order fraud notifications
+// (FRAUD_RISK_ACCEPTED, FRAUD_RISK_REJECTED, FRAUD_RISK_STOPPED). Because
+// Klarna notifications are unsigned, ParseWebhook never trusts the body and
+// always fetches authoritative order state from Klarna Order Management before
+// returning a WebhookUpdate. Unknown or invented event types are ignored.
+func (d *KlarnaDriver) ParseWebhook(ctx context.Context, ev *webhook.InboundEvent) (WebhookUpdate, error) {
 	if ev == nil {
 		return WebhookUpdate{}, errors.New("payments/klarna: nil webhook event")
 	}
@@ -461,60 +653,32 @@ func (d *KlarnaDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		return WebhookUpdate{}, fmt.Errorf("payments/klarna: decode webhook: %w", err)
 	}
-	pid := p.OrderID
-	if pid == "" {
-		pid = p.SessionID
-	}
-	if pid == "" {
+	orderID := strings.TrimSpace(p.OrderID)
+	if orderID == "" {
 		return WebhookUpdate{}, ErrWebhookIgnored
 	}
-	evType := strings.ToUpper(p.EventType)
+	evType := strings.ToUpper(strings.TrimSpace(p.EventType))
 	if evType == "" {
-		evType = strings.ToUpper(ev.EventType)
+		evType = strings.ToUpper(strings.TrimSpace(ev.EventType))
 	}
 
 	switch evType {
-	case "FRAUD_RISK_ACCEPTED", "ORDER_AUTHORIZED":
+	case "FRAUD_RISK_ACCEPTED", "FRAUD_RISK_REJECTED", "FRAUD_RISK_STOPPED":
+		pi, err := d.FetchIntent(ctx, orderID)
+		if err != nil {
+			return WebhookUpdate{}, fmt.Errorf("payments/klarna: verify notification via Order Management: %w", err)
+		}
+		var capPtr *int64
+		if pi.CapturedAmount > 0 {
+			c := pi.CapturedAmount
+			capPtr = &c
+		}
 		return WebhookUpdate{
-			ProviderIntentID: pid,
-			Status:           StatusAuthorized,
-		}, nil
-	case "FRAUD_RISK_REJECTED", "FRAUD_RISK_STOPPED", "ORDER_FAILED":
-		return WebhookUpdate{
-			ProviderIntentID: pid,
-			Status:           StatusFailed,
-			FailureCode:      p.ErrorCode,
-			FailureMessage:   p.ErrorMessage,
-		}, nil
-	case "ORDER_CAPTURED":
-		return WebhookUpdate{
-			ProviderIntentID: pid,
-			Status:           StatusSucceeded,
-			CapturedAmount:   p.CapturedAmount,
-		}, nil
-	case "ORDER_CANCELLED":
-		return WebhookUpdate{
-			ProviderIntentID: pid,
-			Status:           StatusCanceled,
-		}, nil
-	case "REFUND_SUCCEEDED":
-		return WebhookUpdate{
-			ProviderIntentID: pid,
-			Refunds: []WebhookRefund{{
-				ProviderRefundID: p.RefundID,
-				Status:           RefundStatusSucceeded,
-				Amount:           p.RefundAmount,
-			}},
-		}, nil
-	case "REFUND_FAILED":
-		return WebhookUpdate{
-			ProviderIntentID: pid,
-			Refunds: []WebhookRefund{{
-				ProviderRefundID: p.RefundID,
-				Status:           RefundStatusFailed,
-				Amount:           p.RefundAmount,
-				FailureMessage:   p.ErrorMessage,
-			}},
+			ProviderIntentID:    orderID,
+			Status:              pi.Status,
+			CapturedAmount:      capPtr,
+			TotalRefundedAmount: pi.RefundedAmount,
+			Refunds:             pi.Refunds,
 		}, nil
 	default:
 		return WebhookUpdate{}, ErrWebhookIgnored
