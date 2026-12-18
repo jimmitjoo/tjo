@@ -173,13 +173,22 @@ func (l *Logger) GetLevel() LogLevel {
 
 // log writes a log entry
 func (l *Logger) log(level LogLevel, message string, fields map[string]interface{}) {
-	l.mu.RLock()
-	if level < l.level {
-		l.mu.RUnlock()
+	if level < l.GetLevel() {
 		return
 	}
-	l.mu.RUnlock()
+	// Caller(2) is the code that called Info, Error and the like.
+	caller := ""
+	if level >= DebugLevel {
+		if _, file, line, ok := runtime.Caller(2); ok {
+			caller = fmt.Sprintf("%s:%d", getShortFile(file), line)
+		}
+	}
+	l.emit(level, message, fields, caller)
+}
 
+// emit writes one entry. The slog handler calls it directly because it knows
+// the caller from the record, which runtime.Caller at a fixed depth does not.
+func (l *Logger) emit(level LogLevel, message string, fields map[string]interface{}, caller string) {
 	entry := LogEntry{
 		Timestamp: time.Now().UTC(),
 		Level:     level.String(),
@@ -212,13 +221,8 @@ func (l *Logger) log(level LogLevel, message string, fields map[string]interface
 	}
 	l.mu.RUnlock()
 
-	// Add caller information for debug and above
 	if level >= DebugLevel {
-		if pc, file, line, ok := runtime.Caller(2); ok {
-			if fn := runtime.FuncForPC(pc); fn != nil {
-				entry.Caller = fmt.Sprintf("%s:%d", getShortFile(file), line)
-			}
-		}
+		entry.Caller = caller
 	}
 
 	l.writeEntry(entry)

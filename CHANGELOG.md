@@ -9,6 +9,18 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Every log line is structured (`#135`)**: the app makes its `Logger` the
+  `log/slog` default, so packages that never see `LoggingService` (jobs,
+  websocket, security, migrations, minio) log through it with their level, and
+  so does anything still calling the standard `log` package, third-party
+  libraries and `log.Printf` in application code included. Job worker failures
+  are now `ERROR` and `WARN` entries with `worker` and `job` fields instead of
+  plain lines. Debug mode no longer mounts chi's `middleware.Logger`: the
+  metrics middleware already logs every request with its request ID. Code that
+  configured the standard `log` package's output itself should configure
+  `LoggingService.Logger` instead, since `slog.SetDefault` takes it over.
+  `logging.Logger.Handler()` returns the `slog.Handler` for anyone who wants
+  their own `*slog.Logger` writing to the same place.
 - **`tjo make auth` database prompt leaves `DATABASE_NAME` empty (`#136`)**:
   selecting a database at the interactive prompt now populates `DATABASE_NAME`
   from `go.mod`'s module name (or directory name) when empty, matching

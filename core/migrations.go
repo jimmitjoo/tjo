@@ -2,7 +2,7 @@
 package core
 
 import (
-	"log"
+	"log/slog"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -27,7 +27,7 @@ func MigrateUp(rootPath, dsn string) error {
 	defer m.Close()
 
 	if err = m.Up(); err != nil {
-		log.Println("Error while migrating up:", err)
+		slog.Error("migrate: could not migrate up", "error", err)
 		return err
 	}
 

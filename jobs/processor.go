@@ -3,7 +3,7 @@ package jobs
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -150,7 +150,7 @@ func (jp *JobProcessor) executeJob(ctx context.Context, job *Job) (err error) {
 	// lock went stale, and the process restarted into the same panic.
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("Job %s (%s) panicked: %v\n%s", job.ID, job.Type, r, debug.Stack())
+			slog.Error("jobs: job panicked", "job", job.ID, "type", job.Type, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			err = fmt.Errorf("panic: %v", r)
 		}
 	}()
@@ -240,7 +240,7 @@ func (jp *JobProcessor) calculateNextRetryTime(job *Job) time.Time {
 
 func (jp *JobProcessor) moveToDeadLetter(job *Job) {
 	if err := jp.deadLetterQueue.Push(job); err != nil {
-		log.Printf("Failed to move job %s to dead letter queue: %v", job.ID, err)
+		slog.Error("jobs: could not move job to the dead letter queue", "job", job.ID, "error", err)
 	} else {
 		jp.emitEvent(EventJobDeadLetter, job, nil, nil)
 	}

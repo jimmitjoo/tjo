@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -254,8 +254,8 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 			// The queue is correct without its index and slow without it, and
 			// an application that cannot start is worse than a slow one. So
 			// this is said loudly, on every start, and is not an error.
-			log.Printf("jobs: could not create index %s, so every poll of %s reads the whole table: %v\nRun this as a role that may:\n%s",
-				o.name, o.indexOn, failed, o.ddl)
+			slog.Warn("jobs: could not create index, so every poll reads the whole table; run the ddl as a role that may",
+				"index", o.name, "table", o.indexOn, "error", failed, "ddl", o.ddl)
 			continue
 		}
 		return fmt.Errorf("jobs: migrate: %w\nIf this role may not create tables, run this once as one that may:\n%s", failed, o.ddl)

@@ -5,7 +5,7 @@ import (
 	"github.com/jimmitjoo/tjo/filesystems"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"log"
+	"log/slog"
 	"path"
 	"strings"
 )
@@ -38,7 +38,7 @@ func (m *Minio) getCredentials() MinioClientInterface {
 	})
 	if err != nil {
 		// Log connection error without sensitive details
-		log.Println("Failed to connect to MinIO storage")
+		slog.Error("minio: could not connect to storage")
 	}
 
 	return client
@@ -56,7 +56,7 @@ func (m *Minio) PutContext(ctx context.Context, fileName, folder string) error {
 	_, err := client.FPutObject(ctx, m.Bucket, path.Join(folder, objectName), fileName, minio.PutObjectOptions{})
 	if err != nil {
 		// Log error without exposing bucket name or internal details
-		log.Printf("Failed to upload file: %s", fileName)
+		slog.Error("minio: could not upload file", "file", fileName)
 		return err
 	}
 
@@ -118,7 +118,7 @@ func (m *Minio) DeleteContext(ctx context.Context, items []string) error {
 		})
 		if err != nil {
 			// Log error without exposing bucket details
-			log.Printf("Failed to remove file: %s", item)
+			slog.Error("minio: could not remove file", "file", item)
 			return err
 		}
 	}
@@ -138,7 +138,7 @@ func (m *Minio) GetContext(ctx context.Context, destination string, items ...str
 		err := client.FGetObject(ctx, m.Bucket, item, path.Join(destination, objectName), minio.GetObjectOptions{})
 		if err != nil {
 			// Log error without exposing bucket details
-			log.Printf("Failed to download file: %s", item)
+			slog.Error("minio: could not download file", "file", item)
 			return err
 		}
 	}
