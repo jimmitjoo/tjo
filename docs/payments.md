@@ -148,7 +148,47 @@ so a rows-only production role boots cleanly once tables exist.
 
 ## Providers
 
-| Provider | Intents | Manual capture | Cancel | Partial refund | Saved methods | Webhooks |
-|---|---|---|---|---|---|---|
-| `stripe` | Yes | Yes | Yes | Yes | Yes | `Stripe-Signature` (`webhook.StripeVerifier`) |
-| `fake` | Yes | Yes | Yes | Yes | Yes | `X-Tjo-Signature` (`webhook.HMACVerifier`) |
+| Provider | Intents | Confirm | FetchIntent | Manual capture | Cancel | Partial refund | Saved methods | Currencies | Webhooks |
+|---|---|---|---|---|---|---|---|---|---|
+| `stripe` | Yes | Yes | Yes | Yes | Yes | Yes (sync) | Yes | Multi-currency | `Stripe-Signature` (`webhook.StripeVerifier`) |
+| `klarna` | Yes (session) | Yes (auth token -> order) | Yes | Yes | Yes | Yes (sync) | No (`ErrUnsupported`) | Multi-currency | HMAC (`webhook.HMACVerifier`) |
+| `swish` | Yes (payment request) | No (`ErrUnsupported`) | Yes | No (`ErrUnsupported`) | Yes | Yes (async callback) | No (`ErrUnsupported`) | `SEK` only | Callback token / custom verifier + mTLS GET verification |
+| `fake` | Yes | Yes | Yes | Yes | Yes | Yes (sync) | Yes | Multi-currency | `X-Tjo-Signature` (`webhook.HMACVerifier`) |
+
+### Klarna Payments
+
+```go
+klarna, err := payments.NewKlarnaDriver(
+    os.Getenv("KLARNA_USERNAME"),
+    os.Getenv("KLARNA_PASSWORD"),
+    payments.WithKlarnaCountryAndLocale("SE", "sv-SE"),
+    payments.WithKlarnaWebhookSecrets(os.Getenv("KLARNA_WEBHOOK_SECRET")),
+)
+```
+
+1. Call `CreateIntent` (passing `Lines` with `TaxRateBP`, `TaxAmount`, and
+   `DiscountAmount`) to open a Klarna Payments session and pass
+   `intent.ClientSecret` (`client_token`) to Klarna's frontend widget.
+2. Once the buyer authorizes, call `mgr.Confirm(ctx, intent.ID,
+   payments.ConfirmRequest{AuthorizationToken: token, Lines: lines})` to place
+   the Klarna order (`ProviderID` updates from `session_id` to `order_id`), then
+   call `Capture`, `Cancel`, `Refund`, or `Reconcile`.
+
+### Swish Commerce
+
+```go
+swish, err := payments.NewSwishDriver(payments.SwishConfig{
+    PayeeAlias:  os.Getenv("SWISH_PAYEE_ALIAS"),
+    CallbackURL: "https://shop.example/webhooks/swish?token=" + url.QueryEscape(cbToken),
+},
+    payments.WithSwishCertPEM(certPEM, keyPEM, caPEM),
+    payments.WithSwishCallbackToken(cbToken),
+)
+```
+
+`CreateIntent` opens a Swish v2 payment request in `SEK` (using
+`CreateIntentRequest.PayerPhone` when provided) and returns
+`PaymentRequestToken` as `intent.ClientSecret`. By default, `ParseWebhook`
+verifies every unsigned Swish callback directly against Swish's mTLS GET API
+before trusting it, stores Swish's bank `paymentReference` on
+`Intent.ProviderReference`, and maps refund callbacks back cleanly.
