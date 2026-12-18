@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -432,12 +433,20 @@ func (h *Handlers) sendPasswordResetLink(user *data.User) {
 	}
 }
 
+type resetStoreEntry struct {
+	once  sync.Once
+	store *auth.SQLResetStore
+}
+
 var (
-	resetStore     *auth.SQLResetStore
-	resetStoreOnce sync.Once
+	resetStoresMu sync.Mutex
+	resetStores   = map[*sql.DB]*resetStoreEntry{}
 )
 
-// ResetTokens returns the reset-token store, preparing its table on first use.
+// ResetTokens returns the reset-token store for this app's database pool,
+// preparing its table on first use. Keyed by *sql.DB so multiple test apps
+// built in one process (for example under go test -count=2) never reuse a
+// closed database handle.
 //
 // The implementation is the framework's rather than this project's, because
 // Consume has to be atomic and that is exactly what an application writing it
@@ -445,13 +454,22 @@ var (
 // it used lets two concurrent requests both see it as unused, and the prize for
 // winning that race is somebody else's account.
 func (h *Handlers) ResetTokens() *auth.SQLResetStore {
-	resetStoreOnce.Do(func() {
-		resetStore = auth.NewSQLResetStore(h.App.Data.DB.Pool, resetDialect(h.App.Config.Database.Type))
-		if err := resetStore.Migrate(context.Background()); err != nil {
+	db := h.App.Data.DB.Pool
+	resetStoresMu.Lock()
+	entry, ok := resetStores[db]
+	if !ok {
+		entry = &resetStoreEntry{}
+		resetStores[db] = entry
+	}
+	resetStoresMu.Unlock()
+
+	entry.once.Do(func() {
+		entry.store = auth.NewSQLResetStore(db, resetDialect(h.App.Config.Database.Type))
+		if err := entry.store.Migrate(context.Background()); err != nil {
 			h.App.Logging.Logger.Error("error preparing the reset token table", map[string]interface{}{"error": err.Error()})
 		}
 	})
-	return resetStore
+	return entry.store
 }
 
 func resetDialect(dbType string) auth.Dialect {
