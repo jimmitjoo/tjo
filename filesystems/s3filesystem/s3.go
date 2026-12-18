@@ -7,6 +7,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -66,8 +68,10 @@ func (s *S3) Put(ctx context.Context, fileName, folder string) error {
 
 	_, err = uploader.Upload(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(s.Bucket),
-		Key:    aws.String(fileName),
-		Body:   file,
+		// folder/<base name>, as MinIO and the local disk store it. The key
+		// used to be fileName itself, the local path of the upload.
+		Key:  aws.String(strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")),
+		Body: file,
 	})
 
 	return err
@@ -209,4 +213,20 @@ func destinationPath(destination, key string) string {
 	return filepath.Join(destination, path.Base(key))
 }
 
-var _ filesystems.FS = (*S3)(nil)
+// TemporaryURL returns a presigned GET for key, valid for ttl, so a private
+// object (an invoice, a download) can be handed to one browser for a while.
+func (s *S3) TemporaryURL(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	req, err := s3.NewPresignClient(s.client()).PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.Bucket),
+		Key:    aws.String(key),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", err
+	}
+	return req.URL, nil
+}
+
+var (
+	_ filesystems.FS            = (*S3)(nil)
+	_ filesystems.TemporaryURLs = (*S3)(nil)
+)

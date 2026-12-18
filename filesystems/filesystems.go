@@ -25,3 +25,10 @@ type Listing struct {
 	Size         float64
 	IsDir        bool
 }
+
+// TemporaryURLs is implemented by a filesystem that can hand out a link to a
+// private file that works for a while: S3 and MinIO presign, the local disk
+// signs a link its own handler serves.
+type TemporaryURLs interface {
+	TemporaryURL(ctx context.Context, key string, ttl time.Duration) (string, error)
+}

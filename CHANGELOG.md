@@ -7,6 +7,23 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- **Local disk, temporary links and an in-memory filesystem (`#161`, `#160`)**:
+  `filesystems/localfs` stores files under a directory through `os.Root`, so
+  no key leaves it, and serves signed temporary URLs from its own handler
+  (403 once expired, by the application's clock). S3 and MinIO gain
+  presigned `TemporaryURL`s, and all three implement
+  `filesystems.TemporaryURLs`. `filesystems/memfs` is a test filesystem whose
+  contents can be read back. See docs/filesystems.md.
+
+### Changed
+
+- **S3 keys follow the folder (`#161`)**: `S3.Put(fileName, folder)` stores
+  `folder/<base name>`, as MinIO and the local disk do. It used the local path
+  of the upload as the key and ignored the folder; objects stored that way
+  keep their old keys.
+
 ### Fixed
 
 - **Logging in to an account that is not activated crashed (`#160`)**:
