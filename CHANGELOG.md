@@ -341,6 +341,15 @@ major version is 0, breaking changes may land in a minor release.
   `backoffice.Options.Location` (UTC when nil), the days the orders' date
   filter means, daylight saving days included. Tested on SQLite,
   PostgreSQL, MySQL and MariaDB.
+- **Generated apps are tested in a real browser (`#250`)**: a `browser` CI job
+  generates an app from every starter, adds `tjo make auth`, starts it with
+  `DEBUG=false` so the production CSP applies, and drives it in headless
+  Chromium through registration, activation by mail, login, logout and a
+  password reset by mail, plus the saas dashboard and the blog's posts. It
+  fails on any CSP violation, console error, or 4xx/5xx for a page, an asset or
+  a link on those pages. Playwright runs through `npx` in CI only; neither the
+  framework nor generated apps gain a dependency. Run it locally with
+  `scripts/browser-e2e/run.sh <template>`.
 
 ### Changed
 
