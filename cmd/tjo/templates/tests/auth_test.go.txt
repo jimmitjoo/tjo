@@ -9,12 +9,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"$APPURL$/data"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
 )
@@ -38,6 +41,8 @@ func authApp(t *testing.T) (*tjotest.App, *Handlers) {
 	r.Post("/register", h.PostUserRegister)
 	r.Get("/login", h.UserLogin)
 	r.Post("/login", h.PostUserLogin)
+	r.Get("/reset-password", h.ResetPasswordForm)
+	r.Post("/reset-password", h.PostResetPassword)
 	return app, h
 }
 
@@ -104,5 +109,53 @@ func TestLoggingIn(t *testing.T) {
 	}
 	if res := login(strongPassword); res.Header.Get("Location") != "/" {
 		t.Fatalf("an active account with the right password went to %q", res.Header.Get("Location"))
+	}
+}
+
+func TestResettingPassword(t *testing.T) {
+	app, h := authApp(t)
+	ctx := context.Background()
+
+	user, err := h.Models.Users.Create(ctx, data.User{
+		FirstName: "Ada", LastName: "Lovelace", Email: "ada@example.com", Password: strongPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Models.Users.Activate(ctx, *user); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := auth.NewResetToken(strconv.Itoa(user.ID), auth.PurposePasswordReset, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ResetTokens().Save(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mismatched confirmation redirects back to /reset-password?token=...
+	// with a mismatch error and leaves the token valid.
+	const newPassword = "new horse battery staple"
+	mismatch := app.Post("/reset-password", url.Values{
+		"token": {rt.PlainText}, "password": {newPassword}, "verify_password": {"other horse battery staple"},
+	})
+	wantLoc := "/reset-password?token=" + url.QueryEscape(rt.PlainText)
+	if mismatch.Code != http.StatusSeeOther || mismatch.Header().Get("Location") != wantLoc {
+		t.Fatalf("mismatch POST /reset-password = %d to %q, want 303 to %q", mismatch.Code, mismatch.Header().Get("Location"), wantLoc)
+	}
+	if page := app.Get(wantLoc).Body.String(); !strings.Contains(page, "do not match") {
+		t.Fatalf("mismatch page missing password mismatch error:\n%s", page)
+	}
+
+	// Submitting the same token with matching passwords resets the password.
+	okRes := app.Post("/reset-password", url.Values{
+		"token": {rt.PlainText}, "password": {newPassword}, "verify_password": {newPassword},
+	})
+	if okRes.Code != http.StatusSeeOther || okRes.Header().Get("Location") != "/login" {
+		t.Fatalf("matching POST /reset-password = %d to %q, want 303 to /login", okRes.Code, okRes.Header().Get("Location"))
+	}
+	if loginRes := app.Post("/login", url.Values{"email": {"ada@example.com"}, "password": {newPassword}}); loginRes.Header().Get("Location") != "/" {
+		t.Fatalf("login with new password went to %q, want /", loginRes.Header().Get("Location"))
 	}
 }

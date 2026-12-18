@@ -785,10 +785,18 @@ func checkHTMLCSP(doc string) []string {
 			continue
 		}
 		hasSrc := false
-		// Parse attributes until unquoted '>'.
+		// Parse attributes until unquoted '>'. Treat Go template actions
+		// ({{...}}) inside start tags as separators so attributes immediately
+		// following an action (e.g. `{{if .X}}onclick="x()"`) are scanned too.
 		for i < n {
 			for i < n && (isHTMLSpace(doc[i]) || doc[i] == '/') {
 				i++
+			}
+			if strings.HasPrefix(doc[i:], "{{") {
+				if end := strings.Index(doc[i+2:], "}}"); end >= 0 {
+					i += 2 + end + 2
+					continue
+				}
 			}
 			if i >= n || doc[i] == '>' {
 				if i < n {
@@ -797,7 +805,7 @@ func checkHTMLCSP(doc string) []string {
 				break
 			}
 			aStart := i
-			for i < n && !isHTMLSpace(doc[i]) && doc[i] != '=' && doc[i] != '>' && doc[i] != '/' {
+			for i < n && !isHTMLSpace(doc[i]) && doc[i] != '=' && doc[i] != '>' && doc[i] != '/' && !strings.HasPrefix(doc[i:], "{{") {
 				i++
 			}
 			attrName := strings.ToLower(doc[aStart:i])
@@ -908,6 +916,7 @@ func TestCheckHTMLCSPEdgeCases(t *testing.T) {
 		{"tab-split javascript:", "<a href=\"java\tscript:x()\">", true},
 		{"inline style attribute", `<div style="color:red">`, true},
 		{"inline <style> block", `<style>.a{}</style>`, true},
+		{"handler after template action", `<button {{if .Confirm}}onclick="return confirm('x')">`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
