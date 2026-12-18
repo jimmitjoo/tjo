@@ -33,27 +33,28 @@ import (
 const testStripeWebhookSecret = "whsec_test_saas_billing_secret"
 
 type fakeStripeServer struct {
-	mu                 sync.Mutex
-	server             *httptest.Server
-	customerCalls      int
-	createCalls        int
-	offSessionCalls    int
-	confirmCalls       int
-	cancelCalls        int
-	attachCalls        int
-	refundCalls        int
-	lastCustomer       string
-	lastMethod         string
-	lastReturnURL      string
-	lastSetupFuture    string
-	lastOffSession     string
-	lastConfirmFlag    string
-	nextCustomer       int
-	nextIntent         int
-	nextRefund         int
+	mu                    sync.Mutex
+	server                *httptest.Server
+	customerCalls         int
+	createCalls           int
+	offSessionCalls       int
+	confirmCalls          int
+	cancelCalls           int
+	attachCalls           int
+	refundCalls           int
+	lastCustomer          string
+	lastMethod            string
+	lastReturnURL         string
+	lastSetupFuture       string
+	lastOffSession        string
+	lastConfirmFlag       string
+	nextCustomer          int
+	nextIntent            int
+	nextRefund            int
 	confirmMode           string // "", "decline", "3ds"
-	offSessionMode        string // "", "decline", "processing", "500_charged"
+	offSessionMode        string // "", "decline", "processing", "500_charged", "429"
 	onOffSession          func() // optional hook invoked before answering off-session create
+	beforeOffSessionResp  func(piID, metaKey string)
 	failNextRefund500     bool
 	missingCustomers      map[string]bool
 	customerIdemKeys      []string
@@ -154,6 +155,7 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 					fs.intents[id] = map[string]any{
 						"id":              id,
 						"object":          "payment_intent",
+						"customer":        cus,
 						"amount":          amount,
 						"amount_received": amount,
 						"currency":        currency,
@@ -175,24 +177,32 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 				obj := map[string]any{
 					"id":              id,
 					"object":          "payment_intent",
+					"customer":        cus,
 					"amount":          amount,
 					"amount_received": received,
 					"currency":        currency,
 					"status":          status,
 					"payment_method":  r.FormValue("payment_method"),
 					"client_secret":   id + "_secret_xyz",
+					"metadata":        map[string]string{"tjo_idempotency_key": fs.lastOffSessionMetaKey},
 				}
 				fs.intents[id] = obj
 				if idem != "" {
 					fs.intentsByIdem[idem] = obj
 				}
+				beforeResp := fs.beforeOffSessionResp
+				metaKey := fs.lastOffSessionMetaKey
 				fs.mu.Unlock()
+				if beforeResp != nil {
+					beforeResp(id, metaKey)
+				}
 				_ = json.NewEncoder(w).Encode(obj)
 				return
 			}
 			obj := map[string]any{
 				"id":              id,
 				"object":          "payment_intent",
+				"customer":        cus,
 				"amount":          amount,
 				"amount_received": int64(0),
 				"currency":        currency,
@@ -237,6 +247,22 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 				"currency":       "usd",
 				"status":         "succeeded",
 				"payment_intent": r.FormValue("payment_intent"),
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents":
+			cusFilter := r.URL.Query().Get("customer")
+			fs.mu.Lock()
+			var data []map[string]any
+			for _, obj := range fs.intents {
+				if cusFilter == "" || obj["customer"] == cusFilter {
+					data = append(data, obj)
+				}
+			}
+			fs.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object":   "list",
+				"data":     data,
+				"has_more": false,
 			})
 
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/payment_intents/"):
@@ -1801,10 +1827,11 @@ func TestCustomerIdempotencyKeyIsUniqueAcrossDatabases(t *testing.T) {
 
 // Regression (#236 Blocker G): an off-session create rejected with 429 before
 // reaching Stripe must NOT wedge the team in past_due: once Stripe recovers,
-// SyncPendingActivations / Reconcile replays the idempotent create and either
-// activates the subscription or (on decline) unblocks Subscribe and Cancel.
+// read-only Reconcile confirms nothing was created, clears pending_intent_id,
+// and unblocks Subscribe, Switch to Free, and Cancel without ever sending a
+// surprise charge.
 func TestOffSessionRenewal429RecoversAndDeclineUnblocks(t *testing.T) {
-	t.Run("429_then_succeeds", func(t *testing.T) {
+	t.Run("429_then_unblocks_checkout_without_surprise_charge", func(t *testing.T) {
 		stripeSrv := newFakeStripeServer(t)
 		app, h, models, team := setupBillingApp(t, stripeSrv)
 		ctx := context.Background()
@@ -1827,18 +1854,28 @@ func TestOffSessionRenewal429RecoversAndDeclineUnblocks(t *testing.T) {
 
 		stripeSrv.mu.Lock()
 		stripeSrv.offSessionMode = ""
+		beforeCalls := stripeSrv.offSessionCalls
 		stripeSrv.mu.Unlock()
 		app.Travel(time.Hour)
 		if _, err := h.ExpireOverdue(ctx); err != nil {
 			t.Fatalf("recovery ExpireOverdue: %v", err)
 		}
+		stripeSrv.mu.Lock()
+		afterCalls := stripeSrv.offSessionCalls
+		stripeSrv.mu.Unlock()
+		if afterCalls != beforeCalls {
+			t.Fatalf("read-only Reconcile sent off-session charge: %d -> %d", beforeCalls, afterCalls)
+		}
 		sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
-		if sub.Status != string(data.SubStatusActive) || !sub.IsProAt(app.Now()) || sub.PendingIntentID != "" {
-			t.Fatalf("after 429 recovery sweep: sub=%+v, want active Pro with empty pending", sub)
+		if sub.Status != string(data.SubStatusPastDue) || sub.PendingIntentID != "" {
+			t.Fatalf("after 429 recovery sweep: sub=%+v, want past_due with empty pending (unblocked)", sub)
+		}
+		if code, subOut := subscribeJSON(t, app, "pro", "g-429-retry-checkout"); code != http.StatusOK {
+			t.Fatalf("subscribe after 429 unblock = %d %v, want 200", code, subOut)
 		}
 	})
 
-	t.Run("429_then_decline_unblocks_cancel_and_checkout", func(t *testing.T) {
+	t.Run("429_then_cancel_unblocks_without_charging", func(t *testing.T) {
 		stripeSrv := newFakeStripeServer(t)
 		app, h, models, team := setupBillingApp(t, stripeSrv)
 		ctx := context.Background()
@@ -1860,10 +1897,17 @@ func TestOffSessionRenewal429RecoversAndDeclineUnblocks(t *testing.T) {
 		_, _ = h.ExpireOverdue(ctx)
 
 		stripeSrv.mu.Lock()
-		stripeSrv.offSessionMode = "decline"
+		stripeSrv.offSessionMode = ""
+		beforeCalls := stripeSrv.offSessionCalls
 		stripeSrv.mu.Unlock()
 		if c := cancelJSON(t, app); c != http.StatusOK {
-			t.Fatalf("cancel after 429->decline = %d, want 200 (not wedged 409)", c)
+			t.Fatalf("cancel after 429 = %d, want 200 (not wedged 409)", c)
+		}
+		stripeSrv.mu.Lock()
+		afterCalls := stripeSrv.offSessionCalls
+		stripeSrv.mu.Unlock()
+		if afterCalls != beforeCalls {
+			t.Fatalf("cancel sent off-session charge: %d -> %d", beforeCalls, afterCalls)
 		}
 		sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
 		if sub.Status != string(data.SubStatusCanceled) || sub.PendingIntentID != "" {
@@ -1963,4 +2007,204 @@ func TestStagePendingRenewalRollsBackOnConcurrentPlanSwitchAndRefundsOnSettle(t 
 			}
 		})
 	}
+}
+
+// Regression (#236 H1, H2, H3, H5):
+//   - H1: Cancel or Switch to Free with an unsent 429 pending renewal must
+//     NEVER send an off-session charge for the old plan.
+//   - H2: A plain member viewing GET /team/{team}/billing must NEVER send an
+//     off-session charge.
+//   - H3: Reconciling a 500-charged renewal whose webhook was lost must find
+//     and adopt the existing PaymentIntent read-only (never issuing a second
+//     charge even after 24h).
+//   - H5: A payment_intent.succeeded webhook that arrives before the
+//     off-session CreateIntent HTTP response returns must NOT refund the
+//     normal renewal.
+func TestOffSessionReconcileIsReadOnlyAndWebhookBeforeResponseSafe(t *testing.T) {
+	t.Run("H1_cancel_and_free_never_charge", func(t *testing.T) {
+		for _, action := range []string{"cancel", "free"} {
+			t.Run(action, func(t *testing.T) {
+				stripeSrv := newFakeStripeServer(t)
+				app, h, models, team := setupBillingApp(t, stripeSrv)
+				ctx := context.Background()
+				app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+				loginAs(t, app, 1)
+				_, out := subscribeJSON(t, app, "pro", "h1-"+action)
+				in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+				_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+					`{"id":"evt_h1_%s","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_h1"}}}`,
+					action, in1.ProviderID,
+				)))
+				waitWebhookProcessed(t, app.Data.DB.Pool, "evt_h1_"+action)
+
+				stripeSrv.mu.Lock()
+				stripeSrv.offSessionMode = "429"
+				stripeSrv.mu.Unlock()
+				app.Travel(32 * 24 * time.Hour)
+				_, _ = h.ExpireOverdue(ctx)
+
+				stripeSrv.mu.Lock()
+				stripeSrv.offSessionMode = ""
+				beforeCalls := stripeSrv.offSessionCalls
+				stripeSrv.mu.Unlock()
+
+				var code int
+				if action == "cancel" {
+					code = cancelJSON(t, app)
+				} else {
+					code, _ = subscribeJSON(t, app, "free", "")
+				}
+				stripeSrv.mu.Lock()
+				afterCalls := stripeSrv.offSessionCalls
+				stripeSrv.mu.Unlock()
+				if code != http.StatusOK {
+					t.Fatalf("%s returned %d, want 200", action, code)
+				}
+				if afterCalls != beforeCalls {
+					t.Fatalf("%s triggered off-session charge: calls %d -> %d", action, beforeCalls, afterCalls)
+				}
+				sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+				if action == "cancel" && sub.Status != string(data.SubStatusCanceled) {
+					t.Fatalf("after cancel: sub=%+v, want canceled", sub)
+				}
+				if action == "free" && sub.Status != string(data.SubStatusFree) {
+					t.Fatalf("after free: sub=%+v, want free", sub)
+				}
+			})
+		}
+	})
+
+	t.Run("H2_member_get_billing_never_charges", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, models, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		loginAs(t, app, 1)
+		_, out := subscribeJSON(t, app, "pro", "h2-init")
+		in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_h2_init","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_h2"}}}`,
+			in1.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_h2_init")
+
+		stripeSrv.mu.Lock()
+		stripeSrv.offSessionMode = "429"
+		stripeSrv.mu.Unlock()
+		app.Travel(32 * 24 * time.Hour)
+		_, _ = h.ExpireOverdue(ctx)
+
+		stripeSrv.mu.Lock()
+		stripeSrv.offSessionMode = ""
+		beforeCalls := stripeSrv.offSessionCalls
+		stripeSrv.mu.Unlock()
+
+		if err := models.Teams.AddMember(ctx, team.ID, 2, "member"); err != nil {
+			t.Fatal(err)
+		}
+		loginAs(t, app, 2)
+		res := app.Do(httptest.NewRequest(http.MethodGet, "/team/acme/billing", nil))
+		if res.Code != http.StatusOK {
+			t.Fatalf("member GET /billing = %d, want 200", res.Code)
+		}
+		stripeSrv.mu.Lock()
+		afterCalls := stripeSrv.offSessionCalls
+		stripeSrv.mu.Unlock()
+		if afterCalls != beforeCalls {
+			t.Fatalf("member GET /billing triggered off-session charge: calls %d -> %d", beforeCalls, afterCalls)
+		}
+	})
+
+	t.Run("H3_lost_webhook_reconciled_read_only_without_second_charge", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, models, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		loginAs(t, app, 1)
+		_, out := subscribeJSON(t, app, "pro", "h3-init")
+		in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_h3_init","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_h3"}}}`,
+			in1.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_h3_init")
+
+		stripeSrv.mu.Lock()
+		stripeSrv.offSessionMode = "500_charged"
+		stripeSrv.mu.Unlock()
+		app.Travel(32 * 24 * time.Hour)
+		_, _ = h.ExpireOverdue(ctx)
+
+		// Advance past 24h and clear Stripe's idempotency cache (simulating 24h expiry).
+		app.Travel(25 * time.Hour)
+		stripeSrv.mu.Lock()
+		stripeSrv.offSessionMode = ""
+		stripeSrv.intentsByIdem = make(map[string]map[string]any)
+		beforeCalls := stripeSrv.offSessionCalls
+		firstPI := stripeSrv.lastOffSessionPI
+		stripeSrv.mu.Unlock()
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("post-24h ExpireOverdue: %v", err)
+		}
+		stripeSrv.mu.Lock()
+		afterCalls := stripeSrv.offSessionCalls
+		stripeSrv.mu.Unlock()
+		if afterCalls != beforeCalls {
+			t.Fatalf("post-24h Reconcile issued a second off-session POST: calls %d -> %d", beforeCalls, afterCalls)
+		}
+		sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+		if sub.Status != string(data.SubStatusActive) || !sub.IsProAt(app.Now()) {
+			t.Fatalf("after read-only Reconcile: sub=%+v, want active Pro", sub)
+		}
+		activeIn, _ := h.Payments.GetIntent(ctx, sub.ActiveIntentID)
+		if activeIn.ProviderID != firstPI {
+			t.Fatalf("active intent ProviderID = %q, want original %q", activeIn.ProviderID, firstPI)
+		}
+	})
+
+	t.Run("H5_webhook_before_response_does_not_refund_good_renewal", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, models, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		loginAs(t, app, 1)
+		_, out := subscribeJSON(t, app, "pro", "h5-init")
+		in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+		_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+			`{"id":"evt_h5_init","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_h5"}}}`,
+			in1.ProviderID,
+		)))
+		waitWebhookProcessed(t, app.Data.DB.Pool, "evt_h5_init")
+
+		stripeSrv.mu.Lock()
+		stripeSrv.beforeOffSessionResp = func(piID, metaKey string) {
+			payload := []byte(fmt.Sprintf(
+				`{"id":"evt_h5_fast","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_h5","metadata":{"tjo_idempotency_key":%q}}}}`,
+				piID, metaKey,
+			))
+			_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, payload)
+			waitWebhookProcessed(t, app.Data.DB.Pool, "evt_h5_fast")
+		}
+		stripeSrv.mu.Unlock()
+
+		app.Travel(32 * 24 * time.Hour)
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("ExpireOverdue: %v", err)
+		}
+		stripeSrv.mu.Lock()
+		refunds := stripeSrv.refundCalls
+		stripeSrv.mu.Unlock()
+		if refunds != 0 {
+			t.Fatalf("normal renewal with fast webhook was refunded: refundCalls = %d, want 0", refunds)
+		}
+		sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+		if sub.Status != string(data.SubStatusActive) || !sub.IsProAt(app.Now()) {
+			t.Fatalf("after fast-webhook renewal: sub=%+v, want active Pro", sub)
+		}
+	})
 }

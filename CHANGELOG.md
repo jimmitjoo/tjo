@@ -41,9 +41,11 @@ major version is 0, breaking changes may land in a minor release.
   - Off-session `CreateIntent` pre-reserves a local `pending:<id>` row with
     `confirm_attempted=1` and echoes `metadata[tjo_idempotency_key]` before
     calling Stripe so an ambiguous 5xx/timeout/429/409 still leaves a local row
-    that either a `payment_intent.succeeded` webhook or `Manager.Reconcile`
-    (replaying the `create:` idempotency key) resolves cleanly. Klarna and
-    Swish fail closed with `ErrUnsupported` on `OffSession: true`.
+    that either a `payment_intent.succeeded` webhook or read-only
+    `Manager.Reconcile` (via `GET /v1/payment_intents` by customer and
+    `metadata[tjo_idempotency_key]`, never issuing a new charge) resolves
+    cleanly. Klarna and Swish fail closed with `ErrUnsupported` on
+    `OffSession: true`.
   - The SaaS starter (`tjo new -t saas`) creates a real Stripe Customer
     (`cus_...`) per team with a per-database random idempotency key (and
     CAS-recreates stale customers on `resource_missing`), passes

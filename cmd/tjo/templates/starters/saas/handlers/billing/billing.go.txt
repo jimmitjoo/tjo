@@ -1129,10 +1129,11 @@ func (h *Handlers) tryAutoRenew(ctx context.Context, sub *data.Subscription, now
 		Description:    fmt.Sprintf("%s plan renewal for team %d", plan.Name, sub.TeamID),
 		IdempotencyKey: renewalKey,
 		Metadata: map[string]string{
-			"team_id": strconv.Itoa(sub.TeamID),
-			"plan_id": plan.ID,
-			"renewal": "true",
-			"period":  periodKey,
+			"team_id":               strconv.Itoa(sub.TeamID),
+			"plan_id":               plan.ID,
+			"renewal":               "true",
+			"period":                periodKey,
+			"base_active_intent_id": sub.ActiveIntentID,
 		},
 	})
 	if err != nil {
@@ -1208,9 +1209,14 @@ func (h *Handlers) tryAutoRenew(ctx context.Context, sub *data.Subscription, now
 		// switched to another plan / re-subscribed with a new active_intent_id):
 		// refund this superseded renewal charge automatically (and retry on
 		// subsequent sweeps if transient) and NEVER fall through to past_due.
-		// Exclude cur.ActiveIntentID == intent.ID so a stale snapshot never
-		// refunds a renewal that was already applied and later canceled.
-		if cur.ActiveIntentID != intent.ID {
+		// Exclude a renewal that was already applied by another sweep and later
+		// canceled (status=canceled with current_period_end already past the
+		// pre-renewal period), while still refunding concurrent plan switches
+		// whose new subscription has its own active_intent_id and period end.
+		canceledAfterApplied := cur.Status == string(data.SubStatusCanceled) &&
+			sub.CurrentPeriodEnd != nil && cur.CurrentPeriodEnd != nil &&
+			cur.CurrentPeriodEnd.After(*sub.CurrentPeriodEnd)
+		if cur.ActiveIntentID != intent.ID && !canceledAfterApplied {
 			if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
 				Reason:         "requested_by_customer",
 				IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
@@ -1323,19 +1329,26 @@ func (h *Handlers) activatePendingIntent(ctx context.Context, intent *payments.I
 	sub, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// If an off-session renewal settled AFTER it was superseded by a
-			// concurrent plan switch, cancel, or resubscribe (so it was never
-			// staged as pending_intent_id and is not active_intent_id), refund
-			// it automatically so the customer is never charged for an unused
-			// renewal (#236 B2).
+			// If an off-session renewal settled AFTER it was provably superseded
+			// by a concurrent cancel, downgrade to free, or paid plan switch
+			// (replacing base_active_intent_id), refund it automatically. When
+			// active_intent_id still equals base_active_intent_id on an active
+			// subscription (e.g. a fast webhook arriving before CreateIntent's
+			// HTTP response returns), do NOT refund (#236 H5).
 			if intent.Metadata["renewal"] == "true" {
 				if teamID := parseTeamIDFromReference(intent.Reference); teamID > 0 {
 					if cur, curErr := h.Models.Subscriptions.GetByTeam(ctx, teamID); curErr == nil && cur.ActiveIntentID != intent.ID {
-						if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
-							Reason:         "requested_by_customer",
-							IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
-						}); refErr != nil {
-							h.logError("billing: refund superseded async renewal", refErr)
+						baseActive := intent.Metadata["base_active_intent_id"]
+						superseded := cur.Status == string(data.SubStatusCanceled) ||
+							cur.Status == string(data.SubStatusFree) ||
+							(baseActive != "" && cur.ActiveIntentID != baseActive)
+						if superseded {
+							if _, refErr := h.Payments.Refund(context.WithoutCancel(ctx), intent.ID, payments.RefundRequest{
+								Reason:         "requested_by_customer",
+								IdempotencyKey: "refund-canceled-renewal:" + intent.ID,
+							}); refErr != nil {
+								h.logError("billing: refund superseded async renewal", refErr)
+							}
 						}
 					}
 				}

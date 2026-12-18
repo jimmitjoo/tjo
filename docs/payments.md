@@ -139,9 +139,12 @@ off-session renewals:
 3. For scheduled renewals, call `CreateIntent` with `CustomerID`, `MethodID`,
    and `OffSession: true` (or `Confirm` with `OffSession: true`). `Manager`
    pre-reserves the local intent row before calling the provider and attaches
-   `metadata[tjo_idempotency_key]` so an ambiguous 5xx/timeout/409 still leaves
-   a durable local row that the settlement webhook adopts. Klarna and Swish
-   fail closed with `payments.ErrUnsupported` when `OffSession` is set.
+   `metadata[tjo_idempotency_key]` so an ambiguous 5xx/timeout/429/409 still
+   leaves a durable local row that the settlement webhook or a strictly
+   read-only `mgr.Reconcile` (`GET /v1/payment_intents?customer=...`, never
+   replaying `POST`) can adopt or mark `failed` once confirmed absent. Klarna
+   and Swish fail closed with `payments.ErrUnsupported` when `OffSession` is
+   set.
 4. Use `mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep
    to retry any refund whose initial attempt hit an ambiguous error.
 

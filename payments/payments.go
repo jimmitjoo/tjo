@@ -312,6 +312,16 @@ type intentAwareFetcher interface {
 	FetchIntentState(ctx context.Context, intent *Intent) (ProviderIntent, error)
 }
 
+// pendingIntentFinder is an optional read-only Driver capability used by
+// Manager.Reconcile to resolve an off-session pending:<id> placeholder whose
+// initial CreateIntent call failed with an ambiguous error (429, 5xx, timeout).
+// Implementations MUST be strictly read-only (never create or charge an intent)
+// and set confirmedAbsent=true only when the provider exhaustively confirms no
+// matching intent exists.
+type pendingIntentFinder interface {
+	FindPendingIntent(ctx context.Context, intent *Intent) (pi *ProviderIntent, confirmedAbsent bool, err error)
+}
+
 // trackedRefundDriver is an optional Driver capability for providers with
 // single-use refund instruction UUIDs (such as Swish) so Manager persists every
 // attempted UUID and enforces a settle window before advancing generations or
@@ -673,9 +683,18 @@ func (m *Manager) CreateIntent(ctx context.Context, driverName string, req Creat
 				failCancel()
 				return nil, err
 			}
-			// Ambiguous error (5xx, timeout, 429, 409 idempotency_key_in_use): keep
-			// the reserved pending row and return it alongside err so callers can
-			// stage it and webhooks or Reconcile can resolve it safely.
+			// Ambiguous error (5xx, timeout, 429, 409 idempotency_key_in_use):
+			// if a fast webhook already adopted and succeeded the reserved row
+			// before the error returned, return that authoritative intent.
+			// Otherwise keep the pending placeholder and return the latest row
+			// alongside err so callers can stage it and webhooks or read-only
+			// Reconcile can resolve it safely.
+			if cur, getErr := m.GetIntent(context.WithoutCancel(ctx), reserved.ID); getErr == nil && cur != nil {
+				if cur.Status == StatusSucceeded {
+					return cur, nil
+				}
+				return cur, err
+			}
 			return cloneIntent(reserved), err
 		}
 		updated, upErr := m.completePendingOffSessionIntent(ctx, driverName, reserved, placeholderPID, req.MethodID, pi)
@@ -1069,71 +1088,56 @@ func (m *Manager) Reconcile(ctx context.Context, intentID string) (*Intent, erro
 		return nil, err
 	}
 	if strings.HasPrefix(intent.ProviderID, pendingIntentPrefix) {
-		// Reconcile an off-session create whose earlier call hit an ambiguous
-		// error (429, 5xx, timeout, or network error) by replaying the exact
-		// same "create:<key>" idempotency key. Within Stripe's 24h window this
-		// replays any already-created PaymentIntent without double-charging,
-		// executes an unsent request once, or transitions to failed when the
-		// provider definitively rejects it (#236).
+		// Reconcile is strictly read-only: never replay POST /v1/payment_intents
+		// on an unresolved pending:<id> placeholder (which would trigger an
+		// off-session charge during Cancel/Switch/GET /billing or double-charge
+		// after Stripe's 24h idempotency window). Instead, ask the driver to
+		// look up any provider-side intent carrying our tjo_idempotency_key
+		// metadata (#236).
 		if intent.Status == StatusFailed || intent.Status == StatusCanceled || m.isConfirmInFlight(intent.ID) {
 			return intent, nil
 		}
-		providerMethodID, err := m.resolveMethodID(ctx, intent.Provider, intent.MethodID)
-		if err != nil {
-			return nil, err
+		finder, ok := d.(pendingIntentFinder)
+		if !ok {
+			return intent, nil
 		}
-		meta := cloneMap(intent.Metadata)
-		if meta == nil {
-			meta = make(map[string]string, 1)
+		pi, confirmedAbsent, findErr := finder.FindPendingIntent(ctx, intent)
+		if findErr != nil {
+			return intent, findErr
 		}
-		if _, exists := meta["tjo_idempotency_key"]; !exists {
-			meta["tjo_idempotency_key"] = intent.IdempotencyKey
+		if pi != nil && pi.ProviderID != "" {
+			prev := intent.Status
+			updated, upErr := m.completePendingOffSessionIntent(ctx, intent.Provider, intent, intent.ProviderID, intent.MethodID, *pi)
+			if upErr != nil {
+				return updated, upErr
+			}
+			if updated.Status != prev || updated.ProviderID != intent.ProviderID {
+				m.emit(context.WithoutCancel(ctx), Event{Type: "intent.updated", PreviousStatus: prev, Intent: cloneIntent(updated)})
+			}
+			return updated, nil
 		}
-		driverReq := CreateIntentRequest{
-			Amount:         intent.Amount,
-			CaptureMode:    intent.CaptureMode,
-			CustomerID:     intent.CustomerID,
-			MethodID:       intent.MethodID,
-			OffSession:     true,
-			Reference:      intent.Reference,
-			Description:    intent.Description,
-			IdempotencyKey: "create:" + intent.IdempotencyKey,
-			Metadata:       meta,
-		}
-		m.beginConfirm(intent.ID)
-		pi, createErr := d.CreateIntent(ctx, driverReq, providerMethodID)
-		m.endConfirm(intent.ID)
-		if createErr != nil {
-			if isPermanentProviderError(createErr) || errors.Is(createErr, ErrUnsupported) {
-				failCtx, failCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer failCancel()
-				prev := intent.Status
-				_, _ = m.db.ExecContext(failCtx, m.rebind(`
-					UPDATE tjo_payment_intents
-					SET status = ?, failure_message = ?, updated_at = ?
-					WHERE id = ? AND status = 'pending' AND provider_id = ?`),
-					string(StatusFailed), createErr.Error(), m.clock(), intent.ID, intent.ProviderID,
-				)
-				updated, getErr := m.GetIntent(failCtx, intent.ID)
-				if getErr != nil {
-					return nil, getErr
-				}
-				if updated.Status != prev {
+		if confirmedAbsent && !m.isConfirmInFlight(intent.ID) {
+			failCtx, failCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer failCancel()
+			prev := intent.Status
+			res, execErr := m.db.ExecContext(failCtx, m.rebind(`
+				UPDATE tjo_payment_intents
+				SET status = ?, failure_message = ?, updated_at = ?
+				WHERE id = ? AND status = 'pending' AND provider_id = ?`),
+				string(StatusFailed), "off-session intent not created at provider", m.clock(), intent.ID, intent.ProviderID,
+			)
+			updated, getErr := m.GetIntent(failCtx, intent.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if execErr == nil {
+				if n, _ := res.RowsAffected(); n > 0 && updated.Status != prev {
 					m.emit(failCtx, Event{Type: "intent.updated", PreviousStatus: prev, Intent: cloneIntent(updated)})
 				}
-				return updated, nil
 			}
-			return intent, createErr
+			return updated, nil
 		}
-		prev := intent.Status
-		updated, upErr := m.completePendingOffSessionIntent(ctx, intent.Provider, intent, intent.ProviderID, intent.MethodID, pi)
-		if upErr != nil {
-			return updated, upErr
-		}
-		if updated.Status != prev || updated.ProviderID != intent.ProviderID {
-			m.emit(context.WithoutCancel(ctx), Event{Type: "intent.updated", PreviousStatus: prev, Intent: cloneIntent(updated)})
-		}
-		return updated, nil
+		return intent, nil
 	}
 	var pi ProviderIntent
 	if iaf, ok := d.(intentAwareFetcher); ok {

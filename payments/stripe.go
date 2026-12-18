@@ -155,12 +155,12 @@ func fromStripeAmount(stripeAmt int64, currency string) int64 {
 }
 
 type stripePaymentIntent struct {
-	ID               string          `json:"id"`
-	Status           string          `json:"status"`
-	Amount           int64           `json:"amount"`
-	AmountReceived   int64           `json:"amount_received"`
-	AmountCapturable int64           `json:"amount_capturable"`
-	Currency         string          `json:"currency"`
+	ID               string            `json:"id"`
+	Status           string            `json:"status"`
+	Amount           int64             `json:"amount"`
+	AmountReceived   int64             `json:"amount_received"`
+	AmountCapturable int64             `json:"amount_capturable"`
+	Currency         string            `json:"currency"`
 	ClientSecret     string            `json:"client_secret"`
 	PaymentMethod    json.RawMessage   `json:"payment_method"`
 	Metadata         map[string]string `json:"metadata"`
@@ -361,6 +361,58 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 		}
 	}
 	return out, nil
+}
+
+// FindPendingIntent performs a strictly read-only lookup for an unresolved
+// off-session pending:<id> intent by listing the customer's PaymentIntents
+// (GET /v1/payment_intents?customer=...&limit=100, which is strongly consistent
+// and works beyond Stripe's 24h idempotency window) and matching
+// metadata[tjo_idempotency_key]. It returns confirmedAbsent=true only when the
+// customer's PaymentIntent list is exhausted without a match (#236).
+func (d *StripeDriver) FindPendingIntent(ctx context.Context, intent *Intent) (*ProviderIntent, bool, error) {
+	if intent == nil {
+		return nil, false, nil
+	}
+	cusID := strings.TrimSpace(intent.CustomerID)
+	key := strings.TrimSpace(intent.IdempotencyKey)
+	if cusID == "" || key == "" {
+		return nil, false, nil
+	}
+	const maxPages = 5
+	startingAfter := ""
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{}
+		q.Set("customer", cusID)
+		q.Set("limit", "100")
+		if startingAfter != "" {
+			q.Set("starting_after", startingAfter)
+		}
+		var listResp struct {
+			Data    []stripePaymentIntent `json:"data"`
+			HasMore bool                  `json:"has_more"`
+		}
+		if err := d.doForm(ctx, http.MethodGet, "/v1/payment_intents?"+q.Encode(), nil, "", &listResp); err != nil {
+			return nil, false, err
+		}
+		for i := range listResp.Data {
+			item := listResp.Data[i]
+			if item.Metadata != nil && item.Metadata["tjo_idempotency_key"] == key {
+				mapped := mapStripeIntent(item)
+				return &mapped, false, nil
+			}
+		}
+		if !listResp.HasMore {
+			return nil, true, nil
+		}
+		if len(listResp.Data) == 0 {
+			return nil, false, nil
+		}
+		startingAfter = listResp.Data[len(listResp.Data)-1].ID
+		if startingAfter == "" {
+			return nil, false, nil
+		}
+	}
+	return nil, false, nil
 }
 
 func (d *StripeDriver) Capture(ctx context.Context, providerIntentID string, amount *money.Money, idempotencyKey string) (ProviderIntent, error) {

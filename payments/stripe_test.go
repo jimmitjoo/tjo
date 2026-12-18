@@ -346,13 +346,13 @@ func TestStripeCustomerSetupFutureUsageAndOffSession(t *testing.T) {
 	const webhookSecret = "whsec_test_offsession"
 
 	var (
-		mu              sync.Mutex
-		customerCalls   int
-		lastCustIdem    string
-		createForms     []map[string]string
-		confirmForms    []map[string]string
-		attachCalls     int
-		nextPI          int
+		mu            sync.Mutex
+		customerCalls int
+		lastCustIdem  string
+		createForms   []map[string]string
+		confirmForms  []map[string]string
+		attachCalls   int
+		nextPI        int
 	)
 	stripeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
@@ -664,44 +664,53 @@ func TestKlarnaAndSwishRejectOffSession(t *testing.T) {
 	}
 }
 
-// Regression (#236 Blocker G): when an off-session CreateIntent never reached
-// Stripe (e.g. 429 rate limit or network error), Reconcile on the reserved
-// pending:<id> row must re-POST CreateIntent with the exact same
-// Idempotency-Key ("create:<key>") so Stripe either replays a saved charge
-// (within 24h) or executes/declines it cleanly instead of wedging the row.
+// Regression (#236 Blocker G, H1-H4): Reconcile on a pre-reserved pending:<id>
+// off-session intent must be strictly read-only via GET /v1/payment_intents
+// (never issuing POST /v1/payment_intents):
+//   - when Stripe already created the intent (e.g. 500 + lost webhook, even
+//     past the 24h idempotency window), Reconcile finds and adopts it;
+//   - when Stripe never received the request (429 / network error) and
+//     has_more=false, Reconcile marks it failed and unblocks Cancel;
+//   - when has_more=true across the page cap, Reconcile fails safe (keeps pending).
 func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 	for _, eng := range testEngines(t) {
 		t.Run(eng.name, func(t *testing.T) {
 			var (
-				mu       sync.Mutex
-				mode     = "429"
-				idemKeys []string
+				mu        sync.Mutex
+				postMode  = "500"
+				postCalls int
+				listData  []map[string]any
+				listMore  bool
 			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_ = r.ParseForm()
 				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents":
 					mu.Lock()
-					m := mode
-					idemKeys = append(idemKeys, r.Header.Get("Idempotency-Key"))
+					postCalls++
+					m := postMode
 					mu.Unlock()
-					switch m {
-					case "429":
+					if m == "429" {
 						w.WriteHeader(http.StatusTooManyRequests)
 						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "rate_limit", "message": "too many requests"}})
-					case "succeed":
-						_ = json.NewEncoder(w).Encode(map[string]any{
-							"id": "pi_reconciled_429", "status": "succeeded",
-							"amount": 4900, "amount_received": 4900, "currency": "usd",
-							"payment_method": "pm_g",
-						})
-					case "decline":
-						w.WriteHeader(http.StatusPaymentRequired)
-						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "card_error", "code": "card_declined", "message": "declined"}})
+						return
 					}
-					return
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "api_error", "message": "500 after charge"}})
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents":
+					mu.Lock()
+					data := append([]map[string]any(nil), listData...)
+					more := listMore
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"object":   "list",
+						"data":     data,
+						"has_more": more,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
 				}
-				w.WriteHeader(http.StatusNotFound)
 			}))
 			defer srv.Close()
 
@@ -725,53 +734,90 @@ func TestOffSessionPendingReconcileResolves429AndDecline(t *testing.T) {
 			}
 			ctx := context.Background()
 
-			// Case 1: 429 -> Reconcile replays same Idempotency-Key and succeeds.
+			// Case 1: 500 after charge -> read-only Reconcile finds pi_reconciled_500 with 0 extra POSTs.
 			res1, err1 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
 				OffSession: true, IdempotencyKey: "renew-g-1",
 			})
 			if err1 == nil || res1 == nil {
-				t.Fatalf("429 CreateIntent = (%+v, %v), want (reserved, err)", res1, err1)
+				t.Fatalf("500 CreateIntent = (%+v, %v), want (reserved, err)", res1, err1)
 			}
 			mu.Lock()
-			mode = "succeed"
-			mu.Unlock()
-			rec1, err := mgr.Reconcile(ctx, res1.ID)
-			if err != nil {
-				t.Fatalf("Reconcile after 429: %v", err)
-			}
-			if rec1.Status != payments.StatusSucceeded || rec1.ProviderID != "pi_reconciled_429" {
-				t.Fatalf("Reconcile after 429 = %+v, want succeeded / pi_reconciled_429", rec1)
-			}
-			mu.Lock()
-			if len(idemKeys) < 2 || idemKeys[0] != "create:renew-g-1" || idemKeys[len(idemKeys)-1] != "create:renew-g-1" {
-				mu.Unlock()
-				t.Fatalf("Idempotency-Keys = %v, want create:renew-g-1 on both create and reconcile", idemKeys)
-			}
-			mode = "429"
+			postsBeforeRec1 := postCalls
+			listData = []map[string]any{{
+				"id": "pi_reconciled_500", "status": "succeeded",
+				"amount": 4900, "amount_received": 4900, "currency": "usd",
+				"payment_method": "pm_g",
+				"metadata":       map[string]string{"tjo_idempotency_key": "renew-g-1"},
+			}}
+			listMore = false
 			mu.Unlock()
 
-			// Case 2: 429 -> Reconcile hits permanent 402 decline -> marks failed and unblocks Cancel.
+			rec1, err := mgr.Reconcile(ctx, res1.ID)
+			if err != nil {
+				t.Fatalf("Reconcile after 500: %v", err)
+			}
+			if rec1.Status != payments.StatusSucceeded || rec1.ProviderID != "pi_reconciled_500" {
+				t.Fatalf("Reconcile after 500 = %+v, want succeeded / pi_reconciled_500", rec1)
+			}
+			mu.Lock()
+			if postCalls != postsBeforeRec1 {
+				mu.Unlock()
+				t.Fatalf("read-only Reconcile sent POST /v1/payment_intents: %d -> %d", postsBeforeRec1, postCalls)
+			}
+			postMode = "429"
+			mu.Unlock()
+
+			// Case 2: 429 never reached Stripe -> GET list empty (has_more=false) marks failed & unblocks Cancel.
 			res2, err2 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
 				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
 				OffSession: true, IdempotencyKey: "renew-g-2",
 			})
 			if err2 == nil || res2 == nil {
-				t.Fatalf("429 CreateIntent #2 = (%+v, %v), want (reserved, err)", res2, err2)
+				t.Fatalf("429 CreateIntent = (%+v, %v), want (reserved, err)", res2, err2)
 			}
 			mu.Lock()
-			mode = "decline"
+			postsBeforeRec2 := postCalls
+			listData = nil
+			listMore = false
 			mu.Unlock()
+
 			rec2, err := mgr.Reconcile(ctx, res2.ID)
 			if err != nil {
-				t.Fatalf("Reconcile decline: %v", err)
+				t.Fatalf("Reconcile absent: %v", err)
 			}
 			if rec2.Status != payments.StatusFailed {
-				t.Fatalf("Reconcile decline status = %q, want failed", rec2.Status)
+				t.Fatalf("Reconcile absent status = %q, want failed", rec2.Status)
 			}
+			mu.Lock()
+			if postCalls != postsBeforeRec2 {
+				mu.Unlock()
+				t.Fatalf("read-only Reconcile sent POST: %d -> %d", postsBeforeRec2, postCalls)
+			}
+			mu.Unlock()
 			canceled, err := mgr.Cancel(ctx, res2.ID)
 			if err != nil || canceled.Status != payments.StatusCanceled {
 				t.Fatalf("Cancel after failed pending: (%+v, %v), want canceled", canceled, err)
+			}
+
+			// Case 3: has_more=true across page cap -> fails safe (stays pending).
+			res3, err3 := mgr.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+				Amount: money.New(4900, "USD"), CustomerID: "cus_g", MethodID: "pm_g",
+				OffSession: true, IdempotencyKey: "renew-g-3",
+			})
+			if err3 == nil || res3 == nil {
+				t.Fatalf("429 CreateIntent #3 = (%+v, %v), want (reserved, err)", res3, err3)
+			}
+			mu.Lock()
+			listData = []map[string]any{{"id": "pi_unrelated", "status": "succeeded", "amount": 100, "currency": "usd"}}
+			listMore = true
+			mu.Unlock()
+			rec3, err := mgr.Reconcile(ctx, res3.ID)
+			if err != nil {
+				t.Fatalf("Reconcile truncated: %v", err)
+			}
+			if rec3.Status != payments.StatusPending {
+				t.Fatalf("truncated Reconcile status = %q, want pending (fail safe)", rec3.Status)
 			}
 		})
 	}
