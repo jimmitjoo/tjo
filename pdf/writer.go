@@ -5,10 +5,16 @@ package pdf
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf16"
 )
+
+// ErrUnsupportedCharacter is returned when rendered invoice or receipt text
+// contains a character outside Windows-1252 (WinAnsiEncoding), preventing
+// silent replacement with '?' on legal fields.
+var ErrUnsupportedCharacter = errors.New("pdf: character outside Windows-1252 cannot be rendered")
 
 const (
 	pageWidthPt  = 595.28 // A4 width in points (210 mm)
@@ -32,6 +38,7 @@ type document struct {
 	title   string
 	author  string
 	pages   []*bytes.Buffer
+	pageIdx int
 	current *bytes.Buffer
 }
 
@@ -44,7 +51,17 @@ func newDocument(title, author string) *document {
 func (d *document) addPage() {
 	buf := &bytes.Buffer{}
 	d.pages = append(d.pages, buf)
+	d.pageIdx = len(d.pages) - 1
 	d.current = buf
+}
+
+// setPage selects page index idx, appending new pages as needed.
+func (d *document) setPage(idx int) {
+	for len(d.pages) <= idx {
+		d.pages = append(d.pages, &bytes.Buffer{})
+	}
+	d.pageIdx = idx
+	d.current = d.pages[idx]
 }
 
 // drawText writes a single line at (x, y) where y is measured from bottom of page.
@@ -74,21 +91,20 @@ func (d *document) drawRightTextColor(f fontID, size, rightX, y, r, g, b float64
 	d.drawTextColor(f, size, x, y, r, g, b, text)
 }
 
-// drawRightTextFit right-aligns text ending at rightX and shrinks font size
-// (down to minSize) if needed so the rendered text stays >= minX and never
-// collides with the column to its left.
-func (d *document) drawRightTextFit(f fontID, size, minSize, minX, rightX, y float64, text string) {
+// drawRightTextFit right-aligns text ending at rightX, scaling down the font
+// size as needed so the rendered text fits strictly within [minX, rightX] and
+// never collides with adjacent columns.
+func (d *document) drawRightTextFit(f fontID, size, minX, rightX, y float64, text string) {
 	if text == "" {
 		return
 	}
 	maxW := rightX - minX
 	w := estimateTextWidth(f, size, text)
 	if maxW > 0 && w > maxW {
-		scaled := size * (maxW / w)
-		if scaled < minSize {
-			scaled = minSize
+		size = size * (maxW / w)
+		if size < 3.0 {
+			size = 3.0
 		}
-		size = scaled
 		w = estimateTextWidth(f, size, text)
 	}
 	x := rightX - w
@@ -247,6 +263,28 @@ var winAnsiHigh = map[rune]byte{
 	'\u0178': 0x9F, // Ÿ
 }
 
+func isWinAnsiRune(r rune) bool {
+	if r == '\u00A0' || r == '\u202F' || r == '\t' || r == '\r' || r == '\n' || r == '\u2212' {
+		return true
+	}
+	if (r >= 0x20 && r <= 0x7E) || (r >= 0xA0 && r <= 0xFF) {
+		return true
+	}
+	_, ok := winAnsiHigh[r]
+	return ok
+}
+
+// validateWinAnsi verifies every rune in s can be encoded in WinAnsiEncoding
+// without loss, returning ErrUnsupportedCharacter otherwise.
+func validateWinAnsi(field, s string) error {
+	for _, r := range s {
+		if !isWinAnsiRune(r) {
+			return fmt.Errorf("%w: %s contains %q (U+%04X)", ErrUnsupportedCharacter, field, string(r), r)
+		}
+	}
+	return nil
+}
+
 // encodeWinAnsi converts UTF-8 text into Windows-1252 bytes for PDF Type1
 // WinAnsiEncoding, preserving Swedish ÅÄÖåäö, Nordic characters, EUR, and
 // every printable Windows-1252 code point.
@@ -347,15 +385,31 @@ func estimateTextWidth(f fontID, size float64, text string) float64 {
 	return float64(sum) * size / 1000.0
 }
 
-// wrapText splits text into lines fitting within maxWidth points while keeping
-// non-breaking spaces (U+00A0, U+202F) from money.Money.Format intact.
+// wrapText splits text into lines fitting within maxWidth points, preserving
+// explicit line breaks ('\n') and keeping non-breaking spaces (U+00A0, U+202F)
+// from money.Money.Format intact.
 func wrapText(f fontID, size, maxWidth float64, text string) []string {
-	text = strings.TrimSpace(text)
-	if text == "" {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	if strings.TrimSpace(normalized) == "" {
 		return nil
 	}
+	paragraphs := strings.Split(normalized, "\n")
+	var lines []string
+	for _, para := range paragraphs {
+		trimmed := strings.TrimSpace(para)
+		if trimmed == "" {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, wrapParagraph(f, size, maxWidth, trimmed)...)
+	}
+	return lines
+}
+
+func wrapParagraph(f fontID, size, maxWidth float64, text string) []string {
 	words := strings.FieldsFunc(text, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		return r == ' ' || r == '\t'
 	})
 	var lines []string
 	var cur strings.Builder

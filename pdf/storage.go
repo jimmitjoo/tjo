@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/filesystems"
@@ -17,11 +19,37 @@ import (
 // exists in fs, preventing accidental overwrites of archived legal invoices.
 var ErrAlreadyExists = errors.New("pdf: document already exists")
 
+type exclusivePutter interface {
+	PutExclusive(ctx context.Context, fileName, folder string) error
+}
+
+// storeKeyGuard serializes fallback List+Put writes for backends that do not
+// implement PutExclusive and detects concurrent writers via a per-key epoch.
+type storeKeyGuard struct {
+	mu    sync.Mutex
+	epoch uint64
+}
+
+var storeGuards sync.Map // map[string]*storeKeyGuard
+
+func getStoreGuard(key string) *storeKeyGuard {
+	if v, ok := storeGuards.Load(key); ok {
+		return v.(*storeKeyGuard)
+	}
+	g := &storeKeyGuard{}
+	actual, _ := storeGuards.LoadOrStore(key, g)
+	return actual.(*storeKeyGuard)
+}
+
 // Store saves pdfBytes into fs under folder/<filename> and returns the stored
 // key. It refuses to overwrite an existing document (returning ErrAlreadyExists)
 // so archived legal invoices remain immutable.
-func Store(ctx context.Context, fs filesystems.FS, folder, filename string, pdfBytes []byte) (string, error) {
-	if fs == nil {
+//
+// Backends implementing PutExclusive (such as localfs.Disk and memfs.FS) use
+// atomic exclusive creation without walking the directory tree. Other
+// filesystems.FS implementations fall back to List + serialized Put.
+func Store(ctx context.Context, fsBackend filesystems.FS, folder, filename string, pdfBytes []byte) (string, error) {
+	if fsBackend == nil {
 		return "", errors.New("pdf: Store requires a non-nil filesystems.FS")
 	}
 	if len(pdfBytes) == 0 {
@@ -37,15 +65,6 @@ func Store(ctx context.Context, fs filesystems.FS, folder, filename string, pdfB
 	}
 
 	targetKey := path.Join(cleanFolder, cleanName)
-	existing, err := fs.List(ctx, targetKey)
-	if err != nil {
-		return "", fmt.Errorf("pdf: check existing %q: %w", targetKey, err)
-	}
-	for _, item := range existing {
-		if !item.IsDir && strings.TrimPrefix(item.Key, "/") == targetKey {
-			return "", fmt.Errorf("%w: %s", ErrAlreadyExists, targetKey)
-		}
-	}
 
 	tmpDir, err := os.MkdirTemp("", "tjo-pdf-store-*")
 	if err != nil {
@@ -57,9 +76,41 @@ func Store(ctx context.Context, fs filesystems.FS, folder, filename string, pdfB
 	if err := os.WriteFile(localPath, pdfBytes, 0o600); err != nil {
 		return "", err
 	}
-	if err := fs.Put(ctx, localPath, cleanFolder); err != nil {
+
+	if ep, ok := fsBackend.(exclusivePutter); ok {
+		if err := ep.PutExclusive(ctx, localPath, cleanFolder); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return "", fmt.Errorf("%w: %s", ErrAlreadyExists, targetKey)
+			}
+			return "", err
+		}
+		return targetKey, nil
+	}
+
+	guard := getStoreGuard(targetKey)
+	guard.mu.Lock()
+	startEpoch := guard.epoch
+	guard.mu.Unlock()
+
+	existing, err := fsBackend.List(ctx, targetKey)
+	if err != nil {
+		return "", fmt.Errorf("pdf: check existing %q: %w", targetKey, err)
+	}
+	for _, item := range existing {
+		if !item.IsDir && strings.TrimPrefix(item.Key, "/") == targetKey {
+			return "", fmt.Errorf("%w: %s", ErrAlreadyExists, targetKey)
+		}
+	}
+
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	if guard.epoch != startEpoch {
+		return "", fmt.Errorf("%w: %s", ErrAlreadyExists, targetKey)
+	}
+	if err := fsBackend.Put(ctx, localPath, cleanFolder); err != nil {
 		return "", err
 	}
+	guard.epoch++
 	return targetKey, nil
 }
 

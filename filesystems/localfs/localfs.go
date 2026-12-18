@@ -103,6 +103,37 @@ func (d *Disk) Put(ctx context.Context, fileName, folder string) error {
 	return dst.Close()
 }
 
+// PutExclusive copies fileName to folder/<its base name> using O_CREATE|O_EXCL
+// so concurrent callers (across goroutines or OS processes) cannot overwrite an
+// existing file. Returns an error wrapping fs.ErrExist when the key exists.
+func (d *Disk) PutExclusive(ctx context.Context, fileName, folder string) error {
+	src, err := os.Open(fileName)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	key := strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")
+	if dir := path.Dir(key); dir != "." {
+		if err := d.root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	dst, err := d.root.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		_ = d.root.Remove(key)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = d.root.Remove(key)
+		return err
+	}
+	return nil
+}
+
 // Get copies each key into destination under its base name.
 func (d *Disk) Get(ctx context.Context, destination string, items ...string) error {
 	for _, key := range items {

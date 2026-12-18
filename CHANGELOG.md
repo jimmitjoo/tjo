@@ -27,12 +27,15 @@ major version is 0, breaking changes may land in a minor release.
   (`pdf.RenderReceipt`) in pure Go with zero cgo, zero headless browser, and
   zero third-party dependencies. Computes line totals, per-rate VAT tables,
   and grand totals through `tax.Calculate` on `money.Money`, validates
-  mandatory legal invoice fields (including `Seller.VATNumber` and
-  `Buyer.VATNumber` for reverse charge), supports Swedish legal invoice fields
-  (org.nr, `Momsreg.nr`, `Säte`, `Godkänd för F-skatt`,
-  `Omvänd betalningsskyldighet`, Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR,
-  automatic wrapping and multi-page pagination), plus immutable `pdf.Store`
-  (`ErrAlreadyExists`) for `filesystems.FS` and `pdf.Attach` for
+  mandatory legal invoice fields (ML 17 kap. 24 §: addresses, `IssueDate`,
+  `Seller.VATNumber`, `Buyer.VATNumber` for reverse charge,
+  `VATExemptionReason` for 0% lines, credit notes via `CreditNoteFor`, strict
+  ISO 4217 currency and Windows-1252 validation via `ErrUnsupportedCharacter`),
+  supports Swedish legal invoice fields (org.nr, `Momsreg.nr`, `Säte`,
+  `Godkänd för F-skatt`, `Omvänd betalningsskyldighet`,
+  Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR, full wrapping and multi-page
+  pagination), plus atomic immutable `pdf.Store` (`ErrAlreadyExists`, using
+  `PutExclusive` on `localfs.Disk` and `memfs.FS`) and `pdf.Attach` for
   `tjo.MailMessage`. See [docs/pdf.md](docs/pdf.md).
 - **VAT (`#166`)**: package `tax` computes VAT on `money.Money` for prices
   with or without VAT, rounded per line or once per order, with reverse

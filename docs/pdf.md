@@ -58,31 +58,48 @@ raw, err := pdf.RenderInvoice(pdf.Invoice{
 ```
 
 Amounts are `money.Money` values formatted automatically according to `Locale`
-(default `"sv-SE"`), and `RenderInvoice` / `RenderReceipt` refuse mixed
-currencies with `money.ErrCurrencyMismatch`. Use
-`pdf.RenderReceipt(pdf.Receipt{...})` for payment receipts (showing paid date,
-payment method, and total paid).
+(default `"sv-SE"`). Unknown or lowercase currency codes fail with
+`money.ErrUnknownCurrency`, and mixed currencies fail with
+`money.ErrCurrencyMismatch`. Use `pdf.RenderReceipt(pdf.Receipt{...})` for
+payment receipts (showing paid date, payment method, and total paid).
 
-### Required fields
+### Required fields and application responsibilities
 
-`RenderInvoice` enforces mandatory legal invoice fields before rendering:
+`RenderInvoice` enforces mandatory legal invoice fields (ML 17 kap. 24 §)
+before rendering:
 
-- `Number`, `IssueDate`, `Seller.Name`, `Buyer.Name`, and at least one line item
-  with non-empty `Description`, non-zero `Quantity`, and a valid `UnitPrice`
-  currency.
+- `Number`, `IssueDate`, `Seller.Name`, `Seller.Address`, `Buyer.Name`,
+  `Buyer.Address`, and at least one line item with non-empty `Description`,
+  non-zero `Quantity`, and a valid ISO 4217 `UnitPrice.Currency`.
 - `Seller.VATNumber` whenever any line carries VAT (`VATRate > 0`) or
   `Tax.ReverseCharge` is enabled.
 - `Buyer.VATNumber` whenever `Tax.ReverseCharge` is enabled (renders the
   `"Omvänd betalningsskyldighet / Reverse charge"` notice).
+- `VATExemptionReason` whenever any line has `0%` VAT without
+  `Tax.ReverseCharge` (ML 17 kap. 24 § p.11).
+- On invoices with `Tax.Inclusive: true`, each line's displayed unit price and
+  line amount are converted to excluding VAT (ML 17 kap. 24 § p.9), using up to
+  4 decimal places when the net total does not divide evenly by quantity.
+- Invoices with a negative grand total or a non-empty `CreditNoteFor` render as
+  `"KREDITFAKTURA"` / `"CREDIT NOTE"` and display `"Avser faktura"` /
+  `"Credits invoice"` when `CreditNoteFor` is set.
 
 `RenderReceipt` enforces `Number`, `PaidAt`, `Seller.Name`, valid `Lines`, and
-the same VAT number rules (`Buyer.Name` is optional on retail receipts).
+the same VAT number rules (`Buyer.Name` and addresses are optional on retail
+receipts).
+
+**Application responsibilities:** generating unique sequential invoice numbers
+(`Invoice.Number`) and populating the delivery/supply date
+(`Invoice.DeliveryDate` when it differs from `IssueDate`) belong to the
+application.
 
 ## Storing and emailing PDFs
 
 Store a rendered PDF through any `filesystems.FS` backend (`localfs`, S3,
 MinIO, or `memfs` in tests). `Store` refuses to overwrite an existing key
-(returning `pdf.ErrAlreadyExists`) so archived legal invoices remain immutable:
+(returning `pdf.ErrAlreadyExists`) so archived legal invoices remain immutable.
+`localfs.Disk` (`O_CREATE|O_EXCL`) and `memfs.FS` perform this atomically via
+`PutExclusive` without walking the directory tree:
 
 ```go
 key, err := pdf.Store(ctx, disk, "invoices/2026", "INV-2026-0042.pdf", raw)
@@ -117,17 +134,20 @@ return app.SendMail(ctx, *msg)
 
 - **Swedish legal fields**: supports seller org.nr, VAT registration number
   (`Momsreg.nr`), registered seat (`Säte`), `Godkänd för F-skatt`, buyer VAT
-  number, sequential invoice number, issue/due/delivery dates, per-rate VAT
-  breakdown computed via `tax.Calculate`, EU B2B reverse charge
-  (`Tax: tax.Options{ReverseCharge: true}`), and
+  number, sequential invoice number, credit notes (`CreditNoteFor`),
+  issue/due/delivery dates, per-rate VAT breakdown computed via `tax.Calculate`,
+  EU B2B reverse charge (`Tax: tax.Options{ReverseCharge: true}`), VAT
+  exemption notice (`VATExemptionReason`), and
   Bankgiro/Plusgiro/Swish/IBAN/BIC/OCR payment instructions.
 - **Character encoding**: uses standard PDF Type1 Helvetica / Helvetica-Bold
   with full `WinAnsiEncoding` (Windows-1252, including Swedish `ÅÄÖåäö`,
-  Nordic/Western European characters, `€`, and `0x80..0x9F` glyphs), exact
+  Nordic/Western European characters, `€`, and all `0x80..0x9F` glyphs), exact
   Adobe AFM glyph metrics, and UTF-16BE (with BOM) PDF document metadata
   (`/Title`, `/Author`). Compact Flate-compressed streams (typically 2-5 KiB
-  per invoice). Characters outside Windows-1252 (such as CJK or emoji) are
-  replaced with `?` in body text.
+  per invoice). Characters outside Windows-1252 (such as Polish `Ł`/`zł`, CJK,
+  or emoji) return `pdf.ErrUnsupportedCharacter` rather than silently replacing
+  legal text with `?`.
 - **Automatic pagination and wrapping**: long seller/buyer names, addresses,
-  payment terms, notes, and multi-page line tables wrap and flow cleanly across
-  multiple A4 pages, repeating table headers, footers, and page numbers.
+  quantity units, payment terms, multi-line notes (preserving explicit `\n`
+  line breaks), and multi-page line tables wrap and flow cleanly across
+  multiple A4 pages, repeating table headers, capped footers, and page numbers.
