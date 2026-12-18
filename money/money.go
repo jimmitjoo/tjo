@@ -155,6 +155,19 @@ func (m Money) Percent(bp int64, r Rounding) (Money, error) {
 	return Money{Amount: n, Currency: m.Currency}, nil
 }
 
+// Ratio returns m*num/den rounded once with r, exactly: VAT included in a
+// gross price is gross.Ratio(2500, 12500, r) at 25 %.
+func (m Money) Ratio(num, den int64, r Rounding) (Money, error) {
+	if den == 0 {
+		return Money{}, errors.New("money: division by zero")
+	}
+	n, ok := divRound(m.Amount, num, den, r)
+	if !ok {
+		return Money{}, ErrOverflow
+	}
+	return Money{Amount: n, Currency: m.Currency}, nil
+}
+
 // divRound returns a*b/d rounded with r, exactly, and whether it fits int64.
 func divRound(a, b, d int64, r Rounding) (int64, bool) {
 	num := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))

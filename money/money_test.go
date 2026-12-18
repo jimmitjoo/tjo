@@ -214,3 +214,13 @@ func TestOnlyTheStandardLibrary(t *testing.T) {
 		}
 	}
 }
+
+// Ratio is a*num/den rounded once: inclusive VAT is gross*25/125.
+func TestRatio(t *testing.T) {
+	if m, err := sek(19900).Ratio(2500, 12500, money.HalfUp); err != nil || m.Amount != 3980 {
+		t.Fatalf("199 kr * 25/125 = %v, %v", m, err)
+	}
+	if _, err := sek(1).Ratio(1, 0, money.HalfUp); err == nil {
+		t.Fatal("division by zero")
+	}
+}

@@ -1,0 +1,213 @@
+// Package tax computes VAT on money.Money: rates per country and category as
+// data the application owns, prices with or without VAT, rounding per line or
+// once per order, reverse charge, and a breakdown per rate for receipts.
+//
+// It does arithmetic, not law: which rate applies to what, when OSS or
+// reverse charge applies, and what a receipt must say are the application's
+// (and its accountant's) decisions. See docs/tax.md.
+package tax
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/jimmitjoo/tjo/money"
+)
+
+// Rate is a VAT rate in basis points: 2500 is 25 %, 600 is 6 %.
+type Rate = int64
+
+// ErrNoRate is returned by Find when no rate is configured.
+var ErrNoRate = errors.New("tax: no rate for country and category")
+
+// RateEntry is one configured rate.
+type RateEntry struct {
+	Country  string // ISO 3166-1 alpha-2, "SE"
+	Category string // the application's own names: "standard", "food", "books"
+	Rate     Rate
+}
+
+// Rates is the application's table of rates, from config or a seeded table.
+type Rates []RateEntry
+
+// Find returns the rate for a country (case-insensitive) and category.
+func (rs Rates) Find(country, category string) (Rate, error) {
+	for _, r := range rs {
+		if strings.EqualFold(r.Country, country) && r.Category == category {
+			return r.Rate, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: %s %q", ErrNoRate, country, category)
+}
+
+// Line is one order line: a unit price, a quantity and its rate.
+type Line struct {
+	Price    money.Money
+	Quantity int64
+	Rate     Rate
+}
+
+// Options says how prices are given and how VAT is rounded.
+type Options struct {
+	// Inclusive means prices include VAT, as shown to consumers. Otherwise
+	// they exclude it, as shown to businesses.
+	Inclusive bool
+	// PerOrder rounds VAT once per rate over the whole order instead of once
+	// per line; line VATs are then shares that sum to the order's.
+	PerOrder bool
+	// ReverseCharge charges no VAT: the buyer accounts for it. With
+	// Inclusive prices, the VAT they contain is removed.
+	ReverseCharge bool
+	// Rounding defaults to money.HalfUp.
+	Rounding money.Rounding
+}
+
+// Amounts are net (without VAT), VAT and gross (with VAT).
+type Amounts struct {
+	Net, VAT, Gross money.Money
+}
+
+// LineResult is a line's amounts at its rate.
+type LineResult struct {
+	Rate Rate
+	Amounts
+}
+
+// RateTotal is one rate's share of the order, for the receipt's VAT table.
+type RateTotal struct {
+	Rate Rate
+	Amounts
+}
+
+// Breakdown is a computed order. Net + VAT = Gross holds on every line, every
+// rate and the order, and the lines sum to the totals.
+type Breakdown struct {
+	Lines         []LineResult
+	Rates         []RateTotal // highest rate first
+	ReverseCharge bool
+	Amounts
+}
+
+// Calculate computes VAT for lines in one currency.
+func Calculate(lines []Line, opt Options) (Breakdown, error) {
+	b := Breakdown{Lines: make([]LineResult, len(lines)), ReverseCharge: opt.ReverseCharge}
+	groups := map[Rate][]int{} // line indexes per rate
+	bases := make([]money.Money, len(lines))
+	for i, l := range lines {
+		if l.Rate < 0 {
+			return Breakdown{}, fmt.Errorf("tax: negative rate %d", l.Rate)
+		}
+		base, err := l.Price.Mul(l.Quantity)
+		if err != nil {
+			return Breakdown{}, err
+		}
+		if i > 0 && base.Currency != bases[0].Currency {
+			return Breakdown{}, fmt.Errorf("%w: %s and %s", money.ErrCurrencyMismatch, bases[0].Currency, base.Currency)
+		}
+		bases[i] = base
+		groups[l.Rate] = append(groups[l.Rate], i)
+	}
+
+	rates := make([]Rate, 0, len(groups))
+	for r := range groups {
+		rates = append(rates, r)
+	}
+	sort.Slice(rates, func(i, j int) bool { return rates[i] > rates[j] })
+
+	for _, rate := range rates {
+		idx := groups[rate]
+		vats := make([]money.Money, len(idx))
+		var sum money.Money
+		for k, i := range idx {
+			v, err := vatOf(bases[i], rate, opt)
+			if err != nil {
+				return Breakdown{}, err
+			}
+			vats[k] = v
+			if sum, err = sum.Add(bases[i]); err != nil {
+				return Breakdown{}, err
+			}
+		}
+		if opt.PerOrder {
+			total, err := vatOf(sum, rate, opt)
+			if err != nil {
+				return Breakdown{}, err
+			}
+			spread(vats, idx, bases, total)
+		}
+
+		g := RateTotal{Rate: rate}
+		for k, i := range idx {
+			a := amounts(bases[i], vats[k], opt)
+			b.Lines[i] = LineResult{Rate: rate, Amounts: a}
+			if err := add(&g.Amounts, a); err != nil {
+				return Breakdown{}, err
+			}
+		}
+		b.Rates = append(b.Rates, g)
+		if err := add(&b.Amounts, g.Amounts); err != nil {
+			return Breakdown{}, err
+		}
+	}
+	return b, nil
+}
+
+// vatOf is the VAT a base carries at rate: base*rate on a net price, the part
+// base*rate/(1+rate) of a gross one.
+func vatOf(base money.Money, rate Rate, opt Options) (money.Money, error) {
+	if opt.Inclusive {
+		return base.Ratio(rate, 10000+rate, opt.Rounding)
+	}
+	return base.Percent(rate, opt.Rounding)
+}
+
+// spread makes line VATs (each rounded on its own) sum to total, the VAT
+// rounded once over the rate: the difference, at most an öre or so per line,
+// goes to the line with the largest base, where it matters least.
+func spread(vats []money.Money, idx []int, bases []money.Money, total money.Money) {
+	var sum int64
+	big := 0
+	for k, i := range idx {
+		sum += vats[k].Amount
+		if abs(bases[i].Amount) > abs(bases[idx[big]].Amount) {
+			big = k
+		}
+	}
+	vats[big].Amount += total.Amount - sum
+}
+
+// amounts turns a base and its VAT into net, VAT and gross. Under reverse
+// charge no VAT is charged, and an inclusive price loses the VAT it held.
+func amounts(base, vat money.Money, opt Options) Amounts {
+	net, gross := base, base
+	if opt.Inclusive {
+		net.Amount = base.Amount - vat.Amount
+	} else {
+		gross.Amount = base.Amount + vat.Amount
+	}
+	if opt.ReverseCharge {
+		return Amounts{Net: net, VAT: money.New(0, base.Currency), Gross: net}
+	}
+	return Amounts{Net: net, VAT: vat, Gross: gross}
+}
+
+func add(to *Amounts, a Amounts) error {
+	var err error
+	if to.Net, err = to.Net.Add(a.Net); err != nil {
+		return err
+	}
+	if to.VAT, err = to.VAT.Add(a.VAT); err != nil {
+		return err
+	}
+	to.Gross, err = to.Gross.Add(a.Gross)
+	return err
+}
+
+func abs(n int64) int64 {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
