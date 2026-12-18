@@ -135,3 +135,63 @@ func TestTemporaryURLs(t *testing.T) {
 		t.Fatalf("after expiry: %d", res.Code)
 	}
 }
+
+// An uploaded HTML file served from the application's own domain would run its
+// scripts with the application's cookies. Served files are never sniffed,
+// run sandboxed, and anything that is not a plain image or text is a download.
+func TestServedFilesCannotRunScripts(t *testing.T) {
+	disk, err := localfs.New(t.TempDir(), localfs.WithURLs("https://shop.example/files", []byte("0123456789abcdef0123456789abcdef")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	disk.Put(ctx, upload(t, "evil.html", "<script>steal()</script>"), "uploads")
+	disk.Put(ctx, upload(t, "photo.png", "\x89PNG\r\n\x1a\n"), "uploads")
+	r := chi.NewRouter()
+	r.Mount("/files", disk.Handler())
+	serve := func(key string) http.Header {
+		link, _ := disk.TemporaryURL(ctx, key, time.Hour)
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, httptest.NewRequest(http.MethodGet, strings.TrimPrefix(link, "https://shop.example"), nil))
+		return res.Header()
+	}
+
+	h := serve("uploads/evil.html")
+	if h.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(h.Get("Content-Security-Policy"), "sandbox") ||
+		!strings.HasPrefix(h.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("HTML served as %v", h)
+	}
+	if h := serve("uploads/photo.png"); strings.HasPrefix(h.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("an image is a download: %v", h)
+	}
+}
+
+// A symlink inside the directory that points out of it is not followed.
+func TestASymlinkOutIsRefused(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside.txt")
+	os.WriteFile(outside, []byte("secret"), 0o644)
+	dir := filepath.Join(root, "files")
+	disk, err := localfs.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if err := disk.Get(context.Background(), t.TempDir(), "link.txt"); err == nil {
+		t.Fatal("followed a symlink out of the directory")
+	}
+}
+
+// A folder written with a leading slash stores the same key as without.
+func TestALeadingSlashInTheFolder(t *testing.T) {
+	disk, _ := localfs.New(t.TempDir())
+	ctx := context.Background()
+	if err := disk.Put(ctx, upload(t, "a.txt", "a"), "/docs"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := disk.List(ctx, "docs/"); len(list) != 1 || list[0].Key != "docs/a.txt" {
+		t.Fatalf("list = %+v", list)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -68,6 +69,7 @@ func New(dir string, opts ...Option) (*Disk, error) {
 	d := &Disk{root: root}
 	for _, o := range opts {
 		if err := o(d); err != nil {
+			root.Close()
 			return nil, err
 		}
 	}
@@ -84,7 +86,7 @@ func (d *Disk) Put(ctx context.Context, fileName, folder string) error {
 		return err
 	}
 	defer src.Close()
-	key := path.Join(folder, filepath.Base(fileName))
+	key := strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")
 	if dir := path.Dir(key); dir != "." {
 		if err := d.root.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -208,9 +210,36 @@ func (d *Disk) Handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "private, no-store")
+		// Uploaded files are served from the application's own origin, so an
+		// HTML or SVG file must not run there with its cookies: no sniffing,
+		// a sandbox, and anything but a plain image, video, audio or text is
+		// a download.
+		h := w.Header()
+		h.Set("Cache-Control", "private, no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'")
+		ctype := mime.TypeByExtension(path.Ext(key))
+		if !inline(ctype) {
+			h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(key)}))
+		}
 		http.ServeContent(w, r, path.Base(key), info.ModTime(), f)
 	})
+}
+
+// inline reports whether a type is shown in the browser rather than
+// downloaded: images (not SVG, which can carry script), video, audio, plain
+// text and PDF.
+func inline(ctype string) bool {
+	t, _, _ := mime.ParseMediaType(ctype)
+	switch {
+	case t == "image/svg+xml":
+		return false
+	case strings.HasPrefix(t, "image/"), strings.HasPrefix(t, "video/"), strings.HasPrefix(t, "audio/"):
+		return true
+	case t == "text/plain", t == "application/pdf":
+		return true
+	}
+	return false
 }
 
 var (

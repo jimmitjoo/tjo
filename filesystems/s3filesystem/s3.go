@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -69,7 +70,7 @@ func (s *S3) Put(ctx context.Context, fileName, folder string) error {
 		Bucket: aws.String(s.Bucket),
 		// folder/<base name>, as MinIO and the local disk store it. The key
 		// used to be fileName itself, the local path of the upload.
-		Key:  aws.String(path.Join(folder, filepath.Base(fileName))),
+		Key:  aws.String(strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")),
 		Body: file,
 	})
 

@@ -36,7 +36,7 @@ func (m *FS) Put(ctx context.Context, fileName, folder string) error {
 	if err != nil {
 		return err
 	}
-	key := path.Join(folder, filepath.Base(fileName))
+	key := strings.TrimPrefix(path.Join(folder, filepath.Base(fileName)), "/")
 	m.mu.Lock()
 	m.files[key], m.times[key] = b, time.Now()
 	m.mu.Unlock()
