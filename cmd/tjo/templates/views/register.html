@@ -27,7 +27,8 @@
 
                         <label for="first_name" class="block text-sm font-medium leading-6 text-gray-900">Firstname</label>
                         <div class="mt-2">
-                            <input id="first_name" name="first_name" type="text" autocomplete="first_name" required="" class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            <input id="first_name" name="first_name" value="{{ index .Old "first_name" }}" type="text" autocomplete="first_name" required="" class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            {{ with index .Errors "first_name" }}<p class="mt-1 text-sm text-red-600" role="alert">{{ . }}</p>{{ end }}
                             <span class="invalid-feedback text-sm text-red-600">Please enter your firstname.</span>
                         </div>
                     </div>
@@ -35,7 +36,8 @@
                     <div>
                         <label for="last_name" class="block text-sm font-medium leading-6 text-gray-900">Lastname</label>
                         <div class="mt-2">
-                            <input id="last_name" name="last_name" type="text" autocomplete="last_name" required="" class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            <input id="last_name" name="last_name" value="{{ index .Old "last_name" }}" type="text" autocomplete="last_name" required="" class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            {{ with index .Errors "last_name" }}<p class="mt-1 text-sm text-red-600" role="alert">{{ . }}</p>{{ end }}
                             <span class="invalid-feedback text-sm text-red-600">Please enter your lastname.</span>
                         </div>
                     </div>
@@ -43,7 +45,8 @@
                     <div>
                         <label for="email" class="block text-sm font-medium leading-6 text-gray-900">Email address</label>
                         <div class="mt-2">
-                            <input id="email" name="email" type="email" autocomplete="email" required="" class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            <input id="email" name="email" value="{{ index .Old "email" }}" type="email" autocomplete="email" required="" class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            {{ with index .Errors "email" }}<p class="mt-1 text-sm text-red-600" role="alert">{{ . }}</p>{{ end }}
                             <span class="invalid-feedback text-sm text-red-600">Please enter a valid email address.</span>
                         </div>
                     </div>
@@ -52,6 +55,7 @@
                         <label for="password" class="block text-sm font-medium leading-6 text-gray-900">Password</label>
                         <div class="mt-2">
                             <input id="password" name="password" type="password" autocomplete="password-new" required class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            {{ with index .Errors "password" }}<p class="mt-1 text-sm text-red-600" role="alert">{{ . }}</p>{{ end }}
                             <div class="invalid-feedback text-sm text-red-600">
                                 Please enter a password.
                             </div>
@@ -62,6 +66,7 @@
                         <label for="verify_password" class="block text-sm font-medium leading-6 text-gray-900">Password</label>
                         <div class="mt-2">
                             <input id="verify_password" name="verify_password" type="password" autocomplete="password-new" required class="block w-full rounded-md border-0 py-1.5 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6">
+                            {{ with index .Errors "verify_password" }}<p class="mt-1 text-sm text-red-600" role="alert">{{ . }}</p>{{ end }}
                             <div class="invalid-feedback text-sm text-red-600">
                                 Please repeat your password.
                             </div>

@@ -29,6 +29,16 @@ major version is 0, breaking changes may land in a minor release.
   never flashed back. Form strings are bound as sent (not trimmed), like JSON;
   `required` trims only to decide whether a field is blank.
 
+### Fixed
+
+- **A failed registration came back without saying why (`#147`)**: the
+  generated register handler stored its errors under a session key nothing
+  read, and wrote database errors into the response body. It now binds a
+  validated form (including `unique=users.email`), sends errors and what was
+  typed back to the page, and shows a generic message if creating the user
+  fails. The blog starter's new and edit forms validate the same way, with a
+  unique slug that ignores the post being edited. See docs/validation.md.
+
 ## [0.17.1] - 2026-12-18
 
 ### Fixed
