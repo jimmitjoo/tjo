@@ -368,3 +368,35 @@ func TestBrokersShareBroadcastsOverRedisAndPostgres(t *testing.T) {
 		})
 	}
 }
+
+// flaky fails its first Subscribe, as a relay unreachable at boot does.
+type flaky struct {
+	pubsub.PubSub
+	failed bool
+}
+
+func (f *flaky) Subscribe(ctx context.Context, ch string, fn func([]byte)) error {
+	if !f.failed {
+		f.failed = true
+		return errors.New("relay down")
+	}
+	return f.PubSub.Subscribe(ctx, ch, fn)
+}
+
+// A relay that was down when the broker first used it is tried again, not
+// given up on for the life of the process.
+func TestARelayDownAtStartIsRetried(t *testing.T) {
+	b := &Broker{Relay: &flaky{PubSub: pubsub.NewMemory()}}
+	defer b.Close()
+	b.Broadcast("orders", Event{Data: "lost"}) // relay down: delivered locally only
+	ch := b.subscribe("orders")
+	b.Broadcast("orders", Event{Data: "42"})
+	select {
+	case e := <-ch:
+		if e.Data != "42" {
+			t.Fatalf("got %+v", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("nothing after the relay came back")
+	}
+}

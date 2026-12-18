@@ -63,10 +63,14 @@ type Broker struct {
 	mu     sync.Mutex
 	topics map[string]map[chan Event]struct{}
 
-	relayOnce   sync.Once
-	relayErr    error
+	relayMu     sync.Mutex
+	relayOn     bool
 	relayCancel context.CancelFunc
 }
+
+// relayTimeout bounds a publish, so a stalled relay cannot hold a request
+// that broadcasts.
+const relayTimeout = 5 * time.Second
 
 // relayChannel is the pubsub channel brokers share.
 const relayChannel = "tjo.sse"
@@ -76,30 +80,37 @@ type relayed struct {
 	Event Event  `json:"event"`
 }
 
-// startRelay subscribes to the relay once.
+// startRelay subscribes to the relay once it can: a failed attempt (the
+// relay briefly unreachable at boot) is tried again on the next broadcast or
+// subscription rather than remembered for the life of the process.
 func (b *Broker) startRelay() error {
-	b.relayOnce.Do(func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		b.mu.Lock()
-		b.relayCancel = cancel
-		b.mu.Unlock()
-		b.relayErr = b.Relay.Subscribe(ctx, relayChannel, func(payload []byte) {
-			var m relayed
-			if json.Unmarshal(payload, &m) == nil {
-				b.deliver(m.Topic, m.Event)
-			}
-		})
+	b.relayMu.Lock()
+	defer b.relayMu.Unlock()
+	if b.relayOn {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	err := b.Relay.Subscribe(ctx, relayChannel, func(payload []byte) {
+		var m relayed
+		if json.Unmarshal(payload, &m) == nil {
+			b.deliver(m.Topic, m.Event)
+		}
 	})
-	return b.relayErr
+	if err != nil {
+		cancel()
+		return err
+	}
+	b.relayOn, b.relayCancel = true, cancel
+	return nil
 }
 
 // Close stops listening on the relay.
 func (b *Broker) Close() {
-	b.mu.Lock()
-	cancel := b.relayCancel
-	b.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	b.relayMu.Lock()
+	defer b.relayMu.Unlock()
+	if b.relayCancel != nil {
+		b.relayCancel()
+		b.relayOn, b.relayCancel = false, nil
 	}
 }
 
@@ -128,7 +139,9 @@ func (b *Broker) Broadcast(topic string, e Event) {
 			err = b.startRelay()
 		}
 		if err == nil {
-			err = b.Relay.Publish(context.Background(), relayChannel, payload)
+			ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+			err = b.Relay.Publish(ctx, relayChannel, payload)
+			cancel()
 		}
 		if err == nil {
 			return

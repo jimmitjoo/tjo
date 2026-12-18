@@ -94,3 +94,35 @@ func TestPostgresRefusesAPayloadOverTheNotifyLimit(t *testing.T) {
 		t.Fatal("a payload over NOTIFY's 8000 bytes was accepted")
 	}
 }
+
+// A Redis restart drops the subscription; the subscriber reconnects and
+// receives again.
+func TestRedisReconnects(t *testing.T) {
+	srv := miniredis.RunT(t)
+	addr := srv.Addr()
+	pool := &redis.Pool{Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) }}
+	ps := pubsub.NewRedis(pool, "app:")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan string, 4)
+	if err := ps.Subscribe(ctx, "orders", func(p []byte) { got <- string(p) }); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.Close()
+	if err := srv.StartAddr(addr); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = ps.Publish(ctx, "orders", []byte("after restart"))
+		select {
+		case m := <-got:
+			if m == "after restart" {
+				return
+			}
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	t.Fatal("no message after Redis restarted")
+}

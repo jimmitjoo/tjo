@@ -137,7 +137,11 @@ func (p *Postgres) listen(ctx context.Context, channel string, fn func([]byte), 
 			return err
 		}
 		listening()
-		defer pg.Exec(context.Background(), "UNLISTEN "+ident)
+		defer func() {
+			unlisten, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			pg.Exec(unlisten, "UNLISTEN "+ident)
+		}()
 		for {
 			n, err := pg.WaitForNotification(ctx)
 			if err != nil {
@@ -169,9 +173,38 @@ func (r *Redis) Publish(ctx context.Context, channel string, payload []byte) err
 }
 
 func (r *Redis) Subscribe(ctx context.Context, channel string, fn func([]byte)) error {
-	// A connection of its own rather than one from the pool: a pooled
-	// connection may not be closed while another goroutine reads from it,
-	// and a raw one may, which is how the reader is stopped.
+	// The first subscription is made here so a bad address is reported to
+	// the caller; after that the reader reconnects on its own.
+	conn, err := r.subscribe(ctx, channel)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			r.read(ctx, conn, fn)
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("pubsub: redis subscription dropped, reconnecting", "channel", channel)
+			for ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+				if conn, err = r.subscribe(ctx, channel); err == nil {
+					break
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// subscribe opens a connection of its own, not one from the pool: a pooled
+// connection may not be closed while another goroutine reads from it, and a
+// raw one may, which is how the reader is stopped.
+func (r *Redis) subscribe(ctx context.Context, channel string) (redis.PubSubConn, error) {
 	var conn redis.Conn
 	var err error
 	switch {
@@ -180,39 +213,44 @@ func (r *Redis) Subscribe(ctx context.Context, channel string, fn func([]byte)) 
 	case r.pool.Dial != nil:
 		conn, err = r.pool.Dial()
 	default:
-		return errors.New("pubsub: the redis pool has no Dial function")
+		return redis.PubSubConn{}, errors.New("pubsub: the redis pool has no Dial function")
 	}
 	if err != nil {
-		return err
+		return redis.PubSubConn{}, err
 	}
 	psc := redis.PubSubConn{Conn: conn}
 	if err := psc.Subscribe(r.prefix + channel); err != nil {
 		conn.Close()
-		return err
+		return redis.PubSubConn{}, err
 	}
-	// Live once Redis confirms the subscription.
-	for confirmed := false; !confirmed; {
+	for { // live once Redis confirms
 		switch v := psc.Receive().(type) {
 		case redis.Subscription:
-			confirmed = true
+			return psc, nil
 		case error:
 			conn.Close()
-			return v
+			return redis.PubSubConn{}, v
 		}
 	}
+}
+
+// read delivers messages until the connection ends or ctx is done.
+func (r *Redis) read(ctx context.Context, psc redis.PubSubConn, fn func([]byte)) {
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		for {
-			switch v := psc.Receive().(type) {
-			case redis.Message:
-				fn(v.Data)
-			case error:
-				return // closed when ctx ended, or the connection dropped
-			}
+		select {
+		case <-ctx.Done():
+		case <-stop:
 		}
+		psc.Conn.Close()
 	}()
-	go func() {
-		<-ctx.Done()
-		conn.Close()
-	}()
-	return nil
+	for {
+		switch v := psc.Receive().(type) {
+		case redis.Message:
+			fn(v.Data)
+		case error:
+			return
+		}
+	}
 }
