@@ -15,6 +15,7 @@ import (
 	"text/template/parse"
 
 	"github.com/alexedwards/scs/v2"
+	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/i18n"
 )
 
@@ -38,6 +39,10 @@ type Render struct {
 	Funcs template.FuncMap
 
 	Session *scs.SessionManager
+
+	// Gate, when set, is used by the built-in "can" template function when no
+	// authz.Gate was attached to the request context via middleware.
+	Gate *authz.Gate
 
 	// OnError, when set, is told about every view that failed to render,
 	// before the error goes back to the handler. The handlers tjo generates
@@ -207,9 +212,20 @@ func (g *Render) page(w http.ResponseWriter, r *http.Request, view string, data 
 	}
 
 	printer := i18n.From(r.Context())
+	reqCtx := r.Context()
+	if _, ok := authz.GateFrom(reqCtx); !ok && g.Gate != nil {
+		reqCtx = authz.WithGate(reqCtx, g.Gate)
+	}
 	execTmpl.Funcs(template.FuncMap{
 		"t": func(key string, args ...any) string { return printer.T(key, args...) },
 		"n": func(key string, count int, args ...any) string { return printer.N(key, count, args...) },
+		"can": func(ability string, subject ...any) bool {
+			var target any
+			if len(subject) > 0 {
+				target = subject[0]
+			}
+			return authz.Allows(reqCtx, ability, target)
+		},
 	})
 
 	// Execute into a buffer rather than directly to w: a template that fails
@@ -264,8 +280,9 @@ func (g *Render) parseView(views fs.FS, name string) (*cachedTemplate, error) {
 	files := append(shared, pagePath)
 
 	funcs := template.FuncMap{
-		"t": func(key string, args ...any) string { return key },
-		"n": func(key string, count int, args ...any) string { return key },
+		"t":   func(key string, args ...any) string { return key },
+		"n":   func(key string, count int, args ...any) string { return key },
+		"can": func(ability string, subject ...any) bool { return false },
 	}
 	for k, v := range g.Funcs {
 		funcs[k] = v

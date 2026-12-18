@@ -57,6 +57,9 @@ func TestGeneratedTestsRunThroughTheRouter(t *testing.T) {
 	if err := doResourceController("widget"); err != nil {
 		t.Fatal(err)
 	}
+	if err := doPolicy("Order"); err != nil {
+		t.Fatal(err)
+	}
 
 	// tidy writes the go.sum the replaced framework needs. It reads the module
 	// cache first and the proxy for what is missing. This ran with GOPROXY=off
@@ -64,7 +67,7 @@ func TestGeneratedTestsRunThroughTheRouter(t *testing.T) {
 	// developer's machine and false on a CI runner: tidy also resolves the
 	// tests of every dependency, and nothing else in the run had fetched those.
 	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
-	for _, args := range [][]string{{"mod", "tidy"}, {"test", "-count=1", "-v", "./handlers"}} {
+	for _, args := range [][]string{{"mod", "tidy"}, {"test", "-count=1", "-v", "./handlers", "./policies"}} {
 		cmd := exec.Command(gobin, args...)
 		cmd.Dir = dir
 		cmd.Env = env
@@ -73,7 +76,7 @@ func TestGeneratedTestsRunThroughTheRouter(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 		if args[0] == "test" {
-			for _, want := range []string{"--- PASS: TestThing", "--- PASS: TestWidgetHandlers"} {
+			for _, want := range []string{"--- PASS: TestThing", "--- PASS: TestWidgetHandlers", "--- PASS: TestOrderPolicy"} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q not in the output:\n%s", want, out)
 				}

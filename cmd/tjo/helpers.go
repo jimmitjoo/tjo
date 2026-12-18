@@ -106,6 +106,7 @@ func showHelp() {
 	make handler <name>      - creates a new handler
 	make migration <name>    - creates up/down migrations
 	make model <name>        - creates a new model
+	make policy <name>       - creates an authorization policy and its test
 	make session             - creates session table
 	make mail <name>         - creates email template
 	deploy init              - write deploy.conf

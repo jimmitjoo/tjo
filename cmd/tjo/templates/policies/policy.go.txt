@@ -1,0 +1,53 @@
+package policies
+
+import (
+	"context"
+
+	"github.com/jimmitjoo/tjo/authz"
+)
+
+// $POLICYNAME$Policy authorizes actions on $POLICYRESOURCE$.
+// Register it on your authz.Gate at startup:
+//
+//	authz.PolicyFor(gate, "$POLICYRESOURCE$", policies.$POLICYNAME$Policy{}.Can)
+type $POLICYNAME$Policy struct{}
+
+// Can evaluates whether actor may perform ability on subject.
+// Replace authz.Resource with your domain model type (for example models.$POLICYNAME$)
+// once you have one; admin panel resource checks still route here via "$POLICYRESOURCE$".
+func (p $POLICYNAME$Policy) Can(ctx context.Context, actor authz.Actor, ability string, subject authz.Resource) bool {
+	switch ability {
+	case "list":
+		return p.List(ctx, actor)
+	case "view":
+		return p.View(ctx, actor, subject)
+	case "create":
+		return p.Create(ctx, actor)
+	case "update", "edit":
+		return p.Update(ctx, actor, subject)
+	case "delete":
+		return p.Delete(ctx, actor, subject)
+	default:
+		return false
+	}
+}
+
+func (p $POLICYNAME$Policy) List(_ context.Context, actor authz.Actor) bool {
+	return actor.HasRole("owner", "admin", "member")
+}
+
+func (p $POLICYNAME$Policy) View(_ context.Context, actor authz.Actor, _ authz.Resource) bool {
+	return actor.HasRole("owner", "admin", "member")
+}
+
+func (p $POLICYNAME$Policy) Create(_ context.Context, actor authz.Actor) bool {
+	return actor.HasRole("owner", "admin", "member")
+}
+
+func (p $POLICYNAME$Policy) Update(_ context.Context, actor authz.Actor, _ authz.Resource) bool {
+	return actor.HasRole("owner", "admin")
+}
+
+func (p $POLICYNAME$Policy) Delete(_ context.Context, actor authz.Actor, _ authz.Resource) bool {
+	return actor.HasRole("owner")
+}
