@@ -546,21 +546,34 @@ const maxSweepEvery = 15 * time.Second
 // max_attempts = 1 said not to try that twice unasked, so the row is left at
 // 'failed' with the reason, where an operator can see it and retry it.
 func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
-	if _, err := q.db.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET
-			status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
-			last_error = CASE WHEN attempts >= max_attempts THEN ? ELSE last_error END,
-			locked_at = NULL, locked_by = NULL, updated_at = ?
-		 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
-		abandoned, now, q.name, now.Add(-q.LockTimeout)); err != nil {
+	cutoff := now.Add(-q.LockTimeout)
+
+	// Check with an indexed read first so idle sweeps on SQLite do not acquire
+	// the database's single write lock when no running claim has expired.
+	var expired int
+	err := q.db.QueryRowContext(ctx, q.rebind(
+		`SELECT 1 FROM tjo_jobs WHERE queue = ? AND status = 'running' AND locked_at < ? LIMIT 1`),
+		q.name, cutoff).Scan(&expired)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
 		return err
+	default:
+		if _, err := q.db.ExecContext(ctx, q.rebind(
+			`UPDATE tjo_jobs SET
+				status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+				last_error = CASE WHEN attempts >= max_attempts THEN ? ELSE last_error END,
+				locked_at = NULL, locked_by = NULL, updated_at = ?
+			 WHERE queue = ? AND status = 'running' AND locked_at < ?`),
+			abandoned, now, q.name, cutoff); err != nil {
+			return err
+		}
 	}
 
 	// During a rolling deploy, an older binary still writes 'retrying' (or
-	// 'scheduled'). Fold those into 'pending' so the single-status claim sees
-	// them. Uses the (queue, status) index prefix and touches nothing once the
-	// deploy is done.
-	_, err := q.normalizeLegacyStatuses(ctx)
+	// 'scheduled'). Check with an indexed read first so idle sweeps on SQLite
+	// do not take a write lock once the deploy is done.
+	_, err = q.normalizeLegacyStatusesIfAny(ctx)
 	return err
 }
 
@@ -656,9 +669,20 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.T
 }
 
 func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time) (*Job, error) {
+	// Check with an indexed read before issuing UPDATE so idle workers polling
+	// an empty queue do not take SQLite's write lock and contend with a running
+	// worker's Extend or Complete (#190).
+	var id string
+	switch err := q.db.QueryRowContext(ctx, `SELECT id `+nextJob, q.name, now).Scan(&id); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, ErrNoJob
+	case err != nil:
+		return nil, err
+	}
+
 	// One statement: pick the row, take it and read it, so two callers cannot
 	// both see it as claimable. SQLite serialises writers, so whichever UPDATE
-	// runs second matches nothing.
+	// runs second matches nothing (or claims the next due row).
 	//
 	// RETURNING, where this used to be an UPDATE and then a SELECT of the row
 	// just claimed. Between the two the claim was made and not yet in anyone's
