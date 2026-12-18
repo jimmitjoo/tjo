@@ -2,11 +2,14 @@ package tjo
 
 import (
 	"bufio"
+	"bytes"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -470,4 +473,121 @@ func TestCSRFPreservesHijackerAndFlusherThroughRouter(t *testing.T) {
 			t.Error("expected X-CSRF-Token header on flushed response")
 		}
 	})
+}
+
+// A multipart form carries the token as an ordinary field. ParseForm leaves
+// r.PostForm empty but non-nil for multipart bodies, so PostFormValue never
+// parsed it and every upload form was refused (#241).
+func TestCSRFReadsTheTokenFromAMultipartForm(t *testing.T) {
+	mux, _ := csrfApp(t)
+
+	var gotName, gotFile string
+	mux.Post("/upload", func(w http.ResponseWriter, r *http.Request) {
+		gotName = r.FormValue("name")
+		f, _, err := r.FormFile("file")
+		if err == nil {
+			b, _ := io.ReadAll(f)
+			gotFile = string(b)
+			_ = f.Close()
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	token, cookies := get(t, mux)
+
+	post := func(field string) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		if field != "" {
+			_ = mw.WriteField("csrf_token", field)
+		}
+		_ = mw.WriteField("name", "widget")
+		fw, _ := mw.CreateFormFile("file", "a.txt")
+		_, _ = fw.Write([]byte("hello"))
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+		req.Host = "example.test"
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("valid token", func(t *testing.T) {
+		gotName, gotFile = "", ""
+		if got := post(token).Code; got != http.StatusOK {
+			t.Fatalf("status = %d, want 200", got)
+		}
+		// The handler must still see the fields and the file the middleware
+		// already parsed.
+		if gotName != "widget" || gotFile != "hello" {
+			t.Errorf("handler saw name=%q file=%q, want widget/hello", gotName, gotFile)
+		}
+	})
+
+	t.Run("no token", func(t *testing.T) {
+		if got := post("").Code; got != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", got)
+		}
+	})
+
+	t.Run("forged token", func(t *testing.T) {
+		if got := post("not-the-token").Code; got != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", got)
+		}
+	})
+}
+
+// Parts larger than the memory budget spill to temporary files. net/http only
+// removes those for the request the server created, and the middleware chain
+// hands the CSRF layer a copy (SessionLoad calls WithContext), so the
+// middleware has to clean up what it parsed itself.
+func TestCSRFRemovesTheMultipartFilesItParsed(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	old := csrfMultipartMemory
+	csrfMultipartMemory = 1 // force every file part onto disk
+	t.Cleanup(func() { csrfMultipartMemory = old })
+
+	mux, _ := csrfApp(t)
+	var spilled bool
+	mux.Post("/upload", func(w http.ResponseWriter, r *http.Request) {
+		entries, _ := os.ReadDir(tmp)
+		spilled = len(entries) > 0
+		w.WriteHeader(http.StatusOK)
+	})
+	token, cookies := get(t, mux)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("csrf_token", token)
+	fw, _ := mw.CreateFormFile("file", "big.bin")
+	_, _ = fw.Write(bytes.Repeat([]byte("x"), 64<<10))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+	req.Host = "example.test"
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if !spilled {
+		t.Fatal("the file part did not spill to disk, so this test proves nothing")
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
+		t.Errorf("%d temporary multipart file(s) left behind after the request", len(entries))
+	}
 }
