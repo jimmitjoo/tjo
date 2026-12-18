@@ -153,7 +153,9 @@ func (f CronFunc) CronStatus() []CronRun { return f() }
 // field, deliberately.
 type CronRun struct {
 	Name      string
+	Schedule  string
 	LastRun   time.Time
+	NextRun   time.Time
 	Duration  time.Duration
 	Runs      int
 	Failures  int
