@@ -61,6 +61,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Payments: `Manager.Cancel` retries with a fresh idempotency key (`#264`)**:
+  `Manager.Cancel` previously sent the fixed key `"cancel:"+intent.ID`, so a
+  refusal cached by Stripe for 24h (such as `payment_intent_unexpected_state`
+  while an intent is `processing`) was replayed on every retry even after the
+  intent became cancelable. Each `Manager.Cancel` call now sends a fresh
+  per-invocation key (`"cancel:"+intent.ID+":"+newID("cn")`, still reused across
+  HTTP transport retries inside that call) and reconciles read-only on error so
+  an intent already canceled by a lost earlier response succeeds idempotently.
 - **Admin audit trail on MySQL, and at concurrent starts**: `Audit.Migrate`
   ran `CREATE INDEX IF NOT EXISTS`, which MySQL does not have, so it failed on
   MySQL every time (after creating the table) and an application that
