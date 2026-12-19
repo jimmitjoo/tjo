@@ -17,13 +17,10 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/inventory"
 	"github.com/jimmitjoo/tjo/jobs"
 )
-
-// ownName isolates this package's tables from other packages' tests, which
-// run in parallel against the same CI databases.
-const ownName = "tjo_inventory_test"
 
 // eachDB runs fn against SQLite and every database the environment offers.
 func eachDB(t *testing.T, fn func(t *testing.T, s *inventory.Store, db *sql.DB)) {
@@ -39,17 +36,17 @@ func eachDB(t *testing.T, fn func(t *testing.T, s *inventory.Store, db *sql.DB))
 		run(t, db, jobs.DialectSQLite, fn)
 	})
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
-		t.Run("postgres", func(t *testing.T) { run(t, open(t, "pgx", ownPostgres(t, dsn)), jobs.DialectPostgres, fn) })
+		t.Run("postgres", func(t *testing.T) { run(t, open(t, "pgx", testdb.Postgres(t, dsn)), jobs.DialectPostgres, fn) })
 	}
 	for _, env := range []string{"TJO_TEST_MYSQL_DSN", "TJO_TEST_MARIADB_DSN"} {
 		if dsn := os.Getenv(env); dsn != "" {
 			name := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(env, "TJO_TEST_"), "_DSN"))
 			t.Run(name, func(t *testing.T) {
-				run(t, open(t, "mysql", ownMySQL(t, dsn)), jobs.DialectMySQL, fn)
+				run(t, open(t, "mysql", testdb.MySQL(t, dsn)), jobs.DialectMySQL, fn)
 			})
 			// clientFoundRows changes what RowsAffected reports for a no-op.
 			t.Run(name+"-foundrows", func(t *testing.T) {
-				cfg, _ := mysqldriver.ParseDSN(ownMySQL(t, dsn))
+				cfg, _ := mysqldriver.ParseDSN(testdb.MySQL(t, dsn))
 				cfg.ClientFoundRows = true
 				run(t, open(t, "mysql", cfg.FormatDSN()), jobs.DialectMySQL, fn)
 			})
@@ -72,31 +69,6 @@ func run(t *testing.T, db *sql.DB, d jobs.Dialect, fn func(*testing.T, *inventor
 		t.Fatal(err)
 	}
 	fn(t, s, db)
-}
-
-func ownPostgres(t *testing.T, dsn string) string {
-	admin := open(t, "pgx", dsn)
-	if _, err := admin.Exec("CREATE SCHEMA IF NOT EXISTS " + ownName); err != nil {
-		t.Fatal(err)
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	return dsn + sep + "search_path=" + ownName
-}
-
-func ownMySQL(t *testing.T, dsn string) string {
-	cfg, err := mysqldriver.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin := open(t, "mysql", dsn)
-	if _, err := admin.Exec("CREATE DATABASE IF NOT EXISTS " + ownName); err != nil {
-		t.Fatal(err)
-	}
-	cfg.DBName = ownName
-	return cfg.FormatDSN()
 }
 
 // sku is unique per test, so runs never see each other's rows.

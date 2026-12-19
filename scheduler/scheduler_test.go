@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/gomodule/redigo/redis"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/cache"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
 	_ "modernc.org/sqlite"
 )
@@ -59,65 +59,23 @@ func eachSharedCache(t *testing.T, fn func(t *testing.T, c cache.Cache)) {
 		fn(t, &cache.RedisCache{Conn: pool, Prefix: "sched_redis:"})
 	})
 
-	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
-		t.Run("postgres", func(t *testing.T) {
-			db, err := sql.Open("pgx", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
-
-			prefix := fmt.Sprintf("sched_pg_%d:", time.Now().UnixNano())
-			c := cache.NewSQLCache(db, cache.DialectPostgres, prefix)
+	for _, srv := range []struct {
+		name, env, driver string
+		dialect           cache.Dialect
+	}{
+		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", cache.DialectPostgres},
+		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", cache.DialectMySQL},
+		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql", cache.DialectMySQL},
+	} {
+		dsn := os.Getenv(srv.env)
+		if dsn == "" {
+			continue
+		}
+		t.Run(srv.name, func(t *testing.T) {
+			c := cache.NewSQLCache(testdb.Open(t, srv.driver, dsn), srv.dialect, "sched_"+srv.name+":")
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() {
-				_ = c.Flush(context.Background())
-				_, _ = db.Exec(`DELETE FROM tjo_cache_locks WHERE lock_key LIKE $1`, prefix+"%")
-			})
-			fn(t, c)
-		})
-	}
-
-	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
-		t.Run("mysql", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
-
-			prefix := fmt.Sprintf("sched_my_%d:", time.Now().UnixNano())
-			c := cache.NewSQLCache(db, cache.DialectMySQL, prefix)
-			if err := c.Migrate(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_ = c.Flush(context.Background())
-				_, _ = db.Exec(`DELETE FROM tjo_cache_locks WHERE lock_key LIKE ?`, prefix+"%")
-			})
-			fn(t, c)
-		})
-	}
-
-	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
-		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
-
-			prefix := fmt.Sprintf("sched_maria_%d:", time.Now().UnixNano())
-			c := cache.NewSQLCache(db, cache.DialectMySQL, prefix)
-			if err := c.Migrate(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_ = c.Flush(context.Background())
-				_, _ = db.Exec(`DELETE FROM tjo_cache_locks WHERE lock_key LIKE ?`, prefix+"%")
-			})
 			fn(t, c)
 		})
 	}

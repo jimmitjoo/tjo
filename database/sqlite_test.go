@@ -3,7 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
-	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,9 +13,9 @@ import (
 )
 
 func TestSQLiteIntegration(t *testing.T) {
-	// Create a temporary SQLite database file
-	tmpFile := "/tmp/test_tjo.db"
-	defer os.Remove(tmpFile)
+	// A file of this run's own: a fixed /tmp/test_tjo.db was shared by every
+	// run on the machine, and two at once counted each other's seeded rows.
+	tmpFile := filepath.Join(t.TempDir(), "test_tjo.db")
 
 	t.Run("SQLite connection", func(t *testing.T) {
 		db, err := sql.Open("sqlite", tmpFile)

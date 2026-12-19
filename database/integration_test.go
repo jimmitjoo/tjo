@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -42,14 +43,10 @@ func (g *MockTjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 }
 
 func TestTjoSQLiteIntegration(t *testing.T) {
-	// Create a temporary directory structure
-	tempDir := "/tmp/tjo_test"
+	// A directory of this run's own, not a fixed /tmp/tjo_test that two runs
+	// on one machine would share and remove from under each other.
+	tempDir := t.TempDir()
 	dataDir := tempDir + "/data"
-
-	// Clean up after test
-	defer func() {
-		os.RemoveAll(tempDir)
-	}()
 
 	// Create directories
 	err := os.MkdirAll(dataDir, 0755)
@@ -170,8 +167,7 @@ func TestTjoSQLiteIntegration(t *testing.T) {
 	})
 
 	t.Run("SQLite absolute path integration", func(t *testing.T) {
-		absolutePath := "/tmp/absolute_test.db"
-		defer os.Remove(absolutePath)
+		absolutePath := filepath.Join(t.TempDir(), "absolute_test.db")
 
 		dsn := (&config.DatabaseConfig{Type: "sqlite3", Name: absolutePath}).DSN(tempDir)
 		assert.Equal(t, absolutePath, dsn)

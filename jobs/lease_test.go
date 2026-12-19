@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -201,11 +200,11 @@ func impatient(t *testing.T, q *SQLQueue) (*SQLQueue, time.Duration) {
 	)
 	switch q.dialect {
 	case DialectPostgres:
-		db, err = sql.Open("pgx", os.Getenv("TJO_TEST_POSTGRES_DSN")+"&lock_timeout=200")
+		db, err = sql.Open("pgx", dsnOf(t, q.db)+"&lock_timeout=200")
 		hold = 300 * time.Millisecond
 	case DialectMySQL:
 		// One second is the shortest wait InnoDB can be given.
-		db, err = sql.Open("mysql", os.Getenv("TJO_TEST_MYSQL_DSN")+"&innodb_lock_wait_timeout=1")
+		db, err = sql.Open("mysql", dsnOf(t, q.db)+"&innodb_lock_wait_timeout=1")
 		hold = 1200 * time.Millisecond
 	default:
 		// No busy_timeout, so SQLITE_BUSY at once.

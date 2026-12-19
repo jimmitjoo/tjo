@@ -13,6 +13,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -43,22 +44,7 @@ func postgresQueue(t *testing.T) *SQLQueue {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
 
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Ping(); err != nil {
-		t.Fatalf("ping: %v", err)
-	}
-	t.Cleanup(func() {
-		db.Exec("DROP TABLE IF EXISTS tjo_jobs")
-		db.Close()
-	})
-
-	q := NewSQLQueue(db, "default", DialectPostgres)
-	if _, err := db.Exec("DROP TABLE IF EXISTS tjo_jobs"); err != nil {
-		t.Fatal(err)
-	}
+	q := NewSQLQueue(serverDB(t, "pgx", dsn), "default", DialectPostgres)
 	if err := q.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -79,26 +65,48 @@ func mysqlQueue(t *testing.T) *SQLQueue {
 		t.Skip("TJO_TEST_MYSQL_DSN is not set")
 	}
 
-	db, err := sql.Open("mysql", dsn)
+	q := NewSQLQueue(serverDB(t, "mysql", dsn), "default", DialectMySQL)
+	if err := q.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+// serverDB opens a database of the test's own on the server dsn names, and
+// records its DSN for the tests that open a second connection to it.
+//
+// The package's tests used to create and drop tjo_jobs in the DSN's own
+// database, and so did webhook's and payments': two runs against one server,
+// or two packages at once, dropped each other's table mid-test (#255).
+func serverDB(t testing.TB, driver, dsn string) *sql.DB {
+	t.Helper()
+	dsn = testdb.Isolate(t, driver, dsn)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Ping(); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
+	ownDSN.Store(db, dsn)
 	t.Cleanup(func() {
-		db.Exec("DROP TABLE IF EXISTS tjo_jobs")
+		ownDSN.Delete(db)
 		db.Close()
 	})
+	return db
+}
 
-	q := NewSQLQueue(db, "default", DialectMySQL)
-	if _, err := db.Exec("DROP TABLE IF EXISTS tjo_jobs"); err != nil {
-		t.Fatal(err)
+// ownDSN maps each handle serverDB opened to the DSN it opened it with.
+var ownDSN sync.Map
+
+// dsnOf is the DSN db was opened with by serverDB.
+func dsnOf(t testing.TB, db *sql.DB) string {
+	t.Helper()
+	dsn, ok := ownDSN.Load(db)
+	if !ok {
+		t.Fatal("not a handle from serverDB")
 	}
-	if err := q.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return q
+	return dsn.(string)
 }
 
 // eachSQLQueue runs fn against SQLite, PostgreSQL and MySQL. The two servers

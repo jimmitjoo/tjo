@@ -1,12 +1,9 @@
 package main
 
 import (
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"io/fs"
 	"math"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/joho/godotenv"
 )
 
@@ -404,7 +401,7 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 				if dsn == "" {
 					t.Skipf("%s not set", tc.envKey)
 				}
-				dsn = isolatedTestDB(t, tc.dialect, dsn)
+				dsn = testdb.Isolate(t, tc.driver, dsn)
 			}
 			db, err := sql.Open(tc.driver, dsn)
 			if err != nil {
@@ -633,56 +630,6 @@ func TestShopCustomersMigrationIsNumberedAfterTheOrders(t *testing.T) {
 			}
 		})
 	}
-}
-
-// isolatedTestDB creates a PostgreSQL schema or a MySQL database with a name
-// of its own for this run, drops it when the test ends, and returns a DSN
-// for it. The test servers are shared with other runs and other packages
-// (#255), so a test drops only what it made.
-func isolatedTestDB(t *testing.T, dialect, dsn string) string {
-	t.Helper()
-	var suffix [6]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		t.Fatal(err)
-	}
-	name := "tjo_shop_test_" + hex.EncodeToString(suffix[:])
-
-	exec := func(driver, stmt string) {
-		t.Helper()
-		db, err := sql.Open(driver, dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("%s: %v", stmt, err)
-		}
-	}
-
-	switch dialect {
-	case "postgres":
-		u, err := url.Parse(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		exec("pgx", "CREATE SCHEMA "+name)
-		t.Cleanup(func() { exec("pgx", "DROP SCHEMA IF EXISTS "+name+" CASCADE") })
-		q := u.Query()
-		q.Set("search_path", name)
-		u.RawQuery = q.Encode()
-		return u.String()
-	case "mysql":
-		cfg, err := mysqldriver.ParseDSN(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		exec("mysql", "CREATE DATABASE "+name)
-		t.Cleanup(func() { exec("mysql", "DROP DATABASE IF EXISTS "+name) })
-		cfg.DBName = name
-		return cfg.FormatDSN()
-	}
-	t.Fatalf("no isolated database for %s", dialect)
-	return ""
 }
 
 // The generated shop package's tests run on PostgreSQL, MySQL and MariaDB

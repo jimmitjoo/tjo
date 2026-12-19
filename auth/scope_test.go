@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -237,34 +235,14 @@ func TestMustBelongRejectsNonMembers(t *testing.T) {
 }
 
 // scopeDatabases runs fn on SQLite and, when their DSNs are set, on
-// PostgreSQL, MySQL and MariaDB. Scoping is SQL the four parse alike, which is
+// PostgreSQL, MySQL and MariaDB, each in a database of its own as
+// eachAuthDatabase gives it. Scoping is SQL the four parse alike, which is
 // exactly what has to be shown rather than assumed.
 func scopeDatabases(t *testing.T, fn func(t *testing.T, db *sql.DB, dialect database.Dialect, name string)) {
 	t.Helper()
-	for _, c := range []struct{ name, env, driver string }{
-		{"sqlite", "", "sqlite"},
-		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx"},
-		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql"},
-		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			dsn := filepath.Join(t.TempDir(), "scope.db")
-			if c.env != "" {
-				if dsn = os.Getenv(c.env); dsn == "" {
-					t.Skip(c.env + " is not set")
-				}
-			}
-			db, err := sql.Open(c.driver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Ping(); err != nil {
-				t.Fatalf("ping: %v", err)
-			}
-			t.Cleanup(func() { db.Close() })
-			fn(t, db, database.DialectFor(c.name), c.name)
-		})
-	}
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		fn(t, d.open(t, 0), database.DialectFor(d.name), d.name)
+	})
 }
 
 // scopeIDType is an auto-numbered primary key in each database's spelling.

@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 // Audit.Migrate on the servers applications run in production. MySQL has
@@ -32,11 +33,7 @@ func TestAuditMigratesOnExternalDatabases(t *testing.T) {
 			if dsn == "" {
 				t.Skipf("%s not set", tc.env)
 			}
-			db, err := sql.Open(tc.sqlDriver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
+			db := testdb.Open(t, tc.sqlDriver, dsn)
 
 			table := fmt.Sprintf("tjo_admin_audit_t%d", time.Now().UnixNano()%1_000_000_000)
 			t.Cleanup(func() { _, _ = db.Exec("DROP TABLE IF EXISTS " + table) })
@@ -86,11 +83,7 @@ func TestAuditMigrateSurvivesManyConcurrentStarts(t *testing.T) {
 			if dsn == "" {
 				t.Skipf("%s not set", tc.env)
 			}
-			db, err := sql.Open(tc.sqlDriver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
+			db := testdb.Open(t, tc.sqlDriver, dsn)
 			db.SetMaxOpenConns(32)
 
 			const rounds, starts = 3, 16

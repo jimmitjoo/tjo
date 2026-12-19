@@ -16,6 +16,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/authz"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -89,24 +90,7 @@ func eachDatabase(t *testing.T, fn func(t *testing.T, db *sql.DB, driver string)
 				t.Skip(c.env + " is not set")
 			}
 
-			db, err := sql.Open(c.sqlDriver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Ping(); err != nil {
-				t.Fatalf("ping: %v", err)
-			}
-			drop := func() {
-				db.Exec(`DROP TABLE IF EXISTS articles`)
-				db.Exec(`DROP TABLE IF EXISTS authors`)
-				db.Exec(`DROP TABLE IF EXISTS tjo_admin_audit`)
-			}
-			t.Cleanup(func() {
-				drop()
-				db.Close()
-			})
-
-			drop()
+			db := testdb.Open(t, c.sqlDriver, dsn)
 			for _, ddl := range c.ddl {
 				mustExec(t, db, ddl)
 			}

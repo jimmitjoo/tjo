@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 // TestSaaSStarterBuildsAndPassesBillingTests scaffolds a real SaaS starter
@@ -182,11 +182,7 @@ func TestSaaSMigrationsApplyOnExternalDBs(t *testing.T) {
 			if dsn == "" {
 				t.Skipf("%s not set", tc.envKey)
 			}
-			db, err := sql.Open(tc.driver, dsn)
-			if err != nil {
-				t.Fatalf("sql.Open(%s): %v", tc.driver, err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
+			db := testdb.Open(t, tc.driver, dsn)
 
 			upSQL, err := templateFS.ReadFile("templates/starters/saas/migrations/create_saas_tables." + tc.dialect + ".up.sql")
 			if err != nil {
