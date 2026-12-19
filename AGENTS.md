@@ -144,6 +144,8 @@ and report every finding in the first round, not only the blockers.
    = ?` and check `RowsAffected` (0 means someone else won). On MySQL the
    count is changed rows by default and matched rows with
    `clientFoundRows=true`, so test with both DSNs. Lock rows in a fixed order. Every `BeginTx` helper has `defer tx.Rollback()`.
+   A new SQL test goes through `internal/testdb.ForEach`, which runs it on
+   every engine, both modes included.
 3. **Ambiguous is not permanent.** Timeouts, network errors, 408, 409, 429,
    5xx and provider codes such as Swish RP09 mean "unknown". Never release a
    reservation or mark something failed until the provider has confirmed
