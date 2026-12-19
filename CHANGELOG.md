@@ -171,8 +171,8 @@ major version is 0, breaking changes may land in a minor release.
   and an escaped id, so it cannot leave the panel. A create form starts from
   the columns in its URL that the person may write. A relation naming a
   resource the panel does not have, an `OrderBy` that resource lacks or that
-  is named like a credential, or `Add` without a resource is an error from
-  `Panel.Err` and `Handler`.
+  is named like a credential, a `ForeignKey` it does not show, or `Add`
+  without a resource is an error from `Panel.Err` and `Handler`.
 - **Shop starter customers (#172)**: a `customers` table, one row per email
   address with its ASCII letters lower-cased (and everything else exact, on
   all four databases), and `orders.customer_id`. The migration

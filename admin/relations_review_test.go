@@ -363,3 +363,30 @@ func TestADeleteNeverReturnsToTheRowItDeleted(t *testing.T) {
 		}
 	})
 }
+
+// A has-many over a registered resource is shown only to whoever may read
+// its foreign key, so a foreign key the resource does not show (Hidden, or
+// not one of its fields) would be a block nobody ever sees: an error from
+// Err instead of a silent nothing.
+func TestAHasManyOnAForeignKeyTheResourceDoesNotShowIsAnError(t *testing.T) {
+	for name, articles := range map[string]Resource{
+		"hidden":  {Model: Article{}, Table: "articles", FieldOverrides: map[string]Field{"author_id": {Hidden: true}}},
+		"missing": {Model: Author{}, Table: "articles"},
+	} {
+		for _, named := range []string{"", "articles"} {
+			p := New(Config{Authorizer: AllowAll})
+			p.Register(articles, Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{
+				Table: "articles", Resource: named, ForeignKey: "author_id",
+			}}})
+			if err := p.Err(); err == nil || !strings.Contains(err.Error(), "author_id") {
+				t.Errorf("%s, resource %q: Err = %v, want an error naming author_id", name, named, err)
+			}
+		}
+	}
+	// A table the panel does not know has no rule to ask: no error.
+	p := New(Config{Authorizer: AllowAll})
+	p.Register(Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{Table: "articles", ForeignKey: "author_id", OrderBy: "id"}}})
+	if err := p.Err(); err != nil {
+		t.Errorf("an unregistered table: %v", err)
+	}
+}

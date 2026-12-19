@@ -88,12 +88,28 @@ func (p *Panel) checkLinksLocked() error {
 					return fmt.Errorf("admin: the has-many %q on %s orders by %q, which %s does not have", h.Table, r.slug(), h.OrderBy, rel.slug())
 				}
 			}
+			// The block is shown to whoever may read the foreign key, so one
+			// the resource does not show is a block nobody sees.
+			if rel != nil && !visibleField(rel, h.ForeignKey) {
+				return fmt.Errorf("admin: the has-many %q on %s links by %q, which %s does not show", h.Table, r.slug(), h.ForeignKey, rel.slug())
+			}
 			if h.Add && rel == nil {
 				return fmt.Errorf("admin: the has-many %q on %s has Add, but %q is not a registered resource", h.Table, r.slug(), h.Table)
 			}
 		}
 	}
 	return nil
+}
+
+// visibleField reports whether r shows the column name: a field of it that
+// is not Hidden.
+func visibleField(r *Resource, name string) bool {
+	for _, f := range r.VisibleFields() {
+		if f.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // optionsState is what a belongs-to column is on a form.

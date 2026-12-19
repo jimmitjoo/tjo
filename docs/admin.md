@@ -359,8 +359,10 @@ read is not used, and the key, descending, is. For a table that is not a
 registered resource there is no default order; set `OrderBy`. A relation that
 names a resource the panel does not have, an `OrderBy` that resource lacks, an
 `OrderBy` named like a credential (`password`, `token`, `secret` and the like,
-which are never shown either), or `Add` without a registered resource is an
-error from `Err` and `Handler`.
+which are never shown either), a `ForeignKey` that registered resource does
+not show (`Hidden`, or not one of its fields: the block would be shown to
+nobody), or `Add` without a registered resource is an error from `Err` and
+`Handler`.
 
 **`Add`** shows an "Add &lt;singular&gt;" button to someone who may create the
 related resource and write its foreign key. It opens
@@ -378,7 +380,8 @@ related resource and write its foreign key. It opens
   redirect that goes wherever a link says is a phishing page's best friend.
   Each row of a has-many block links with a `return` too, so the edit screen
   it opens saves, and deletes, back to the record the block is on (a delete
-  that returned to the record it deleted goes to the list).
+  that would return to the row it deleted goes to the list, also when the
+  return names another resource on the same table).
 
 Has-many is a list with links, not an inline formset: rows are created and
 edited on their own screens.
