@@ -1,6 +1,7 @@
 // Package backoffice is the shop's admin panel: products, variants, stock,
-// the search index and orders, at /admin, for the users in
-// SHOP_ADMIN_USER_IDS.
+// the search index and orders, at /admin, for the staff in
+// SHOP_ADMIN_USER_IDS, SHOP_SUPPORT_USER_IDS and SHOP_WAREHOUSE_USER_IDS,
+// each allowed what the policies package says.
 package backoffice
 
 import (
@@ -18,9 +19,11 @@ import (
 	"strconv"
 	"strings"
 
+	"${APP_NAME}/policies"
 	"${APP_NAME}/shop"
 
 	"github.com/jimmitjoo/tjo/admin"
+	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/database"
 )
 
@@ -54,31 +57,29 @@ func Handler(panel *admin.Panel) http.Handler {
 	})
 }
 
-// Authorizer lets the users in cfg.AdminUserIDs use the panel, reading who
-// is signed in from userID (the session's "userID", which tjo make auth
-// sets), and refuses everyone else: nobody signed in is
-// admin.ErrUnauthenticated, which the panel answers with 404; anybody else
-// is admin.ErrForbidden, 403.
-//
-// Deletes are refused for everyone: a product that was sold must stay for
-// its orders. Unpublish a product, or deactivate a variant, instead.
-func Authorizer(cfg shop.Config, userID func(ctx context.Context) int) admin.Authorizer {
-	return admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
+// Actor names who is signed in, for the policies: their user id, from
+// userID (the session's "userID", which tjo make auth sets), and their role
+// from cfg. Nobody signed in is the zero Actor, which the panel answers
+// with 404; somebody signed in who is not staff has no role, and every
+// policy refuses them: 403.
+func Actor(cfg shop.Config, userID func(ctx context.Context) int) func(ctx admin.Context) (authz.Actor, error) {
+	return func(ctx admin.Context) (authz.Actor, error) {
 		id := 0
 		if userID != nil {
 			id = userID(ctx.Request.Context())
 		}
 		if id <= 0 {
-			return admin.ErrUnauthenticated
+			return authz.Actor{}, nil
 		}
-		if !cfg.IsAdmin(id) {
-			return admin.ErrForbidden
-		}
-		if q.Action == admin.ActionDelete {
-			return admin.ErrForbidden
-		}
-		return nil
-	})
+		return authz.Actor{ID: strconv.Itoa(id), Role: cfg.Role(id)}, nil
+	}
+}
+
+// Gate is the panel's authz.Gate, with the shop's policies on it.
+func Gate() *authz.Gate {
+	gate := authz.New()
+	policies.Register(gate)
+	return gate
 }
 
 // Options are what the panel needs from the application.
@@ -96,10 +97,19 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		return nil, fmt.Errorf("backoffice: a CSRF token source is required, or every write is refused")
 	}
 	userID := opts.UserID
+	gate := Gate()
+	actor := Actor(s.Config, userID)
+	can := func(ctx admin.Context, ability string, res authz.Resource) bool {
+		who, err := actor(ctx)
+		if err != nil || !who.IsAuthenticated() {
+			return false
+		}
+		return gate.Allows(authz.WithActor(ctx, who), ability, res)
+	}
 	panel := admin.New(admin.Config{
 		DB:         s.DB,
 		Driver:     s.DBType,
-		Authorizer: Authorizer(s.Config, userID),
+		Authorizer: admin.PolicyAuthorizer(gate, actor),
 		Title:      "Shop admin",
 		Actor: func(ctx admin.Context) string {
 			if userID == nil {
@@ -148,7 +158,7 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 	panel.AddPage(
 		admin.Page{Path: "stock", Title: "Stock", Body: stockBody(s), Post: stockPost(s)},
 		admin.Page{Path: "search", Title: "Search index", Body: searchBody(), Post: searchPost(s)},
-		admin.Page{Path: "order-actions", Title: "Order actions", Body: ordersBody(s), Post: ordersPost(s)},
+		admin.Page{Path: "order-actions", Title: "Order actions", Body: ordersBody(s, can), Post: ordersPost(s, can)},
 	)
 	if err := panel.Err(); err != nil {
 		return nil, err
@@ -342,14 +352,14 @@ tried again. A paid order's receipt is mailed by itself, once. Send receipt
 mails it when it has not gone out: "unknown" is a send that may have gone
 out but was never confirmed, so ask the customer before sending it again.</p>
 <table>
-<thead><tr><th>Order</th><th>Status</th><th>Email</th><th>Total</th><th>Placed</th><th>Receipt</th><th></th></tr></thead>
+<thead><tr><th>Order</th><th>Status</th>{{if .ShowEmail}}<th>Email</th>{{end}}<th>Total</th><th>Placed</th><th>Receipt</th><th></th></tr></thead>
 <tbody>
 {{range .Orders}}<tr>
-<td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .RefundPending}}, refund pending{{end}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td><td>{{.Email}}</td>
+<td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .RefundPending}}, refund pending{{end}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td>{{if $.ShowEmail}}<td>{{.Email}}</td>{{end}}
 <td>{{.Total}}</td><td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td><td>{{.Receipt}}</td>
 <td>{{range .Actions}}<form method="post" action="{{$.Action}}">{{$.CSRF}}<input type="hidden" name="order" value="{{.Order}}">
 <input type="hidden" name="do" value="{{.Do}}"><button type="submit">{{.Label}}</button></form>{{end}}</td>
-</tr>{{else}}<tr><td colspan="7">No orders yet.</td></tr>{{end}}
+</tr>{{else}}<tr><td colspan="{{if .ShowEmail}}7{{else}}6{{end}}">No orders yet.</td></tr>{{end}}
 </tbody>
 </table>`))
 
@@ -371,16 +381,27 @@ type orderRow struct {
 	Actions []orderAction
 }
 
-func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
+// allowedTo asks the orders policy whether this person may take an order
+// action: run:fulfil, run:cancel, run:refund, run:receipt.
+type allowedTo func(ctx admin.Context, ability string, res authz.Resource) bool
+
+func ordersBody(s *shop.Shop, can allowedTo) func(ctx admin.Context) (admin.Content, error) {
 	return func(ctx admin.Context) (admin.Content, error) {
 		orders, err := s.RecentOrders(ctx, ordersLimit)
 		if err != nil {
 			return "", err
 		}
+		// The page is the orders list by other means, so it shows what the
+		// orders resource would: no email to somebody who may not read it,
+		// and only the actions this person may take.
+		showEmail := can(ctx, "view", authz.Resource{Name: "orders", Field: "email"})
 		rows := make([]orderRow, 0, len(orders))
 		for _, o := range orders {
 			row := orderRow{Order: o, Total: s.Format(o.Money(o.TotalMinor))}
 			act := func(do, label string) {
+				if !can(ctx, "run:"+do, authz.Resource{Name: "orders", Record: o}) {
+					return
+				}
 				row.Actions = append(row.Actions, orderAction{Order: o.PublicID, Do: do, Label: label})
 			}
 			refund, err := s.RefundState(ctx, o)
@@ -414,24 +435,41 @@ func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
 		}
 		var buf bytes.Buffer
 		err = ordersTemplate.Execute(&buf, map[string]any{
-			"Orders":  rows,
-			"Mount":   MountPath,
-			"Action":  MountPath + "/p/order-actions",
-			"CSRF":    template.HTML(admin.CSRFField(ctx)),
-			"Message": ctx.Request.URL.Query().Get("msg"),
+			"Orders":    rows,
+			"ShowEmail": showEmail,
+			"Mount":     MountPath,
+			"Action":    MountPath + "/p/order-actions",
+			"CSRF":      template.HTML(admin.CSRFField(ctx)),
+			"Message":   ctx.Request.URL.Query().Get("msg"),
 		})
 		return admin.Content(buf.String()), err
 	}
 }
 
-func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
+func ordersPost(s *shop.Shop, can allowedTo) func(ctx admin.Context) (string, error) {
 	return func(ctx admin.Context) (string, error) {
 		back := func(msg string) string {
 			return MountPath + "/p/order-actions?msg=" + url.QueryEscape(msg)
 		}
 		pid := ctx.Request.PostFormValue("order")
 		do := ctx.Request.PostFormValue("do")
-		var err error
+		switch do {
+		case "fulfil", "cancel", "refund", "receipt":
+		default:
+			return back("Choose an action."), nil
+		}
+		// Asked on the POST, not only when the button is drawn: a button
+		// that is not shown is a suggestion to the browser.
+		o, err := s.OrderByPublicID(ctx, pid)
+		if errors.Is(err, shop.ErrNotFound) {
+			return back("No such order."), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if !can(ctx, "run:"+do, authz.Resource{Name: "orders", Record: o}) {
+			return back("Your role may not do that."), nil
+		}
 		switch do {
 		case "fulfil":
 			err = s.FulfilOrder(ctx, pid)
@@ -441,8 +479,6 @@ func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 			err = s.RefundOrder(ctx, pid)
 		case "receipt":
 			err = s.ResendReceipt(ctx, pid)
-		default:
-			return back("Choose an action."), nil
 		}
 		switch {
 		case err == nil:

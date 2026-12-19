@@ -78,7 +78,7 @@ func TestStarterEnvInjectAddsMissingVariablesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"SHOP_ADMIN_USER_IDS=", "SHOP_CURRENCY=SEK", "SHOP_MEDIA_DIR="} {
+	for _, key := range []string{"SHOP_ADMIN_USER_IDS=", "SHOP_SUPPORT_USER_IDS=", "SHOP_WAREHOUSE_USER_IDS=", "SHOP_CURRENCY=SEK", "SHOP_MEDIA_DIR="} {
 		if n := strings.Count(string(example), key); n != 1 {
 			t.Errorf("%s appears %d times in .env.example, want 1:\n%s", key, n, example)
 		}
@@ -223,6 +223,12 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestKlarnaNotificationsNeedTheirToken",
 		"--- PASS: TestThePayPageOfAnOrderInKlarnasReviewOffersNoWidget",
 		"--- PASS: TestASecondKlarnaTokenWhileOneIsPlacedWaits",
+		"--- PASS: TestAdminFulfilsAndRefundsOrders",
+		"--- PASS: TestTheWarehouseCannotReadAnOrdersEmailAnywhere",
+		"--- PASS: TestNobodySeesAnOrdersSecrets",
+		"--- PASS: TestTheWarehouseMayNotChangeAPrice",
+		"--- PASS: TestEveryAdminScreenPassesTheCSPScanForEveryRole",
+		"--- PASS: TestStaffRolesComeFromTheirOwnLists",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -550,6 +556,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestKlarnaARefusedSecondSendWhileTheFirstIsUnderWayKeepsTheToken",
 				"--- PASS: TestKlarnaASessionWithAnOrderAndNoTokenGoesToReview",
 				"--- PASS: TestKlarnaANotificationIsTriedForADay",
+				"--- PASS: TestStaffRolesComeFromTheirOwnLists",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

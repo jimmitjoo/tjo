@@ -89,10 +89,15 @@ var (
 // Order is a row of orders. Amounts are minor units of Currency, VAT
 // included. PublicID is the order's name outside the shop: 128 random bits,
 // in URLs and as the payment and stock reference; ID stays inside.
+//
+// The admin panel never shows the checkout key, the provider's payment id,
+// the receipt's claim or Klarna's token (admin:"hidden"): each one is a
+// credential for the order or its payment, and a screen that renders
+// whatever is in a table renders those too unless told not to.
 type Order struct {
 	ID              int64       `db:"id"`
 	PublicID        string      `db:"public_id"`
-	CheckoutKey     string      `db:"checkout_key"`
+	CheckoutKey     string      `db:"checkout_key" admin:"hidden"`
 	Status          OrderStatus `db:"status"`
 	Email           string      `db:"email"`
 	Currency        string      `db:"currency"`
@@ -101,16 +106,16 @@ type Order struct {
 	PaymentProvider string      `db:"payment_provider"`
 	PaymentAttempt  int64       `db:"payment_attempt"`
 	RefundAttempt   int64       `db:"refund_attempt"`
-	PaymentIntentID string      `db:"payment_intent_id"`
+	PaymentIntentID string      `db:"payment_intent_id" admin:"hidden"`
 	ReviewReason    string      `db:"review_reason"`
 	// The receipt: the token of the send under way, when it was claimed,
 	// and when it went out (Unix milliseconds). See receipts.go.
-	ReceiptClaim     string `db:"receipt_claim"`
+	ReceiptClaim     string `db:"receipt_claim" admin:"hidden"`
 	ReceiptClaimedAt int64  `db:"receipt_claimed_at"`
 	ReceiptSentAt    int64  `db:"receipt_sent_at"`
 	// Klarna's authorization token, kept while its order may be placed,
 	// and when it was kept (Unix milliseconds). See klarna.go.
-	PaymentToken   string    `db:"payment_token"`
+	PaymentToken   string    `db:"payment_token" admin:"hidden"`
 	PaymentTokenAt int64     `db:"payment_token_at"`
 	ExpiresAt      int64     `db:"expires_at"` // Unix milliseconds
 	CreatedAt      time.Time `db:"created_at"`

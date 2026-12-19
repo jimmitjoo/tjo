@@ -35,6 +35,7 @@ only for a variant it creates, so it is safe to run again.
 | `shop/` | The domain: products, variants, prices with VAT, stock, search, the cart, images, the seed, orders, their payments and receipts. Functions take their dependencies explicitly and are tested on SQLite through `tjotest`, or on PostgreSQL, MySQL or MariaDB (see Tests). |
 | `handlers/storefront/` | The public pages, the cart, checkout, orders and `/media`. |
 | `handlers/backoffice/` | The admin panel at `/admin`. |
+| `policies/` | Who among the staff may do what in the admin panel: one policy per resource and page. |
 | `routes-shop.go` | Wires the three together, with the payment webhook, the expiry sweep and receipts. |
 | `views/mail/` | The receipt mail, HTML and text, in the mail layout `tjo make auth` uses too. |
 | `migrations/` | `products`, `product_variants`, `orders` and `order_lines`. |
@@ -449,13 +450,33 @@ originals, no directory listings, nothing outside the media directory.
 
 ## The admin panel
 
-`/admin` (or `/admin/`) is for the users listed in `SHOP_ADMIN_USER_IDS`, read from the
-session's `userID`, which `tjo make auth` sets (sign in at `/login`). Nobody
-signed in gets 404; anybody else signed in gets 403. It fails closed: with
-the variable empty, nobody gets in.
+`/admin` (or `/admin/`) is for the shop's staff, read from the session's
+`userID`, which `tjo make auth` sets (sign in at `/login`). Each user id is in
+one of three lists, and its list is its role. Nobody signed in gets 404;
+anybody else signed in who is in none of the lists gets 403. It fails closed:
+with the lists empty, nobody gets in, and an id in two lists stops the app.
 
-- Products and variants can be created and edited; nobody can delete them
-  (unpublish a product or deactivate a variant instead).
+| Role | List | May |
+|---|---|---|
+| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish, refund, rebuild the search index. |
+| support | `SHOP_SUPPORT_USER_IDS` | Read products, variants and orders with the customer's email; cancel orders and send receipts. |
+| warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email; mark orders sent, keep the stock, switch a variant on or off (`active`) and nothing else on it. |
+
+The rules are plain Go in the `policies` package, one policy per resource,
+which the panel asks through `admin.PolicyAuthorizer`. Change who may do what
+there. A column a policy refuses is refused everywhere: it is not shown,
+filtered, sorted or searched, and a form posting it is refused with 403 and
+nothing written (see [the admin panel's field
+permissions](admin.md#field-permissions)).
+
+- Nobody can delete products or variants (unpublish a product or deactivate a
+  variant instead).
+- Orders are read only in the panel and change through the Order actions
+  page, which offers each role the actions it may take and checks them again
+  when the form is posted.
+- An order's checkout key, the provider's payment id, the receipt's claim and
+  Klarna's token are hidden from everyone (`admin:"hidden"` on `shop.Order`):
+  each is a credential for the order or its payment.
 - The panel has its own Content-Security-Policy, stricter than the
   storefront's and, like it, with no `'unsafe-inline'`: the panel serves its
   own stylesheet and script from `/admin/_static/`.
@@ -467,7 +488,9 @@ the variable empty, nobody gets in.
 
 | Variable | Default | |
 |---|---|---|
-| `SHOP_ADMIN_USER_IDS` | empty | Comma-separated user ids. A malformed value stops the app. |
+| `SHOP_ADMIN_USER_IDS` | empty | Comma-separated user ids of the panel's admins. A malformed value stops the app. |
+| `SHOP_SUPPORT_USER_IDS` | empty | Comma-separated user ids of the support staff. A malformed value, or an id also in another list, stops the app. |
+| `SHOP_WAREHOUSE_USER_IDS` | empty | Comma-separated user ids of the warehouse staff. A malformed value, or an id also in another list, stops the app. |
 | `SHOP_CURRENCY` | `SEK` | ISO 4217 code of every price. |
 | `SHOP_COUNTRY` | `SE` | Whose VAT rates apply. Only `SE` has rates so far. |
 | `SHOP_LOCALE` | `sv-SE` | How amounts are written. |
