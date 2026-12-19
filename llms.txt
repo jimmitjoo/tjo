@@ -49,25 +49,82 @@ appear in generated code because the training data predates them.
 - [AGENTS.md](https://github.com/jimmitjoo/tjo/blob/main/AGENTS.md): how to work in this repository, and the traps that have shipped defects
 - [Configuration](https://github.com/jimmitjoo/tjo/blob/main/docs/configuration.md): environment variables and the config struct
 - [Query builder](https://github.com/jimmitjoo/tjo/blob/main/docs/query-builder.md): the fluent API over database/sql, and the only way generated code queries
-- [Modules](https://github.com/jimmitjoo/tjo/blob/main/docs/modules.md): the separate email, otel, sms and websocket modules
-- [Extending](https://github.com/jimmitjoo/tjo/blob/main/docs/extending.md): writing your own modules
+- [Modules](https://github.com/jimmitjoo/tjo/blob/main/docs/modules.md): opt-in `email`, `llm`, `otel`, `sms` and `websocket` packages (part of the single module since v0.15.0)
+- [Admin and ops](https://github.com/jimmitjoo/tjo/blob/main/docs/admin.md): model-driven CRUD panel and self-hosted ops dashboard
+- [Authorization](https://github.com/jimmitjoo/tjo/blob/main/docs/authorization.md): policy helpers and role checks
+- [Events](https://github.com/jimmitjoo/tjo/blob/main/docs/events.md): typed in-process event bus
+- [Extending](https://github.com/jimmitjoo/tjo/blob/main/docs/extending.md): writing your own modules and drivers
+- [Filesystems](https://github.com/jimmitjoo/tjo/blob/main/docs/filesystems.md): local, in-memory, S3 and MinIO storage
+- [Framework comparison](https://github.com/jimmitjoo/tjo/blob/main/docs/framework-comparison.md): how Tjo compares with other Go web frameworks
+- [HTTP client](https://github.com/jimmitjoo/tjo/blob/main/docs/http-client.md): resilient outbound client with SSRF guards and fakes
+- [i18n](https://github.com/jimmitjoo/tjo/blob/main/docs/i18n.md): translations, plural rules and RTL support
+- [Idempotency](https://github.com/jimmitjoo/tjo/blob/main/docs/idempotency.md): idempotency keys for HTTP mutations
+- [Images](https://github.com/jimmitjoo/tjo/blob/main/docs/images.md): resizing, WebP variants and safe media serving
+- [Inventory](https://github.com/jimmitjoo/tjo/blob/main/docs/inventory.md): stock reservations with expiry and checkout settle
+- [Mail](https://github.com/jimmitjoo/tjo/blob/main/docs/mail.md): views-based mailables, previews and SMTP/API delivery
+- [Migrating from Jet](https://github.com/jimmitjoo/tjo/blob/main/docs/migrating-from-jet.md): moving templates to stdlib `html/template`
+- [Money](https://github.com/jimmitjoo/tjo/blob/main/docs/money.md): exact minor-unit currency arithmetic and formatting
+- [Notifications](https://github.com/jimmitjoo/tjo/blob/main/docs/notifications.md): multi-channel user notifications
+- [OpenAPI](https://github.com/jimmitjoo/tjo/blob/main/docs/openapi.md): OpenAPI 3.1 generation from registered routes and drift tests
 - [OpenTelemetry](https://github.com/jimmitjoo/tjo/blob/main/docs/opentelemetry.md): tracing, metrics and the ops dashboard
+- [Payments](https://github.com/jimmitjoo/tjo/blob/main/docs/payments.md): payment intents, saved methods, refunds and webhooks (Stripe, Klarna, Swish, Fake)
+- [PDF](https://github.com/jimmitjoo/tjo/blob/main/docs/pdf.md): pure-Go invoice and receipt PDF rendering
+- [Realtime](https://github.com/jimmitjoo/tjo/blob/main/docs/realtime.md): SSE, WebSockets and pub/sub relays
+- [Scheduling](https://github.com/jimmitjoo/tjo/blob/main/docs/scheduling.md): cron jobs, distributed locks and last-run status
+- [Search](https://github.com/jimmitjoo/tjo/blob/main/docs/search.md): full-text search with SQLite FTS5, Postgres, MySQL and Meilisearch
+- [Shop starter](https://github.com/jimmitjoo/tjo/blob/main/docs/shop.md): storefront, cart, checkout, receipts and backoffice
+- [Social login](https://github.com/jimmitjoo/tjo/blob/main/docs/social-login.md): OAuth2/OIDC sign-in and account linking
+- [Tax](https://github.com/jimmitjoo/tjo/blob/main/docs/tax.md): VAT calculation, reverse charge and per-order largest-remainder allocation
+- [Testing](https://github.com/jimmitjoo/tjo/blob/main/docs/testing.md): `tjotest`, fake clocks, fake mailers and router testing
+- [TLS](https://github.com/jimmitjoo/tjo/blob/main/docs/tls.md): automatic HTTPS (ACME) and custom certificates
+- [Validation](https://github.com/jimmitjoo/tjo/blob/main/docs/validation.md): declarative request and struct validation
+- [Webhooks](https://github.com/jimmitjoo/tjo/blob/main/docs/webhooks.md): inbound verification and durable outbound webhook delivery
 - [CHANGELOG](https://github.com/jimmitjoo/tjo/blob/main/CHANGELOG.md): what changed in each release, and why
 - [SECURITY](https://github.com/jimmitjoo/tjo/blob/main/SECURITY.md): the advisory policy, including that generated code is in scope
 
 ## Packages
 
-- `auth`: passwords, login, single-use tokens, TOTP, recovery codes, passkeys, organizations, roles
 - `admin`: model-driven CRUD panel, reflection over your structs
-- `ops`: self-hosted dashboard for errors, slow requests, queues, cron and health
-- `jobs`: database-backed queue, workers, and durable checkpointed workflows
-- `database`: query builder, migrations, seeding, health checks
-- `sse`: server-sent events and topic broadcast
-- `security`: throttling, headers, validation, CSRF configuration
+- `api`: REST helpers, typed handlers, OpenAPI 3.1 generation, versioning, idempotency, rate limiting
+- `auth`: passwords, login, single-use tokens, TOTP, recovery codes, passkeys, OAuth/OIDC, organizations, roles
+- `authz`: authorization policy helpers and role checks
 - `cache`: Redis, SQL and Badger backends
-- `session`: cookie, Redis and SQL backends
+- `clock`: injectable and fake clocks for deterministic tests
+- `config`: environment loading and startup validation
 - `core`: helpers usable without the framework
+- `database`: query builder, vector search, migrations, seeding, health checks
+- `email`: opt-in SMTP and API (SendGrid, Mailgun, SparkPost) mailer module
+- `events`: typed in-process event bus
+- `filesystems`: local (`localfs`), in-memory (`memfs`), S3 (`s3filesystem`) and MinIO (`miniofilesystem`) storage
+- `httpclient`: resilient outbound HTTP client with SSRF defenses and test fake
+- `i18n`: locale catalogues, pluralization and direction helpers
+- `images`: image processing and WebP variant pipeline
+- `inventory`: stock tracking and expiring checkout reservations
+- `jobs`: database-backed queue, workers, batches and durable checkpointed workflows
+- `llm`: opt-in OpenAI and Anthropic chat, streaming, tools, structured output and embeddings
+- `logging`: structured JSON logger and HTTP request/recovery middleware
+- `money`: exact minor-unit money arithmetic and locale-aware formatting
+- `notify`: multi-channel notification delivery
+- `ops`: self-hosted dashboard for errors, slow requests, queues, cron, webhooks and health
+- `otel`: opt-in OpenTelemetry tracing and database/HTTP instrumentation
 - `payments`: multi-provider payment intents, customers (`CreateCustomer` / `CustomerDriver`), saved methods (`SetupFutureUsage`, `MethodID`), off-session charges (`OffSession`), refunds, and verified webhooks (Stripe, Klarna, Swish, Fake)
+- `pdf`: pure-Go invoice and receipt PDF generation
+- `pubsub`: in-memory and Redis pub/sub relays for SSE and WebSockets
+- `render`: `html/template` rendering with typed page data
+- `sanitize`: HTML sanitization helpers
+- `scheduler`: cron scheduler with distributed locking and last-run status
+- `search`: full-text search across SQL backends and Meilisearch
+- `security`: throttling, headers, CSP helpers, validation, CSRF configuration
+- `session`: cookie, Redis and SQL backends
+- `sms`: opt-in Twilio and Vonage SMS module
+- `sse`: server-sent events and topic broadcast
+- `statemachine`: typed finite state machines with guarded transitions
+- `tax`: VAT breakdown calculation (exclusive, inclusive, reverse charge, per-order largest remainder)
+- `tjotest`: test harness for driving real Tjo routers, forms, sessions and clocks
+- `urlsigner`: HMAC-signed expiring URLs
+- `validate`: declarative input validation with database rules
+- `webhook`: inbound webhook verification/dedup and durable outbound delivery with retries and SSRF guards
+- `websocket`: opt-in WebSocket hub, rooms and authentication module
 
 ## Optional
 

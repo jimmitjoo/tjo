@@ -303,7 +303,7 @@ Four advisories have been published and fixed, all explained in the
 Generated code is in scope: a flaw in what `tjo make auth` produces is a flaw in
 the framework.
 
-`govulncheck` gates every build across all five modules, weekly as well as on
+`govulncheck` gates every build across the repository, weekly as well as on
 every change. Run it yourself:
 
 ```bash
