@@ -137,6 +137,48 @@ qb.Table("users").
 // SELECT * FROM users WHERE role = ? OR role = ?
 ```
 
+The conditions are one flat chain with no parentheses, so SQL's precedence
+applies: `Where(a).Where(b).OrWhere(c)` is `a AND b OR c`, which reads as
+`(a AND b) OR c`. A filter that must hold for every row is therefore not a
+`Where`; use `Require`.
+
+### Required Conditions (scoping)
+
+`Require` adds a condition no other condition can escape. The required
+conditions are rendered first, ANDed, and everything from `Where`, `OrWhere`,
+`WhereIn` and the rest goes after them in parentheses:
+
+```go
+qb.Table("invoices").
+    Require("organization_id", "=", orgID).
+    Where("status", "=", "draft").
+    OrWhere("status", "=", "unpaid")
+// SELECT * FROM invoices WHERE organization_id = ? AND (status = ? OR status = ?)
+```
+
+With `Where` in its place the same chain is
+`organization_id = ? AND status = ? OR status = ?`, and every organization's
+unpaid invoices come back.
+
+It holds for every statement that has a WHERE: `Get`, `All`, `One`, `Count`,
+`Exists`, `Paginate`, `Chunk` and `ChunkByID`, and `Update`, `Delete`,
+`SoftDelete` and `Restore`. Where in the chain it is called does not matter,
+several are all ANDed, and a builder without one renders its WHERE exactly as
+before. The value is always bound, so `Require` takes the comparison operators
+(`=`, `!=`, `<`, `LIKE`, ...) and refuses `IN`, `BETWEEN` and `IS NULL`.
+
+`auth.ScopeTo` is the tenancy helper built on it, and the way to scope a query
+to the active organization:
+
+```go
+qb, err := auth.ScopeTo(ctx, database.NewQueryBuilder(db).Table("invoices"), "organization_id")
+if err != nil {
+    return err // no active organization: an error, never an unscoped query
+}
+invoices, err := database.All[Invoice](ctx, qb.Where("status", "=", "draft").OrWhere("status", "=", "unpaid"))
+// ... WHERE organization_id = ? AND (status = ? OR status = ?)
+```
+
 ### Supported Operators
 
 | Operator | Description |
@@ -469,7 +511,11 @@ qb.Table("users").Where("id", "=", 1).ForceDelete(ctx)
 
 ## Query Scopes
 
-Scopes are reusable query constraints.
+Scopes are reusable query constraints. A scope is a function that adds
+conditions like any other call, so a scope built from `Where` is part of the
+flat chain and an `OrWhere` after it can step around it. A scope that must
+hold, such as a tenant filter, uses `Require` (see
+[Required Conditions](#required-conditions-scoping)).
 
 ### Define Scopes
 
