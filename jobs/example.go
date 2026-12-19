@@ -180,10 +180,12 @@ func ExampleSetup(manager *JobManager) {
 		}
 	})
 	
-	// Schedule recurring cleanup job every day at midnight
-	manager.ScheduleCron("0 0 * * *", "cleanup_notifications", "maintenance", map[string]interface{}{
-		"days_old": 30,
-	})
+	// A recurring job is scheduled on app.Schedule, which enqueues one job
+	// per tick across instances (docs/scheduling.md):
+	//
+	//	app.Schedule.Dispatch("cleanup-notifications", "0 0 * * *", func() *jobs.Job {
+	//		return jobs.NewJob("cleanup_notifications", "maintenance", map[string]any{"days_old": 30})
+	//	}, scheduler.OnOneInstance())
 	
 	log.Println("Background job system initialized with example handlers")
 }

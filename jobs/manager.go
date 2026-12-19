@@ -315,6 +315,20 @@ func (jm *JobManager) EnqueueAt(job *Job, at time.Time) error {
 	return jm.Enqueue(job)
 }
 
+// ScheduleCron enqueues a job of jobType on queue, with payload, at every tick
+// of cronExpr: six fields, seconds first, in the server's local time. It is a
+// cron inside this JobManager with no lock and no unique key, so with a queue
+// that several instances share, every instance enqueues the job on every
+// tick, and three instances run a nightly job three times.
+//
+// Deprecated: use app.Schedule.Dispatch with scheduler.OnOneInstance(), which
+// enqueues one job per tick across instances, in UTC, and shows each run in
+// /admin/ops (docs/scheduling.md). Its expressions have five fields, so drop
+// the seconds:
+//
+//	app.Schedule.Dispatch("cleanup", "0 0 * * *", func() *jobs.Job {
+//		return jobs.NewJob("cleanup", "maintenance", payload)
+//	}, scheduler.OnOneInstance())
 func (jm *JobManager) ScheduleCron(cronExpr string, jobType string, queue string, payload map[string]interface{}) (cron.EntryID, error) {
 	return jm.scheduler.AddFunc(cronExpr, func() {
 		job := NewJob(jobType, queue, payload)
@@ -324,6 +338,10 @@ func (jm *JobManager) ScheduleCron(cronExpr string, jobType string, queue string
 	})
 }
 
+// UnscheduleCron removes an entry that ScheduleCron added.
+//
+// Deprecated: ScheduleCron is deprecated for app.Schedule with
+// scheduler.OnOneInstance(); a task there is removed with app.Schedule.Remove.
 func (jm *JobManager) UnscheduleCron(entryID cron.EntryID) {
 	jm.scheduler.Remove(entryID)
 }
