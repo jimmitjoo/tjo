@@ -80,6 +80,58 @@ same heading put the next PR in conflict and kept its CI from starting, so
 `make changelog` folds the fragments in at release instead. Format and rules:
 `changes/README.md`.
 
+## Money, locks, state and third-party calls: design first
+
+The same classes of defect came back in review after review in v0.20 to v0.22
+(#222, #225, #226, #233, #234 needed three to seven rounds each), and each
+patch tended to open the next edge case. For a change that moves money, takes a
+lock or lease, changes stored state, or calls a payment, mail or other
+provider, write the design before the code and put it at the top of the PR:
+
+- **Invariants**: what must always hold (no charge without a plan, stock never
+  below zero, one receipt per order).
+- **Failure timeline**: what happens if the provider's answer is lost, if the
+  process dies between the external call and the commit, during downtime, and
+  after restart; and what two concurrent calls on the same row do.
+- **Which errors are ambiguous**: see item 3 below.
+
+Get the design reviewed before building on it. A design that holds needs one
+or two code rounds; a patch on a patch needs five.
+
+## Failure checklist
+
+Go through this before opening a PR, and as a reviewer go through all of it
+and report every finding in the first round, not only the blockers.
+
+1. **After an external side effect, finish the bookkeeping.** Once a payment,
+   refund, mail or upload has been sent, record it with
+   `context.WithoutCancel` (plus a timeout), not the request's context.
+2. **Compare-and-set every state change.** `UPDATE ... WHERE id = ? AND status
+   = ?` and check `RowsAffected` (0 means someone else won). On MySQL the
+   count is changed rows by default and matched rows with
+   `clientFoundRows=true`, so test with both DSNs. Lock rows in a fixed order. Every `BeginTx` helper has `defer tx.Rollback()`.
+3. **Ambiguous is not permanent.** Timeouts, network errors, 408, 409, 429,
+   5xx and provider codes such as Swish RP09 mean "unknown". Never release a
+   reservation or mark something failed until the provider has confirmed
+   absence, or a settle window has passed.
+4. **Four databases.** SQLite, PostgreSQL, MySQL 8.4 and MariaDB 11. No
+   `INSERT IGNORE`; keys that must be case sensitive use `utf8mb4_bin`; always
+   check `rows.Err()`; no `CREATE INDEX IF NOT EXISTS` (MySQL rejects it).
+5. **Strict fakes.** A fake provider checks method, path, API version and
+   amounts against the provider's documentation, and the tests make it lose
+   answers, time out, answer 5xx and deliver webhooks twice and out of order.
+6. **Generated apps run in production mode.** Every starter survives
+   `./app migrate` twice, `migrate up/down/up`, and starting without optional
+   API keys (the feature answers 503). No inline `<script>`, `on*=` or
+   `javascript:` in views: production CSP blocks them. Wire clocks and
+   options through a real `tjo.New`, where `app.Clock` is nil, not only
+   `tjotest.New`.
+7. **Authorize every scoped route.** A route under `/team/{team}/` or a
+   tenant scope has router tests for signed out, non-member, and member
+   without the role on mutations.
+8. **No sleeping in tests.** Synchronize with channels, `clock.Fake` or
+   `testing/synctest`. A test that depends on real time flakes in CI.
+
 ## Layout
 
 | Path | What |
