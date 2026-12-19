@@ -45,13 +45,20 @@ anything is sent. The email module inlines the CSS of the HTML part.
 A message without a `From` is sent from `MAIL_FROM_ADDRESS`. Its name is the
 message's `FromName`, else the name in its `From`, else `MAIL_FROM_NAME`.
 Either `From` may be a bare address or name-addr (`Shop <shop@example.com>`),
-but only one address: a list is an error. A mail can name its own sender:
+but only one mailbox: a list or a group is an error. A name of only spaces
+counts as none. A mail can name its own sender:
 
 ```go
 tjo.MailMessage{From: "orders@example.com", FromName: "Orders", To: o.Email, Subject: "Your order", Template: "order", Data: o}
 ```
 
 With neither a `From` nor `MAIL_FROM_ADDRESS`, sending is an error.
+
+The address is sent as ASCII. An internationalised domain is converted to
+its A-label (`shop@exämple.se` is sent as `shop@xn--exmple-cua.se`). A local
+part must be plain ASCII (letters, digits, dots and ``!#$%&'*+-/=?^_`{|}~``):
+one that is not ASCII (`åsa@`) or needs quotes (`"a b"@`) is an error, since
+the module does not use SMTPUTF8.
 
 Where the name ends up depends on the transport:
 
@@ -60,7 +67,7 @@ Where the name ends up depends on the transport:
 | SMTP | `"Name" <address>`, RFC 2047 encoded when the name is not ASCII, so `MAIL_FROM_NAME=Åsa Öberg` works as it is |
 | `sendgrid` | name and address |
 | `sparkpost` | name and address; the driver refuses to send without a name, so set `MAIL_FROM_NAME` |
-| `mailgun` | the address only: its driver drops the name |
+| `mailgun` | `"Name" <address>` as one value, encoded like SMTP's |
 
 ## Previews
 

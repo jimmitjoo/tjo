@@ -131,7 +131,9 @@ major version is 0, breaking changes may land in a minor release.
   sent by a module with no `MAIL_FROM_ADDRESS`, used to go out over SMTP with
   the null sender (`MAIL FROM:<>`), and to the API drivers with an empty
   sender. `Send` now returns an error naming `MAIL_FROM_ADDRESS` and sends
-  nothing. So does a `From` that is not one address. Set
+  nothing. So does a `From` that is not one mailbox (a list or a group), and
+  one whose local part is not plain ASCII (`åsa@`, or a quoted `"a b"@`),
+  which went out as raw UTF-8 or cut at the space in `MAIL FROM`. Set
   `MAIL_FROM_ADDRESS`, or give every message a `From`. With SparkPost, set
   `MAIL_FROM_NAME` too: its driver refuses a sender without a name.
 
@@ -148,7 +150,11 @@ major version is 0, breaking changes may land in a minor release.
   RFC 2047 encoded when it is not ASCII (`Åsa Öberg`). A `From` or
   `MAIL_FROM_ADDRESS` in name-addr form (`Shop <shop@example.com>`) keeps
   working, and a list or a line break in it is refused as before (see
-  Changed). A send that failed after connecting to the SMTP server (no
+  Changed). mailgun is sent the name with the address, from either place,
+  as it was given the whole name-addr `MAIL_FROM_ADDRESS` before; it never
+  had `MAIL_FROM_NAME`. An internationalised domain in the `From` is sent as
+  its A-label; before, `Shop <shop@exämple.se>` became a `From` header that
+  did not parse. A send that failed after connecting to the SMTP server (no
   recipient, for one) left the connection open; the message is now built
   and checked before connecting, and the connection is closed on every path.
 - **Idempotency: a retry no longer repeats a side effect after the lock
