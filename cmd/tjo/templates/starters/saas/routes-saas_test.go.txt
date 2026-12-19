@@ -393,3 +393,70 @@ func TestSaaSRoutesWithoutStripeKeysCloseBillingOnly(t *testing.T) {
 		t.Errorf("POST /webhooks/stripe without Stripe = %d, want 503", res.Code)
 	}
 }
+
+// Regression (#307): the dashboard links to /teams/new, and routes() serves
+// it. A signed-in user creates a team, owns it and lands on it; a second team
+// of the same name gets a slug of its own; anonymous visitors and bad names
+// create nothing.
+func TestASignedInUserCreatesATeamFromTheDashboard(t *testing.T) {
+	app, models, _ := newSaaSApp(t, false)
+	ctx := context.Background()
+	const founderID = 5
+
+	// Anonymous: sent to log in, nothing created.
+	if res := app.Get("/teams/new"); res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/login" {
+		t.Errorf("anonymous GET /teams/new = %d to %q, want 303 to /login", res.Code, res.Header().Get("Location"))
+	}
+	if res := app.Post("/teams", url.Values{"name": {"Rocket Labs"}}); res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/login" {
+		t.Errorf("anonymous POST /teams = %d to %q, want 303 to /login", res.Code, res.Header().Get("Location"))
+	}
+	if _, err := models.Teams.GetBySlug(ctx, "rocket-labs"); err == nil {
+		t.Fatal("an anonymous POST /teams created a team")
+	}
+
+	signIn(t, app, founderID)
+
+	// The dashboard's link leads to a form that posts to /teams.
+	page := app.Get("/teams/new")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `action="/teams"`) || !strings.Contains(page.Body.String(), `name="csrf_token"`) {
+		t.Fatalf("GET /teams/new = %d, want 200 with a form posting to /teams and a CSRF token:\n%s", page.Code, page.Body.String())
+	}
+
+	// Creating a team: the founder owns it and lands on it.
+	res := app.Post("/teams", url.Values{"name": {"  Rocket Labs  "}})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/team/rocket-labs" {
+		t.Fatalf("POST /teams = %d to %q, want 303 to /team/rocket-labs", res.Code, res.Header().Get("Location"))
+	}
+	team, role, err := models.Teams.GetForMember(ctx, "rocket-labs", founderID)
+	if err != nil || team.Name != "Rocket Labs" || team.OwnerID != founderID || role != "owner" {
+		t.Fatalf("created team = %+v, role %q, err %v; want Rocket Labs owned by %d", team, role, err, founderID)
+	}
+	if res := app.Get("/team/rocket-labs"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Rocket Labs") {
+		t.Errorf("GET /team/rocket-labs after creating it = %d, want 200", res.Code)
+	}
+
+	// The same name again, and a name with nothing slug-like: own slugs.
+	for name, want := range map[string]string{"Rocket Labs": "/team/rocket-labs-2", "Åsa & Co!": "/team/sa-co", "!!!": "/team/team"} {
+		if res := app.Post("/teams", url.Values{"name": {name}}); res.Code != http.StatusSeeOther || res.Header().Get("Location") != want {
+			t.Errorf("POST /teams name %q = %d to %q, want 303 to %s", name, res.Code, res.Header().Get("Location"), want)
+		}
+	}
+
+	// Bad names: back to the form, nothing created.
+	before, err := models.Teams.GetUserTeams(ctx, founderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "   ", strings.Repeat("x", 101)} {
+		if res := app.Post("/teams", url.Values{"name": {name}}); res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/teams/new" {
+			t.Errorf("POST /teams name of %d chars = %d to %q, want 303 back to /teams/new", len(name), res.Code, res.Header().Get("Location"))
+		}
+	}
+	after, err := models.Teams.GetUserTeams(ctx, founderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("bad names created %d teams", len(after)-len(before))
+	}
+}

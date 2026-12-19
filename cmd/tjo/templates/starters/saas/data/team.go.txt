@@ -2,6 +2,10 @@ package data
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jimmitjoo/tjo/database"
@@ -123,6 +127,69 @@ func (m TeamModel) Insert(ctx context.Context, team Team) (int, error) {
 		return 0, err
 	}
 	return int(id), nil
+}
+
+// maxSlugBase is how many characters of a name a slug keeps, so a numbered
+// slug stays well inside the column.
+const maxSlugBase = 60
+
+// ErrNoFreeSlug is returned by Create when every numbered slug it tries for a
+// name is taken.
+var ErrNoFreeSlug = errors.New("no free slug for this team name")
+
+// TeamSlug turns a team name into the slug its URLs use: lower-case ASCII
+// letters and digits, with a single dash for every run of anything else, and
+// "team" when nothing of the name is left.
+func TeamSlug(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			if dash && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			dash = false
+			b.WriteRune(r)
+		default:
+			dash = true
+		}
+		if b.Len() >= maxSlugBase {
+			break
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "team"
+	}
+	return slug
+}
+
+// Create makes a team named name, owned by ownerID, under the first free slug
+// of TeamSlug(name), then name-2, name-3 and so on. A slug taken by another
+// request between the check and the insert is skipped, not an error.
+func (m TeamModel) Create(ctx context.Context, name string, ownerID int) (*Team, error) {
+	base := TeamSlug(name)
+	for n := 1; n <= 100; n++ {
+		slug := base
+		if n > 1 {
+			slug = fmt.Sprintf("%s-%d", base, n)
+		}
+		if _, err := m.GetBySlug(ctx, slug); err == nil {
+			continue
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		id, err := m.Insert(ctx, Team{Name: name, Slug: slug, OwnerID: ownerID})
+		if err != nil {
+			if _, taken := m.GetBySlug(ctx, slug); taken == nil {
+				continue
+			}
+			return nil, err
+		}
+		return m.Get(ctx, id)
+	}
+	return nil, ErrNoFreeSlug
 }
 
 // Update updates an existing team, leaving created_at alone

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"${APP_NAME}/data"
@@ -137,4 +138,20 @@ func TestCanManageBillingTakesTheRoleOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(1, false, "owner_id holder whose row says member")
+}
+
+func TestTeamSlugKeepsLowerCaseASCIIAndDashes(t *testing.T) {
+	for name, want := range map[string]string{
+		"Rocket Labs":            "rocket-labs",
+		"  Rocket   Labs  ":      "rocket-labs",
+		"Åsa & Co!":              "sa-co",
+		"ACME-2026":              "acme-2026",
+		"!!!":                    "team",
+		"":                       "team",
+		strings.Repeat("ab", 50): strings.Repeat("ab", 30),
+	} {
+		if got := data.TeamSlug(name); got != want {
+			t.Errorf("TeamSlug(%q) = %q, want %q", name, got, want)
+		}
+	}
 }
