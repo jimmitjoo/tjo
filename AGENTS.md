@@ -96,9 +96,12 @@ of it, not when CI is green. The principles, after Linus Torvalds:
   data is wrong.
 - **Good taste: remove the special case.** Prefer a shape where the edge case is
   the normal case over an extra `if` for it.
-- **Never break users.** A change that breaks an existing application is a bug,
-  even when the old behaviour was odd. Deprecate first, and give the upgrade
-  steps in the changelog fragment.
+- **Break deliberately, never by accident.** Before v1.0 we break the API when
+  that makes it right: v1.0 is when the API stops moving, and a wrong API kept
+  for compatibility is kept forever. A breaking change is marked `!` in the
+  commit (`feat(api)!:`), says what breaks and gives the upgrade steps in its
+  changelog fragment. Breaking an application by accident, or silently, is a
+  bug at any version. From v1.0, existing applications do not break.
 - **Fix the cause where everyone passes.** Grep every caller; one fix in the
   shared function beats a guard in each caller.
 - **Small patches that do one thing.** Split a refactor from a behaviour change,
