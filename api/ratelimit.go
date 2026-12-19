@@ -1,6 +1,9 @@
 package api
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -429,12 +432,29 @@ func UserKeyFunc(userIDFunc func(*http.Request) string) func(*http.Request) stri
 	}
 }
 
-// APIKeyFunc returns API key as rate limit key
+// verifiedAPIKey is the context key WithVerifiedAPIKey stores under.
+type verifiedAPIKey struct{}
+
+// WithVerifiedAPIKey records which API key the request was authenticated
+// with, for APIKeyFunc. Call it in the middleware that has checked the key,
+// with a stable id for it (the key's id, or the key itself), and mount the
+// APIKeyFunc limiter after that middleware.
+func WithVerifiedAPIKey(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, verifiedAPIKey{}, id)
+}
+
+// APIKeyFunc is a rate limit key per verified API key, and per client
+// address for every other request.
+//
+// It reads only what WithVerifiedAPIKey recorded, never the X-API-Key
+// header: an unchecked header let one client send a new invented key per
+// request and get a new bucket each time (#347). The id is hashed, so the
+// limiter keeps a fixed-length key and never the credential itself.
 func APIKeyFunc(r *http.Request) string {
-	if apiKey := r.Header.Get("X-API-Key"); apiKey != "" {
-		return fmt.Sprintf("api:%s", apiKey)
+	if id, ok := r.Context().Value(verifiedAPIKey{}).(string); ok && id != "" {
+		sum := sha256.Sum256([]byte(id))
+		return "api:" + hex.EncodeToString(sum[:16])
 	}
-	// Fall back to IP if no API key
 	return IPKeyFunc(r)
 }
 
