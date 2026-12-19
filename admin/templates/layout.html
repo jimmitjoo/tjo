@@ -6,7 +6,11 @@
 <meta name="robots" content="noindex, nofollow">
 <title>{{.Title}}</title>
 <link rel="stylesheet" href="{{.Stylesheet}}">
-<script src="{{.Script}}" defer></script>
+{{/* Blocking, in <head>, deliberately: not defer or async. The confirmations
+     are only asked once the script is running, and a deferred script runs
+     after the page is usable, so a Delete clicked while it loaded went
+     unasked. Its submit listener sits on document, which exists here. */}}
+<script src="{{.Script}}"></script>
 </head>
 <body>
 <div class="shell">

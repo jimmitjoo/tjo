@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"time"
 )
@@ -46,11 +47,15 @@ func staticURL(mount, name string) string {
 
 // handleStatic serves an embedded file.
 //
-// Behind the panel's authorizer, answered as the dashboard is: whoever may
-// open something in the panel gets the files, an anonymous visitor gets 404.
-// They are not secret, but a stylesheet anybody can fetch is a way to find
-// the panel that the rest of it refuses to be, and the screens that link
-// them are behind the same check anyway.
+// Behind the panel's authorizer, but more widely than any one screen: every
+// screen links these files, and an authorizer can grant a screen (an edit
+// screen, for one record) while refusing every list. So anybody who may open
+// something gets them, and so does any known account the authorizer refuses
+// (ErrForbidden), which learns nothing the dashboard's 403 has not told it.
+// An anonymous visitor, a panel without an authorizer, and an authorizer
+// that answers with an error of its own get 404: the files are not secret,
+// but a stylesheet anybody can fetch is a way to find the panel that the
+// rest of it refuses to be.
 //
 // Cached privately: a shared cache must not hand an authorized response to
 // somebody else. A URL with the current hash is immutable for a year; any
@@ -60,8 +65,10 @@ func (p *Panel) handleStatic(w http.ResponseWriter, r *http.Request) {
 
 	nav := p.navFor(ctx)
 	if len(nav.Resources) == 0 && len(nav.Pages) == 0 {
-		p.deny(w, p.allow(ctx, Query{Action: ActionList, Resource: ""}))
-		return
+		if err := p.allow(ctx, Query{Action: ActionList, Resource: ""}); err != nil && !errors.Is(err, ErrForbidden) {
+			p.deny(w, err)
+			return
+		}
 	}
 
 	file, ok := static[r.PathValue("file")]

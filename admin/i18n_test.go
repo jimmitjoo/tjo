@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -88,9 +89,10 @@ func TestTheAdminPanelMirrorsForRightToLeft(t *testing.T) {
 		if !strings.Contains(css, "border-inline-start") {
 			t.Fatal("the stylesheet was not served")
 		}
-		for _, physical := range []string{"border-right:", "border-left:", "text-align: left", "text-align: right", "text-align:left", "text-align:right"} {
-			if strings.Contains(body, physical) || strings.Contains(css, physical) {
-				t.Errorf("the layout still uses the physical property %q, so it does not mirror", physical)
+		physical := regexp.MustCompile(`(?i)(?:^|[^-\w])(?:(?:margin|padding|border)-(?:left|right)(?:-\w+)?\s*:|(?:left|right)\s*:|float\s*:\s*(?:left|right)|text-align\s*:\s*(?:left|right)|clear\s*:\s*(?:left|right))`)
+		for name, src := range map[string]string{"page": body, "stylesheet": css} {
+			for _, m := range physical.FindAllString(src, -1) {
+				t.Errorf("the %s still uses the physical property %q, so it does not mirror", name, strings.TrimSpace(m))
 			}
 		}
 	})

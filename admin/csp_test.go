@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -83,9 +86,16 @@ func TestVersionedStaticURLsAreCachedAndRevalidate(t *testing.T) {
 	if got := rec.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
 		t.Errorf("versioned Cache-Control = %q", got)
 	}
+	// The hash is of what is served, or a changed file keeps an old URL and
+	// browsers keep the old file for a year.
+	sum := sha256.Sum256(rec.Body.Bytes())
+	want := hex.EncodeToString(sum[:6])
 	etag := rec.Header().Get("ETag")
-	if etag == "" {
-		t.Fatal("no ETag")
+	if etag != `"`+want+`"` {
+		t.Errorf("ETag = %s, want the served body's hash %q", etag, want)
+	}
+	if !strings.HasSuffix(url, "?v="+want) {
+		t.Errorf("the linked URL %s does not carry the served body's hash %s", url, want)
 	}
 
 	if got := get(t, h, "/_static/panel.css?v=stale").Header().Get("Cache-Control"); got != "private, no-cache" {
@@ -110,10 +120,12 @@ func TestAnUnknownStaticFileIs404(t *testing.T) {
 	}
 }
 
-// The static files are part of the panel, behind its authorizer, and answer
-// as the dashboard does: an anonymous visitor gets 404, so a scanner cannot
-// find the panel by asking for its stylesheet; a known account that may open
-// nothing gets 403.
+// The static files are behind the panel's authorizer: an anonymous visitor
+// gets 404, so a scanner cannot find the panel by asking for its stylesheet,
+// and so does a request the authorizer answers with anything but a decision.
+// A known account gets them even where it may not list anything, because a
+// screen it may open links them; it learns nothing the dashboard's 403 has
+// not told it already.
 func TestStaticFilesAreBehindThePanelsAuthorizer(t *testing.T) {
 	for _, path := range []string{"/_static/panel.css", "/_static/panel.js", staticURL("", "panel.js")} {
 		if code := get(t, staticPanel(DenyAll).Handler("/admin"), path).Code; code != http.StatusNotFound {
@@ -122,16 +134,49 @@ func TestStaticFilesAreBehindThePanelsAuthorizer(t *testing.T) {
 		if code := get(t, New(Config{}).Handler("/admin"), path).Code; code != http.StatusNotFound {
 			t.Errorf("GET %s from a panel with no authorizer: %d, want 404", path, code)
 		}
+		broken := staticPanel(AuthorizerFunc(func(Context, Query) error { return errors.New("session store down") }))
+		if code := get(t, broken.Handler("/admin"), path).Code; code != http.StatusNotFound {
+			t.Errorf("GET %s with a failing authorizer: %d, want 404", path, code)
+		}
 		forbidden := staticPanel(AuthorizerFunc(func(Context, Query) error { return ErrForbidden }))
-		if code := get(t, forbidden.Handler("/admin"), path).Code; code != http.StatusForbidden {
-			t.Errorf("forbidden GET %s: %d, want 403", path, code)
+		if code := get(t, forbidden.Handler("/admin"), path).Code; code != http.StatusOK {
+			t.Errorf("GET %s as a known account refused everything: %d, want 200", path, code)
 		}
 	}
 }
 
+// A per-record authorizer can grant the edit screen and its delete while
+// refusing every list. That screen links the stylesheet and the script, and
+// its delete asks first only if the script loads.
+func TestAScreenWithoutListStillGetsItsScript(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+
+		rowLevel := AuthorizerFunc(func(ctx Context, q Query) error {
+			if q.Record == nil && q.Action != ActionDelete {
+				return ErrForbidden
+			}
+			return nil
+		})
+		panel := New(Config{DB: db, Driver: driver, Authorizer: rowLevel})
+		panel.Register(Resource{Model: Article{}, Table: "articles"})
+		h := panel.Handler("/admin")
+
+		form := get(t, h, "/r/articles/1")
+		if form.Code != http.StatusOK || !strings.Contains(form.Body.String(), "data-confirm") {
+			t.Fatalf("the edit screen: %d, data-confirm %v", form.Code, strings.Contains(form.Body.String(), "data-confirm"))
+		}
+		for _, name := range []string{"panel.js", "panel.css"} {
+			if code := get(t, h, staticURL("", name)).Code; code != http.StatusOK {
+				t.Errorf("%s for the edit screen: %d, want 200", name, code)
+			}
+		}
+	})
+}
+
 var (
 	stylesheetLink = regexp.MustCompile(`<link rel="stylesheet" href="([^"]+)">`)
-	scriptTag      = regexp.MustCompile(`<script src="([^"]+)" defer></script>`)
+	scriptTag      = regexp.MustCompile(`<script src="([^"]+)"></script>`)
 )
 
 // The list and form screens, through the router at a non-root mount and at
@@ -210,6 +255,36 @@ func TestRenderedScreensPassProductionCSP(t *testing.T) {
 					t.Error("the edit screen's delete form asks nothing first")
 				}
 			})
+		}
+	})
+}
+
+// The script is a plain, blocking <script> in <head>. Deferred or async, it
+// runs after the page is interactive, and a Delete clicked while it loads is
+// sent without its question: the old inline handlers were attached as the
+// markup was parsed, and the script has to be in place by then too. Its
+// submit listener is on document, which exists before <body> does.
+func TestTheScriptLoadsBeforeAnyForm(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		h := testPanel(db, driver, AllowAll).Handler("/admin")
+
+		for _, path := range []string{"/", "/r/articles", "/r/articles/1"} {
+			body := get(t, h, path).Body.String()
+			tag := regexp.MustCompile(`<script\b[^>]*>`).FindString(body)
+			if tag == "" {
+				t.Fatalf("GET %s has no script", path)
+			}
+			if strings.Contains(tag, "defer") || strings.Contains(tag, "async") || strings.Contains(tag, "module") {
+				t.Errorf("GET %s: %s runs after the page is interactive", path, tag)
+			}
+			at, head := strings.Index(body, tag), strings.Index(body, "</head>")
+			if head < 0 || at > head {
+				t.Errorf("GET %s: the script is not in <head>", path)
+			}
+			if form := strings.Index(body, "<form"); form >= 0 && at > form {
+				t.Errorf("GET %s: the script comes after a form", path)
+			}
 		}
 	})
 }
