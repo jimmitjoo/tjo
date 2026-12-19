@@ -254,6 +254,11 @@ type formPage struct {
 	Action    string
 	BackURL   string
 	HasFiles  bool
+
+	// DeleteAction is where the delete form posts: a URL of its own, never
+	// Action with "/delete" on the end, which after a return parameter is
+	// the update route.
+	DeleteAction string
 }
 
 type customPage struct {
@@ -344,6 +349,7 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 		out.Action = p.url("r", resource.slug())
 	} else {
 		out.Action = p.url("r", resource.slug(), id)
+		out.DeleteAction = p.url("r", resource.slug(), id, "delete")
 	}
 
 	// One answer to which columns this person may read and write on this
@@ -525,12 +531,16 @@ func (p *Panel) labelOf(ctx Context, rel *BelongsTo, key any) string {
 }
 
 // withReturn makes the form go back to target, the record a return
-// parameter named (see returnTo): its action carries the parameter to the
-// POST, and its back and cancel links lead there.
+// parameter named (see returnTo): its actions, the save and the delete,
+// carry the parameter to the POST, and its back and cancel links lead there.
 func (f *formPage) withReturn(target, param string) {
 	if target == "" {
 		return
 	}
-	f.Action += "?" + url.Values{"return": {param}}.Encode()
+	query := "?" + url.Values{"return": {param}}.Encode()
+	f.Action += query
+	if f.DeleteAction != "" {
+		f.DeleteAction += query
+	}
 	f.BackURL = target
 }

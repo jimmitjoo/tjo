@@ -337,7 +337,13 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	p.record(ctx, ActionDelete, resource, id, diff(existing, nil, resource.Fields()))
 
-	http.Redirect(w, r, p.url("r", resource.slug()), http.StatusSeeOther)
+	// Back where the screen came from, as a save goes, unless that was the
+	// record just deleted.
+	target, _ := p.returnTo(r)
+	if target == "" || target == p.url("r", resource.slug(), url.PathEscape(id)) {
+		target = p.url("r", resource.slug())
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 // handleBulk runs an action over the selected rows.
