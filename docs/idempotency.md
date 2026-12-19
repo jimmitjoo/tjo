@@ -44,7 +44,8 @@ duplicate POSTs through.
 | Handler returns `401`, `403`, `408`, `409`, `429`, `5xx`, or panics | Not cached; lock released so the client can safely retry with the same key |
 | Response exceeds `MaxResponseBody` (default 1 MiB) | Streamed in full to the first caller; a small non-replayable sentinel is stored so repeats get `409 Conflict` instead of re-executing the handler |
 | Cache write fails after handler finishes | Lock is retained until `LockTTL` expires so immediate retries get `409 Conflict` instead of running twice |
-| First client disconnects right as handler finishes | Response is still persisted using a detached save context so the retry replays it |
+| Lock renewal gives up while the handler runs (see *Lock expiry caveat*) | Handler's context is cancelled. When it returns, an explicit `2xx` it wrote is stored and replayed to retries. Anything else (nothing written, a `4xx` or `5xx`, a panic, a failed write) is not stored, and retries get `409 Conflict` for `LockTTL` after the handler returned |
+| First client disconnects right as handler finishes | Response is still persisted using a detached save context so the retry replays it, if the handler wrote an explicit `2xx`. A handler that saw the cancellation stores nothing otherwise: if it wrote nothing (it may still have committed), the lock is kept and retries get `409 Conflict` for `LockTTL`; if it wrote a non-`2xx`, the lock is released as for a `5xx` |
 | Missing caller identity (unauthenticated or mounted before auth) | Fails closed with `400 Bad Request` (`IDEMPOTENCY_CALLER_REQUIRED`); keys never share an anonymous scope |
 | Missing `Idempotency-Key` | Passes through by default; returns `400 Bad Request` when `WithIdempotencyRequireKey()` is enabled |
 | Empty, duplicate, control-char or > 255-byte `Idempotency-Key` | `400 Bad Request` (`INVALID_IDEMPOTENCY_KEY`) |
@@ -69,20 +70,44 @@ key never collide, leak responses or poison each other's keys:
 
 ## Lock expiry caveat
 
-While a handler runs, the middleware automatically extends the distributed lock
-before `LockTTL` expires. If the lock store becomes unreachable for nearly
-`LockTTL` minus the safety margin, the handler's context is cancelled with
-`cache.ErrLockNotHeld` and the stale handler will not write to the cache. Once
-the lock expires on the store, another instance can accept a retry of that key,
-so downstream side effects should still be guarded (for example with database
-unique constraints) when strong exactly-once guarantees are required across
-store partitions.
+While a handler runs, the middleware renews the distributed lock every third
+of `LockTTL`. If no renewal has succeeded by a margin (a sixth of `LockTTL`,
+at most 5s) before the lock would expire, or the lock is found to be gone, the
+handler's context is cancelled with `cache.ErrLockNotHeld`. At the default
+30s that takes the store being unreachable for 15 to 25s, depending on when
+the outage starts.
+
+A cancelled handler may already have committed its side effect, so from then
+on the middleware does not let a retry run the handler again while it can
+prevent it:
+
+- While the handler runs on, the lock is still renewed whenever the store
+  answers, so a retry gets `409 Conflict`.
+- When the handler returns, the middleware holds the lock again: it renews
+  it, or takes the key anew if the lock expired or was lost and nobody else
+  has it. Only then does it store the response, if the handler wrote an
+  explicit `2xx`, and only if no other response is stored under the key yet.
+  Retries replay it.
+- If nothing is stored, the lock is kept for `LockTTL` after the handler
+  returned, and retries get `409 Conflict` until it expires.
+- If another request holds the key by then, nothing is stored and that
+  request decides the key's response.
+
+The key can still run twice when the lock is gone while the handler runs (it
+expired during an outage longer than its TTL, or the store lost it) and a
+retry arrives before the handler returns, or when the store is unreachable as
+the handler returns and stays so until the lock expires. A retry after the
+lock has expired with nothing stored runs the handler again. Downstream side
+effects should still be guarded (for example with database unique
+constraints) when strong exactly-once guarantees are required across store
+outages and partitions.
 
 ## Options
 
 - `WithIdempotencyTTL(d)`: how long stored responses are kept (default `24h`).
 - `WithIdempotencyLockTTL(d)`: distributed lock TTL while a handler runs;
-  automatically extended before expiry (default `30s`).
+  automatically extended before expiry (default `30s`). Values under `1s` are
+  raised to `1s`, the shortest TTL the lock can be renewed within.
 - `WithIdempotencyConcurrentWait(d)`: how long a concurrent duplicate waits
   before returning `409 Conflict`; pass `0` for immediate `409` (default `5s`).
 - `WithIdempotencyMethods(methods...)`: HTTP methods intercepted (default `POST`).

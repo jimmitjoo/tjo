@@ -33,6 +33,8 @@ const (
 
 	defaultIdempotencyTTL             = 24 * time.Hour
 	defaultIdempotencyLockTTL         = 30 * time.Second
+	minIdempotencyLockTTL             = time.Second
+	minIdempotencyRenewAttempt        = 50 * time.Millisecond
 	defaultIdempotencyConcurrentWait  = 5 * time.Second
 	defaultIdempotencyMaxRequestBody  = 1 << 20 // 1 MiB
 	defaultIdempotencyMaxResponseBody = 1 << 20 // 1 MiB
@@ -78,10 +80,13 @@ func WithIdempotencyTTL(d time.Duration) IdempotencyOption {
 
 // WithIdempotencyLockTTL sets the TTL of the in-flight distributed lock.
 // Running handlers renew the lock automatically before expiry. Defaults to 30s.
+// A positive value under 1s is raised to 1s: the lock is renewed every third
+// of its TTL, and a TTL of a few nanoseconds made that interval 0, so the lock
+// was never renewed and expired at once (#247).
 func WithIdempotencyLockTTL(d time.Duration) IdempotencyOption {
 	return func(c *idempotencyConfig) {
 		if d > 0 {
-			c.lockTTL = d
+			c.lockTTL = max(d, minIdempotencyLockTTL)
 		}
 	}
 }
@@ -473,24 +478,31 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		return
 	}
 
-	// Run the handler while keeping the distributed lock extended. If the lock
-	// is lost mid-flight, cancel the handler's context and do not overwrite the
-	// cache entry.
+	// Run the handler while keeping the distributed lock extended. If the
+	// renewer gives up, because the lock was lost or the store could not renew
+	// it in time, the handler's context is cancelled.
 	handlerCtx, cancelHandler := context.WithCancelCause(r.Context())
 	defer cancelHandler(nil)
 
-	var lockLost atomic.Bool
+	var renewalFailed atomic.Bool
 	stopExtender := startIdempotencyLockExtender(lk, takenAt, c.lockTTL, func(cause error) {
-		lockLost.Store(true)
+		renewalFailed.Store(true)
 		cancelHandler(cause)
 	})
 
 	buf := newResponseBuffer(w, c.maxResponseBody)
 	completed := false
 	defer func() {
+		if completed {
+			return
+		}
 		stopExtender()
-		if !completed {
-			// Handler panicked; release the lock without storing a response.
+		// A handler that panicked is released so the client can retry, unless
+		// the renewer gave up first: then the lock is kept for a full TTL, for
+		// the reasons finishAfterGiveUp gives.
+		if renewalFailed.Load() {
+			c.reclaimLock(lk, lockKey)
+		} else {
 			c.releaseLock(lk)
 		}
 	}()
@@ -504,45 +516,136 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		status = http.StatusOK
 	}
 
-	// Persist deterministic responses BEFORE releasing the lock so any waiting
-	// duplicate sees the stored record immediately upon wake-up. Use a detached
-	// context so a client disconnect after the side effect does not drop it.
-	//
-	// If the response exceeded MaxResponseBody, store a small NotReplayable
-	// sentinel so retries get 409 instead of running the side effect again.
-	// If storing fails after a cacheable side effect, keep the lock held until
-	// lockTTL expires rather than releasing it immediately.
-	keepLock := false
-	if isCacheableIdempotencyStatus(status) && !lockLost.Load() {
-		var record *idempotencyRecord
+	// A handler whose context was cancelled (the renewer gave up, or the
+	// client went away) may have stopped before doing anything, so only an
+	// explicit 2xx it wrote itself is stored as the key's result. An empty
+	// 200 from a handler that returned on ctx.Err() was replayed for 24h as
+	// if the work had been done (#247).
+	storable := isCacheableIdempotencyStatus(status)
+	if handlerCtx.Err() != nil {
+		storable = buf.wroteHdr && status >= http.StatusOK && status < http.StatusMultipleChoices
+	}
+	record := func() *idempotencyRecord {
 		if buf.overflow {
 			slog.Warn("api: idempotency response exceeded MaxResponseBody; storing non-replayable marker",
 				"path", r.URL.Path, "limit", c.maxResponseBody)
-			record = &idempotencyRecord{
-				Fingerprint:   fp,
-				NotReplayable: true,
-			}
-		} else {
-			record = &idempotencyRecord{
-				Fingerprint: fp,
-				Status:      status,
-				Headers:     cloneCacheableHeaders(buf.headers),
-				Body:        buf.body.Bytes(),
-			}
+			return &idempotencyRecord{Fingerprint: fp, NotReplayable: true}
 		}
-		if err := c.saveRecord(resKey, record); err != nil {
-			slog.Error("api: could not store idempotency response; retaining lock until TTL", "error", err)
-			keepLock = true
+		return &idempotencyRecord{
+			Fingerprint: fp,
+			Status:      status,
+			Headers:     cloneCacheableHeaders(buf.headers),
+			Body:        buf.body.Bytes(),
 		}
 	}
 
-	if !keepLock {
-		c.releaseLock(lk)
+	if renewalFailed.Load() {
+		c.finishAfterGiveUp(lk, lockKey, resKey, storable, record, r.URL.Path, status)
+	} else {
+		// Persist deterministic responses BEFORE releasing the lock so any
+		// waiting duplicate sees the stored record immediately upon wake-up.
+		// Use a detached context so a client disconnect after the side effect
+		// does not drop it.
+		//
+		// If the response exceeded MaxResponseBody, store a small
+		// NotReplayable sentinel so retries get 409 instead of running the
+		// side effect again. If storing fails after a cacheable side effect,
+		// keep the lock held until lockTTL expires rather than releasing it
+		// immediately.
+		//
+		// A handler whose client went away and that wrote nothing has not
+		// said whether it did its work: it may have ignored the cancellation
+		// and committed. Its lock is kept for a full TTL, as after a give-up,
+		// so a quick retry gets 409; releasing it let the retry run the side
+		// effect again (#247). One that wrote an error has said it did not
+		// finish, and is released as after a 5xx.
+		keepLock := false
+		if storable {
+			if err := c.saveRecord(resKey, record()); err != nil {
+				slog.Error("api: could not store idempotency response; retaining lock until TTL", "error", err)
+				keepLock = true
+			}
+		} else if handlerCtx.Err() != nil && !buf.wroteHdr {
+			slog.Warn("api: cancelled idempotent handler returned without a response; retaining lock until TTL",
+				"path", r.URL.Path)
+			c.reclaimLock(lk, lockKey)
+			keepLock = true
+		}
+		if !keepLock {
+			c.releaseLock(lk)
+		}
 	}
 
 	if !buf.overflow {
 		buf.flushTo(w)
 	}
+}
+
+// finishAfterGiveUp settles a key whose lock renewer gave up while the
+// handler ran. The handler's context was cancelled, but it may still have
+// committed its side effect, whatever it returned. Releasing the lock then
+// let a retry take it, find nothing stored and run the handler again,
+// charging a payment twice (#247).
+//
+// So the request first holds the lock again: it renews its own, or takes the
+// key anew if the lock has expired or was lost. Only while it holds the lock
+// does it check for a stored response and store its own, so no other request
+// runs or stores in between and the response that is kept is the one its
+// client was shown. If another request holds the key, that one decides what
+// is stored, and nothing is written here.
+//
+// The lock is released only once a response is stored under the key.
+// Otherwise it is kept, renewed for a full TTL, so a retry gets 409 until it
+// expires rather than a second execution.
+func (c *idempotencyConfig) finishAfterGiveUp(lk *cache.Lock, lockKey, resKey string, storable bool, record func() *idempotencyRecord, path string, status int) {
+	held, ok := c.reclaimLock(lk, lockKey)
+	if !ok {
+		slog.Warn("api: idempotency lock renewal failed and the lock could not be held again (another request holds it, or the store did not answer); not storing the response",
+			"path", path, "status", status)
+		return
+	}
+	if !storable {
+		slog.Warn("api: idempotency lock renewal failed while the handler ran; retaining lock until TTL",
+			"path", path, "status", status)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), idempotencySaveTimeout)
+	_, exists, err := c.loadRecord(ctx, resKey)
+	cancel()
+	switch {
+	case err == nil && exists:
+		// Another request took the lost lock, finished and stored first.
+	case err != nil:
+		// The lock is held, so nobody else can store meanwhile: a failed read
+		// is no reason to drop a response the store may still take.
+		slog.Warn("api: could not check for a stored idempotency response; storing anyway", "error", err)
+		fallthrough
+	default:
+		if err := c.saveRecord(resKey, record()); err != nil {
+			slog.Error("api: could not store idempotency response after lock renewal failed; retaining lock until TTL",
+				"error", err)
+			return
+		}
+	}
+	c.releaseLock(held)
+}
+
+// reclaimLock makes sure the request holds the key's lock for a full TTL
+// from now: it renews lk, or takes the key anew if lk has expired or was lost.
+// It reports false if the lock could not be had, because another request
+// holds it or the store did not answer.
+func (c *idempotencyConfig) reclaimLock(lk *cache.Lock, lockKey string) (*cache.Lock, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), idempotencySaveTimeout)
+	defer cancel()
+	if err := lk.Extend(ctx, c.lockTTL); err == nil {
+		return lk, true
+	}
+	fresh, err := c.locker.Lock(ctx, lockKey, c.lockTTL)
+	if err != nil {
+		return nil, false
+	}
+	return fresh, true
 }
 
 // acquireOrWait also returns when the lock was asked for: its TTL runs from
@@ -784,6 +887,37 @@ func (b *responseBuffer) flushTo(dst http.ResponseWriter) {
 	}
 }
 
+// renewAttemptTimeout bounds one renewal attempt, given the time left before
+// the renewer gives up. Each attempt gets at most half of it, so one that
+// hangs leaves room for another: given all of it, a single hung call used up
+// the budget and the handler was cancelled (#247). Halving never goes below
+// minIdempotencyRenewAttempt, unless less than that is left.
+func renewAttemptTimeout(remaining time.Duration) time.Duration {
+	d := remaining / 2
+	if d < minIdempotencyRenewAttempt {
+		d = minIdempotencyRenewAttempt
+		if remaining < d {
+			d = remaining
+		}
+	}
+	if d > idempotencySaveTimeout {
+		d = idempotencySaveTimeout
+	}
+	return d
+}
+
+// startIdempotencyLockExtender renews lk every third of ttl until the
+// returned stop function is called. If a renewal has not succeeded by a
+// margin before the lock would expire, or the lock is found to be gone, it
+// calls onLost once.
+//
+// It keeps renewing after that until stopped, as well as it can: a handler
+// may ignore its cancelled context and run on, and while it does, the lock
+// must still keep a retry out. The renewer used to stop for good when it gave
+// up, so the lock expired at most a margin later while the handler still ran
+// (#247). Extend is fenced by the lock's token, so renewing a lock that was
+// lost and taken by another request fails rather than taking it back; that
+// ends the renewing.
 func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Duration, onLost func(error)) func() {
 	every := ttl / 3
 	if every <= 0 {
@@ -805,6 +939,11 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 
 		confirmed := takenAt
 		wait := max(time.Until(confirmed.Add(every)), 0)
+		gaveUp := false
+		giveUp := func(cause error) {
+			gaveUp = true
+			onLost(cause)
+		}
 
 		for {
 			timer := time.NewTimer(wait)
@@ -816,16 +955,19 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 			}
 
 			giveUpAt := confirmed.Add(ttl - margin)
-			remaining := time.Until(giveUpAt)
-			if remaining <= 0 {
-				onLost(fmt.Errorf("%w: could not extend idempotency lock: %v", cache.ErrLockNotHeld, context.DeadlineExceeded))
-				return
+			// After giving up there is no deadline left to keep: each attempt
+			// gets half the renewal interval, as when the lock is fresh.
+			opTimeout := renewAttemptTimeout(every)
+			if !gaveUp {
+				remaining := time.Until(giveUpAt)
+				if remaining <= 0 {
+					giveUp(fmt.Errorf("%w: could not extend idempotency lock: %v", cache.ErrLockNotHeld, context.DeadlineExceeded))
+					wait = 0
+					continue
+				}
+				opTimeout = renewAttemptTimeout(remaining)
 			}
 
-			opTimeout := remaining
-			if opTimeout > idempotencySaveTimeout {
-				opTimeout = idempotencySaveTimeout
-			}
 			attemptStart := time.Now()
 			extCtx, extCancel := context.WithTimeout(ctx, opTimeout)
 			err := lk.Extend(extCtx, ttl)
@@ -838,26 +980,25 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 			switch {
 			case err == nil:
 				confirmed = attemptStart
-				wait = time.Until(confirmed.Add(every))
-				if wait < 0 {
-					wait = 0
-				}
+				wait = max(time.Until(confirmed.Add(every)), 0)
 
 			case errors.Is(err, cache.ErrLockNotHeld):
-				onLost(cache.ErrLockNotHeld)
+				if !gaveUp {
+					giveUp(cache.ErrLockNotHeld)
+				}
 				return
+
+			case gaveUp:
+				wait = retryDelay
 
 			case !time.Now().Before(giveUpAt):
-				onLost(fmt.Errorf("%w: could not extend idempotency lock: %v", cache.ErrLockNotHeld, err))
-				return
+				giveUp(fmt.Errorf("%w: could not extend idempotency lock: %v", cache.ErrLockNotHeld, err))
+				wait = 0
 
 			default:
-				wait = time.Until(giveUpAt)
+				wait = max(time.Until(giveUpAt), 0)
 				if wait > retryDelay {
 					wait = retryDelay
-				}
-				if wait < 0 {
-					wait = 0
 				}
 			}
 		}
