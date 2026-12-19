@@ -21,6 +21,7 @@ import (
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/security"
 	"github.com/jimmitjoo/tjo/statemachine"
 	"github.com/jimmitjoo/tjo/webhook"
 )
@@ -37,29 +38,26 @@ var (
 	ErrPaymentInFlight = errors.New("billing: a payment is currently processing; wait for it to finish before changing or canceling your plan")
 )
 
-// StripeCheckoutCSP is the Content-Security-Policy applied to billing checkout
-// routes so Stripe.js and the Payment Element can load without relaxing CSP on
-// the rest of the application. Checkout logic lives in /public/js/billing-checkout.js
-// so script-src requires no 'unsafe-inline'.
-const StripeCheckoutCSP = "default-src 'self'; " +
-	"script-src 'self' https://js.stripe.com; " +
-	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: https:; " +
-	"font-src 'self' data:; " +
-	"frame-src 'self' https://js.stripe.com https://hooks.stripe.com; " +
-	"connect-src 'self' https://api.stripe.com; " +
-	"form-action 'self'; " +
-	"frame-ancestors 'none'; " +
-	"base-uri 'self'"
+// StripeCheckoutCSPSources lists the extra Content-Security-Policy sources
+// needed on billing checkout routes so Stripe.js and the Payment Element can
+// load without relaxing CSP on the rest of the application. Checkout logic
+// lives in /public/js/billing-checkout.js so script-src requires no
+// 'unsafe-inline'.
+var StripeCheckoutCSPSources = map[string][]string{
+	"script-src":  {"https://js.stripe.com"},
+	"style-src":   {"'unsafe-inline'"},
+	"font-src":    {"data:"},
+	"frame-src":   {"'self'", "https://js.stripe.com", "https://hooks.stripe.com"},
+	"connect-src": {"https://api.stripe.com"},
+	"form-action": {"'self'"},
+	"base-uri":    {"'self'"},
+}
 
-// CheckoutCSPMiddleware overrides the response Content-Security-Policy header
-// on checkout responses so Stripe.js Payment Element and 3DS frames are permitted
+// CheckoutCSPMiddleware extends the response Content-Security-Policy header on
+// checkout routes so Stripe.js Payment Element and 3DS frames are permitted
 // without relaxing CSP on plans, invoices, or the rest of the application.
 func CheckoutCSPMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", StripeCheckoutCSP)
-		next.ServeHTTP(w, r)
-	})
+	return security.ExtendCSP(StripeCheckoutCSPSources)(next)
 }
 
 // Option configures NewHandlers.
@@ -723,7 +721,7 @@ func (h *Handlers) Subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Security-Policy", StripeCheckoutCSP)
+	security.ApplyCSPExtension(w, StripeCheckoutCSPSources)
 	err = h.App.HTTP.Render.Page(w, r, "billing/checkout", struct {
 		Team           *data.Team
 		Plan           data.Plan
@@ -839,36 +837,13 @@ func (h *Handlers) Confirm(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/team/"+team.Slug+"/billing", http.StatusSeeOther)
 }
 
-// resolveReturnURL validates that raw is an empty string or a safe same-origin
-// relative path (rejecting schemes, hosts, backslashes, and control characters
-// that WHATWG URL parsers normalize into cross-origin redirects), and resolves
-// it against the configured APP_URL (h.App.Server.URL) because Stripe requires
-// an absolute return_url for 3-D Secure redirects.
+// resolveReturnURL validates that raw is empty or a safe same-origin relative
+// path and resolves it against the configured APP_URL (h.App.Server.URL)
+// because Stripe requires an absolute return_url for 3-D Secure redirects.
 func (h *Handlers) resolveReturnURL(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
-	for _, r := range raw {
-		if r == '\\' || r < 0x20 || r == 0x7f {
-			return "", errors.New("return_url must be a relative same-origin path")
-		}
-	}
-	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
-		return "", errors.New("return_url must be a relative same-origin path")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil {
-		return "", errors.New("return_url must be a relative same-origin path")
-	}
-	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
-		return "", errors.New("return_url must be a relative same-origin path")
-	}
-	for _, r := range u.Path {
-		if r == '\\' || r < 0x20 || r == 0x7f {
-			return "", errors.New("return_url must be a relative same-origin path")
-		}
-	}
-
 	baseRaw := ""
 	if h.App != nil {
 		baseRaw = strings.TrimSpace(h.App.Server.URL)
@@ -880,14 +855,10 @@ func (h *Handlers) resolveReturnURL(raw string) (string, error) {
 		return "", errors.New("APP_URL must be configured to use return_url")
 	}
 	base, err := url.Parse(baseRaw)
-	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+	if err != nil {
 		return "", errors.New("APP_URL must be a valid http(s) URL")
 	}
-	resolved := base.ResolveReference(u)
-	if resolved.Scheme != base.Scheme || resolved.Host != base.Host {
-		return "", errors.New("return_url must be a relative same-origin path")
-	}
-	return resolved.String(), nil
+	return security.ResolveReturnURL(base, raw)
 }
 
 // Cancel transitions the team's subscription to canceled through the state
