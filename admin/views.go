@@ -4,6 +4,7 @@ import (
 	"embed"
 	"html/template"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -194,6 +195,8 @@ type listPage struct {
 	Nav      nav
 	Resource *Resource
 	Fields   []Field
+	// Search is the columns the search box reaches for this person.
+	Search   []Field
 	Rows     []listRow
 	Params   listParams
 	Total    int64
@@ -321,17 +324,19 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 		out.Action = p.url("r", resource.slug(), id)
 	}
 
+	// One answer to which columns this person may read and write on this
+	// record, for the inputs, the history and what readForm accepts back.
+	cols := p.columnsFor(ctx, resource, action, record)
+
 	for _, field := range resource.VisibleFields() {
-		if !p.allowField(ctx, ActionView, resource.slug(), field.Name, record) {
+		if !cols.read[field.Name] {
 			continue
 		}
 
-		// A field the authorizer will not let this person write is shown as it
-		// is: readable, not editable.
-		if !field.ReadOnly && !field.PrimaryKey && !p.allowField(ctx, action, resource.slug(), field.Name, record) {
-			field.ReadOnly = true
-		}
-		if resource.ReadOnly {
+		// A field this person may not write is shown as it is: readable, not
+		// editable. Rendered as text, never as an input, so the form never
+		// posts a column readForm would refuse.
+		if !cols.write[field.Name] {
 			field.ReadOnly = true
 		}
 
@@ -344,16 +349,31 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 			in.Value = record[field.Name]
 		}
 
-		if field.Kind == KindFile {
+		if field.Kind == KindFile && !field.ReadOnly {
 			out.HasFiles = true
 		}
 
 		if field.Relation != nil {
-			choices, err := p.options(ctx, field.Relation)
+			choices, listable, err := p.options(ctx, field.Relation)
 			if err != nil {
 				return out, err
 			}
-			in.Choices = choices
+			if !listable {
+				// The related resource may not be listed: no dropdown of its
+				// rows, a plain input for the key instead.
+				in.Field.Kind = KindText
+				in.Field.Relation = nil
+			} else {
+				// The current value stays selectable when it is not among
+				// the choices (a row this person may not see, or past the
+				// limit), or saving the form would unlink it. readForm does
+				// not check a value that did not change.
+				current := display(in.Value)
+				if current != "" && !slices.ContainsFunc(choices, func(c Choice) bool { return c.Value == current }) {
+					choices = append(choices, Choice{Value: current, Label: current})
+				}
+				in.Choices = choices
+			}
 		} else if len(field.Choices) > 0 {
 			in.Choices = field.Choices
 		}
@@ -363,21 +383,19 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 
 	if !creating {
 		for _, h := range resource.HasMany {
-			rows, columns, err := p.related(ctx, h, id)
+			block, ok, err := p.related(ctx, h, id)
 			if err != nil {
 				return out, err
 			}
-			title := h.Title
-			if title == "" {
-				title = humanise(h.Table)
+			if ok {
+				out.Related = append(out.Related, block)
 			}
-			out.Related = append(out.Related, relatedBlock{Title: title, Columns: columns, Rows: rows})
 		}
 
 		if p.audit != nil {
 			history, err := p.audit.For(ctx, resource.slug(), id, 10)
 			if err == nil {
-				out.History = history
+				out.History = readableHistory(history, cols)
 			}
 		}
 	}

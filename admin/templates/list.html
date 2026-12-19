@@ -11,10 +11,10 @@
 <div class="card">
   <form method="GET" action="{{.BaseURL}}">
     <div class="filters">
-      {{if .Resource.SearchFields}}
+      {{if .Search}}
       <div class="grow-2">
         <label for="q">{{.T "admin.search"}}</label>
-        <input id="q" type="search" name="q" value="{{.Params.Search}}" placeholder="{{.N "admin.searchable_columns" (len .Resource.SearchFields) "count" (len .Resource.SearchFields)}}">
+        <input id="q" type="search" name="q" value="{{.Params.Search}}" placeholder="{{.N "admin.searchable_columns" (len .Search) "count" (len .Search)}}">
       </div>
       {{end}}
       <div><button class="btn btn-primary" type="submit">{{.T "admin.search"}}</button></div>

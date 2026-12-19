@@ -133,6 +133,10 @@ type Panel struct {
 	// registerErr is the first registration failure, reported by Handler
 	// rather than panicking at init.
 	registerErr error
+
+	// untypedWarned holds the resources whose rows were found unreadable as
+	// their model, so that is logged once rather than once per row.
+	untypedWarned sync.Map
 }
 
 // Page is a custom screen: the half of an admin panel that is not CRUD.

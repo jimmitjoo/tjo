@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/authz"
 	_ "modernc.org/sqlite"
@@ -37,8 +38,12 @@ type Author struct {
 	Name string `db:"name"`
 }
 
-// eachDatabase runs fn against SQLite and PostgreSQL. The PostgreSQL half skips
-// unless TJO_TEST_POSTGRES_DSN is set; CI sets it.
+// eachDatabase runs fn against SQLite, PostgreSQL, MySQL and MariaDB. The
+// last three skip unless TJO_TEST_POSTGRES_DSN, TJO_TEST_MYSQL_DSN and
+// TJO_TEST_MARIADB_DSN are set; CI sets the first two. The panel's SQL is
+// where the four differ (LIKE's case rules, LastInsertId, boolean columns),
+// and a suite that ran on two of them is how search ignoring the filters and
+// an empty audit record id on PostgreSQL went unnoticed.
 func eachDatabase(t *testing.T, fn func(t *testing.T, db *sql.DB, driver string)) {
 	t.Helper()
 
@@ -61,39 +66,64 @@ func eachDatabase(t *testing.T, fn func(t *testing.T, db *sql.DB, driver string)
 		fn(t, db, "sqlite")
 	})
 
-	t.Run("postgres", func(t *testing.T) {
-		dsn := os.Getenv("TJO_TEST_POSTGRES_DSN")
-		if dsn == "" {
-			t.Skip("TJO_TEST_POSTGRES_DSN is not set")
-		}
+	external := []struct {
+		name, env, sqlDriver string
+		ddl                  []string
+	}{
+		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", []string{
+			`CREATE TABLE authors (id SERIAL PRIMARY KEY, name TEXT NOT NULL)`,
+			`CREATE TABLE articles (
+				id SERIAL PRIMARY KEY,
+				title TEXT NOT NULL, body TEXT, author_id INTEGER,
+				views INTEGER DEFAULT 0, rating DOUBLE PRECISION DEFAULT 0,
+				published BOOLEAN DEFAULT false, secret TEXT,
+				published_at TIMESTAMPTZ, created_at TIMESTAMPTZ)`,
+		}},
+		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", mysqlSchema},
+		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql", mysqlSchema},
+	}
+	for _, c := range external {
+		t.Run(c.name, func(t *testing.T) {
+			dsn := os.Getenv(c.env)
+			if dsn == "" {
+				t.Skip(c.env + " is not set")
+			}
 
-		db, err := sql.Open("pgx", dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Ping(); err != nil {
-			t.Fatalf("ping: %v", err)
-		}
-		t.Cleanup(func() {
-			db.Exec(`DROP TABLE IF EXISTS articles`)
-			db.Exec(`DROP TABLE IF EXISTS authors`)
-			db.Exec(`DROP TABLE IF EXISTS tjo_admin_audit`)
-			db.Close()
+			db, err := sql.Open(c.sqlDriver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Ping(); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+			drop := func() {
+				db.Exec(`DROP TABLE IF EXISTS articles`)
+				db.Exec(`DROP TABLE IF EXISTS authors`)
+				db.Exec(`DROP TABLE IF EXISTS tjo_admin_audit`)
+			}
+			t.Cleanup(func() {
+				drop()
+				db.Close()
+			})
+
+			drop()
+			for _, ddl := range c.ddl {
+				mustExec(t, db, ddl)
+			}
+
+			fn(t, db, c.name)
 		})
+	}
+}
 
-		mustExec(t, db, `DROP TABLE IF EXISTS articles`)
-		mustExec(t, db, `DROP TABLE IF EXISTS authors`)
-		mustExec(t, db, `DROP TABLE IF EXISTS tjo_admin_audit`)
-		mustExec(t, db, `CREATE TABLE authors (id SERIAL PRIMARY KEY, name TEXT NOT NULL)`)
-		mustExec(t, db, `CREATE TABLE articles (
-			id SERIAL PRIMARY KEY,
-			title TEXT NOT NULL, body TEXT, author_id INTEGER,
-			views INTEGER DEFAULT 0, rating DOUBLE PRECISION DEFAULT 0,
-			published BOOLEAN DEFAULT false, secret TEXT,
-			published_at TIMESTAMPTZ, created_at TIMESTAMPTZ)`)
-
-		fn(t, db, "postgres")
-	})
+var mysqlSchema = []string{
+	`CREATE TABLE authors (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(191) NOT NULL)`,
+	`CREATE TABLE articles (
+		id INT AUTO_INCREMENT PRIMARY KEY,
+		title VARCHAR(191) NOT NULL, body TEXT, author_id INT,
+		views INT DEFAULT 0, rating DOUBLE DEFAULT 0,
+		published BOOLEAN DEFAULT false, secret TEXT,
+		published_at DATETIME NULL, created_at DATETIME NULL)`,
 }
 
 func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
@@ -597,8 +627,11 @@ func TestCrossOriginWritesAreRejected(t *testing.T) {
 	})
 }
 
-// A refused field is ignored when it arrives, not merely absent from the form.
-// A POST body is whatever the client felt like sending.
+// A refused field is refused when it arrives, not merely absent from the
+// form, and the rest of the form is not written either. A POST body is
+// whatever the client felt like sending. (It used to be ignored while the
+// rest was saved; TestAFieldThatMayNotBeWrittenIsRefusedNotIgnored covers
+// every reason a field may not be written.)
 func TestAFieldTheAuthorizerRefusesIsNotWritten(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
 		seed(t, db, driver)
@@ -613,8 +646,8 @@ func TestAFieldTheAuthorizerRefusesIsNotWritten(t *testing.T) {
 		h := testPanel(db, driver, rules).Handler("/admin")
 
 		out := post(t, h, "/r/articles/1", url.Values{"title": {"Fine"}, "views": {"9999"}})
-		if out.Code != http.StatusSeeOther {
-			t.Fatalf("%d\n%s", out.Code, out.Body.String())
+		if out.Code != http.StatusForbidden {
+			t.Fatalf("%d, want 403\n%s", out.Code, out.Body.String())
 		}
 
 		var (
@@ -624,11 +657,16 @@ func TestAFieldTheAuthorizerRefusesIsNotWritten(t *testing.T) {
 		if err := db.QueryRow(`SELECT title, views FROM articles WHERE id = 1`).Scan(&title, &views); err != nil {
 			t.Fatal(err)
 		}
-		if title != "Fine" {
-			t.Fatalf("the permitted field was not written: %q", title)
-		}
 		if views == 9999 {
 			t.Fatal("a field the authorizer refused was written anyway")
+		}
+		if title != "First post" {
+			t.Fatalf("the rest of a refused form was written: %q", title)
+		}
+
+		// Without the refused field, the same form is saved.
+		if out := post(t, h, "/r/articles/1", url.Values{"title": {"Fine"}}); out.Code != http.StatusSeeOther {
+			t.Fatalf("%d\n%s", out.Code, out.Body.String())
 		}
 	})
 }
