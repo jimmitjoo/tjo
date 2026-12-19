@@ -217,8 +217,8 @@ func (b *Batches) Migrate(ctx context.Context) error {
 		)`
 	case DialectMySQL:
 		table = `CREATE TABLE IF NOT EXISTS tjo_job_batches (
-			id           VARCHAR(191) PRIMARY KEY,
-			name         VARCHAR(191) NOT NULL,
+			id           ` + mysqlKey + ` PRIMARY KEY,
+			name         ` + mysqlKey + ` NOT NULL,
 			total_jobs   INT NOT NULL,
 			pending_jobs INT NOT NULL,
 			failed_jobs  INT NOT NULL DEFAULT 0,
@@ -254,6 +254,7 @@ func (b *Batches) Migrate(ctx context.Context) error {
 	idx := `CREATE INDEX ` + batchesCreatedIndex + ` ON tjo_job_batches (created_at DESC)`
 	return ensureSchema(ctx, b.db, b.dialect,
 		schemaObject{name: "tjo_job_batches", ddl: table},
+		binaryKeys("tjo_job_batches", keyColumn{name: "id"}, keyColumn{name: "name"}),
 		schemaObject{name: batchesCreatedIndex, indexOn: "tjo_job_batches", ddl: idx},
 	)
 }
