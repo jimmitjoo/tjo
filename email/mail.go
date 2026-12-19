@@ -8,6 +8,7 @@ import (
 	"io/ioutil"
 	netmail "net/mail"
 	"path/filepath"
+	"strings"
 	"text/template"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jimmitjoo/tjo"
 	"github.com/vanng822/go-premailer/premailer"
 	mail "github.com/xhit/go-simple-mail/v2"
+	"golang.org/x/net/idna"
 )
 
 type Mail struct {
@@ -90,9 +92,11 @@ func (m *Mail) ChooseAPI(msg Message) error {
 // The From is one address, bare or in name-addr form ("Shop <shop@example>"),
 // as net/mail.ParseAddress reads it, and leaves here bare. The name is the
 // message's FromName, else the one in its From (or in MAIL_FROM_ADDRESS when
-// that is the From), else MAIL_FROM_NAME. Parsing here, before any transport,
-// is what refuses a list or a line break: once the name is formatted in front
-// of the address for the SMTP header, go-simple-mail no longer sees either.
+// that is the From), else MAIL_FROM_NAME; a name of only spaces is none.
+// Parsing here, before any transport, is what refuses a list or a line
+// break: once the name is formatted in front of the address for the SMTP
+// header, go-simple-mail no longer sees either. The address that leaves is
+// ASCII (see asciiAddress).
 func (m *Mail) withSender(msg Message) (Message, error) {
 	from := msg.From
 	if from == "" {
@@ -108,14 +112,69 @@ func (m *Mail) withSender(msg Message) (Message, error) {
 	if err != nil {
 		return msg, fmt.Errorf("email: From %q is not one email address: %w", from, err)
 	}
-	msg.From = addr.Address
+	if msg.From, err = asciiAddress(addr.Address); err != nil {
+		return msg, fmt.Errorf("email: From %q: %w", from, err)
+	}
+	msg.FromName = strings.TrimSpace(msg.FromName)
 	if msg.FromName == "" {
-		msg.FromName = addr.Name
+		msg.FromName = strings.TrimSpace(addr.Name)
 	}
 	if msg.FromName == "" {
-		msg.FromName = m.FromName
+		msg.FromName = strings.TrimSpace(m.FromName)
 	}
 	return msg, nil
+}
+
+// asciiAddress returns addr as an SMTP envelope and a header can carry it
+// without SMTPUTF8, which go-simple-mail does not ask for. An internationalised
+// domain becomes its A-label (exämple.se, xn--exmple-cua.se). A local part
+// must be a dot-atom of ASCII: åsa@ went out as raw UTF-8 in MAIL FROM and
+// in a header encoded twice over, and net/mail returns a quoted local part
+// ("a b"@) unquoted, which the envelope then cut at the space.
+func asciiAddress(addr string) (string, error) {
+	at := strings.LastIndexByte(addr, '@')
+	if at < 0 {
+		return "", errors.New("no domain")
+	}
+	local, domain := addr[:at], addr[at+1:]
+	if !isDotAtom(local) {
+		return "", fmt.Errorf("the local part %q must be ASCII letters, digits, dots and !#$%%&'*+-/=?^_`{|}~", local)
+	}
+	if !strings.HasPrefix(domain, "[") && !isASCII(domain) {
+		ascii, err := idna.Lookup.ToASCII(domain)
+		if err != nil {
+			return "", fmt.Errorf("the domain %q is not a valid internationalised domain name: %w", domain, err)
+		}
+		domain = ascii
+	}
+	return local + "@" + domain, nil
+}
+
+// isDotAtom reports whether s is an RFC 5322 dot-atom: atext separated by
+// single dots, none at either end.
+func isDotAtom(s string) bool {
+	if s == "" || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte(".!#$%&'*+-/=?^_`{|}~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // isGroup reports whether s has a ':' or ';' outside a quoted string, a
@@ -165,6 +224,13 @@ func (m *Mail) SendUsingAPI(msg Message, transport string) error {
 		Domain:      m.Domain,
 		FromAddress: msg.From,
 		FromName:    msg.FromName,
+	}
+	// go-mail's mailgun driver sends FromAddress as the whole From and has no
+	// name of its own, so it gets the name formatted in, as SMTP's header
+	// does. sendgrid and sparkpost send FromName beside the address and
+	// would show it twice.
+	if transport == "mailgun" {
+		cfg.FromAddress = (&netmail.Address{Name: msg.FromName, Address: msg.From}).String()
 	}
 
 	driver, err := apimail.NewClient(transport, cfg)
@@ -248,7 +314,9 @@ func (m *Mail) SendSMTPMessage(msg Message) error {
 	// would otherwise split it into two addresses) and writes a non-ASCII one
 	// as an RFC 2047 encoded-word. go-simple-mail parses the string back with
 	// net/mail.ParseAddress, takes the envelope sender from it, and stores the
-	// header as Address.String(), which is ASCII, so it is not encoded twice.
+	// header as Address.String(). That is ASCII because withSender made the
+	// address ASCII, so go-simple-mail does not encode the header again; with
+	// a non-ASCII address it did, into one encoded-word for the whole value.
 	from := (&netmail.Address{Name: msg.FromName, Address: msg.From}).String()
 
 	// The message is built, and its errors (an address, an attachment)

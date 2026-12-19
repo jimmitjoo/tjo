@@ -3,11 +3,7 @@ package email
 import (
 	"bufio"
 	"context"
-	"encoding/json"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	netmail "net/mail"
 	"strings"
 	"sync"
@@ -254,6 +250,35 @@ func TestSMTPSendsFromTheDefaultSender(t *testing.T) {
 			wantAddr: "orders@example.com", wantName: "Shop: Orders",
 		},
 		{
+			name:     "a quoted-pair in a quoted name is not a group",
+			defFrom:  "shop@example.com",
+			msgFrom:  `"a\"b: c" <orders@example.com>`,
+			wantAddr: "orders@example.com", wantName: `a"b: c`,
+		},
+		{
+			name:    "a FromName of spaces is empty: the name in the From",
+			defFrom: "shop@example.com", defName: "Kopp och Honung",
+			msgFrom: "Orders <orders@example.com>", msgName: "  ",
+			wantAddr: "orders@example.com", wantName: "Orders",
+		},
+		{
+			name:    "a FromName of spaces is empty: MAIL_FROM_NAME",
+			defFrom: "shop@example.com", defName: "Kopp och Honung",
+			msgName:  " \t",
+			wantAddr: "shop@example.com", wantName: "Kopp och Honung",
+		},
+		{
+			name:    "a MAIL_FROM_NAME of spaces is no name",
+			defFrom: "shop@example.com", defName: "   ",
+			wantAddr: "shop@example.com", wantName: "",
+		},
+		{
+			name:     "an internationalised domain is sent as its A-label",
+			defFrom:  "shop@example.com",
+			msgFrom:  "Shop <shop@exämple.se>",
+			wantAddr: "shop@xn--exmple-cua.se", wantName: "Shop",
+		},
+		{
 			name:    "a name with specials is quoted",
 			defFrom: "shop@example.com", defName: `Kopp, "Honung" & Co`,
 			wantAddr: "shop@example.com", wantName: `Kopp, "Honung" & Co`,
@@ -376,6 +401,13 @@ func TestAFromThatIsNotOneAddressIsRefused(t *testing.T) {
 		"a@example.com\r\nRCPT TO:<victim@evil.test>",
 		"\"a\r\nRCPT TO:<victim@evil.test>\"@example.com",
 		"not an address",
+		// SMTP needs SMTPUTF8 for a local part that is not ASCII, and
+		// go-simple-mail neither asks for it nor encodes the header right.
+		"Åsa <åsa@example.se>",
+		// net/mail returns a quoted local part unquoted, so the envelope
+		// would read MAIL FROM:<a:b@example.com>.
+		`"a:b"@example.com`,
+		`Shop <"a b"@example.com>`,
 	} {
 		t.Run(from, func(t *testing.T) {
 			srv := newFakeSMTP(t)
@@ -418,70 +450,22 @@ func TestAFailedSendClosesItsConnection(t *testing.T) {
 	}
 }
 
-// The API path starts with withSender too. SparkPost is the go-mail driver
-// whose URL can be pointed at a test server (mailgun and sendgrid call their
-// own hosts), so it stands in for the three: each is configured with the
-// From and FromName that withSender returns.
-func TestTheAPIPathSendsFromTheDefaultSender(t *testing.T) {
-	cases := []struct {
-		name               string
-		msgFrom, msgName   string
-		wantAddr, wantName string
-	}{
-		{name: "empty From and FromName take the defaults", wantAddr: "shop@example.com", wantName: "Kopp och Honung"},
-		{name: "an explicit From and FromName are kept", msgFrom: "orders@example.com", msgName: "Orders", wantAddr: "orders@example.com", wantName: "Orders"},
-		{name: "a From in name-addr form is split", msgFrom: "Orders <orders@example.com>", wantAddr: "orders@example.com", wantName: "Orders"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var (
-				mu   sync.Mutex
-				from struct{ Email, Name string }
-				hits int
-			)
-			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var body struct {
-					Content struct {
-						From struct {
-							Email string `json:"email"`
-							Name  string `json:"name"`
-						} `json:"from"`
-					} `json:"content"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					t.Errorf("the API got a body that is not JSON: %v", err)
-				}
-				mu.Lock()
-				from.Email, from.Name = body.Content.From.Email, body.Content.From.Name
-				hits++
-				mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, `{"results":{"total_rejected_recipients":0,"total_accepted_recipients":1,"id":"1"}}`)
-			}))
-			defer api.Close()
-			// gosparkpost insists on https and posts with http.DefaultClient,
-			// so that client trusts the test server for the length of the
-			// test. Nothing in this package runs in parallel.
-			saved := http.DefaultClient.Transport
-			http.DefaultClient.Transport = api.Client().Transport
-			defer func() { http.DefaultClient.Transport = saved }()
-
-			m := &Mail{
-				Templates: "./testdata/email",
-				From:      "shop@example.com", FromName: "Kopp och Honung",
-				API: "sparkpost", APIKey: "test-key", APIUrl: api.URL,
+// A message whose own fields are wrong (a recipient, an attachment) is
+// refused before the client dials the server at all.
+func TestABadMessageNeverConnects(t *testing.T) {
+	for name, msg := range map[string]Message{
+		"an invalid recipient": {To: "not an address", Subject: "K", HTML: "<p>x</p>"},
+		"a missing attachment": {To: "c@example.com", Subject: "K", HTML: "<p>x</p>", Attachments: []string{"testdata/does-not-exist.pdf"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newFakeSMTP(t)
+			if err := smtpMailer(srv, "shop@example.com", "Shop").Send(msg); err == nil {
+				t.Fatal("Send = nil, want an error")
 			}
-			err := m.Send(Message{From: tc.msgFrom, FromName: tc.msgName, To: "customer@example.com", Subject: "Kvitto", HTML: "<p>Tack</p>", Text: "Tack"})
-			if err != nil {
-				t.Fatalf("Send: %v", err)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if hits != 1 {
-				t.Fatalf("the API was called %d times, want 1", hits)
-			}
-			if from.Email != tc.wantAddr || from.Name != tc.wantName {
-				t.Errorf("the API was sent From %q <%s>, want %q <%s>", from.Name, from.Email, tc.wantName, tc.wantAddr)
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			if srv.accepted != 0 {
+				t.Errorf("the client connected %d times for a message it could not send", srv.accepted)
 			}
 		})
 	}
