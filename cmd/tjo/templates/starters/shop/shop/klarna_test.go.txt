@@ -1006,3 +1006,25 @@ func TestKlarnaANotificationIsTriedForADay(t *testing.T) {
 		t.Errorf("a notification is tried %d times, over %s: a Klarna outage longer than that loses a stop", attempts, span)
 	}
 }
+
+func TestKlarnaSameTokenReplayAndCancelWaitReplayAfter(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.pendingOrder(t)
+
+	// Keep the token directly as if a first ConfirmPayment on another server is in flight.
+	if _, err := c.s.DB.ExecContext(ctx, rebindFor(c.s.DBType,
+		`UPDATE orders SET payment_token = ?, payment_token_at = ? WHERE public_id = ?`),
+		"tok-in-flight", c.clock.Now().UnixMilli(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-token replay before KlarnaReplayAfter must wait instead of calling Klarna immediately.
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, "tok-in-flight"); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Fatalf("same-token replay before KlarnaReplayAfter: got %v, want ErrPaymentInFlight", err)
+	}
+	// CancelOrder's resumePlacement before KlarnaReplayAfter must also wait.
+	if err := c.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Fatalf("CancelOrder before KlarnaReplayAfter: got %v, want ErrPaymentInFlight", err)
+	}
+}
