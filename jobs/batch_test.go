@@ -15,14 +15,9 @@ func eachSQLQueueWithMariaDB(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
 	t.Helper()
 	eachSQLQueue(t, fn)
 
-	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
-		t.Run("mariadb", func(t *testing.T) {
-			q := NewSQLQueue(serverDB(t, "mysql", dsn), "default", DialectMySQL)
-			if err := q.Migrate(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			fn(t, q)
-		})
+	if os.Getenv("TJO_TEST_MARIADB_DSN") != "" {
+		t.Run("mariadb", func(t *testing.T) { fn(t, mysqlQueueOn(t, "TJO_TEST_MARIADB_DSN", false)) })
+		t.Run("mariadb-foundrows", func(t *testing.T) { fn(t, mysqlQueueOn(t, "TJO_TEST_MARIADB_DSN", true)) })
 	}
 }
 
@@ -820,6 +815,18 @@ func TestUniqueJobLongKeysAndDuplicatePK(t *testing.T) {
 		pkDup.ID = j1.ID
 		if err := q.Push(pkDup); err == nil {
 			t.Fatalf("duplicate primary key reported nil (Deduplicated=%v), want error", pkDup.Deduplicated)
+		}
+
+		// The same against a job that has no unique key, whose
+		// unique_key_orig is NULL.
+		plain := NewJob("sync", "default", nil)
+		if err := q.Push(plain); err != nil {
+			t.Fatalf("Push plain: %v", err)
+		}
+		pkDupPlain := NewJob("sync", "default", nil).WithUniqueKey("another-key")
+		pkDupPlain.ID = plain.ID
+		if err := q.Push(pkDupPlain); err == nil {
+			t.Fatalf("duplicate primary key of a keyless job reported nil (Deduplicated=%v), want error", pkDupPlain.Deduplicated)
 		}
 	})
 }
