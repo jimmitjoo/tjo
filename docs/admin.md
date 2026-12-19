@@ -20,7 +20,7 @@ panel := admin.New(admin.Config{
 })
 panel.Register(admin.Resource{Model: data.User{}, Table: "users"})
 
-mux.Handle("/admin/", http.StripPrefix("/admin", panel.Handler("/admin")))
+mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
 ```
 
 That is a list with search, per-column filters, sorting and pagination, and a
@@ -830,11 +830,20 @@ To upgrade:
 ## Uploads
 
 ```go
-Uploads: admin.FileStore{
-    FS:                app.Data.Files.Get("minio"),
-    Folder:            "covers",
-    AllowedExtensions: []string{".png", ".jpg", ".webp"},
-},
+fs, ok := app.Data.Files.Get("minio")
+if !ok {
+    return errors.New("minio filesystem is not registered")
+}
+panel := admin.New(admin.Config{
+    DB:         app.Data.DB.Pool,
+    Driver:     app.Config.Database.Type,
+    Authorizer: rules,
+    Uploads: admin.FileStore{
+        FS:                fs,
+        Folder:            "covers",
+        AllowedExtensions: []string{".png", ".jpg", ".webp"},
+    },
+})
 ```
 
 `AllowedExtensions` is empty by default and that is a decision to make
@@ -1046,9 +1055,17 @@ so the questions are in place before anything on the page can be clicked.
 ```go
 import "github.com/jimmitjoo/tjo/ops"
 
-tracing := otel.NewModule()           // passed to app.New(rootPath, tracing)
+tracing := otel.NewModule()
+if err := app.New(rootPath, tracing); err != nil {
+    return err
+}
+
 recorder := ops.NewRecorder(0)
-tracing.Provider.TracerProvider().RegisterSpanProcessor(recorder)
+if tracing.Provider != nil {
+    if tp := tracing.Provider.TracerProvider(); tp != nil {
+        tp.RegisterSpanProcessor(recorder)
+    }
+}
 
 panel.AddPage(ops.Pages(ops.Config{
     Recorder:  recorder,

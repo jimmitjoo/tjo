@@ -64,7 +64,8 @@ appear in generated code because the training data predates them.
 - `database`: query builder, migrations, seeding, health checks
 - `sse`: server-sent events and topic broadcast
 - `security`: throttling, headers, validation, CSRF configuration
-- `cache`, `session`: Redis and Badger backends
+- `cache`: Redis, SQL and Badger backends
+- `session`: cookie, Redis and SQL backends
 - `core`: helpers usable without the framework
 - `payments`: multi-provider payment intents, customers (`CreateCustomer` / `CustomerDriver`), saved methods (`SetupFutureUsage`, `MethodID`), off-session charges (`OffSession`), refunds, and verified webhooks (Stripe, Klarna, Swish, Fake)
 

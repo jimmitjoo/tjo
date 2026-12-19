@@ -195,7 +195,7 @@ point of re-checking.
 | Feature | Tjo | Gin | Echo | Fiber | Buffalo | Beego | Revel | Iris | GoFr | GoFrame | Encore |
 |---------|----------|-----|------|-------|---------|-------|-------|------|-----|---------|--------|
 | Session Management | SCS | No | No | Built-in | Yes | Yes | Cookie | Yes | No | gsession | No |
-| Session Stores | Redis/DB/Badger/Cookie | - | - | Redis/Memory | DB | Memory/File | Cookie | Multiple | - | Memory/Redis/File | - |
+| Session Stores | Redis/DB/Cookie | - | - | Redis/Memory | DB | Memory/File | Cookie | Multiple | - | Memory/Redis/File | - |
 | Cache System | Redis/Badger | No | No | No | No | Yes | No | Yes | Redis | gcache/gredis | Built-in |
 
 ### Background Processing

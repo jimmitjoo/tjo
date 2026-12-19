@@ -132,7 +132,6 @@ REDIS_PREFIX=myapp
 - **cookie**: In-memory server-side store, session ID in a cookie (default). Data does not survive a restart and is not shared between replicas — fine for a single process, not for more than one.
 - **redis**: Server-side sessions in Redis
 - **database**: Server-side sessions in database
-- **badger**: Server-side sessions in Badger (embedded)
 
 ---
 
