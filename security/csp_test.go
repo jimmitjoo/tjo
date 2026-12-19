@@ -120,16 +120,46 @@ func TestMergeCSP(t *testing.T) {
 		if !strings.Contains(elemGot, "script-src-elem 'self' https://cdn.example https://js.stripe.com") {
 			t.Errorf("script-src-elem fallback to script-src failed: %q", elemGot)
 		}
+
+		// worker-src falls back to child-src, then script-src, then default-src (CSP3 §6.8.3).
+		workerGot := MergeCSP("default-src 'self'; script-src 'self' https://cdn.example", map[string][]string{
+			"worker-src": {"blob:"},
+		})
+		if !strings.Contains(workerGot, "worker-src 'self' https://cdn.example blob:") {
+			t.Errorf("worker-src fallback to script-src failed: %q", workerGot)
+		}
+
+		// Extending default-src and an absent fetch directive in one call seeds
+		// the child directive from the updated default-src.
+		sameCallGot := MergeCSP("default-src 'self'", map[string][]string{
+			"child-src":   {"https://a.example"},
+			"default-src": {"https://b.example"},
+		})
+		if !strings.Contains(sameCallGot, "child-src 'self' https://b.example https://a.example") {
+			t.Errorf("same-call fallback seeding failed: %q", sameCallGot)
+		}
 	})
 
 	t.Run("ignores unsafe sources in script, object, and default directives", func(t *testing.T) {
 		base := "default-src 'self'; script-src 'self'"
-		unsafe := []string{"'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "*", "https:", "http:", "data:", "blob:"}
+		unsafe := []string{
+			"'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "*",
+			"https:", "http:", "data:", "blob:",
+			"https://*", "http://*", "//*", "*:443", "https://*:443", "https://*/app.js",
+		}
 		for _, dir := range []string{"script-src", "script-src-elem", "script-src-attr", "object-src", "default-src"} {
 			got := MergeCSP(base, map[string][]string{dir: unsafe})
 			if got != base {
 				t.Errorf("MergeCSP(%q, {%q: unsafe}) = %q, want unchanged base", base, dir, got)
 			}
+		}
+
+		// Subdomain wildcards (not a bare '*') remain allowed in script-src.
+		subGot := MergeCSP(base, map[string][]string{
+			"script-src": {"https://*.js.stripe.com"},
+		})
+		if !strings.Contains(subGot, "script-src 'self' https://*.js.stripe.com") {
+			t.Errorf("MergeCSP blocked valid subdomain wildcard: %q", subGot)
 		}
 
 		// Legitimate non-script extensions still work.
@@ -154,6 +184,8 @@ func TestExtendCSPPanicsOnUnsafeScriptSources(t *testing.T) {
 		{"unsafe-hashes in script-src-attr", map[string][]string{"script-src-attr": {"'unsafe-hashes'"}}},
 		{"scheme-only data: in object-src", map[string][]string{"object-src": {"data:"}}},
 		{"scheme-only https: in default-src", map[string][]string{"default-src": {"https:"}}},
+		{"bare wildcard host https://* in script-src", map[string][]string{"script-src": {"https://*"}}},
+		{"bare wildcard host *:443 in script-src", map[string][]string{"script-src": {"*:443"}}},
 	}
 
 	for _, tc := range cases {

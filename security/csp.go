@@ -108,19 +108,24 @@ func MergeCSP(base string, directives map[string][]string) string {
 		ordered = append(ordered, directive{name: name, sources: sources})
 	}
 
-	// Snapshot the parsed base sources before applying extensions so fallback
-	// lookups do not depend on the iteration order of directives.
-	baseSources := make(map[string][]string, len(ordered))
-	for _, d := range ordered {
-		baseSources[d.name] = slices.Clone(d.sources)
-	}
-
 	if len(directives) > 0 {
 		names := make([]string, 0, len(directives))
 		for rawName := range directives {
 			names = append(names, rawName)
 		}
-		sort.Strings(names)
+		// Apply fallback parent directives before children (default-src ->
+		// child-src/script-src/style-src -> leaf directives), then
+		// alphabetically, so extending both a fallback and an absent child in
+		// one call seeds the child from the merged fallback deterministically.
+		sort.Slice(names, func(i, j int) bool {
+			ni := strings.ToLower(strings.TrimSpace(names[i]))
+			nj := strings.ToLower(strings.TrimSpace(names[j]))
+			di, dj := cspFallbackDepth(ni), cspFallbackDepth(nj)
+			if di != dj {
+				return di < dj
+			}
+			return names[i] < names[j]
+		})
 
 		for _, rawName := range names {
 			name := strings.ToLower(strings.TrimSpace(rawName))
@@ -154,7 +159,13 @@ func MergeCSP(base string, directives map[string][]string) string {
 				continue
 			}
 
-			seeded := cspFallbackSources(name, baseSources)
+			var seeded []string
+			for _, fb := range cspFallbackChain(name) {
+				if pos, ok := index[fb]; ok {
+					seeded = slices.Clone(ordered[pos].sources)
+					break
+				}
+			}
 			merged := mergeDirectiveSources(seeded, additions)
 			index[name] = len(ordered)
 			ordered = append(ordered, directive{name: name, sources: merged})
@@ -197,8 +208,10 @@ func cspFallbackChain(name string) []string {
 		return []string{"script-src", "default-src"}
 	case "style-src-elem", "style-src-attr":
 		return []string{"style-src", "default-src"}
-	case "frame-src", "worker-src":
+	case "frame-src":
 		return []string{"child-src", "default-src"}
+	case "worker-src":
+		return []string{"child-src", "script-src", "default-src"}
 	case "child-src", "connect-src", "font-src", "img-src", "manifest-src",
 		"media-src", "object-src", "prefetch-src", "script-src", "style-src":
 		return []string{"default-src"}
@@ -207,13 +220,15 @@ func cspFallbackChain(name string) []string {
 	}
 }
 
-func cspFallbackSources(name string, baseSources map[string][]string) []string {
-	for _, fb := range cspFallbackChain(name) {
-		if srcs, ok := baseSources[fb]; ok {
-			return slices.Clone(srcs)
-		}
+func cspFallbackDepth(name string) int {
+	switch name {
+	case "default-src":
+		return 0
+	case "child-src", "script-src", "style-src":
+		return 1
+	default:
+		return 2
 	}
-	return nil
 }
 
 func isScriptGuardedDirective(name string) bool {
@@ -231,7 +246,23 @@ func isUnsafeScriptSource(tok string) bool {
 	case "'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "*":
 		return true
 	}
-	return isSchemeOnlySource(t)
+	return isSchemeOnlySource(t) || isBareWildcardHostSource(t)
+}
+
+func isBareWildcardHostSource(t string) bool {
+	rest := t
+	if idx := strings.Index(rest, "://"); idx >= 0 {
+		rest = rest[idx+3:]
+	} else if strings.HasPrefix(rest, "//") {
+		rest = rest[2:]
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+		rest = rest[:colon]
+	}
+	return rest == "*"
 }
 
 func isSchemeOnlySource(t string) bool {
