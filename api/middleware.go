@@ -110,36 +110,58 @@ func RequestTimer(next http.Handler) http.Handler {
 	})
 }
 
-// CORS adds CORS headers
+// CORS adds CORS headers.
+//
+// "*" in allowedOrigins lets any origin read the answers, but without
+// credentials: the answer is "Access-Control-Allow-Origin: *" and no
+// Allow-Credentials. Answering a wildcard with the request's own origin and
+// credentials let any site make cookie-bearing requests and read the
+// answers, which browsers refuse "*" with credentials to prevent (#348).
+// An origin that is listed exactly gets its own origin back, with
+// credentials, and every answer that depends on the origin says
+// "Vary: Origin" so a shared cache keeps them apart.
 func CORS(allowedOrigins []string) func(next http.Handler) http.Handler {
+	wildcard := false
+	for _, o := range allowedOrigins {
+		if o == "*" {
+			wildcard = true
+		}
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
-			
-			// Check if origin is allowed
-			allowed := false
-			for _, allowedOrigin := range allowedOrigins {
-				if allowedOrigin == "*" || allowedOrigin == origin {
-					allowed = true
-					break
+			h := w.Header()
+
+			allowOrigin, credentials := "", false
+			if wildcard {
+				allowOrigin = "*"
+			} else {
+				h.Add("Vary", "Origin")
+				for _, allowedOrigin := range allowedOrigins {
+					if origin != "" && allowedOrigin == origin {
+						allowOrigin, credentials = origin, true
+						break
+					}
 				}
 			}
-			
-			if allowed {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
-				w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, X-Request-ID")
-				w.Header().Set("Access-Control-Expose-Headers", "X-API-Version, X-Response-Time, X-Request-ID")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Max-Age", "3600")
+
+			if allowOrigin != "" {
+				h.Set("Access-Control-Allow-Origin", allowOrigin)
+				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
+				h.Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, X-Request-ID")
+				h.Set("Access-Control-Expose-Headers", "X-API-Version, X-Response-Time, X-Request-ID")
+				if credentials {
+					h.Set("Access-Control-Allow-Credentials", "true")
+				}
+				h.Set("Access-Control-Max-Age", "3600")
 			}
-			
+
 			// Handle preflight request
 			if r.Method == "OPTIONS" {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			
+
 			next.ServeHTTP(w, r)
 		})
 	}
