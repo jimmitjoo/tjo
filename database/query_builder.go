@@ -393,8 +393,14 @@ func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuild
 // any letter case: a search box over several columns.
 //
 // It is one group, (LOWER(a) LIKE LOWER(?) ESCAPE '!' OR LOWER(b) ...),
-// ANDed with the rest of the query. A search built from Where and OrWhere
-// instead is "filter AND a LIKE ? OR b LIKE ?", which drops the filter for
+// ANDed onto the conditions before it. Those are a flat chain, so after an
+// OrWhere the group binds to the last condition only: Where(x).OrWhere(y).
+// WhereContainsAny(...) is "x OR (y AND group)", and x's rows come back
+// whatever the needle. The builder has no grouping for OrWhere, so a query
+// that needs "(x OR y) AND group" is not built from OrWhere.
+//
+// That flat chain is also why this exists: a search built from Where and
+// OrWhere is "filter AND a LIKE ? OR b LIKE ?", which drops the filter for
 // every row that matches b. Both sides are lowered by the database rather
 // than one by Go, because LIKE is case-sensitive on PostgreSQL and SQLite's
 // LOWER only folds ASCII: lowering the needle in Go would make "Å" miss an
@@ -404,7 +410,9 @@ func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuild
 // rather than backslash, because backslash is already an escape inside
 // MySQL string literals and is not on PostgreSQL and SQLite.
 //
-// No columns matches no rows. An empty needle matches every row.
+// No columns matches no rows (of what the group is ANDed onto, as above).
+// An empty needle matches every row. A NUL byte in the needle is an error on
+// PostgreSQL, which cannot store one in text.
 func (qb *QueryBuilder) WhereContainsAny(columns []string, needle string) *QueryBuilder {
 	if len(columns) == 0 {
 		qb.whereConds = append(qb.whereConds, whereCondition{logic: "AND", raw: "1 = 0"})
@@ -798,9 +806,19 @@ func (qb *QueryBuilder) Insert(ctx context.Context, data map[string]interface{})
 // InsertGetID inserts a row and returns the value of its id column.
 //
 // sql.Result.LastInsertId is not implemented by the PostgreSQL drivers, so on
-// that dialect the id comes back from the INSERT itself with RETURNING. The
-// column is always id; a table keyed on anything else uses Insert.
+// that dialect the id comes back from the INSERT itself with RETURNING. For a
+// table keyed on another integer column, use InsertGetKey.
 func (qb *QueryBuilder) InsertGetID(ctx context.Context, data map[string]interface{}) (int64, error) {
+	return qb.InsertGetKey(ctx, "id", data)
+}
+
+// InsertGetKey inserts a row and returns the value of its integer key
+// column: RETURNING key on PostgreSQL, LastInsertId elsewhere (where the
+// driver returns the auto-increment value whatever the column is named).
+func (qb *QueryBuilder) InsertGetKey(ctx context.Context, key string, data map[string]interface{}) (int64, error) {
+	if !isValidIdentifier(key) {
+		return 0, fmt.Errorf("invalid key column in InsertGetKey: %q", key)
+	}
 	query, values, err := qb.insertSQL(data)
 	if err != nil {
 		return 0, err
@@ -808,7 +826,7 @@ func (qb *QueryBuilder) InsertGetID(ctx context.Context, data map[string]interfa
 
 	if qb.dialect == DialectDollar {
 		var id int64
-		err := qb.scanRow(ctx, &id, query+" RETURNING id", values...)
+		err := qb.scanRow(ctx, &id, query+" RETURNING "+key, values...)
 		return id, err
 	}
 

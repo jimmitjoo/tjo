@@ -179,3 +179,35 @@ func TestWhereContainsAnySQL(t *testing.T) {
 		t.Errorf("params = %#v", params)
 	}
 }
+
+// InsertGetKey returns the generated key on every database, whatever the
+// key column is named.
+func TestInsertGetKeyOnEveryDatabase(t *testing.T) {
+	containsDatabases(t, func(t *testing.T, db *sql.DB, dialect Dialect) {
+		ctx := context.Background()
+		db.Exec(`DROP TABLE IF EXISTS tjo_qb_tags`)
+		create := `CREATE TABLE tjo_qb_tags (tag_id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50))`
+		switch dialect {
+		case DialectDollar:
+			create = `CREATE TABLE tjo_qb_tags (tag_id SERIAL PRIMARY KEY, name TEXT)`
+		case DialectQuestion:
+			if _, err := db.Exec(`SELECT sqlite_version()`); err == nil {
+				create = `CREATE TABLE tjo_qb_tags (tag_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)`
+			}
+		}
+		if _, err := db.Exec(create); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS tjo_qb_tags`) })
+
+		for want := int64(1); want <= 2; want++ {
+			got, err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_tags").InsertGetKey(ctx, "tag_id", map[string]any{"name": "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("InsertGetKey = %d, want %d", got, want)
+			}
+		}
+	})
+}

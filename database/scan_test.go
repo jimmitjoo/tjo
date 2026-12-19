@@ -186,6 +186,29 @@ func TestInsertGetIDUsesReturningOnPostgres(t *testing.T) {
 	}
 }
 
+// A table keyed on another integer column asks for that column back:
+// RETURNING id on a table without one is an error, and an empty key in the
+// admin audit trail.
+func TestInsertGetKeyReturnsTheNamedColumnOnPostgres(t *testing.T) {
+	rec := &recordingDB{db: openMemory(t)}
+	qb := newQueryBuilderWithDB(rec, nil).WithDialect(DialectDollar).Table("tags")
+
+	_, _ = qb.InsertGetKey(context.Background(), "tag_id", map[string]any{"name": "b"})
+
+	if rec.queryRow != "INSERT INTO tags (name) VALUES ($1) RETURNING tag_id" {
+		t.Fatalf("got %q", rec.queryRow)
+	}
+}
+
+func TestInsertGetKeyRefusesAnUnusableColumn(t *testing.T) {
+	db := openMemory(t)
+	for _, key := range []string{"", "id; DROP TABLE things", "id)"} {
+		if _, err := NewQueryBuilder(db).Table("things").InsertGetKey(context.Background(), key, map[string]any{"name": "b"}); err == nil {
+			t.Errorf("InsertGetKey(%q) was accepted", key)
+		}
+	}
+}
+
 // A builder with no connection used to panic on its first query, which is
 // why the skeleton had to treat a failed database setup as fatal.
 func TestNilConnectionIsAnError(t *testing.T) {
