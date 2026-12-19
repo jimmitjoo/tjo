@@ -1160,3 +1160,33 @@ func TestRoleAuthorizerLogsAnUnmappedActionOnce(t *testing.T) {
 		t.Errorf("logged something other than a signed-in person's run: action:\n%s", got)
 	}
 }
+
+// Status is a read-only line on the record's screen, for what its columns
+// do not say: shown escaped, on the screen a Problem redraws too, and not
+// on the create screen.
+func TestTheRecordScreenShowsItsStatus(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		if driver != "sqlite" {
+			t.Skip("the markup is the same on every database")
+		}
+		seed(t, db, driver)
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles",
+			Status: func(_ Context, record map[string]any) string {
+				return "Refund <pending> for " + display(record["id"])
+			},
+			RowActions: []RowAction{{Name: "nope", Run: func(Context, string, map[string]any) error { return Problem("No.") }}}},
+			Resource{Model: Author{}, Table: "authors"})
+		h := panel.Handler("/admin")
+		want := `<p class="status">Refund &lt;pending&gt; for 2</p>`
+		if body := get(t, h, "/r/articles/2").Body.String(); !strings.Contains(body, want) {
+			t.Errorf("the record's screen has no status line %s:\n%s", want, body)
+		}
+		if body := post(t, h, "/r/articles/2/run/nope", nil).Body.String(); !strings.Contains(body, want) {
+			t.Errorf("the screen a Problem redraws has no status line")
+		}
+		if body := get(t, h, "/r/articles/new").Body.String(); strings.Contains(body, `class="status"`) {
+			t.Errorf("the create screen has a status line")
+		}
+	})
+}

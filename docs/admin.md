@@ -316,6 +316,10 @@ admin.Resource{
         Name: "publish", Label: "Publish", Confirm: true,
         Run: func(ctx admin.Context, ids []string) error { return publish(ctx, ids) },
     }},
+
+    // A line of text under the record's title, for what its columns do not
+    // say. Asked on the record's screen only; "" shows nothing.
+    Status: func(ctx admin.Context, record map[string]any) string { return refundState(ctx, record) },
 }
 ```
 

@@ -10,6 +10,7 @@
   <a class="btn" href="{{.BackURL}}">{{.T "admin.back"}}</a>
 </div>
 
+{{with .Status}}<p class="status">{{.}}</p>{{end}}
 {{with .Notice}}<div class="note done" role="status">{{.}}</div>{{end}}
 {{with index .Problems ""}}<div class="note" role="alert">{{.}}</div>{{end}}
 

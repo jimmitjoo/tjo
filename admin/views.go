@@ -294,6 +294,9 @@ type formPage struct {
 
 	// Notice reports the row action just run, from ?ran=.
 	Notice string
+
+	// Status is the resource's Status line for the record.
+	Status string
 }
 
 type customPage struct {
@@ -468,6 +471,10 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 	}
 
 	if !creating {
+		if resource.Status != nil {
+			out.Status = resource.Status(ctx, record)
+		}
+
 		for i := range resource.RowActions {
 			a := &resource.RowActions[i]
 			if p.allow(ctx, Query{Action: RunAction(a.Name), Resource: resource.slug(), Record: record}) != nil || !a.applies(ctx, record) {

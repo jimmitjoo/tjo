@@ -222,7 +222,8 @@ major version is 0, breaking changes may land in a minor release.
   `_`, so the audit action fits MySQL's `VARCHAR(32)`; a bad, duplicate or
   `delete` name, or no `Run`, is an error from `Panel.Err`. The confirmations
   are `data-confirm` attributes, so the screens stay clean under the
-  production CSP.
+  production CSP. `Resource.Status` is a line of read-only text under the
+  record's title, for what its columns do not say.
 - **Shop starter order actions in the panel (#172)**: an order's screen
   offers Mark sent, Cancel, Refund and Send receipt where its status allows
   them, to the roles the policies allow them (warehouse: mark sent; support:
