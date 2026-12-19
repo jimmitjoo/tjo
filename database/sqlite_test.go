@@ -48,16 +48,14 @@ func TestSQLiteIntegration(t *testing.T) {
 
 		qb := NewQueryBuilder(db)
 
-		// Test insert
-		result, err := qb.Table("users").
-			Insert(context.Background(), map[string]interface{}{
+		// Test insert, through InsertGetID: the PostgreSQL drivers do not
+		// implement LastInsertId.
+		id, err := qb.Table("users").
+			InsertGetID(context.Background(), map[string]interface{}{
 				"name":  "John Doe",
 				"email": "john@example.com",
 				"age":   30,
 			})
-		require.NoError(t, err)
-
-		id, err := result.LastInsertId()
 		require.NoError(t, err)
 		assert.Greater(t, id, int64(0))
 
@@ -100,7 +98,7 @@ func TestSQLiteIntegration(t *testing.T) {
 		assert.Equal(t, "John Doe", name)
 
 		// Test update
-		result, err = qb.Table("users").
+		result, err := qb.Table("users").
 			Where("email", "=", "john@example.com").
 			Update(context.Background(), map[string]interface{}{
 				"age": 31,
