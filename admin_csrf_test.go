@@ -81,3 +81,83 @@ func TestAdminWritesPassTjoCSRF(t *testing.T) {
 		t.Errorf("%d widgets created (err %v), want 1", n, err)
 	}
 }
+
+// A row action and a bulk action are writes like any other behind tjo's
+// CSRF middleware: refused without the token, and nothing runs; with the
+// token the record's screen renders, they run (#172).
+func TestAdminActionsPassTjoCSRF(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "admin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO widgets (name) VALUES ('sprocket')`); err != nil {
+		t.Fatal(err)
+	}
+
+	var ran []string
+	mux, session := csrfApp(t)
+	panel := admin.New(admin.Config{
+		DB: db, Driver: "sqlite", Authorizer: admin.AllowAll,
+		CSRFToken: func(r *http.Request) string { return CSRFToken(session, r) },
+	})
+	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets", ReadOnly: true, RowActions: []admin.RowAction{{
+		Name: "polish", Bulk: true, Confirm: true,
+		Run: func(_ admin.Context, id string, _ map[string]any) error { ran = append(ran, id); return nil },
+	}}})
+	mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/r/widgets/1", nil)
+	req.Host = "example.test"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `action="/admin/r/widgets/1/run/polish"`) {
+		t.Fatalf("GET the record: %d, without the action form", rec.Code)
+	}
+	m := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("the action form carries no csrf_token field")
+	}
+	cookies := rec.Result().Cookies()
+
+	send := func(path string, form url.Values, token string) int {
+		if token != "" {
+			form.Set("csrf_token", token)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+		req.Host = "example.test"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	row, bulk := "/admin/r/widgets/1/run/polish", "/admin/r/widgets/bulk"
+	if code := send(row, url.Values{}, ""); code != http.StatusForbidden {
+		t.Errorf("row action without a token: %d, want 403", code)
+	}
+	if code := send(bulk, url.Values{"action": {"polish"}, "ids": {"1"}}, ""); code != http.StatusForbidden {
+		t.Errorf("bulk action without a token: %d, want 403", code)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("an action ran without a token: %v", ran)
+	}
+	if code := send(row, url.Values{}, m[1]); code != http.StatusSeeOther {
+		t.Errorf("row action with the token: %d, want 303", code)
+	}
+	if code := send(bulk, url.Values{"action": {"polish"}, "ids": {"1"}}, m[1]); code != http.StatusSeeOther {
+		t.Errorf("bulk action with the token: %d, want 303", code)
+	}
+	if len(ran) != 2 {
+		t.Errorf("ran %v, want twice", ran)
+	}
+}

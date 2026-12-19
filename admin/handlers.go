@@ -105,6 +105,11 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		BaseURL:   p.url("r", resource.slug()),
 	}
 
+	// What the bulk bar offers: delete, and each bulk action, where this
+	// person may do it to at least one row on the page. A row has a
+	// checkbox when something there may be done to it.
+	bulk := resource.bulkChoices()
+	offered := make([]bool, len(bulk))
 	for _, row := range visible {
 		cells := make([]string, 0, len(fields))
 		for _, f := range fields {
@@ -114,13 +119,36 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 			}
 			cells = append(cells, value)
 		}
-		page.Rows = append(page.Rows, listRow{
+		item := listRow{
 			ID:        display(row[resource.key()]),
 			Cells:     cells,
 			CanUpdate: !resource.ReadOnly && p.allow(ctx, Query{Action: ActionUpdate, Resource: resource.slug(), Record: row}) == nil,
 			CanDelete: !resource.ReadOnly && p.allow(ctx, Query{Action: ActionDelete, Resource: resource.slug(), Record: row}) == nil,
-		})
+		}
+		item.Selectable = item.CanDelete
+		page.CanDelete = page.CanDelete || item.CanDelete
+		for i, choice := range bulk {
+			if p.allow(ctx, Query{Action: RunAction(choice.Name), Resource: resource.slug(), Record: row}) == nil {
+				offered[i] = true
+				item.Selectable = true
+			}
+		}
+		page.Selectable = page.Selectable || item.Selectable
+		page.Rows = append(page.Rows, item)
 	}
+	for i, choice := range bulk {
+		if !offered[i] {
+			continue
+		}
+		switch {
+		case !choice.Confirm:
+			choice.Question = ""
+		case choice.Question == "":
+			choice.Question = page.T("admin.bulk_action_confirm", "label", choice.Label)
+		}
+		page.Bulk = append(page.Bulk, choice)
+	}
+	page.Notice, page.NoticeFailed = bulkNotice(page.localised, resource, r.URL.Query())
 
 	p.render(w, r, page)
 }
@@ -181,6 +209,9 @@ func (p *Panel) handleForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page.withReturn(p.returnTo(r))
+	if !creating {
+		page.Notice = ranNotice(page.localised, resource, r.URL.Query())
+	}
 
 	p.render(w, r, page)
 }
@@ -346,96 +377,6 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 		target = p.url("r", resource.slug())
 	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
-}
-
-// handleBulk runs an action over the selected rows.
-func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
-	ctx := p.context(r)
-
-	resource := p.resource(r.PathValue("resource"))
-	if resource == nil || resource.ReadOnly {
-		p.deny(w, nil)
-		return
-	}
-	if err := r.ParseForm(); err != nil {
-		p.fail(w, err)
-		return
-	}
-
-	name := r.Form.Get("action")
-	ids := r.Form["ids"]
-
-	if len(ids) == 0 {
-		http.Redirect(w, r, p.url("r", resource.slug()), http.StatusSeeOther)
-		return
-	}
-	if len(ids) > MaxPerPage {
-		// The form can only offer a page's worth, so more than that is not a
-		// person clicking checkboxes.
-		p.deny(w, nil)
-		return
-	}
-
-	action := ActionDelete
-	var custom *BulkAction
-
-	if name != "delete" {
-		for i := range resource.BulkActions {
-			if resource.BulkActions[i].Name == name {
-				custom = &resource.BulkActions[i]
-				action = ActionUpdate
-				break
-			}
-		}
-		if custom == nil {
-			p.deny(w, nil)
-			return
-		}
-	}
-
-	// Every selected record is authorized individually before anything runs.
-	// A bulk action that checked once would be a way around per-record
-	// permissions -- tick the box next to a row you may not touch.
-	for _, id := range ids {
-		existing, err := p.find(ctx, resource, id)
-		if err != nil {
-			p.fail(w, err)
-			return
-		}
-		if existing == nil {
-			p.deny(w, nil)
-			return
-		}
-		if err := p.allow(ctx, Query{Action: action, Resource: resource.slug(), Record: existing}); err != nil {
-			p.deny(w, err)
-			return
-		}
-	}
-
-	if custom != nil {
-		if err := custom.Run(ctx, ids); err != nil {
-			p.fail(w, err)
-			return
-		}
-		for _, id := range ids {
-			p.record(ctx, ActionUpdate, resource, id, map[string]any{"bulk_action": custom.Name})
-		}
-	} else {
-		values := make([]any, 0, len(ids))
-		for _, id := range ids {
-			values = append(values, id)
-		}
-		if _, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-			Table(resource.Table).WhereIn(resource.key(), values).Delete(ctx); err != nil {
-			p.fail(w, err)
-			return
-		}
-		for _, id := range ids {
-			p.record(ctx, ActionDelete, resource, id, map[string]any{"bulk": true})
-		}
-	}
-
-	http.Redirect(w, r, p.url("r", resource.slug()), http.StatusSeeOther)
 }
 
 // handlePageSubtree serves a path below a page, for a page that owns one.

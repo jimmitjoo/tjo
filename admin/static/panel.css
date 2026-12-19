@@ -98,6 +98,7 @@ details.card-details[open] > summary { border-bottom: 1px solid var(--line); }
 .pager .here { font-weight: 700; }
 
 .note { padding: 12px 16px; border-radius: var(--radius); background: var(--danger-bg); color: var(--danger); margin-bottom: 16px; }
+.note.done { background: var(--ok-bg); color: var(--ink); }
 .empty { padding: 40px 16px; text-align: center; color: var(--muted); }
 .history { font-size: 13px; color: var(--muted); }
 .history td { border-bottom: none; padding: 6px 16px; }

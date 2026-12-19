@@ -4,10 +4,14 @@
 <div class="head">
   <h2>{{if .Creating}}{{.T "admin.new_resource" "resource" (.Singular .Resource)}}{{else}}{{.T "admin.edit_resource" "resource" (.Singular .Resource)}}{{end}}</h2>
   <span class="spacer"></span>
+  {{range .Actions}}<form class="inline" method="POST" action="{{.URL}}"{{with .Question}} data-confirm="{{.}}"{{end}}>
+{{with $.Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}<button class="btn{{if .Danger}} btn-danger{{end}}" type="submit">{{.Label}}</button></form>
+  {{end}}
   <a class="btn" href="{{.BackURL}}">{{.T "admin.back"}}</a>
 </div>
 
-{{with index .Problems ""}}<div class="note">{{.}}</div>{{end}}
+{{with .Notice}}<div class="note done" role="status">{{.}}</div>{{end}}
+{{with index .Problems ""}}<div class="note" role="alert">{{.}}</div>{{end}}
 
 <form method="POST" action="{{.Action}}" {{if .HasFiles}}enctype="multipart/form-data"{{end}}>
 {{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}

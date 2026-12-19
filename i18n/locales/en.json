@@ -1,7 +1,13 @@
 {
+  "admin.action_confirm": "{label} this {resource}?",
+  "admin.action_failed": "{label} did not work. The reason is in the server's log.",
+  "admin.action_ran": "{label}: done.",
+  "admin.action_unavailable": "{label} does not apply to this record now.",
   "admin.add_resource": "Add {resource}",
   "admin.apply": "Apply",
   "admin.back": "Back",
+  "admin.bulk_action_confirm": "{label} the selected records?",
+  "admin.bulk_ran": "{label}: {ok} done, {failed} failed, {skipped} skipped.",
   "admin.cancel": "Cancel",
   "admin.clear": "Clear",
   "admin.column_filters": "Column filters",

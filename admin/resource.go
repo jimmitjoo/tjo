@@ -151,22 +151,31 @@ type HasMany struct {
 // is how an admin page for a popular record becomes a database incident.
 const DefaultHasManyLimit = 25
 
-// BulkAction is something a person can do to several selected rows at once.
+// BulkAction is something a person can do to several selected rows at once,
+// in one call: publish them, deactivate them, reindex once for all of them.
+// A thing done to one record at a time, which may apply to some of the
+// selected rows and not others, is a RowAction with Bulk instead.
 type BulkAction struct {
-	// Name appears in the URL and must be unique within the resource.
+	// Name appears in the form and is the permission: RunAction(Name). The
+	// same rules as a RowAction's name: one to MaxActionName of a-z, 0-9
+	// and _, unique among the resource's actions, and not "delete".
 	Name string
 
-	// Label is the button.
+	// Label is the button. Defaults to the name, humanised.
 	Label string
 
-	// Confirm asks first. Use it for anything that destroys data.
-	Confirm bool
+	// Confirm asks first. Use it for anything that destroys data. Question
+	// is what is asked; without one, the catalogue's
+	// admin.bulk_action_confirm ("{label} the selected records?").
+	Confirm  bool
+	Question string
 
 	// Run receives the selected primary keys.
 	//
-	// Authorization has already run: the panel checks ActionUpdate on every
-	// selected record before calling this, so a bulk action cannot be a way
-	// around per-record permissions.
+	// Authorization has already run: the panel checks RunAction(Name) on
+	// every selected record before calling this, so a bulk action cannot be
+	// a way around per-record permissions. An error counts every selected
+	// row as failed; its text is logged, never shown.
 	Run func(ctx Context, ids []string) error
 }
 
@@ -211,6 +220,10 @@ type Resource struct {
 	// HasMany renders related rows on the edit screen.
 	HasMany []HasMany
 
+	// RowActions are done to one record, from its screen, and to the
+	// selected rows of the list for those with Bulk.
+	RowActions []RowAction
+
 	// BulkActions appear on the list when rows are selected.
 	BulkActions []BulkAction
 
@@ -218,7 +231,9 @@ type Resource struct {
 	FieldOverrides map[string]Field
 
 	// ReadOnly forbids create, update and delete for everyone, regardless of
-	// what the authorizer says. For tables that are reports.
+	// what the authorizer says. For tables that are reports, and for tables
+	// that change only through the application's own code: a ReadOnly
+	// resource's row and bulk actions still run, for whoever may run them.
 	ReadOnly bool
 
 	fields []Field
@@ -636,6 +651,10 @@ func (r *Resource) validate() error {
 				return fmt.Errorf("admin: relation on %q.%q names an unusable identifier", r.Table, f.Name)
 			}
 		}
+	}
+
+	if err := r.validateActions(); err != nil {
+		return err
 	}
 
 	for _, h := range r.HasMany {

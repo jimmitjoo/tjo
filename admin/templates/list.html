@@ -8,6 +8,8 @@
   {{if .CanWrite}}<a class="btn btn-primary" href="{{.BaseURL}}/new">{{.T "admin.new"}}</a>{{end}}
 </div>
 
+{{with .Notice}}<div class="note{{if not $.NoticeFailed}} done{{end}}" role="status">{{.}}</div>{{end}}
+
 <div class="card">
   <form method="GET" action="{{.BaseURL}}">
     <div class="filters">
@@ -48,7 +50,7 @@
       <table>
         <thead>
           <tr>
-            {{if .CanWrite}}<th class="select"><input type="checkbox" id="all" aria-label="{{.T "admin.select_all"}}"></th>{{end}}
+            {{if .Selectable}}<th class="select"><input type="checkbox" id="all" aria-label="{{.T "admin.select_all"}}"></th>{{end}}
             {{range .Fields}}
               <th><a href="{{sortURL $ .Name}}">{{$.Label $.Resource .}} {{sortIndicator $ .Name}}</a></th>
             {{end}}
@@ -58,7 +60,7 @@
         <tbody>
           {{range .Rows}}
           <tr>
-            {{if $.CanWrite}}<td>{{if or .CanUpdate .CanDelete}}<input type="checkbox" name="ids" value="{{.ID}}" aria-label="Select {{.ID}}">{{end}}</td>{{end}}
+            {{if $.Selectable}}<td>{{if .Selectable}}<input type="checkbox" name="ids" value="{{.ID}}" aria-label="Select {{.ID}}">{{end}}</td>{{end}}
             {{range .Cells}}<td class="trunc">{{.}}</td>{{end}}
             <td class="actions">
               {{if .CanUpdate}}<a class="btn btn-sm" href="{{$.BaseURL}}/{{.ID}}">{{$.T "admin.edit"}}</a>{{else}}<a class="btn btn-sm" href="{{$.BaseURL}}/{{.ID}}">{{$.T "admin.view"}}</a>{{end}}
@@ -69,14 +71,14 @@
       </table>
     </div>
 
-    {{if .CanWrite}}
+    {{if .Selectable}}
     <div class="bar">
       <span class="count">{{.T "admin.with_selected"}}</span>
-      <button class="btn btn-danger" type="submit" name="action" value="delete"
-        data-confirm="{{.T "admin.delete_selected_confirm"}}">{{.T "admin.delete"}}</button>
-      {{range .Resource.BulkActions}}
-        <button class="btn" type="submit" name="action" value="{{.Name}}"
-          {{if .Confirm}}data-confirm="{{.Label}} the selected records?"{{end}}>{{.Label}}</button>
+      {{if .CanDelete}}<button class="btn btn-danger" type="submit" name="action" value="delete"
+        data-confirm="{{.T "admin.delete_selected_confirm"}}">{{.T "admin.delete"}}</button>{{end}}
+      {{range .Bulk}}
+        <button class="btn{{if .Danger}} btn-danger{{end}}" type="submit" name="action" value="{{.Name}}"
+          {{with .Question}}data-confirm="{{.}}"{{end}}>{{.Label}}</button>
       {{end}}
     </div>
     {{end}}

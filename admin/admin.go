@@ -311,6 +311,7 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux.HandleFunc("GET /r/{resource}/{id}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}/{id}", p.handleUpdate)
 	mux.HandleFunc("POST /r/{resource}/{id}/delete", p.handleDelete)
+	mux.HandleFunc("POST /r/{resource}/{id}/run/{action}", p.handleRun)
 	mux.HandleFunc("GET /p/{page}", p.handlePage)
 	mux.HandleFunc("POST /p/{page}", p.handlePagePost)
 

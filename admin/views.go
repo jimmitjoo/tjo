@@ -188,6 +188,24 @@ type listRow struct {
 	Cells     []string
 	CanUpdate bool
 	CanDelete bool
+
+	// Selectable is a row something in the bulk bar may be done to.
+	Selectable bool
+}
+
+// actionButton is an action offered as a button: a row action on a
+// record's screen, posting to URL, or a bulk action in the list's bar,
+// sent as action=Name. Question is asked first when it is set.
+type actionButton struct {
+	Name     string
+	Label    string
+	URL      string
+	Question string
+	Danger   bool
+
+	// Confirm is the action's own setting, which Question carries out once
+	// the default question is filled in.
+	Confirm bool
 }
 
 type listPage struct {
@@ -204,6 +222,17 @@ type listPage struct {
 	Pages    int
 	CanWrite bool
 	BaseURL  string
+
+	// Selectable: some row has a checkbox, so the bulk bar is shown, with
+	// delete when CanDelete and the actions in Bulk.
+	Selectable bool
+	CanDelete  bool
+	Bulk       []actionButton
+
+	// Notice reports the bulk action just run, from ?ran=, and NoticeFailed
+	// that some of it failed.
+	Notice       string
+	NoticeFailed bool
 }
 
 type input struct {
@@ -259,6 +288,12 @@ type formPage struct {
 	// Action with "/delete" on the end, which after a return parameter is
 	// the update route.
 	DeleteAction string
+
+	// Actions are the row actions this person may run on this record now.
+	Actions []actionButton
+
+	// Notice reports the row action just run, from ?ran=.
+	Notice string
 }
 
 type customPage struct {
@@ -433,6 +468,22 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 	}
 
 	if !creating {
+		for i := range resource.RowActions {
+			a := &resource.RowActions[i]
+			if p.allow(ctx, Query{Action: RunAction(a.Name), Resource: resource.slug(), Record: record}) != nil || !a.applies(ctx, record) {
+				continue
+			}
+			button := actionButton{Name: a.Name, Label: a.label(), Danger: a.Danger, Confirm: a.Confirm,
+				URL: p.url("r", resource.slug(), url.PathEscape(id), "run", a.Name)}
+			if a.Confirm {
+				button.Question = a.Question
+				if button.Question == "" {
+					button.Question = out.T("admin.action_confirm", "label", button.Label, "resource", out.Singular(resource))
+				}
+			}
+			out.Actions = append(out.Actions, button)
+		}
+
 		for _, h := range resource.HasMany {
 			block, ok, err := p.related(ctx, resource, h, id)
 			if err != nil {
@@ -509,6 +560,12 @@ func (e Entry) Summary() string {
 	for column, change := range e.Changes {
 		pair, ok := change.([]any)
 		if !ok || len(pair) != 2 {
+			// An action's result, or a bulk delete's mark: a value, not a
+			// change from one to another.
+			if v, isValue := change.(string); isValue {
+				parts = append(parts, column+": "+v)
+				continue
+			}
 			parts = append(parts, column)
 			continue
 		}
@@ -541,6 +598,9 @@ func (f *formPage) withReturn(target, param string) {
 	f.Action += query
 	if f.DeleteAction != "" {
 		f.DeleteAction += query
+	}
+	for i := range f.Actions {
+		f.Actions[i].URL += query
 	}
 	f.BackURL = target
 }

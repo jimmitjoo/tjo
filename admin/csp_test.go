@@ -194,6 +194,9 @@ func TestRenderedScreensPassProductionCSP(t *testing.T) {
 					Resource{Model: Article{}, Table: "articles", BulkActions: []BulkAction{
 						{Name: "publish", Label: `Pub"lish <it>`, Confirm: true, Run: func(Context, []string) error { return nil }},
 						{Name: "touch", Label: "Touch", Run: func(Context, []string) error { return nil }},
+					}, RowActions: []RowAction{
+						{Name: "feature", Bulk: true, Run: func(Context, string, map[string]any) error { return nil }},
+						{Name: "purge", Label: "Purge", Danger: true, Confirm: true, Question: `Pur"ge <it>?`, Run: func(Context, string, map[string]any) error { return nil }},
 					}},
 					Resource{Model: Author{}, Table: "authors"},
 				)
@@ -246,13 +249,17 @@ func TestRenderedScreensPassProductionCSP(t *testing.T) {
 						t.Errorf("the list does not contain %s", want)
 					}
 				}
-				if strings.Count(list, "data-confirm=") != 2 {
-					t.Errorf("the list has %d data-confirm attributes, want 2 (delete and publish, not touch)", strings.Count(list, "data-confirm="))
+				if strings.Count(list, "data-confirm=") != 2 || !strings.Contains(list, `value="feature"`) {
+					t.Errorf("the list has %d data-confirm attributes, want 2 (delete and publish, not touch or feature)", strings.Count(list, "data-confirm="))
 				}
 
 				form := get(t, mux, mount+"/r/articles/1").Body.String()
 				if !strings.Contains(form, `data-confirm="Delete this Article? This cannot be undone."`) {
 					t.Error("the edit screen's delete form asks nothing first")
+				}
+				// A row action's question is an attribute too, escaped there.
+				if !strings.Contains(form, `/run/purge" data-confirm="Pur&#34;ge &lt;it&gt;?"`) || !strings.Contains(form, "/run/feature") {
+					t.Error("the edit screen's actions are not rendered, or their question is not an escaped attribute")
 				}
 			})
 		}
