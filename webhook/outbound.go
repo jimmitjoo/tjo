@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -22,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jimmitjoo/tjo/httpclient"
+	"github.com/jimmitjoo/tjo/internal/safehttp"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -246,10 +246,6 @@ func withOutboundResolver(fn func(ctx context.Context, host string) ([]net.IPAdd
 	return func(o *Outbound) { o.lookupIP = fn }
 }
 
-func noRedirects(*http.Request, []*http.Request) error {
-	return http.ErrUseLastResponse
-}
-
 // NewOutbound creates an outbound webhook dispatcher wired to db and jm, and
 // registers the delivery job handler on jm. Call Migrate once before use.
 func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...OutboundOption) (*Outbound, error) {
@@ -276,7 +272,7 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 
 	if o.customClient != nil {
 		cp := *o.customClient
-		cp.CheckRedirect = noRedirects
+		cp.CheckRedirect = safehttp.NoRedirects
 		if !o.allowPrivateURLs {
 			switch tr := cp.Transport.(type) {
 			case nil:
@@ -297,7 +293,7 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 			httpclient.WithTransport(rt),
 			httpclient.WithLogger(o.logger),
 		)
-		c.CheckRedirect = noRedirects
+		c.CheckRedirect = safehttp.NoRedirects
 		o.client = c
 	}
 
@@ -305,81 +301,23 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 	return o, nil
 }
 
+// newSafeTransport is safehttp.NewTransport with webhook's error: a dial to
+// a non-public address is ErrInvalidEndpointURL, as an endpoint URL that
+// names one is.
 func newSafeTransport(base *http.Transport, allowPrivate bool, lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) *http.Transport {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	var tr *http.Transport
-	if base != nil {
-		tr = base.Clone()
-	} else {
-		tr = http.DefaultTransport.(*http.Transport).Clone()
-	}
+	tr := safehttp.NewTransport(base, allowPrivate, lookup)
 	if allowPrivate {
-		tr.DialContext = dialer.DialContext
 		return tr
 	}
-	// Never inherit ProxyFromEnvironment: an HTTP(S)_PROXY bypasses the dialer
-	// IP check because the proxy resolves the target host itself.
-	tr.Proxy = nil
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupIPAddr
-	}
+	dial := tr.DialContext
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
+		conn, err := dial(ctx, network, addr)
+		if errors.Is(err, safehttp.ErrBlockedAddress) {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidEndpointURL, err)
 		}
-		ips, err := lookup(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		for _, ip := range ips {
-			if isBlockedIP(ip.IP) {
-				return nil, fmt.Errorf("%w: resolved to non-public IP %s", ErrInvalidEndpointURL, ip.IP)
-			}
-		}
-		var lastErr error
-		for _, ip := range ips {
-			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
-		}
-		if lastErr == nil {
-			return nil, fmt.Errorf("%w: no addresses for %s", ErrInvalidEndpointURL, host)
-		}
-		return nil, lastErr
+		return conn, err
 	}
 	return tr
-}
-
-var (
-	thisNetPrefix        = netip.MustParsePrefix("0.0.0.0/8")
-	cgnatPrefix          = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix      = netip.MustParsePrefix("198.18.0.0/15")
-	reservedV4Prefix     = netip.MustParsePrefix("240.0.0.0/4")
-	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
-	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
-)
-
-func isBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	return addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		thisNetPrefix.Contains(addr) ||
-		cgnatPrefix.Contains(addr) ||
-		benchmarkPrefix.Contains(addr) ||
-		reservedV4Prefix.Contains(addr) ||
-		nat64WellKnownPrefix.Contains(addr) ||
-		nat64LocalPrefix.Contains(addr)
 }
 
 func (o *Outbound) isPortAllowed(scheme string, port int) bool {
@@ -442,7 +380,7 @@ func (o *Outbound) validateURL(raw string) error {
 			strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 			return fmt.Errorf("%w: local host %q is not allowed", ErrInvalidEndpointURL, host)
 		}
-		if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
+		if ip := net.ParseIP(host); ip != nil && safehttp.IsBlockedIP(ip) {
 			return fmt.Errorf("%w: non-public IP %q is not allowed", ErrInvalidEndpointURL, host)
 		}
 	}

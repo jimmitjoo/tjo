@@ -48,7 +48,8 @@ var views = fstest.MapFS{"mail/shipped.html": {Data: []byte(`<p>Order {{ .Data }
 func setup(t *testing.T) (*tjotest.App, *notify.Notifier) {
 	t.Helper()
 	app := tjotest.New(t, func(g *tjo.Tjo) { g.Views = views })
-	n := notify.New(app.Tjo)
+	// The webhook tests post to httptest servers on 127.0.0.1.
+	n := notify.New(app.Tjo, notify.WithAllowPrivateURLs())
 	if err := n.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
