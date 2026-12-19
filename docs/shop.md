@@ -385,27 +385,41 @@ Oceania need that region's API URL.
 
 ### Admin
 
-The panel's Order actions page lists the newest orders with what each
-allows: mark a paid order sent, cancel a pending one (as above), refund a
-paid, sent or reviewed one. A refund is for the whole amount. Its
-idempotency key is the order's refund attempt
-(`refund:order:<public_id>:<n>`), so a second click, a concurrent one, or a
-retry after an unclear answer finds the refund under way instead of making
-another. The order becomes `refunded` only when refunds that have
-succeeded cover what was paid: while the provider still processes one
-(Stripe can take days), the order keeps its status and the page says
-"refund pending". When the provider refuses the refund, or fails it later
-(a closed card, say), the order is still paid and can be refunded again;
-a refund that fails after it had succeeded moves a `refunded` order to
-`needs_review`, with the reason, and it can be refunded again from there:
-the next click claims a new attempt, with a new key, by a compare and set,
-so concurrent clicks still make one refund. Refunded stock is not put back:
-set it on the Stock page if the goods come back. Orders are read only in the
-panel's Orders list: they change only through these actions.
+An order's screen in the panel (`/admin/r/orders/<id>`) has the actions its
+status allows, for the roles allowed them (see [The admin
+panel](#the-admin-panel)): **Mark sent** for a paid order, **Cancel** for a
+pending one (as above), **Refund** for a paid, sent or reviewed one, and
+**Send receipt** for a paid one whose receipt has not gone out. The orders
+list marks the selected orders sent in bulk: the paid ones are sent, the rest
+skipped, and the list says how many of each. Each action is asked again when
+it is posted, against the order as it is then, and calls the shop's own
+`FulfilOrder`, `CancelOrder`, `RefundOrder` or `ResendReceipt`, so an action
+the shop refuses changes nothing. The panel says why in the shop's words
+("The provider is still processing the payment, so the order is kept"),
+never the provider's: any other error is "did not work", with the reason in
+the server's log.
 
-The page also shows each paid order's receipt (`none`, `sending`, `sent`
-or `unknown`, see Receipts) and offers Send receipt for one that has not
-gone out.
+A refund is for the whole amount. Its idempotency key is the order's refund
+attempt (`refund:order:<public_id>:<n>`), so a concurrent click, or a retry
+after an unclear answer, finds the refund under way instead of making
+another. The order becomes `refunded` only when refunds that have succeeded
+cover what was paid: while the provider still processes one (Stripe can take
+days), the order keeps its status and Refund is not offered. When the
+provider refuses the refund, or fails it later (a closed card, say), the order
+is still paid and can be refunded again; a refund that fails after it had
+succeeded moves a `refunded` order to `needs_review`, with the reason, and it
+can be refunded again from there: the next click claims a new attempt, with
+a new key, by a compare and set, so concurrent clicks still make one refund.
+Refunded stock is not put back: set it on the Stock page if the goods come
+back. Orders are otherwise read only in the panel: they change only through
+these actions.
+
+Send receipt is offered for a receipt that is `none` or `unknown` (see
+Receipts); for `unknown`, ask the customer first, since it may have arrived.
+
+Every action is audited on the order, as `run:fulfil`, `run:cancel`,
+`run:refund` or `run:receipt` with whether it worked. The separate Order
+actions page (`/admin/p/order-actions`) is gone: it answers 404.
 
 ### Receipts
 
@@ -521,9 +535,25 @@ with the lists empty, nobody gets in, and an id in two lists stops the app.
 
 | Role | List | May |
 |---|---|---|
-| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish, refund, rebuild the search index. |
+| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish and unpublish products (one or the selected ones), refund, rebuild the search index. |
 | support | `SHOP_SUPPORT_USER_IDS` | Read products, variants and orders with the customer's email; read customers and write their notes; cancel orders and send receipts. |
-| warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email, and no customers; mark orders sent, keep the stock, switch a variant on or off (`active`) and nothing else on it. |
+| warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email, and no customers; mark orders sent (one or the selected ones), keep the stock, switch a variant on or off (`active`) and nothing else on it, and deactivate the selected variants. |
+
+The actions are abilities on the policies, `run:<name>`, and each is refused
+to every role not named for it:
+
+| Resource | Action | Ability | Who |
+|---|---|---|---|
+| orders | Mark sent (also in bulk) | `run:fulfil` | admin, warehouse |
+| orders | Cancel | `run:cancel` | admin, support |
+| orders | Refund | `run:refund` | admin |
+| orders | Send receipt | `run:receipt` | admin, support |
+| products | Publish, Unpublish (bulk) | `run:publish`, `run:unpublish` | admin |
+| variants | Deactivate (bulk) | `run:deactivate` | admin, warehouse |
+
+Publishing or unpublishing the selected products rebuilds the search index
+once for all of them. If the rebuild fails the products are still changed,
+and the failure is logged: rebuild it from the Search index page.
 
 The rules are plain Go in the `policies` package, one policy per resource,
 which the panel asks through `admin.PolicyAuthorizer`. Change who may do what
@@ -547,9 +577,10 @@ permissions](admin.md#field-permissions)).
   still take minor units (`12500` for 125,00 kr), as they are stored. An
   order's lines are not a registered resource, so their unit prices and
   totals are shown in minor units.
-- Orders are read only in the panel and change through the Order actions
-  page, which offers each role the actions it may take and checks them again
-  when the form is posted.
+- Orders are read only in the panel and change through their actions (see
+  [Admin](#admin) under Payments), which each role is offered only where its
+  policy allows them and the order's status does, and which are checked
+  again when they are posted.
 - An order's checkout key, the provider's payment id, the receipt's claim and
   Klarna's token are hidden from everyone (`admin:"hidden"` on `shop.Order`):
   each is a credential for the order or its payment.

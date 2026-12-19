@@ -203,9 +203,64 @@ major version is 0, breaking changes may land in a minor release.
   for reading in list cells, read-only form fields and has-many cells (money
   in minor units, say), never in an input, and is not called for NULL. Set it
   with `FieldOverrides`, which copies it.
+- **Admin row actions (#172)**: `Resource.RowActions` are done to one
+  record from its screen (`POST {mount}/r/{resource}/{id}/run/{name}`), and
+  with `Bulk` to the rows selected on the list. Each is `admin.RowAction{Name,
+  Label, Confirm, Question, Danger, Bulk, When, Run}`. The permission is
+  `admin.RunAction(name)` (`"run:<name>"`), asked about the record, and closed
+  unless granted: `DefaultPermissions` maps none and `RoleAuthorizer` refuses
+  an unmapped action. `When` is asked to draw the button and again on the
+  POST (false is 422, and `Run` is not called). A bulk authorizes every
+  selected id before anything runs, skips the rows `When` refuses, and
+  reports `?ran=<name>&ok=N&failed=N&skipped=N` as integers. Only an
+  `admin.Problem(text)` error's text is shown (422 on the record's screen);
+  any other error is "did not work" and logged, and no error text goes into a
+  URL or the audit trail, which records one `run:<name>` entry per record with
+  `{"result": "ok"|"failed"}`. A `ReadOnly` resource runs its actions and
+  still never deletes. Names are 1 to 28 (`MaxActionName`) of `a-z`, `0-9` and
+  `_`, so the audit action fits MySQL's `VARCHAR(32)`; a bad, duplicate or
+  `delete` name, or no `Run`, is an error from `Panel.Err`. The confirmations
+  are `data-confirm` attributes, so the screens stay clean under the
+  production CSP.
+- **Shop starter order actions in the panel (#172)**: an order's screen
+  offers Mark sent, Cancel, Refund and Send receipt where its status allows
+  them, to the roles the policies allow them (warehouse: mark sent; support:
+  cancel and send receipts; admin: all four), and the orders list marks the
+  selected orders sent (the paid ones; the rest are skipped). The products
+  list publishes and unpublishes the selected products (admins), rebuilding
+  the search index once for all of them (`shop.SetPublished`), and the
+  variants list deactivates the selected variants (admins and the warehouse,
+  `shop.DeactivateVariants`). What the shop refuses is said in its words,
+  never the provider's. **The Order actions page (`/admin/p/order-actions`)
+  is removed**, with its policy (`policies.OrderActions`): existing shops
+  that copy the new backoffice drop it too, and keep their bookmarks on the
+  orders list.
 
 ### Changed
 
+- **Breaking: `admin.BulkAction` is checked with `RunAction(Name)`, not
+  `ActionUpdate` (#172)**: whoever could edit a record could run every bulk
+  action on it; now a bulk action is refused, with 403, and not offered, until
+  it is granted. It is audited as `run:<name>` with `{"result": ...}` instead
+  of `update` with `{"bulk_action": ...}`, its error's text is logged and no
+  longer shown (every selected row counts as failed), and the list is told
+  `?ran=<name>&ok=N&failed=N&skipped=N`. To upgrade:
+  1. grant each bulk action to whoever ran it before: with `RoleAuthorizer`,
+     `permissions[admin.RunAction("publish")] = auth.PermWrite` (what
+     `ActionUpdate` maps to in `DefaultPermissions`); with a policy, allow
+     `"run:publish"` where it allowed `"update"`; with an `AuthorizerFunc`,
+     answer `admin.RunAction("publish")`;
+  2. rename a bulk action whose name is not 1 to 28 of `a-z`, `0-9` and `_`
+     (`Panel.Err` names it), and one called like a row action of the same
+     resource;
+  3. nothing for the confirmation: a `Confirm` bulk action now asks the
+     catalogue's `admin.bulk_action_confirm` (`{label} the selected
+     records?`, the same English as before) or its new `Question`, so a
+     translated panel asks in its language (#277).
+
+  The list's checkboxes and bulk bar now follow what may be done to each
+  row (delete, or a bulk action this person may run on it), not whether the
+  person may create a record.
 - **Admin: a POST carrying a column the person may not write is refused
   (#172)**: 403, and nothing is written, on create and on update. It used to
   be dropped and the rest of the form saved. Not writable is the authorizer,
