@@ -70,6 +70,16 @@ Two recurring failure modes in this codebase, both of which have shipped:
    request takes.** The rate-limiter fix was correct and was defeated by a
    middleware mounted two lines earlier. Test through the router.
 
+## Changelog fragments
+
+Do not edit `CHANGELOG.md` in a PR. Write the entry to a file of its own,
+`changes/<heading>/<issue>.md`, where `<heading>` is `added`, `changed`,
+`deprecated`, `removed`, `fixed` or `security`; the file is the list entry
+exactly as it will read in the changelog. Every PR adding to the end of the
+same heading put the next PR in conflict and kept its CI from starting, so
+`make changelog` folds the fragments in at release instead. Format and rules:
+`changes/README.md`.
+
 ## Layout
 
 | Path | What |

@@ -40,6 +40,7 @@ Describe the tests you ran to verify your changes:
 - [ ] I have added tests that prove my fix/feature works
 - [ ] New and existing tests pass locally
 - [ ] I have updated documentation as needed
+- [ ] I have added a changelog fragment, `changes/<heading>/<issue>.md` (see `changes/README.md`), and not edited `CHANGELOG.md`
 - [ ] My commits have clear, descriptive messages
 - [ ] I have rebased on the latest `main` branch
 - [ ] If AI tools helped, I have named them below, and I have built and run the tests myself
