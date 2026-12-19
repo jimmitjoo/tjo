@@ -171,17 +171,26 @@ func requireSameResponse(t *testing.T, what string, got, want *httptest.Response
 	}
 }
 
-// comparableHeaders is every response header, with Set-Cookie cut down to the
-// cookie names: the cookie session store writes the session out again on
-// each response, with an expiry that moves with the wall clock.
+// comparableHeaders is every response header, with each Set-Cookie written
+// out in full but for its expiry: the cookie session store sends the cookie
+// again on each response, with an Expires that moves with the wall clock.
+// Max-Age is kept by its sign, so a cookie deleted on one path still shows.
 func comparableHeaders(res *httptest.ResponseRecorder) http.Header {
 	h := res.Header().Clone()
 	if cookies := res.Result().Cookies(); len(cookies) > 0 {
-		names := make([]string, len(cookies))
+		shapes := make([]string, len(cookies))
 		for i, c := range cookies {
-			names[i] = c.Name
+			maxAge := 0
+			switch {
+			case c.MaxAge > 0:
+				maxAge = 1
+			case c.MaxAge < 0:
+				maxAge = -1
+			}
+			shapes[i] = fmt.Sprintf("%s=%s; Path=%s; Domain=%s; Secure=%v; HttpOnly=%v; SameSite=%v; Max-Age sign %d",
+				c.Name, c.Value, c.Path, c.Domain, c.Secure, c.HttpOnly, c.SameSite, maxAge)
 		}
-		h["Set-Cookie"] = names
+		h["Set-Cookie"] = shapes
 	}
 	return h
 }
@@ -205,7 +214,16 @@ func TestTeamRoutesLookTheSameToANonMemberWhetherOrNotTheTeamExists(t *testing.T
 				t.Errorf("%s: a missing team answers Content-Type %q, want application/json", what, ct)
 			}
 			if loc := missing.Header().Get("Location"); loc != "" {
-				t.Errorf("%s: a missing team redirects to %q, want a plain 404", what, loc)
+				t.Errorf("%s: a missing team redirects to %q, want a 404", what, loc)
+			}
+			if !asJSON {
+				body := missing.Body.String()
+				if ct := missing.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+					t.Errorf("%s: a missing team answers Content-Type %q, want text/html", what, ct)
+				}
+				if !strings.Contains(body, "Team not found") || !strings.Contains(body, `href="/dashboard"`) || !strings.Contains(body, `href="/public/css/styles.css"`) {
+					t.Errorf("%s: a missing team's page is not the layout's team-not-found page with a link to /dashboard: %q", what, body)
+				}
 			}
 			requireSameResponse(t, what, existing, missing)
 			if strings.Contains(existing.Body.String(), "Acme") {
@@ -247,6 +265,46 @@ func TestATeamOwnerWithoutAMembershipRowIsRefused(t *testing.T) {
 
 	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Inc" {
 		t.Fatalf("an owner without a membership row renamed the team to %q", got.Name)
+	}
+}
+
+// Regression (#240): the role alone decides who may manage a team. The
+// owner_id holder whose row says "member" is a member: they see the team and
+// get 403 on everything that changes it.
+func TestAnOwnerWhoseRowSaysMemberCannotManageTheTeam(t *testing.T) {
+	app, models, acme := newSaaSApp(t, true)
+	ctx := context.Background()
+	if err := models.Teams.RemoveMember(ctx, acme.ID, testOwnerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, acme.ID, testOwnerID, "member"); err != nil {
+		t.Fatal(err)
+	}
+
+	signIn(t, app, testOwnerID)
+	for _, path := range []string{"/team/acme", "/team/acme/settings", "/team/acme/billing"} {
+		if res := app.Get(path); res.Code != http.StatusOK {
+			t.Errorf("demoted owner GET %s = %d, want 200", path, res.Code)
+		}
+	}
+	for path, wantErr := range map[string]string{
+		"/team/acme/settings":              "owner or admin role required",
+		"/team/acme/billing/subscribe/pro": "owner or admin role required for billing changes",
+		"/team/acme/billing/confirm":       "owner or admin role required for billing changes",
+		"/team/acme/billing/cancel":        "owner or admin role required for billing changes",
+	} {
+		if res := send(app, http.MethodPost, path, true); res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), wantErr) {
+			t.Errorf("demoted owner POST %s = %d %q, want 403 %q", path, res.Code, res.Body.String(), wantErr)
+		}
+		if res := send(app, http.MethodPost, path, false); res.Code != http.StatusForbidden {
+			t.Errorf("demoted owner HTML POST %s = %d, want 403", path, res.Code)
+		}
+	}
+	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Inc" {
+		t.Fatalf("a demoted owner renamed the team to %q", got.Name)
+	}
+	if sub, err := models.Subscriptions.GetByTeam(ctx, acme.ID); err == nil && sub.PendingPlanID != "" {
+		t.Fatalf("a demoted owner staged a plan: %+v", sub)
 	}
 }
 
