@@ -3,8 +3,10 @@ package database
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -208,6 +210,36 @@ func TestInsertGetKeyOnEveryDatabase(t *testing.T) {
 			if got != want {
 				t.Errorf("InsertGetKey = %d, want %d", got, want)
 			}
+		}
+	})
+}
+
+// InsertReturning reads a column of the row just written, which a key the
+// database did not generate (a default, no sequence) needs: LastInsertId on
+// SQLite is the rowid, and on MySQL 0, for such a key. MySQL has no
+// RETURNING and says so.
+func TestInsertReturningOnEveryDatabase(t *testing.T) {
+	containsDatabases(t, func(t *testing.T, db *sql.DB, dialect Dialect) {
+		ctx := context.Background()
+		db.Exec(`DROP TABLE IF EXISTS tjo_qb_codes`)
+		if _, err := db.Exec(`CREATE TABLE tjo_qb_codes (num INT NOT NULL DEFAULT 7 PRIMARY KEY, name VARCHAR(20))`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS tjo_qb_codes`) })
+
+		var got any
+		err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_codes").InsertReturning(ctx, "num", &got, map[string]any{"name": "x"})
+		if strings.HasSuffix(t.Name(), "/mysql") {
+			if err == nil {
+				t.Fatalf("MySQL has no RETURNING, and InsertReturning gave %v", got)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(got) != "7" {
+			t.Errorf("InsertReturning = %v (%T), want 7", got, got)
 		}
 	})
 }

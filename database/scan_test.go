@@ -200,6 +200,18 @@ func TestInsertGetKeyReturnsTheNamedColumnOnPostgres(t *testing.T) {
 	}
 }
 
+func TestInsertReturningSQL(t *testing.T) {
+	rec := &recordingDB{db: openMemory(t)}
+	var v any
+	_ = newQueryBuilderWithDB(rec, nil).WithDialect(DialectDollar).Table("codes").InsertReturning(context.Background(), "num", &v, map[string]any{"name": "b"})
+	if rec.queryRow != "INSERT INTO codes (name) VALUES ($1) RETURNING num" {
+		t.Fatalf("got %q", rec.queryRow)
+	}
+	if err := NewQueryBuilder(openMemory(t)).Table("things").InsertReturning(context.Background(), "id)", &v, map[string]any{"name": "b"}); err == nil {
+		t.Error("an unusable column was accepted")
+	}
+}
+
 func TestInsertGetKeyRefusesAnUnusableColumn(t *testing.T) {
 	db := openMemory(t)
 	for _, key := range []string{"", "id; DROP TABLE things", "id)"} {

@@ -815,6 +815,10 @@ func (qb *QueryBuilder) InsertGetID(ctx context.Context, data map[string]interfa
 // InsertGetKey inserts a row and returns the value of its integer key
 // column: RETURNING key on PostgreSQL, LastInsertId elsewhere (where the
 // driver returns the auto-increment value whatever the column is named).
+// LastInsertId is the generated value only: on SQLite it is the rowid,
+// which is the key for an INTEGER PRIMARY KEY only, and on MySQL it is 0
+// for a table without AUTO_INCREMENT. InsertReturning reads the key as
+// written where the database has RETURNING.
 func (qb *QueryBuilder) InsertGetKey(ctx context.Context, key string, data map[string]interface{}) (int64, error) {
 	if !isValidIdentifier(key) {
 		return 0, fmt.Errorf("invalid key column in InsertGetKey: %q", key)
@@ -835,6 +839,23 @@ func (qb *QueryBuilder) InsertGetKey(ctx context.Context, key string, data map[s
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// InsertReturning inserts a row and scans one column of the row as written
+// into dest, with INSERT ... RETURNING: the key a default or a trigger
+// gave it, which LastInsertId does not report (on SQLite it is the rowid,
+// on MySQL 0, for a key that is not an auto-increment). PostgreSQL, SQLite
+// 3.35 and later and MariaDB 10.5 and later have RETURNING; MySQL does not,
+// and the statement is an error there, with nothing written.
+func (qb *QueryBuilder) InsertReturning(ctx context.Context, column string, dest any, data map[string]interface{}) error {
+	if !isValidIdentifier(column) {
+		return fmt.Errorf("invalid column in InsertReturning: %q", column)
+	}
+	query, values, err := qb.insertSQL(data)
+	if err != nil {
+		return err
+	}
+	return qb.scanRow(ctx, dest, query+" RETURNING "+column, values...)
 }
 
 func (qb *QueryBuilder) insertSQL(data map[string]interface{}) (string, []interface{}, error) {
