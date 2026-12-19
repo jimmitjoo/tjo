@@ -67,6 +67,8 @@ type IPThrottler struct {
 	ipStats     map[string]*ipStatistics
 	subnetStats map[string]*subnetStatistics
 	mu          sync.RWMutex
+	maxIPs      int           // maxTrackedIPs, smaller in tests
+	overflow    *ipStatistics // shared by new addresses when no entry can go
 
 	// stop ends the cleanup goroutine. Without it every throttler leaked a
 	// goroutine and a ticker for the lifetime of the process.
@@ -77,7 +79,11 @@ type IPThrottler struct {
 // maxTrackedIPs caps ipStats. Entries are created per unique client address,
 // so without a ceiling a botnet grows the map until the process runs out of
 // memory. The cleanup sweep is periodic and cannot bound size on its own.
+// getIPStats keeps the map at this size; see there for what it lets go.
 const maxTrackedIPs = 100000
+
+// evictTries bounds the search for an entry to let go when ipStats is full.
+const evictTries = 64
 
 // ipStatistics tracks statistics for individual IP addresses
 type ipStatistics struct {
@@ -115,6 +121,8 @@ func NewIPThrottler(config ThrottleConfig) *IPThrottler {
 		config:      config,
 		ipStats:     make(map[string]*ipStatistics),
 		subnetStats: make(map[string]*subnetStatistics),
+		maxIPs:      maxTrackedIPs,
+		overflow:    &ipStatistics{tokens: float64(config.BurstSize), lastUpdate: time.Now()},
 		stop:        make(chan struct{}),
 	}
 
@@ -333,25 +341,66 @@ func (t *IPThrottler) getRealIP(r *http.Request) string {
 	return clientip.Resolve(r, t.isTrustedProxy, t.config.TrustedProxyHeaders...)
 }
 
-// getIPStats gets or creates IP statistics
+// getIPStats gets or creates IP statistics.
+//
+// ipStats holds at most maxIPs addresses. A new address when it is full
+// takes the place of a random one that is under no penalty: that address
+// starts over with a full bucket, which an attacker gets anyway by switching
+// to a new address. One under a penalty or blacklisted is never let go, or a
+// flood of new addresses would lift it. When evictTries entries are all
+// under one, the new address shares a single bucket with every other such
+// address, so together they get one address's rate.
 func (t *IPThrottler) getIPStats(ip string) *ipStatistics {
 	t.mu.RLock()
 	stats, exists := t.ipStats[ip]
 	t.mu.RUnlock()
-
-	if !exists {
-		t.mu.Lock()
-		if stats, exists = t.ipStats[ip]; !exists {
-			stats = &ipStatistics{
-				tokens:     float64(t.config.BurstSize),
-				lastUpdate: time.Now(),
-			}
-			t.ipStats[ip] = stats
-		}
-		t.mu.Unlock()
+	if exists {
+		return stats
 	}
 
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if stats, exists = t.ipStats[ip]; exists {
+		return stats
+	}
+	if len(t.ipStats) >= t.maxIPs && !t.evictOne() {
+		return t.overflow
+	}
+	stats = &ipStatistics{
+		tokens:     float64(t.config.BurstSize),
+		lastUpdate: time.Now(),
+	}
+	t.ipStats[ip] = stats
 	return stats
+}
+
+// evictOne removes a random entry that is under no penalty, and reports
+// whether it found one. Caller must hold t.mu for writing.
+//
+// It passes over an entry whose lock is held: Allow holds an address's lock
+// while allowSubnet takes t.mu, so waiting for it here, with t.mu held, is a
+// deadlock. An entry in use is not the one to let go anyway.
+func (t *IPThrottler) evictOne() bool {
+	now := time.Now()
+	tries := 0
+	for ip, stats := range t.ipStats { // range starts at a random entry
+		if !stats.mu.TryLock() {
+			if tries++; tries >= evictTries {
+				break
+			}
+			continue
+		}
+		blocked := now.Before(stats.penaltyUntil) || stats.isBlacklistedNow(now)
+		stats.mu.Unlock()
+		if !blocked {
+			delete(t.ipStats, ip)
+			return true
+		}
+		if tries++; tries >= evictTries {
+			break
+		}
+	}
+	return false
 }
 
 // getSubnet calculates subnet for an IP address
@@ -450,9 +499,13 @@ func (t *IPThrottler) cleanup() {
 		t.mu.Lock()
 		now := time.Now()
 
-		// Clean up IP stats
+		// Clean up IP stats. An entry whose lock is held is in use, so not
+		// stale, and waiting for it with t.mu held deadlocks against Allow;
+		// see evictOne.
 		for ip, stats := range t.ipStats {
-			stats.mu.Lock()
+			if !stats.mu.TryLock() {
+				continue
+			}
 			if now.Sub(stats.lastUpdate) > 30*time.Minute && !stats.isBlacklistedNow(now) {
 				delete(t.ipStats, ip)
 			}
@@ -461,7 +514,9 @@ func (t *IPThrottler) cleanup() {
 
 		// Clean up subnet stats
 		for subnet, stats := range t.subnetStats {
-			stats.mu.Lock()
+			if !stats.mu.TryLock() {
+				continue
+			}
 			if now.Sub(stats.lastUpdate) > 30*time.Minute {
 				delete(t.subnetStats, subnet)
 			}
