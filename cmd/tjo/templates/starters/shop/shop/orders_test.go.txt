@@ -36,9 +36,9 @@ func (c *testClock) Travel(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// providerError is an answer that says nothing about whether the request
+// errProvider is an answer that says nothing about whether the request
 // happened: a timeout, a 5xx, a 409 idempotency_key_in_use.
-var providerError = errors.New("provider: 503 service unavailable")
+var errProvider = errors.New("provider: 503 service unavailable")
 
 // refusal is a provider's 4xx: the request was refused and nothing was made.
 type refusal struct{}
@@ -56,7 +56,7 @@ type testDriver struct {
 	byKey        map[string]payments.ProviderIntent
 	createKeys   []string
 	calls        map[string]int
-	loseNext     bool   // act, then answer providerError
+	loseNext     bool   // act, then answer errProvider
 	failNext     error  // answer this without acting
 	cancelError  error  // every cancel answers this, until cleared
 	refuseCancel string // a cancel of this provider payment is refused
@@ -101,7 +101,7 @@ func (d *testDriver) CreateIntent(ctx context.Context, req payments.CreateIntent
 	if pi, ok := d.byKey[req.IdempotencyKey]; ok {
 		d.mu.Unlock()
 		if lose {
-			return payments.ProviderIntent{}, providerError
+			return payments.ProviderIntent{}, errProvider
 		}
 		return d.FakeDriver.FetchIntent(ctx, pi.ProviderID)
 	}
@@ -114,7 +114,7 @@ func (d *testDriver) CreateIntent(ctx context.Context, req payments.CreateIntent
 	d.byKey[req.IdempotencyKey] = pi
 	d.mu.Unlock()
 	if lose {
-		return payments.ProviderIntent{}, providerError
+		return payments.ProviderIntent{}, errProvider
 	}
 	return pi, nil
 }
@@ -550,7 +550,7 @@ func TestAnUnclearCreateNeverMakesASecondPayment(t *testing.T) {
 		t.Fatalf("after a lost answer the order is %+v; want pending, attempt 1 claimed, no payment known", got)
 	}
 
-	f.d.failNext = providerError // and once more, without reaching it
+	f.d.failNext = errProvider // and once more, without reaching it
 	if _, err := f.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentUncertain) {
 		t.Fatalf("second try: %v", err)
 	}
@@ -872,7 +872,7 @@ func TestARefundIsMadeOnceAndRefundsTheOrder(t *testing.T) {
 
 	// The first click's answer is lost before the provider saw it: the
 	// refund stays pending, and the next click must finish that one.
-	f.d.SetNextRefundError(providerError)
+	f.d.SetNextRefundError(errProvider)
 	if err := f.s.RefundOrder(ctx, o.PublicID); err == nil {
 		t.Fatal("a refund whose answer was lost reported success")
 	}

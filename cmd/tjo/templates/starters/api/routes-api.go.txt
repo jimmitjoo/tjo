@@ -116,6 +116,8 @@ func parseAllowedOrigins(raw string) []string {
 //
 // Built once, from the routes that were registered, so it cannot describe an
 // endpoint that does not exist or miss one that does.
+//
+//lint:ignore U1000 deliberately unmounted by default; uncomment in apiRoutes to expose /openapi.json
 func openAPIDocument(routes chi.Routes) http.Handler {
 	handler, err := api.OpenAPIHandler(routes, apiInfo)
 	if err != nil {
