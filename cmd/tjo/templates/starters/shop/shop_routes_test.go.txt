@@ -988,8 +988,26 @@ func TestSupportEditsACustomersNotesButNotItsEmail(t *testing.T) {
 		if _, notes := stored(); notes != fmt.Sprintf("Called by %d", staff) {
 			t.Errorf("user %d: notes = %q after saving them", staff, notes)
 		}
-		if res := app.Post("/admin/r/customers", url.Values{"email": {"new@example.com"}}); res.Code == http.StatusSeeOther {
-			t.Errorf("user %d may create a customer", staff)
+		// Checkout makes customers, the panel does not: no form, and a
+		// post of only what the form would offer (the notes) makes none.
+		if res := app.Get("/admin/r/customers/new"); res.Code != http.StatusForbidden {
+			t.Errorf("user %d: the new customer form = %d, want 403", staff, res.Code)
+		}
+		count := func() (n int) {
+			t.Helper()
+			if err := a.Shop.DB.QueryRow("SELECT COUNT(*) FROM customers").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		was := count()
+		for _, form := range []url.Values{{"notes": {"New"}}, {"email": {"new@example.com"}}} {
+			if res := app.Post("/admin/r/customers", form); res.Code != http.StatusForbidden {
+				t.Errorf("user %d: creating a customer with %v = %d, want 403", staff, form, res.Code)
+			}
+		}
+		if count() != was {
+			t.Errorf("user %d created a customer", staff)
 		}
 	}
 
