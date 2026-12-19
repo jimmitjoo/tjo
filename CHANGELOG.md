@@ -125,6 +125,16 @@ major version is 0, breaking changes may land in a minor release.
     the updated starter; teams without a stored `cus_` ID begin automatic
     renewal after their next checkout.
 
+### Changed
+
+- **A mail without a sender is an error (#272)**: a message with no `From`,
+  sent by a module with no `MAIL_FROM_ADDRESS`, used to go out over SMTP with
+  the null sender (`MAIL FROM:<>`), and to the API drivers with an empty
+  sender. `Send` now returns an error naming `MAIL_FROM_ADDRESS` and sends
+  nothing. So does a `From` that is not one address. Set
+  `MAIL_FROM_ADDRESS`, or give every message a `From`. With SparkPost, set
+  `MAIL_FROM_NAME` too: its driver refuses a sender without a name.
+
 ### Fixed
 
 - **SMTP mail is sent from `MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME` (#272)**:
@@ -135,8 +145,12 @@ major version is 0, breaking changes may land in a minor release.
   spam, and `FromName` never reached the `From` header at all. Every
   transport now fills both, each only when the message leaves it empty, and
   SMTP sends `From: "Name" <address>`, quoted where the name needs it and
-  RFC 2047 encoded when it is not ASCII (`Åsa Öberg`). A message with no
-  `From` and no `MAIL_FROM_ADDRESS` is now an error before anything is sent.
+  RFC 2047 encoded when it is not ASCII (`Åsa Öberg`). A `From` or
+  `MAIL_FROM_ADDRESS` in name-addr form (`Shop <shop@example.com>`) keeps
+  working, and a list or a line break in it is refused as before (see
+  Changed). A send that failed after connecting to the SMTP server (no
+  recipient, for one) left the connection open; the message is now built
+  and checked before connecting, and the connection is closed on every path.
 - **Idempotency: a retry no longer repeats a side effect after the lock
   renewer gives up (#247)**: when the store was unreachable for 15 to 25s at
   the default 30s lock TTL, the renewer gave up and cancelled the handler's

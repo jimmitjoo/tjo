@@ -42,18 +42,25 @@ anything is sent. The email module inlines the CSS of the HTML part.
 
 ## Sender
 
-A message without a `From` is sent from `MAIL_FROM_ADDRESS`, and one without
-a `FromName` with `MAIL_FROM_NAME`, over SMTP and the API drivers alike. Each
-is filled only when the message leaves it empty, so a mail can name its own
-sender:
+A message without a `From` is sent from `MAIL_FROM_ADDRESS`. Its name is the
+message's `FromName`, else the name in its `From`, else `MAIL_FROM_NAME`.
+Either `From` may be a bare address or name-addr (`Shop <shop@example.com>`),
+but only one address: a list is an error. A mail can name its own sender:
 
 ```go
 tjo.MailMessage{From: "orders@example.com", FromName: "Orders", To: o.Email, Subject: "Your order", Template: "order", Data: o}
 ```
 
-With neither a `From` nor `MAIL_FROM_ADDRESS`, sending is an error. A name
-that is not ASCII is encoded for the header, so `MAIL_FROM_NAME=Åsa Öberg`
-works as it is.
+With neither a `From` nor `MAIL_FROM_ADDRESS`, sending is an error.
+
+Where the name ends up depends on the transport:
+
+| Transport | `From` sent |
+|---|---|
+| SMTP | `"Name" <address>`, RFC 2047 encoded when the name is not ASCII, so `MAIL_FROM_NAME=Åsa Öberg` works as it is |
+| `sendgrid` | name and address |
+| `sparkpost` | name and address; the driver refuses to send without a name, so set `MAIL_FROM_NAME` |
+| `mailgun` | the address only: its driver drops the name |
 
 ## Previews
 
