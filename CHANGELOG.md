@@ -245,9 +245,61 @@ major version is 0, breaking changes may land in a minor release.
   actions page (`/admin/p/order-actions`) is removed**, with its policy
   (`policies.OrderActions`): existing shops that copy the new backoffice drop
   it too, and keep their bookmarks on the orders list.
+- **Admin filters (#172)**: `Resource.Filters` lists a list's filters,
+  `admin.Filter{Field, Kind, Label, Choices}`, of five kinds: contains
+  (`?f_email=ada`, in any letter case), choice
+  (`?f_status=paid&f_status=fulfilled`, bound as an `IN` list, at most
+  `MaxFilterValues` (50) values, a choice the filter does not offer dropped),
+  relation (`?f_customer_id=7`), bool (`?f_published=1` or `0`, bound as a Go
+  `bool`) and range of numbers and times (`?f_total.from=100&f_total.to=500`,
+  both included; `?f_total=100` is both). Nil derives one filter per list
+  column. A date's `to` is the whole of that day in the new
+  `Config.Location` (UTC by default): it is bound as `<` the next midnight
+  there. Times are bound in UTC, on SQLite as `2006-01-02 15:04:05` text,
+  which compares right against what `CURRENT_TIMESTAMP` and the Go driver
+  (and so the panel's own form) write. A value a filter cannot read is
+  dropped and the list says which filter (`admin.filter_ignored`), never the
+  value. A filter on a column the person may not read, or a relation into a
+  resource they may not list, is neither drawn nor applied, with the same
+  rows, count and page as a filter on no column: no oracle. The list draws a
+  form per kind (checkboxes, a dropdown, yes and no, two inputs for a
+  range), shows the filters applied with a link to remove each and one to
+  clear them, and its pager, headings, form and export keep the search, the
+  sort and the filters, said canonically. Registering a filter that cannot
+  work is an error from `Panel.Err`. Tested on SQLite, PostgreSQL, MySQL and
+  MariaDB.
+- **Admin CSV export (#172)**: `POST /r/<resource>/export?<the list's
+  query>` downloads every row the list's filters and search keep, from an
+  Export CSV button shown to whoever may export. It needs `ActionList` and
+  the new `ActionExport`, which `DefaultPermissions` does not map (so
+  `RoleAuthorizer` refuses it until it is), is a POST behind the
+  application's CSRF middleware and the panel's cross-origin protection, and
+  is audited as `export` with `{"query", "rows", "columns"}`. The columns
+  are `Resource.ExportColumns` (every shown column when empty) that the
+  person may read, the rows those they may `ActionView`, and a belongs-to
+  gets a label column only where its labels may be read. Values are raw:
+  RFC 3339 UTC times, `true`/`false`, NULL empty, numbers as digits, and
+  `Field.Format` unused, so money is in minor units. Text and headings that
+  start with `=`, `+`, `-`, `@`, a tab or a carriage return get a `'` first
+  (`=1+1@example.com` is a valid address). UTF-8 with a BOM, translated
+  headings, `attachment; filename="<resource>-<yyyymmdd>.csv"`, `no-store`
+  and `nosniff`. More rows than `Resource.ExportLimit` (default 10 000, at
+  most 100 000) is a 422 with the count, never a file cut short. It reads 500
+  rows at a time by key, so the file is in key order, stops when the browser
+  goes away, breaks the connection off if the database fails midway, and a
+  panel runs two at once (a third is 429).
 
 ### Changed
 
+- **Admin list filters are the resource's filters (#172)**: `?f_<column>=`
+  used to filter by any column the person could read, by equality for
+  numbers, booleans, times and selects. It now takes the filters in
+  `Resource.Filters`, which default to the list's columns, so a filter on a
+  column the list does not show needs a `Filters` entry. `?f_<number>=10` is
+  still that number (a range from 10 to 10), `?f_<time>=<day>` is now the
+  whole of that day rather than its midnight, and on SQLite a time is bound
+  as UTC text rather than as the text typed. The filter form draws an input
+  per kind instead of a text box per column.
 - **Breaking: `admin.BulkAction` is checked with `RunAction(Name)`, not
   `ActionUpdate` (#172)**: whoever could edit a record could run every bulk
   action on it. Under `RoleAuthorizer`, and a policy that returns false for
