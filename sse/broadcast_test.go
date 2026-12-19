@@ -16,6 +16,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gomodule/redigo/redis"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/pubsub"
 )
 
@@ -339,6 +340,9 @@ func TestBrokersShareBroadcastsOverRedisAndPostgres(t *testing.T) {
 		"redis": {pubsub.NewRedis(pool(), "app:"), pubsub.NewRedis(pool(), "app:")},
 	}
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
+		// A database of the test's own: a NOTIFY reaches every listener in
+		// its database, another run's included (#255).
+		dsn = testdb.Postgres(t, dsn)
 		open := func() *sql.DB {
 			db, err := sql.Open("pgx", dsn)
 			if err != nil {

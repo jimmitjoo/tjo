@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
@@ -58,7 +57,7 @@ func testEngines(t *testing.T) []testEngine {
 			dialect: jobs.DialectPostgres,
 			open: func(t *testing.T) *sql.DB {
 				t.Helper()
-				return openIsolatedPostgres(t, dsn, "tjo_payments_test")
+				return testdb.Open(t, "pgx", dsn)
 			},
 		})
 	}
@@ -68,7 +67,7 @@ func testEngines(t *testing.T) []testEngine {
 			dialect: jobs.DialectMySQL,
 			open: func(t *testing.T) *sql.DB {
 				t.Helper()
-				return openIsolatedMySQL(t, dsn, "tjo_payments_test")
+				return testdb.Open(t, "mysql", dsn)
 			},
 		})
 	}
@@ -78,75 +77,11 @@ func testEngines(t *testing.T) []testEngine {
 			dialect: jobs.DialectMySQL,
 			open: func(t *testing.T) *sql.DB {
 				t.Helper()
-				return openIsolatedMySQL(t, dsn, "tjo_payments_test_maria")
+				return testdb.Open(t, "mysql", dsn)
 			},
 		})
 	}
 	return engines
-}
-
-func openIsolatedPostgres(t *testing.T, dsn, schema string) *sql.DB {
-	t.Helper()
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	if _, err := admin.Exec(fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", schema)); err != nil {
-		t.Fatalf("create postgres schema %s: %v", schema, err)
-	}
-
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-
-	db, err := sql.Open("pgx", u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tbl := range []string{"tjo_payment_refunds", "tjo_payment_intents", "tjo_payment_methods", "tjo_inbound_webhooks", "tjo_jobs"} {
-		_, _ = db.Exec("DROP TABLE IF EXISTS " + tbl)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db
-}
-
-func openIsolatedMySQL(t *testing.T, dsn, dbName string) *sql.DB {
-	t.Helper()
-	admin, err := sql.Open("mysql", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	if _, err := admin.Exec("CREATE DATABASE IF NOT EXISTS " + dbName); err != nil {
-		t.Fatalf("create mysql database %s: %v", dbName, err)
-	}
-
-	// Replace database name in DSN (e.g. ...)/tjotest?parseTime=true -> ...)/dbName?parseTime=true)
-	slash := strings.LastIndex(dsn, "/")
-	if slash < 0 {
-		t.Fatalf("unexpected mysql DSN format")
-	}
-	rest := dsn[slash+1:]
-	query := ""
-	if qIdx := strings.Index(rest, "?"); qIdx >= 0 {
-		query = rest[qIdx:]
-	}
-	isoDSN := dsn[:slash+1] + dbName + query
-
-	db, err := sql.Open("mysql", isoDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tbl := range []string{"tjo_payment_refunds", "tjo_payment_intents", "tjo_payment_methods", "tjo_inbound_webhooks", "tjo_jobs"} {
-		_, _ = db.Exec("DROP TABLE IF EXISTS " + tbl)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db
 }
 
 func startTestJobsAndInbound(t *testing.T, db *sql.DB, dialect jobs.Dialect) (*jobs.JobManager, *webhook.Inbound) {

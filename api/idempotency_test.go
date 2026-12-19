@@ -27,6 +27,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/cache"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/session"
 	_ "modernc.org/sqlite"
 )
@@ -64,14 +65,7 @@ func eachIdempotencyStore(t *testing.T, fn func(t *testing.T, store cache.Cache)
 
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		t.Run("postgres", func(t *testing.T) {
-			db, err := sql.Open("pgx", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'idemp:%'")
-				_ = db.Close()
-			})
+			db := testdb.Open(t, "pgx", dsn)
 			c := cache.NewSQLCache(db, cache.DialectPostgres, fmt.Sprintf("idemp:%d:", time.Now().UnixNano()))
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
@@ -82,14 +76,7 @@ func eachIdempotencyStore(t *testing.T, fn func(t *testing.T, store cache.Cache)
 
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
 		t.Run("mysql", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'idemp:%'")
-				_ = db.Close()
-			})
+			db := testdb.Open(t, "mysql", dsn)
 			c := cache.NewSQLCache(db, cache.DialectMySQL, fmt.Sprintf("idemp:%d:", time.Now().UnixNano()))
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
@@ -100,14 +87,7 @@ func eachIdempotencyStore(t *testing.T, fn func(t *testing.T, store cache.Cache)
 
 	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
 		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'idemp:%'")
-				_ = db.Close()
-			})
+			db := testdb.Open(t, "mysql", dsn)
 			c := cache.NewSQLCache(db, cache.DialectMySQL, fmt.Sprintf("idemp:%d:", time.Now().UnixNano()))
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
@@ -827,6 +807,9 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 	})
 
 	sqlBackend := func(t *testing.T, driver, dsn string, dialect cache.Dialect, prefix string) {
+		if driver != "sqlite" {
+			dsn = testdb.Isolate(t, driver, dsn)
+		}
 		db, err := sql.Open(driver, dsn)
 		if err != nil {
 			t.Fatal(err)
@@ -834,13 +817,7 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 		// One connection, so holding it makes the store unreachable to the
 		// middleware: its calls wait until their deadline, as on a hung link.
 		db.SetMaxOpenConns(1)
-		t.Cleanup(func() {
-			if driver != "sqlite" {
-				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'outage:%'")
-				_, _ = db.Exec("DELETE FROM tjo_cache_locks WHERE lock_key LIKE 'outage:%'")
-			}
-			_ = db.Close()
-		})
+		t.Cleanup(func() { _ = db.Close() })
 		sc := cache.NewSQLCache(db, dialect, prefix)
 		advance := time.Sleep
 		if !realTime {

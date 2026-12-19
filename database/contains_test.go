@@ -11,6 +11,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -26,22 +27,20 @@ func containsDatabases(t *testing.T, fn func(t *testing.T, db *sql.DB, dialect D
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dsn := filepath.Join(t.TempDir(), "contains.db")
-			if c.env != "" {
-				dsn = os.Getenv(c.env)
+			var db *sql.DB
+			if c.env == "" {
+				var err error
+				if db, err = sql.Open(c.driver, filepath.Join(t.TempDir(), "contains.db")); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+			} else {
+				dsn := os.Getenv(c.env)
 				if dsn == "" {
 					t.Skip(c.env + " is not set")
 				}
+				db = testdb.Open(t, c.driver, dsn)
 			}
-			db, err := sql.Open(c.driver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				db.Exec(`DROP TABLE IF EXISTS tjo_qb_contains`)
-				db.Close()
-			})
-			db.Exec(`DROP TABLE IF EXISTS tjo_qb_contains`)
 			if _, err := db.Exec(`CREATE TABLE tjo_qb_contains (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, note VARCHAR(100) NOT NULL, kept INT NOT NULL)`); err != nil {
 				t.Fatal(err)
 			}
