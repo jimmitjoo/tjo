@@ -35,7 +35,7 @@ func (m $MODELNAME$Model) Find(ctx context.Context, id int) (*$MODELNAME$, error
 
 // Create inserts a row and returns its id.
 func (m $MODELNAME$Model) Create(ctx context.Context, row $MODELNAME$) (int, error) {
-	row.CreatedAt = time.Now()
+	row.CreatedAt = time.Now().UTC()
 	row.UpdatedAt = row.CreatedAt
 	id, err := m.table().InsertGetID(ctx, database.Values(row))
 	return int(id), err
@@ -44,7 +44,7 @@ func (m $MODELNAME$Model) Create(ctx context.Context, row $MODELNAME$) (int, err
 // Update writes every column of row except created_at, so a row built from a
 // form rather than loaded first does not erase when it was created.
 func (m $MODELNAME$Model) Update(ctx context.Context, row $MODELNAME$) error {
-	row.UpdatedAt = time.Now()
+	row.UpdatedAt = time.Now().UTC()
 	values := database.Values(row)
 	delete(values, "created_at")
 	_, err := m.table().Where("id", "=", row.ID).Update(ctx, values)
