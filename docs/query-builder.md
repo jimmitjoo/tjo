@@ -330,8 +330,19 @@ id, err := qb.Table("users").InsertGetID(ctx, database.Values(user))
 ```
 
 PostgreSQL drivers do not implement `LastInsertId`, so on `DialectDollar` this
-appends `RETURNING id`; elsewhere it uses `LastInsertId`. The column is always
-`id`; a table keyed on anything else uses `Insert`.
+appends `RETURNING id`; elsewhere it uses `LastInsertId`. For an integer key
+with another name, `InsertGetKey(ctx, "tag_id", data)`.
+
+`LastInsertId` is the generated value only: on SQLite it is the rowid (the key
+for an `INTEGER PRIMARY KEY` only), and on MySQL 0 for a table without
+`AUTO_INCREMENT`. To read the key as written, whatever gave it its value (a
+default, a trigger, `gen_random_uuid()`), use `InsertReturning`, which needs
+`RETURNING` (PostgreSQL, SQLite 3.35+, MariaDB 10.5+; not MySQL):
+
+```go
+var key any
+err := qb.Table("codes").InsertReturning(ctx, "num", &key, data)
+```
 
 `database.Values` turns a struct into the column map `Insert` and `Update`
 take, by the same `db` tags `All` reads. A field tagged `omitempty` is left out

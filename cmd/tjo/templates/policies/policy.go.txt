@@ -13,9 +13,21 @@ import (
 type $POLICYNAME$Policy struct{}
 
 // Can evaluates whether actor may perform ability on subject.
-// Replace authz.Resource with your domain model type (for example models.$POLICYNAME$)
-// once you have one; admin panel resource checks still route here via "$POLICYRESOURCE$".
+//
+// Replace authz.Resource with a POINTER to your domain model type (for
+// example *models.$POLICYNAME$) once you have one: the admin panel passes
+// *models.$POLICYNAME$, read from the row, and nil for a question without a
+// record (a list, a create). Admin panel resource checks still route here
+// via "$POLICYRESOURCE$". A value type (models.$POLICYNAME$) is given the
+// zero value on a list, so a rule such as "not if it is published" allows
+// the column on every row of the list. A record of any other type is
+// refused before Can is called.
 func (p $POLICYNAME$Policy) Can(ctx context.Context, actor authz.Actor, ability string, subject authz.Resource) bool {
+	// A question about one column (the admin panel's field permissions) is
+	// answered by Field and by the ability itself: Field can only narrow.
+	if field := authz.FieldFrom(ctx); field != "" && !p.Field(ctx, actor, ability, field, subject) {
+		return false
+	}
 	switch ability {
 	case "list":
 		return p.List(ctx, actor)
@@ -30,6 +42,22 @@ func (p $POLICYNAME$Policy) Can(ctx context.Context, actor authz.Actor, ability 
 	default:
 		return false
 	}
+}
+
+// Field decides one column: ability "view" is reading it, "create" and
+// "update" writing it. The admin panel asks it for every column, once per
+// request, and uses the answer on every screen: a column refused here is
+// not shown, filtered, sorted, searched or accepted from a form.
+//
+// Lists ask without a record (subject.Record is nil, or the *model is nil
+// once Can takes one), so a rule that depends on the record must return
+// false there; the column then shows on the edit screen only. For example:
+//
+//	if field == "email" && actor.HasRole("warehouse") {
+//		return false
+//	}
+func (p $POLICYNAME$Policy) Field(_ context.Context, _ authz.Actor, _ string, _ string, _ authz.Resource) bool {
+	return true
 }
 
 func (p $POLICYNAME$Policy) List(_ context.Context, actor authz.Actor) bool {

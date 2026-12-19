@@ -1,6 +1,7 @@
 package policies
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -64,6 +65,17 @@ func Test$POLICYNAME$Policy(t *testing.T) {
 
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("every column is allowed until Field says otherwise", func(t *testing.T) {
+		actor := authz.Actor{ID: "u-member", Role: "member"}
+		ctx := authz.WithActor(context.Background(), actor)
+		if !gate.Allows(ctx, "view", authz.Resource{Name: "$POLICYRESOURCE$", Field: "notes"}) {
+			t.Fatal("a member may not read the notes column")
+		}
+		if !($POLICYNAME$Policy{}).Field(ctx, actor, "update", "notes", authz.Resource{Name: "$POLICYRESOURCE$"}) {
+			t.Fatal("Field refuses a column by default")
 		}
 	})
 }

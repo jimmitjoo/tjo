@@ -143,7 +143,17 @@ panel := admin.New(admin.Config{
 Unauthenticated visitors still receive `404 Not Found` (keeping the admin panel
 invisible), while authenticated users denied by policy receive `403 Forbidden`.
 Per-field checks expose the field name through `authz.FieldFrom(ctx)` (and
-`authz.Resource.Field`).
+`authz.Resource.Field`); see [field permissions](admin.md#field-permissions)
+for which screens ask, and why lists ask without a record.
+
+A question about a record carries it as the policy's own type: the panel
+fills `authz.Resource.Record` with a pointer to a value of the resource's
+`Model`, read from the row, and puts the row as a map in `Resource.Row`. A
+policy registered with `authz.PolicyFor[T]` is given that record; register it
+for `*T` to be given `nil` when there is no record. A `Resource` whose
+`Record` is set but is not a `T` is refused without calling the policy: it
+used to be judged as the zero `T`, which let every rule that refuses some
+records ("not if it is published") allow them.
 
 ## Generating a policy
 

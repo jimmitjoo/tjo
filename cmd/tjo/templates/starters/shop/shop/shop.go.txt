@@ -39,8 +39,11 @@ type Config struct {
 	Locale string
 	// Rates are the VAT rates per country and category.
 	Rates tax.Rates
-	// AdminUserIDs may use the admin panel. Empty means nobody may.
-	AdminUserIDs []int
+	// AdminUserIDs, SupportUserIDs and WarehouseUserIDs are the admin
+	// panel's staff, one role each: see Role. Empty means nobody has it.
+	AdminUserIDs     []int
+	SupportUserIDs   []int
+	WarehouseUserIDs []int
 	// MediaDir holds uploaded product images and their variants.
 	MediaDir string
 	// ReceiptsDir archives the receipts' PDFs.
@@ -62,9 +65,10 @@ func DefaultRates() tax.Rates {
 }
 
 // ConfigFromEnv reads SHOP_* variables through getenv (os.Getenv in main).
-// A malformed SHOP_ADMIN_USER_IDS is an error rather than an empty list: a
-// typo that quietly locked everyone out would be found, but one that was
-// read as some other id would not be.
+// A malformed SHOP_ADMIN_USER_IDS, SHOP_SUPPORT_USER_IDS or
+// SHOP_WAREHOUSE_USER_IDS is an error rather than an empty list: a typo that
+// quietly locked everyone out would be found, but one that was read as some
+// other id would not be.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Currency:    strings.ToUpper(strings.TrimSpace(getenv("SHOP_CURRENCY"))),
@@ -94,16 +98,32 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		cfg.MailDir = "storage/mail"
 	}
 
-	for _, part := range strings.Split(getenv("SHOP_ADMIN_USER_IDS"), ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+	// An id in two lists is an error rather than whichever role was read
+	// last: the wrong guess is a warehouse account that refunds.
+	roleOf := map[int]string{}
+	for _, list := range []struct {
+		env, role string
+		ids       *[]int
+	}{
+		{"SHOP_ADMIN_USER_IDS", RoleAdmin, &cfg.AdminUserIDs},
+		{"SHOP_SUPPORT_USER_IDS", RoleSupport, &cfg.SupportUserIDs},
+		{"SHOP_WAREHOUSE_USER_IDS", RoleWarehouse, &cfg.WarehouseUserIDs},
+	} {
+		for _, part := range strings.Split(getenv(list.env), ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := strconv.Atoi(part)
+			if err != nil || id <= 0 {
+				return Config{}, fmt.Errorf("shop: %s has %q, which is not a user id", list.env, part)
+			}
+			if other, taken := roleOf[id]; taken && other != list.role {
+				return Config{}, fmt.Errorf("shop: user %d is both %s and %s: give each user one role", id, other, list.role)
+			}
+			roleOf[id] = list.role
+			*list.ids = append(*list.ids, id)
 		}
-		id, err := strconv.Atoi(part)
-		if err != nil || id <= 0 {
-			return Config{}, fmt.Errorf("shop: SHOP_ADMIN_USER_IDS has %q, which is not a user id", part)
-		}
-		cfg.AdminUserIDs = append(cfg.AdminUserIDs, id)
 	}
 
 	return cfg, cfg.validate()
@@ -119,17 +139,40 @@ func (c Config) validate() error {
 	return nil
 }
 
-// IsAdmin reports whether userID may use the admin panel.
-func (c Config) IsAdmin(userID int) bool {
+// The admin panel's roles. What each may do is the policies package's.
+const (
+	// RoleAdmin may do everything the panel offers, but delete.
+	RoleAdmin = "admin"
+	// RoleSupport answers customers: reads orders, their email included,
+	// cancels them and sends receipts. It changes no product.
+	RoleSupport = "support"
+	// RoleWarehouse packs orders: marks them sent, keeps the stock and
+	// switches variants on and off. It does not see customers' email.
+	RoleWarehouse = "warehouse"
+)
+
+// Role is userID's role in the admin panel, or "" for somebody who is not
+// staff.
+func (c Config) Role(userID int) string {
 	if userID <= 0 {
-		return false
+		return ""
 	}
-	for _, id := range c.AdminUserIDs {
-		if id == userID {
-			return true
+	for _, list := range []struct {
+		ids  []int
+		role string
+	}{{c.AdminUserIDs, RoleAdmin}, {c.SupportUserIDs, RoleSupport}, {c.WarehouseUserIDs, RoleWarehouse}} {
+		for _, id := range list.ids {
+			if id == userID {
+				return list.role
+			}
 		}
 	}
-	return false
+	return ""
+}
+
+// IsAdmin reports whether userID has the admin role.
+func (c Config) IsAdmin(userID int) bool {
+	return c.Role(userID) == RoleAdmin
 }
 
 // ImageVariants are the sizes every product image is re-encoded to. The

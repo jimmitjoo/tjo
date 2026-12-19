@@ -1,0 +1,33 @@
+package policies
+
+import (
+	"context"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/authz"
+)
+
+// Variants: every role reads them; an admin creates and edits them; the
+// warehouse switches one on or off (active) and changes nothing else on it,
+// its price least of all. Nobody deletes.
+//
+// The warehouse is allowed the update itself, so it can open the form and
+// save it, and refused every column but active, so the form offers only
+// that and a POST carrying any other column is refused whole.
+func Variants(ctx context.Context, actor authz.Actor, ability string, _ *shop.Variant) bool {
+	field := authz.FieldFrom(ctx)
+	switch {
+	case reading(ability):
+		return staff(actor)
+	case ability == "create":
+		return actor.HasRole(shop.RoleAdmin)
+	case ability == "update":
+		if actor.HasRole(shop.RoleAdmin) {
+			return true
+		}
+		return actor.HasRole(shop.RoleWarehouse) && (field == "" || field == "active")
+	default:
+		return false
+	}
+}

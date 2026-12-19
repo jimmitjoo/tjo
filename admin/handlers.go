@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -41,9 +42,12 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	params := parseListParams(resource, r.URL.Query())
+	// One answer to which columns this person may read, for the cells, the
+	// sort, the filters and the search alike.
+	cols := p.columnsFor(ctx, resource, "", nil)
+	params := parseListParams(resource, r.URL.Query(), cols)
 
-	rows, total, err := p.list(ctx, resource, params)
+	rows, total, err := p.list(ctx, resource, params, cols)
 	if err != nil {
 		p.fail(w, err)
 		return
@@ -61,18 +65,20 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	fields := p.readableFields(ctx, resource, resource.ListFields(), nil)
+	fields := cols.fields(resource.ListFields())
 
 	// A belongs-to column holds an id, and an id in a table is the same puzzle
 	// it is in a dropdown. The related labels are loaded once per page rather
 	// than once per row, which is the difference between two queries and
-	// twenty-six.
+	// twenty-six. They are the related resource's data, so they are the
+	// labels its permissions let this person see; any other row shows its
+	// key.
 	labels := map[string]map[string]string{}
 	for _, f := range fields {
 		if f.Relation == nil {
 			continue
 		}
-		choices, err := p.options(ctx, f.Relation)
+		choices, _, err := p.options(ctx, f.Relation)
 		if err != nil {
 			continue
 		}
@@ -89,6 +95,7 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		Nav:       navigation,
 		Resource:  resource,
 		Fields:    fields,
+		Search:    cols.search(resource),
 		Rows:      make([]listRow, 0, len(visible)),
 		Params:    params,
 		Total:     total,
@@ -189,6 +196,10 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	values, problems, err := p.readForm(ctx, r, resource, nil)
+	if errors.Is(err, errFieldRefused) {
+		p.deny(w, ErrForbidden)
+		return
+	}
 	if err != nil {
 		p.fail(w, err)
 		return
@@ -199,18 +210,10 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
-		Table(resource.Table).Insert(ctx, values)
+	id, err := p.insert(ctx, resource, values)
 	if err != nil {
 		p.renderFormWithProblems(w, r, ctx, resource, values, "", map[string]string{"": err.Error()})
 		return
-	}
-
-	id := ""
-	if inserted, idErr := result.LastInsertId(); idErr == nil && inserted > 0 {
-		id = strconv.FormatInt(inserted, 10)
-	} else if v, ok := values[resource.key()]; ok {
-		id = display(v)
 	}
 
 	p.record(ctx, ActionCreate, resource, id, diff(nil, values, resource.Fields()))
@@ -252,6 +255,10 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	values, problems, err := p.readForm(ctx, r, resource, existing)
+	if errors.Is(err, errFieldRefused) {
+		p.deny(w, ErrForbidden)
+		return
+	}
 	if err != nil {
 		p.fail(w, err)
 		return
@@ -511,12 +518,63 @@ func (p *Panel) handlePagePost(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirect, http.StatusSeeOther)
 }
 
+// insert writes a new record and returns its key, for the audit trail.
+//
+// The key comes back from the database, as written: with RETURNING on
+// PostgreSQL and SQLite, which reads a key a sequence, a default or a
+// trigger gave the row, whatever its name or type. sql.Result.LastInsertId
+// is not that: pgx does not implement it (every create on PostgreSQL was
+// audited with an empty record id), SQLite returns the rowid, which is the
+// key only for an INTEGER PRIMARY KEY, and MySQL returns 0 for a table
+// without AUTO_INCREMENT. On MySQL and MariaDB it is used for an integer key
+// when it is not 0; otherwise the key is unknown and audited empty, never
+// as a value the row does not have.
+func (p *Panel) insert(ctx Context, resource *Resource, values map[string]any) (string, error) {
+	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(resource.Table)
+	key := resource.key()
+	_, modelled := resource.Field(key)
+
+	if modelled && (p.dialect == database.DialectDollar || p.sqlite) {
+		var written any
+		if err := qb.InsertReturning(ctx, key, &written, values); err != nil {
+			return "", err
+		}
+		return display(written), nil
+	}
+
+	result, err := qb.Insert(ctx, values)
+	if err != nil {
+		return "", err
+	}
+	if v, ok := values[key]; ok {
+		return display(v), nil
+	}
+	if f, ok := resource.Field(key); ok && f.Kind == KindNumber {
+		if inserted, err := result.LastInsertId(); err == nil && inserted > 0 {
+			return strconv.FormatInt(inserted, 10), nil
+		}
+	}
+	return "", nil
+}
+
 // readForm turns a submitted form into column values.
 //
-// Only fields that are editable *and* permitted are read. A field the
-// authorizer refuses is not merely absent from the form -- it is ignored when
-// it arrives, because a form is a suggestion and a POST body is whatever the
-// client felt like sending.
+// A POST that carries a column this person may not write is refused with
+// errFieldRefused, and nothing is written: not the column, and not the rest
+// of the form either. It used to be ignored while the rest was saved, which
+// told a client that tried nothing about what it had tried, and left a form
+// half applied. Not writable is every reason at once: the authorizer, a
+// ReadOnly field, the primary key, a hidden column. The panel's own forms
+// render those as text, never as inputs, so only a hand-made POST has one.
+//
+// Only the body is read: values in the URL's query are not part of the
+// form.
+//
+// A select must post one of its choices and a belongs-to key a row that
+// exists (and that the person may view, when the related table is a
+// registered resource); otherwise it is a problem with the form, 422. A
+// value unchanged from the stored one is not checked again, so a record
+// linked to a row the person cannot see can still be saved.
 func (p *Panel) readForm(ctx Context, r *http.Request, resource *Resource, existing map[string]any) (map[string]any, map[string]string, error) {
 	if err := r.ParseMultipartForm(MaxUploadBytes); err != nil && !strings.Contains(err.Error(), "not multipart") {
 		if err := r.ParseForm(); err != nil {
@@ -529,11 +587,28 @@ func (p *Panel) readForm(ctx Context, r *http.Request, resource *Resource, exist
 		action = ActionUpdate
 	}
 
+	cols := p.columnsFor(ctx, resource, action, existing)
+
+	posted := make([]string, 0, len(r.PostForm))
+	for name := range r.PostForm {
+		posted = append(posted, name)
+	}
+	if r.MultipartForm != nil {
+		for name := range r.MultipartForm.File {
+			posted = append(posted, name)
+		}
+	}
+	for _, name := range posted {
+		if _, isColumn := resource.Field(name); isColumn && !cols.write[name] {
+			return nil, nil, errFieldRefused
+		}
+	}
+
 	values := map[string]any{}
 	problems := map[string]string{}
 
 	for _, field := range resource.EditableFields() {
-		if !p.allowField(ctx, action, resource.slug(), field.Name, existing) {
+		if !cols.write[field.Name] {
 			continue
 		}
 
@@ -552,10 +627,10 @@ func (p *Panel) readForm(ctx Context, r *http.Request, resource *Resource, exist
 			continue
 		}
 
-		raw := strings.TrimSpace(r.Form.Get(field.Name))
+		raw := strings.TrimSpace(r.PostForm.Get(field.Name))
 
 		if field.Kind == KindBool {
-			values[field.Name] = parseBool(raw) || r.Form.Get(field.Name) == "on"
+			values[field.Name] = parseBool(raw)
 			continue
 		}
 
@@ -566,6 +641,23 @@ func (p *Panel) readForm(ctx Context, r *http.Request, resource *Resource, exist
 			}
 			values[field.Name] = nil
 			continue
+		}
+
+		unchanged := existing != nil && display(existing[field.Name]) == raw
+		switch {
+		case unchanged:
+		case field.Relation != nil:
+			if err := p.checkRelated(ctx, field.Relation, raw); errors.Is(err, errNoSuchRelated) {
+				problems[field.Name] = field.Label + ": no such record"
+				continue
+			} else if err != nil {
+				return nil, nil, err
+			}
+		case len(field.Choices) > 0:
+			if err := checkChoice(field, raw); err != nil {
+				problems[field.Name] = err.Error()
+				continue
+			}
 		}
 
 		value, err := coerce(field, raw)
@@ -581,14 +673,14 @@ func (p *Panel) readForm(ctx Context, r *http.Request, resource *Resource, exist
 
 func (p *Panel) readFile(ctx Context, r *http.Request, field Field) (string, error) {
 	if r.MultipartForm == nil {
-		return strings.TrimSpace(r.Form.Get(field.Name)), nil
+		return strings.TrimSpace(r.PostForm.Get(field.Name)), nil
 	}
 
 	file, header, err := r.FormFile(field.Name)
 	if err != nil {
 		// No file chosen. Fall back to whatever the text input carried, which
 		// is how a path is edited when there is no uploader configured.
-		return strings.TrimSpace(r.Form.Get(field.Name)), nil
+		return strings.TrimSpace(r.PostForm.Get(field.Name)), nil
 	}
 	defer file.Close()
 
@@ -649,17 +741,6 @@ func (p *Panel) record(ctx Context, action Action, resource *Resource, id string
 		RecordID: id,
 		Changes:  changes,
 	})
-}
-
-// readableFields drops the columns the authorizer refuses for this record.
-func (p *Panel) readableFields(ctx Context, resource *Resource, fields []Field, record map[string]any) []Field {
-	out := make([]Field, 0, len(fields))
-	for _, f := range fields {
-		if p.allowField(ctx, ActionView, resource.slug(), f.Name, record) {
-			out = append(out, f)
-		}
-	}
-	return out
 }
 
 func pageCount(total int64, perPage int) int {

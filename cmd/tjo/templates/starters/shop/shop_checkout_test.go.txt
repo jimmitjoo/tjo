@@ -294,9 +294,30 @@ func TestAdminFulfilsAndRefundsOrders(t *testing.T) {
 			t.Fatalf("%s = %d", do, res.Code)
 		}
 	}
-	login(t, app, testAdminID+1)
+	login(t, app, testCustomerID)
 	if res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"refund"}}); res.Code != http.StatusForbidden {
-		t.Errorf("not an admin refunding: %d, want 403", res.Code)
+		t.Errorf("not staff refunding: %d, want 403", res.Code)
+	}
+	// Support cancels and resends receipts, the warehouse marks orders
+	// sent, and only an admin refunds.
+	for _, staff := range []int{testSupportID, testWarehouseID} {
+		login(t, app, staff)
+		app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"refund"}})
+		if got := orderStatus(t, a, pid); got != shop.OrderPaid {
+			t.Fatalf("user %d refunded the order: status %s", staff, got)
+		}
+		if page := app.Get("/admin/p/order-actions").Body.String(); strings.Contains(page, `value="refund"`) {
+			t.Errorf("user %d is offered a refund", staff)
+		}
+	}
+	login(t, app, testSupportID)
+	app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"fulfil"}})
+	if got := orderStatus(t, a, pid); got != shop.OrderPaid {
+		t.Fatalf("support marked the order sent: status %s", got)
+	}
+	login(t, app, testWarehouseID)
+	if page := app.Get("/admin/p/order-actions").Body.String(); !strings.Contains(page, `value="fulfil"`) {
+		t.Error("the warehouse is not offered to mark the paid order sent")
 	}
 
 	login(t, app, testAdminID)

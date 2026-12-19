@@ -1,0 +1,39 @@
+package policies
+
+import (
+	"context"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/authz"
+)
+
+// Orders: every role reads them, but the warehouse does not see the
+// customer's email: it packs parcels and has no use for it, and an address
+// book it never needed is one it cannot leak. The panel shows orders read only (they change
+// through the shop, which keeps stock and payments in step), so there is no
+// create, update or delete here.
+//
+// The run: abilities are the Order actions page's: the warehouse marks an
+// order sent, support cancels it and sends its receipt, and only an admin
+// refunds, which is money leaving.
+func Orders(ctx context.Context, actor authz.Actor, ability string, _ *shop.Order) bool {
+	if !staff(actor) {
+		return false
+	}
+	if authz.FieldFrom(ctx) == "email" && actor.HasRole(shop.RoleWarehouse) {
+		return false
+	}
+	switch ability {
+	case "list", "view":
+		return true
+	case "run:fulfil":
+		return actor.HasRole(shop.RoleAdmin, shop.RoleWarehouse)
+	case "run:cancel", "run:receipt":
+		return actor.HasRole(shop.RoleAdmin, shop.RoleSupport)
+	case "run:refund":
+		return actor.HasRole(shop.RoleAdmin)
+	default:
+		return false
+	}
+}

@@ -64,8 +64,10 @@ Anything more specific is a function:
 ```go
 Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
     // q.Action is list/view/create/update/delete.
-    // q.Record is the row, for a per-record rule.
-    // q.Field is set when the question is about one column.
+    // q.Record is the row, for a per-record rule; q.Model is the same row
+    // as the resource's Model type.
+    // q.Field is set when the question is about one column: see Field
+    // permissions below.
     if q.Record != nil && q.Record["organization_id"] != currentOrg(ctx) {
         return admin.ErrForbidden
     }
@@ -76,6 +78,165 @@ Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
 An anonymous visitor gets 404 (`admin.ErrUnauthenticated`); a known account
 without the permission gets 403 (`admin.ErrForbidden`). Hiding the panel from
 someone already looking at it buys nothing.
+
+## Field permissions
+
+The authorizer is asked about columns as well as records. `Query.Field` names
+the column: `ActionView` with a `Field` asks whether it may be read,
+`ActionCreate` or `ActionUpdate` with a `Field` whether it may be written. An
+authorizer that ignores `Field` answers the same as for the record, which is
+why this costs nothing to an application that does not need it.
+
+The panel asks once per request, for every visible column, and uses that one
+answer on every surface that touches a column:
+
+- the list's cells, its sort (`?sort=`), its column filters (`?f_<column>=`),
+  the search box (`?q=`) and the search box's column count;
+- the form's inputs, and the fields a POST may carry;
+- a has-many block on the edit screen, and a belongs-to column's labels,
+  judged by the *related* resource when one is registered for that table: no
+  `ActionList` on it and there is no block (and the belongs-to is a plain key
+  input), rows it refuses to `ActionView` are left out, and a label column it
+  refuses shows the key instead;
+- the history, whose entries keep every change and show only the columns this
+  person may read on this record.
+
+A refused column that is still a filter, a sort key or a search column is the
+column itself, read a character at a time from which rows come back. That is
+why there is one answer and not one check per screen.
+
+```go
+Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
+    if q.Resource == "orders" && q.Field == "email" && !isSupport(ctx) {
+        return admin.ErrForbidden // not shown, filtered, sorted, searched or written
+    }
+    return nil
+}),
+```
+
+**List surfaces ask with `Record == nil`.** The question there is "this column,
+for any record", and a rule that depends on the record must refuse when there
+is none: the column then appears on the edit screen only, where the record is
+known. Record-dependent column rules are never asked per row on a list.
+
+**A column is writable only where it is readable.** The form cannot offer a
+column it may not show.
+
+### Writes are refused, not ignored
+
+A POST that carries a column this person may not write is answered with 403
+and nothing is written, on create and on update: not that column, and not the
+rest of the form. Not writable is every reason at once: the authorizer, a
+`readonly` field, the primary key, a hidden column, a `ReadOnly` resource. The
+panel's own forms render such columns as text, never as inputs, so only a
+hand-made request carries one. (Until this release the column was dropped and
+the rest saved.)
+
+Only the request body is read: values in the URL's query string are not part
+of the form.
+
+A select's value must be one of its `choices`, and a belongs-to key must name a
+row that exists and, when the related table is a registered resource, a row
+this person may view. Either problem is a 422 with the form redrawn, and
+nothing is written. A value unchanged from the stored one is not checked again,
+so a record linked to a row this person cannot see can still be saved.
+
+### Typed records for policies
+
+`Query.Model` is the record as a pointer to a new value of the resource's
+`Model` type, filled from the row by `db` tag. `admin.PolicyAuthorizer` passes
+it as `authz.Resource.Record` (and the row as a map in `Resource.Row`), so a
+policy written for the domain type judges the record as stored:
+
+```go
+authz.PolicyFor(gate, "articles", func(ctx context.Context, a authz.Actor, ability string, art *models.Article) bool {
+    if ability == "delete" {
+        return a.HasRole("editor") && art != nil && !art.Published
+    }
+    return a.HasRole("editor")
+})
+```
+
+**The panel passes `*Model`. Register the policy for `*Model`, not `Model`.**
+Only a pointer tells a question without a record (a list, a create, a column
+on a list: `nil`) from a record whose fields are zero. A policy for the value
+type still works for single records, but on a list it is given the zero
+`Model`: a column rule such as "views is secret on published articles" sees
+an unpublished article there and allows the column on every row of the list,
+the published ones included. `authz.PolicyFor` takes either way round (a `T`
+for a `*T` policy, a `*T` for a `T` one).
+
+The row must fill the model: a column the model names that the row lacks, or a
+value that does not fit its field, leaves `Model` nil, and `PolicyAuthorizer`
+then passes the map, which `authz.PolicyFor` refuses. That is logged once per
+resource, with the column and the two types and never the value. Until this
+release `PolicyFor` judged the zero value of the type instead, and a rule such
+as "not if it is published" allowed the published one.
+
+### Embedded structs
+
+A struct the model embeds without a `db` tag, exported or not, is read as its
+fields, as Go promotes them: they are the panel's columns and they are filled
+in the typed record.
+
+- A column is one column however many fields map to it. Its label, kind and
+  tags come from the field Go promotes (the shallowest), and **every** field
+  mapped to it is filled: the shallower one that shadows a deeper one, the
+  deeper one, and two at the same depth that Go will not choose between. A
+  policy can read any of them (`m.Base.OwnerID` as well as `m.OwnerID`), and
+  a zero one would be an empty owner.
+- `hidden`, `readonly` and `nosearch` on the embedded field's own `admin` tag
+  reach every field of the struct, and a field's own `show` does not undo
+  them. So does any of them on another field mapped to the same column.
+  Other tags (`label`, `choices`, a widget) describe one field and stay on
+  it.
+- An embedded `sql.Scanner` (such as `sql.NullString`) and an embedded struct
+  with a `db` tag are one column each, read by their own `Scan`.
+- An embedded `*struct` the panel cannot allocate (an unexported one) is a
+  row that cannot fill the model, not a record with those fields zero.
+- `db:"-"` on the embedded field keeps its fields off the panel; `admin:"hidden"`
+  keeps them off every screen while still filling the typed record.
+
+Until this release an embedded struct contributed no columns (or, exported,
+one named after the struct), so **an existing model with an embedded struct
+gains its fields as columns on upgrade**, shown to anyone the authorizer lets
+read the resource. Check embedded models before upgrading.
+
+A policy registered for `map[string]any`, which is what `PolicyAuthorizer`
+passed before, is given `Resource.Row`.
+
+## Search and filters
+
+The search box matches the searchable columns this person may read; the text
+column filters match one column. Both are
+`database.QueryBuilder.WhereContainsAny`: one group,
+`(LOWER(a) LIKE LOWER(?) ESCAPE '!' OR ...)`, ANDed with the filters. So:
+
+- the search never lets a row past the filters (it used to be appended with
+  `OR` and did);
+- it is case-insensitive on PostgreSQL, MySQL, MariaDB and SQLite alike, with
+  one limit: SQLite's `LOWER` folds ASCII only, so on SQLite `Å` and `å` are
+  different letters;
+- `%`, `_` and `!` in what was typed match themselves, not any text;
+- on MySQL and MariaDB the column's collation decides the rest, and the
+  default ones (`utf8mb4_0900_ai_ci`, `utf8mb4_general_ci`) ignore accents
+  too: `a` finds `å`, `o` finds `ö`. PostgreSQL and SQLite do not;
+- a search with no searchable column this person may read matches nothing.
+
+Number, boolean, time, select and belongs-to filters match the value exactly,
+bound as what the column holds: an integer, a plain decimal (digits, a point,
+an exponent), `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`), a time.
+On SQLite a time filter is compared as the text typed, since SQLite keeps a
+time as the text it was written as.
+
+A search or filter value no column can hold (a NUL byte, invalid UTF-8) is
+dropped, and so is a filter value its column cannot be compared with (`abc`
+or `1.5` for an integer, `1_0`, `0x1p2` or `NaN` for a decimal, `maybe` for a
+boolean, `yesterday` for a time), like a filter on a column the resource does
+not have: the list is the unfiltered one. PostgreSQL refuses each of them, and
+a hand-edited URL was a 500. One is left: an integer that fits 64 bits and not
+the column (`3000000000` for an `INT` on PostgreSQL) is still an error there,
+because the panel does not know the column's width.
 
 ## Configuring a resource
 
@@ -140,6 +301,27 @@ admin.Resource{
 
 Every selected record is authorized individually before a bulk action runs.
 
+### `FieldOverrides` replaces the booleans
+
+An override sets `Label`, `Kind`, `Relation` and `Choices` only when they are
+given, and takes `Hidden`, `ReadOnly`, `Required` and `Searchable` **as
+written**, false included. So an override that only meant to change a label
+also un-hides a sensitive column, makes a `readonly` one writable, and takes
+the column out of the search box:
+
+```go
+// Un-hides token, if it was hidden, and stops it being searchable.
+FieldOverrides: map[string]admin.Field{"token": {Label: "API token"}},
+
+// What was meant: say every boolean.
+FieldOverrides: map[string]admin.Field{"token": {Label: "API token", Hidden: true}},
+```
+
+That is deliberate (a false that could not be written would make un-hiding a
+column impossible), and it is also the easiest way to publish a column by
+accident. Prefer the `admin` tag for one change, and write all four booleans in
+an override.
+
 ## Uploads
 
 ```go
@@ -158,7 +340,8 @@ on your origin, and `.svg` is the same thing with a friendlier extension.
 
 On by default when a `DB` is configured. One row per write, with the columns
 that changed — never whole records, which would put copies of the hidden
-columns in a second table.
+columns in a second table. The edit screen's history shows each entry's
+changes only for the columns the person may read on that record.
 
 ```go
 panel.Audit().Migrate(ctx)     // once

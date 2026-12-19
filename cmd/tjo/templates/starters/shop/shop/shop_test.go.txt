@@ -290,6 +290,42 @@ func TestConfigFromEnvFailsClosed(t *testing.T) {
 	}
 }
 
+// The panel's staff come in three roles, each from its own list. An id in
+// two lists stops the application: which of the two it was meant to be is
+// a guess, and the wrong guess is a warehouse account that refunds.
+func TestStaffRolesComeFromTheirOwnLists(t *testing.T) {
+	env := func(vars map[string]string) func(string) string {
+		return func(k string) string { return vars[k] }
+	}
+
+	cfg, err := shop.ConfigFromEnv(env(map[string]string{
+		"SHOP_ADMIN_USER_IDS": "3", "SHOP_SUPPORT_USER_IDS": "4, 5", "SHOP_WAREHOUSE_USER_IDS": " 6 ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int]string{3: shop.RoleAdmin, 4: shop.RoleSupport, 5: shop.RoleSupport, 6: shop.RoleWarehouse, 7: "", 0: "", -1: ""} {
+		if got := cfg.Role(id); got != want {
+			t.Errorf("Role(%d) = %q, want %q", id, got, want)
+		}
+	}
+	if cfg.IsAdmin(4) || cfg.IsAdmin(6) || !cfg.IsAdmin(3) {
+		t.Error("IsAdmin is true for somebody else than the admins")
+	}
+
+	for _, bad := range []map[string]string{
+		{"SHOP_ADMIN_USER_IDS": "3", "SHOP_SUPPORT_USER_IDS": "3"},
+		{"SHOP_SUPPORT_USER_IDS": "4", "SHOP_WAREHOUSE_USER_IDS": "5,4"},
+		{"SHOP_ADMIN_USER_IDS": "6", "SHOP_WAREHOUSE_USER_IDS": "6"},
+		{"SHOP_SUPPORT_USER_IDS": "support"},
+		{"SHOP_WAREHOUSE_USER_IDS": "0"},
+	} {
+		if _, err := shop.ConfigFromEnv(env(bad)); err == nil {
+			t.Errorf("ConfigFromEnv(%v) succeeded, want an error", bad)
+		}
+	}
+}
+
 // Prices and VAT come from the database every time the cart is shown: the
 // cart holds only ids and quantities, so a price can be neither posted nor
 // kept from before a change.

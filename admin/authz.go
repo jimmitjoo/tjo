@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/jimmitjoo/tjo/auth"
@@ -53,11 +54,28 @@ var (
 // Record is nil for a list or a create -- there is no row yet. Field is set
 // only when the question is about one column, which is what makes per-field
 // permissions possible without a second interface.
+//
+// The field contract: Action ActionView with a Field asks whether the column
+// may be read, ActionCreate or ActionUpdate with a Field whether it may be
+// written. Every surface that touches a column asks once per request and
+// uses the one answer: list cells, sort, filters, search, form inputs, the
+// fields a POST may carry, has-many blocks, belongs-to labels and the
+// history. List surfaces ask with Record nil ("this column, for any
+// record"), so a rule that depends on the record must refuse when Record is
+// nil; the column then appears on the edit screen only.
+//
+// Model is the same record as Record, as a pointer to a value of the
+// resource's Model type, filled from the row by db tag: what a policy
+// written for the domain type judges. Nil when Record is nil, and when the
+// row cannot be read as the model (a column missing, a value that does not
+// fit its field); PolicyAuthorizer then refuses rather than judge an empty
+// record.
 type Query struct {
 	Action   Action
 	Resource string
 	Field    string
 	Record   map[string]any
+	Model    any
 }
 
 // Context is what an authorizer and a bulk action are given.
@@ -169,7 +187,15 @@ func PolicyAuthorizer(gate *authz.Gate, resolve func(ctx Context) (authz.Actor, 
 		res := authz.Resource{
 			Name:   q.Resource,
 			Field:  q.Field,
-			Record: q.Record,
+			Record: q.Model,
+			Row:    q.Record,
+		}
+		if res.Record == nil && q.Record != nil {
+			// The row could not be read as the model. The map is not the
+			// policy's type, so authz.PolicyFor refuses it: judging the zero
+			// value instead is how "not if it is published" used to allow
+			// the published one.
+			res.Record = q.Record
 		}
 		if !gate.Allows(checkCtx, string(q.Action), res) {
 			return ErrForbidden
@@ -198,11 +224,42 @@ func DefaultPermissions() map[Action]auth.Permission {
 }
 
 // allow asks the authorizer and reports whether it said yes.
+//
+// A question about a record also carries the record as the resource's
+// Model type, read here once for every caller so no surface can forget it.
 func (p *Panel) allow(ctx Context, q Query) error {
 	if p.authorizer == nil {
 		return ErrUnauthenticated
 	}
+	if q.Record != nil && q.Model == nil {
+		if r := p.resource(q.Resource); r != nil {
+			model, err := r.typed(q.Record)
+			if err != nil {
+				p.warnUntyped(r, err)
+			} else {
+				q.Model = model
+			}
+		}
+	}
 	return p.authorizer.Allow(ctx, q)
+}
+
+// warnUntyped says, once per resource, that its rows cannot be read as its
+// model, which a typed policy then refuses: a panel that refuses
+// everything for a reason nobody was told is a panel somebody turns off.
+func (p *Panel) warnUntyped(r *Resource, err error) {
+	if _, seen := p.untypedWarned.LoadOrStore(r.slug(), true); seen {
+		return
+	}
+	const msg = "admin: a row cannot be read as the resource's model, so a typed policy refuses it"
+	// The column and the two types, never the cell: it is customer data,
+	// and the log is read by more people than the panel is.
+	var cell *cellError
+	if errors.As(err, &cell) {
+		slog.Warn(msg, "resource", cell.Resource, "column", cell.Column, "cell_type", cell.Cell, "field_type", cell.Field)
+		return
+	}
+	slog.Warn(msg, "resource", r.slug(), "error", err)
 }
 
 // allowField reports whether one column may be read or written.

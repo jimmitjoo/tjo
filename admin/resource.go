@@ -318,7 +318,25 @@ func (r *Resource) perPage(requested int) int {
 	}
 }
 
-// reflectFields reads the model struct.
+// storedKind is the kind the model's Go type gives a column, before any tag
+// makes it a select.
+func (r *Resource) storedKind(column string) FieldKind {
+	t := reflect.TypeOf(r.Model)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return KindText
+	}
+	for _, mf := range modelFields(t) {
+		if mf.column == column {
+			return inferKind(mf.field.Type, column)
+		}
+	}
+	return KindText
+}
+
+// reflectFields reads the model struct, the structs it embeds included.
 func (r *Resource) reflectFields() []Field {
 	t := reflect.TypeOf(r.Model)
 	for t != nil && t.Kind() == reflect.Ptr {
@@ -330,16 +348,8 @@ func (r *Resource) reflectFields() []Field {
 
 	var out []Field
 
-	for i := range t.NumField() {
-		sf := t.Field(i)
-		if !sf.IsExported() {
-			continue
-		}
-
-		column := columnName(sf)
-		if column == "-" {
-			continue
-		}
+	for _, mf := range modelFields(t) {
+		sf, column := mf.field, mf.column
 
 		field := Field{
 			Name:  column,
@@ -357,6 +367,9 @@ func (r *Resource) reflectFields() []Field {
 		}
 
 		applyTag(&field, sf.Tag.Get("admin"))
+		// What an embedding struct's tag, or another field on the same
+		// column, takes away is taken away whatever this field says.
+		mf.narrowed.apply(&field)
 
 		if override, ok := r.FieldOverrides[column]; ok {
 			field = merge(field, override)

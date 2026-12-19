@@ -124,6 +124,83 @@ major version is 0, breaking changes may land in a minor release.
     apps upgrading from v0.22.0 should port `handlers/billing/billing.go` from
     the updated starter; teams without a stored `cus_` ID begin automatic
     renewal after their next checkout.
+- **`database.QueryBuilder.WhereContainsAny` (#172)**: `WhereContainsAny(columns,
+  needle)` keeps the rows where any of the columns contains the needle, in any
+  letter case: one group, `(LOWER(a) LIKE LOWER(?) ESCAPE '!' OR ...)`, ANDed
+  with the rest of the query, with the needle's `%`, `_` and `!` matching
+  themselves. No columns match no rows. Tested on SQLite, PostgreSQL, MySQL
+  and MariaDB; SQLite's `LOWER` folds ASCII only, and MySQL's and MariaDB's
+  default collations ignore accents as well as case.
+- **`database.QueryBuilder.InsertGetKey` (#172)**: `InsertGetKey(ctx, key,
+  data)` is `InsertGetID` for an integer key with another name (`RETURNING
+  <key>` on PostgreSQL, `LastInsertId` elsewhere). `InsertGetID` is
+  `InsertGetKey(ctx, "id", data)`. `InsertReturning(ctx, column, dest,
+  data)` reads any column of the row as written with `RETURNING`
+  (PostgreSQL, SQLite 3.35+, MariaDB 10.5+), for a key a default or a
+  trigger gave it, which `LastInsertId` does not report.
+- **A `Field` hook in `tjo make policy` (#172)**: the generated policy's `Can`
+  asks `Field(ctx, actor, ability, field, subject)` first when the question is
+  about one column (`authz.FieldFrom(ctx)`), and `Field` allows every column
+  until the application says otherwise. Its comment states the admin panel's
+  contract: lists ask without a record, and the panel passes `*Model`, so a
+  policy taking the model takes a pointer to it.
+- **Shop starter staff roles (#172)**: the admin panel's staff come from
+  `SHOP_ADMIN_USER_IDS`, `SHOP_SUPPORT_USER_IDS` and `SHOP_WAREHOUSE_USER_IDS`
+  (an id in two lists stops the app), and a generated `policies` package says
+  what each role may do, through `admin.PolicyAuthorizer`: every role reads;
+  only an admin edits products and variants and refunds; support cancels
+  orders and sends receipts; the warehouse marks orders sent, keeps the stock
+  and switches a variant's `active` and nothing else on it, and does not see
+  customers' email anywhere. Deletes stay refused for everyone.
+  `backoffice.Authorizer` is replaced by `backoffice.Actor` and
+  `backoffice.Gate`. Existing shops keep their own `handlers/backoffice`; to
+  adopt the roles, copy `policies/`, `shop.Config.Role` and the backoffice
+  changes from a new shop.
+
+### Changed
+
+- **Admin: a POST carrying a column the person may not write is refused
+  (#172)**: 403, and nothing is written, on create and on update. It used to
+  be dropped and the rest of the form saved. Not writable is the authorizer,
+  a `readonly` field, the primary key, a hidden column or a `ReadOnly`
+  resource; the panel's own forms never post one. A client that posts extra
+  columns must stop. The form is read from the request body only, not the
+  URL's query string. A select value outside its `choices`, and a belongs-to
+  key naming no row the person may see, are now 422 instead of written.
+- **`authz.PolicyFor` refuses a `Resource` whose `Record` is not its type
+  (#172)**: it used to call the policy with the zero value of the type.
+  `Resource` without a `Record` is still passed the zero value; register the
+  policy for `*T` to be given `nil` there. `authz.Resource` gains `Row`, and
+  a policy for `map[string]any` is given it when the `Record` is a struct, so
+  an admin policy written for the map the panel used to pass keeps working
+  (without this, its list answered 200 and every record 403). A policy for
+  `*T` given a `T` is given a pointer to a copy.
+- **`admin.PolicyAuthorizer` passes the typed record (#172)**:
+  `authz.Resource.Record` is now a pointer to a value of the resource's
+  `Model`, filled from the row by `db` tag (`admin.Query.Model`), and the row
+  as a map moved to `Resource.Row`. A policy for `authz.Resource` that read
+  `Record.(map[string]any)` reads `Row` instead. A row that cannot fill the
+  model (a column missing, a value that does not fit) is passed as the map,
+  which a typed policy refuses, and is logged once per resource with the
+  column and the types, never the value. The panel passes `*Model`: register
+  admin policies for the pointer, since a policy for the value type is given
+  the zero value on a list and a record-dependent column rule then allows
+  the column on every row. Structs the model embeds without a `db` tag are
+  read as their fields, as Go promotes them, in the panel's columns and in
+  the typed record (an embedded struct's fields used to be no columns at
+  all, or its name one). Every field a column maps to is filled, the
+  shadowed and the ambiguous ones too, and `hidden`, `readonly` and
+  `nosearch` on the embedded field's tag reach all of its fields. An
+  embedded `sql.Scanner`, or an embedded struct with a `db` tag, is one
+  column.
+- **Admin: has-many blocks and belongs-to labels follow the related resource
+  (#172)**: when a registered resource matches the related table, its
+  `ActionList`, its per-row `ActionView` and its column permissions decide
+  what the block and the labels show; without `ActionList` there is no block,
+  and a belongs-to is a plain key input. The has-many lookup now finds a
+  resource by its table, not only by a name equal to the table.
+- **Admin: search and text filters are case-insensitive contains (#172)**,
+  with `%` and `_` taken as text, on every database.
 
 ### Fixed
 
@@ -146,6 +223,26 @@ major version is 0, breaking changes may land in a minor release.
   one hung call leaves room for a retry, and `WithIdempotencyLockTTL` raises
   values under 1s to 1s: 2ns gave a renewal interval of 0, and the lock was
   never renewed.
+- **Admin search overrode the filters (#172)**: the search box was appended
+  as `filter AND a LIKE ? OR b LIKE ?`, so every row matching a later search
+  column came back whatever the filters said (prerelease E5). It is one group
+  ANDed with them now. It was also case-sensitive on PostgreSQL only (E20).
+- **Admin audit on PostgreSQL recorded creates with an empty record id
+  (#172)**: the id came from `sql.Result.LastInsertId`, which pgx does not
+  implement, so `Audit.For` never found a created record's entry (E7). The
+  key now comes back with `RETURNING` on PostgreSQL and SQLite, as written
+  and whatever it is named. SQLite also recorded the rowid for a key that is
+  not an `INTEGER PRIMARY KEY` (a default), and MySQL and MariaDB recorded 0
+  for a key without `AUTO_INCREMENT`; there the key is now unknown and
+  recorded empty, never as a value the row does not have.
+- **Admin list on PostgreSQL answered 500 to odd query values (#172)**: a NUL
+  byte or invalid UTF-8 in `?q=` or `?f_<column>=`, or a filter value its
+  column cannot be compared with (`?f_views=abc`, `?f_rating=1_0`,
+  `?f_published=maybe`), is now dropped like a filter on an unknown column,
+  on every database. Number, boolean and time filters are bound as numbers,
+  booleans and times (as text on SQLite, for times), not as the text typed.
+- **The admin package's tests run on MySQL and MariaDB (#172)** as well as
+  SQLite and PostgreSQL, with `TJO_TEST_MYSQL_DSN` and `TJO_TEST_MARIADB_DSN`.
 - **Admin panel and ops dashboard under the production CSP (#253)**: with
   `DEBUG=false` the framework sends `script-src 'self'; style-src 'self'`,
   which refused the panel's inline `<style>`, so it rendered unstyled, and
@@ -255,6 +352,38 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Security
 
+- **Admin field permissions leaked through filters, sort, search, has-many
+  blocks, belongs-to labels and the history (#172)**: a column the authorizer
+  refused was dropped from the list and the form, but stayed a column filter
+  (`?f_<column>=`), a sort key (`?sort=`) and a search column (`?q=`), so
+  narrowing the list read it out a character at a time; the edit screen's
+  has-many block printed the related table's refused columns and rows, the
+  history printed the before and after values of refused fields, and
+  belongs-to labels were read with no check. The panel now asks once per
+  request which columns may be read and written and uses that answer on every
+  surface; list surfaces ask with a nil `Record`. Found in the prerelease
+  hunt (item 1.2), with repros that failed on SQLite, PostgreSQL, MySQL and
+  MariaDB.
+- **`admin.PolicyAuthorizer` judged an empty record (#172)**: it passed the
+  row as a map, which `authz.PolicyFor` could not convert, so the policy was
+  called with the zero value of its type and every negative rule failed open:
+  "an editor may delete an article unless it is published" let the editor
+  delete the published one through the panel. The policy is now given the
+  record as its type, and a record of another type is refused.
+- **Admin: embedded structs are columns now, so check embedded models
+  (#172)**: a struct a model embeds without a `db` tag used to give the panel
+  no columns (an unexported one) or one named after it (an exported one), and
+  the typed record a policy was given had its fields zero. Its fields are now
+  columns, shown to anyone the authorizer lets read the resource, so an
+  existing model can gain columns on upgrade. Before upgrading, check models
+  that embed structs: put `admin:"hidden"` on the embedded field to keep its
+  fields off every screen (they still fill the typed record), or `db:"-"` to
+  keep them out of the panel entirely.
+- **Shop starter showed order secrets in the admin panel (#172)**: the order
+  screen rendered `checkout_key`, `payment_intent_id`, `receipt_claim` and
+  `payment_token`, and `checkout_key` was searchable. They are
+  `admin:"hidden"` on `shop.Order`. In an existing shop, add the tag to
+  those four fields.
 - **SaaS starter dashboard team routes (`#235`)**: `TeamDashboard` (`GET /team/{team}`) and `Settings` (`GET /team/{team}/settings`) in generated SaaS apps now require an authenticated session (`userID`) before slug lookup and enforce `Models.Teams.IsMember` (`403 Forbidden` for non-members), and `UpdateSettings` (`POST /team/{team}/settings`) enforces owner/admin role plus CSRF. Unauthenticated HTML redirects in both dashboard and billing handlers now target `/login` (matching `tjo make auth`) instead of `/auth/login` (which collided with `/auth/{provider}`). Existing apps generated from `v0.22.0` or earlier keep their own `handlers/dashboard/dashboard.go` and `handlers/billing/billing.go` (unmodified apps returned 500 on team dashboard/settings because `views/dashboard/team.html` and `settings.html` were absent, but adding those views exposes team data without a session). Patch existing SaaS apps by adding session `userID` and `Models.Teams.IsMember(ctx, team.ID, userID)` checks to `TeamDashboard` and `Settings`, adding `Models.Teams.CanManageBilling(ctx, team, userID)` to any settings mutation handler, and updating `/auth/login` redirects to `/login`.
 - **Tracing exported the query string of every request (#273)**: with
   `OTEL_ENABLED=true`, the request span carried the raw query as `http.query`,

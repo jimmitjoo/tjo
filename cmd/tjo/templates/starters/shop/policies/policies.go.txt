@@ -1,0 +1,62 @@
+// Package policies says who among the shop's staff may do what in the
+// admin panel, one policy per resource, on an authz.Gate the panel asks
+// through admin.PolicyAuthorizer.
+//
+// The roles are shop.RoleAdmin, shop.RoleSupport and shop.RoleWarehouse,
+// from SHOP_ADMIN_USER_IDS, SHOP_SUPPORT_USER_IDS and
+// SHOP_WAREHOUSE_USER_IDS. Everything not granted here is refused: an
+// ability nobody wrote down, a role nobody has, and deletes, for everyone.
+// A product that was sold must stay for its orders; unpublish it, or
+// deactivate a variant, instead.
+//
+// A question about one column (the panel's field permissions) comes with
+// authz.FieldFrom(ctx) set: "view" is reading it, "create" and "update"
+// writing it. The panel asks about columns without a record on its lists,
+// so a rule here that needs the record must refuse when it is nil.
+package policies
+
+import (
+	"context"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/authz"
+)
+
+// Register puts the shop's policies on gate, under the names the panel
+// uses: its resources, and its pages' paths.
+func Register(gate *authz.Gate) {
+	authz.PolicyFor(gate, "products", Products)
+	authz.PolicyFor(gate, "variants", Variants)
+	authz.PolicyFor(gate, "orders", Orders)
+	authz.PolicyFor(gate, "stock", Stock)
+	authz.PolicyFor(gate, "search", SearchIndex)
+	authz.PolicyFor(gate, "order-actions", OrderActions)
+}
+
+// staff is anybody with one of the panel's roles.
+func staff(actor authz.Actor) bool {
+	return actor.HasRole(shop.RoleAdmin, shop.RoleSupport, shop.RoleWarehouse)
+}
+
+// reading is the abilities that change nothing.
+func reading(ability string) bool {
+	return ability == "list" || ability == "view"
+}
+
+// Stock is the stock page: the warehouse keeps it, with the admins.
+func Stock(_ context.Context, actor authz.Actor, ability string, _ authz.Resource) bool {
+	return (reading(ability) || ability == "update") && actor.HasRole(shop.RoleAdmin, shop.RoleWarehouse)
+}
+
+// SearchIndex is the page that rebuilds the storefront's search index,
+// which follows the products: the admins'.
+func SearchIndex(_ context.Context, actor authz.Actor, ability string, _ authz.Resource) bool {
+	return (reading(ability) || ability == "update") && actor.HasRole(shop.RoleAdmin)
+}
+
+// OrderActions is the page that moves orders along. Every role opens it;
+// which actions each may take there is Orders' run: abilities.
+func OrderActions(_ context.Context, actor authz.Actor, ability string, _ authz.Resource) bool {
+	return (reading(ability) || ability == "update") && staff(actor)
+}

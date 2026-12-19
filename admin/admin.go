@@ -114,6 +114,7 @@ type Config struct {
 type Panel struct {
 	db         *sql.DB
 	dialect    database.Dialect
+	sqlite     bool
 	authorizer Authorizer
 	title      string
 	actor      func(ctx Context) string
@@ -133,6 +134,10 @@ type Panel struct {
 	// registerErr is the first registration failure, reported by Handler
 	// rather than panicking at init.
 	registerErr error
+
+	// untypedWarned holds the resources whose rows were found unreadable as
+	// their model, so that is logged once rather than once per row.
+	untypedWarned sync.Map
 }
 
 // Page is a custom screen: the half of an admin panel that is not CRUD.
@@ -191,6 +196,7 @@ func New(cfg Config) *Panel {
 	return &Panel{
 		db:         cfg.DB,
 		dialect:    database.DialectFor(cfg.Driver),
+		sqlite:     strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
 		authorizer: authorizer,
 		title:      title,
 		actor:      cfg.Actor,
