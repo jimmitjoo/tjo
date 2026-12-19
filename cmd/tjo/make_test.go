@@ -1073,7 +1073,7 @@ func TestUpdateEnvDatabaseSetsDatabaseName(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "sqlite", dbType)
 		assert.Equal(t, "demo", cfg.Config.Database.Name)
-		assert.Equal(t, "sqlite://"+filepath.Join(dir, "data", "demo"), getDSN())
+		assert.Equal(t, "sqlite://"+filepath.Join(dir, "data", "demo")+"?_pragma=busy_timeout(5000)", getDSN())
 	})
 
 	t.Run("promptForDatabase preserves shell-exported env vars", func(t *testing.T) {

@@ -171,3 +171,75 @@ func TestSQLiteWaitsForTheWriteLock(t *testing.T) {
 		}
 	}
 }
+
+// Regression (#339): OpenDB must turn on PRAGMA foreign_keys on every SQLite
+// connection so ON DELETE CASCADE and REFERENCES constraints are enforced on
+// the application's pool, while preserving an explicit foreign_keys setting in
+// the caller's DSN.
+func TestSQLiteForeignKeysAreEnforcedByOpenDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+
+	ddl, err := os.ReadFile("cmd/tjo/templates/migrations/auth_tables.sqlite.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mig, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mig.Exec(string(ddl)); err != nil {
+		t.Fatal(err)
+	}
+	mig.Close()
+
+	g := &Tjo{}
+	db, err := g.OpenDB("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var fk int
+	if err := db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatal(err)
+	}
+	if fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d on OpenDB pool, want 1", fk)
+	}
+
+	if _, err := db.Exec(`INSERT INTO users (first_name, last_name, user_active, email, password) VALUES ('a','b',1,'a@b.c','x')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO tokens (user_id, first_name, email, token_hash, expiry) VALUES (1,'a','a@b.c',x'01',CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM users WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tokens`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("deleting the user left %d token row(s); ON DELETE CASCADE did not run", n)
+	}
+
+	if _, err := db.Exec(`INSERT INTO tokens (user_id, first_name, email, token_hash, expiry) VALUES (999,'a','a@b.c',x'02',CURRENT_TIMESTAMP)`); err == nil {
+		t.Fatal("a token for a non-existent user was accepted")
+	}
+
+	// A DSN that explicitly disables foreign_keys must keep its setting.
+	offPath := filepath.Join(t.TempDir(), "off.db") + "?_pragma=foreign_keys(0)"
+	offDB, err := g.OpenDB("sqlite", offPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offDB.Close()
+	if err := offDB.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatal(err)
+	}
+	if fk != 0 {
+		t.Errorf("explicit foreign_keys(0) DSN got PRAGMA foreign_keys = %d, want 0", fk)
+	}
+}
