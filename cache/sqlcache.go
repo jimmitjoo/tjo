@@ -433,10 +433,16 @@ func (c *SQLCache) acquire(ctx context.Context, fullKey, token string, ttl time.
 
 // tryAcquireSQLLock writes the row for token, inserting it or taking over an
 // expired one in one statement, then reads it back: the lock is ours if and
-// only if the row holds our token and has not expired. The token is random,
-// so the row answers whatever the driver reported for the write, and a retry
-// after a lost answer finds our own token there. wrote reports whether the
-// write may have applied.
+// only if the row holds our token. The token is random, so the row answers
+// whatever the driver reported for the write, and a retry after a lost answer
+// finds our own token there. wrote reports whether the write may have
+// applied.
+//
+// The read-back does not look at the clock. The TTL runs from the write, as
+// the row says; another caller can take an expired row over, and then it no
+// longer holds our token. Comparing expires_at with the time of the read-back
+// instead reported a Lock whose answer came after its TTL as held by someone
+// else, with its own row left in the table (#448).
 func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, fullKey, token string, ttl time.Duration) (wrote bool, err error) {
 	now := c.clock()
 	query, args := c.lockUpsert(fullKey, token, now, now.Add(ttl))
@@ -444,19 +450,16 @@ func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, fullKey, token string,
 		return sqlerr.Transient(err), err
 	}
 
-	var (
-		owner     string
-		expiresAt time.Time
-	)
+	var owner string
 	err = c.db.QueryRowContext(ctx, c.rebind(
-		`SELECT owner, expires_at FROM tjo_cache_locks WHERE lock_key = ?`), fullKey).Scan(&owner, &expiresAt)
+		`SELECT owner FROM tjo_cache_locks WHERE lock_key = ?`), fullKey).Scan(&owner)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// Released by its holder or swept since the write: not ours.
 		return true, ErrLockNotAcquired
 	case err != nil:
 		return true, err
-	case owner != token || !expiresAt.After(c.clock()):
+	case owner != token:
 		return true, ErrLockNotAcquired
 	}
 	return true, nil
