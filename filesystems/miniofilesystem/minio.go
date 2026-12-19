@@ -121,13 +121,16 @@ func (m *Minio) List(ctx context.Context, prefix string) ([]filesystems.Listing,
 }
 
 // Delete removes the named items and nothing else.
+//
+// It never bypasses Object Lock retention. Asking for GovernanceBypass on
+// every delete let a key that may bypass (admin keys can) remove objects
+// whose owner had locked them, such as records that must be kept (#357).
+// A locked object is refused by the server, and Delete returns that error.
 func (m *Minio) Delete(ctx context.Context, items []string) error {
 	client := m.getCredentials()
 
 	for _, item := range items {
-		err := client.RemoveObject(ctx, m.Bucket, item, minio.RemoveObjectOptions{
-			GovernanceBypass: true,
-		})
+		err := client.RemoveObject(ctx, m.Bucket, item, minio.RemoveObjectOptions{})
 		if err != nil {
 			// Log error without exposing bucket details
 			slog.Error("minio: could not remove file", "file", item)
