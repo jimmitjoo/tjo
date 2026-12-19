@@ -1,6 +1,6 @@
 # Tjo Skeleton
 
-![Tjo Logo](public/images/tjo-logo.webp)
+![Tjo Logo](public/images/tjo-logo.svg)
 
 Minimal starting point for Tjo applications.
 
