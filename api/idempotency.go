@@ -552,12 +552,24 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		// side effect again. If storing fails after a cacheable side effect,
 		// keep the lock held until lockTTL expires rather than releasing it
 		// immediately.
+		//
+		// A handler whose client went away and that wrote nothing has not
+		// said whether it did its work: it may have ignored the cancellation
+		// and committed. Its lock is kept for a full TTL, as after a give-up,
+		// so a quick retry gets 409; releasing it let the retry run the side
+		// effect again (#247). One that wrote an error has said it did not
+		// finish, and is released as after a 5xx.
 		keepLock := false
 		if storable {
 			if err := c.saveRecord(resKey, record()); err != nil {
 				slog.Error("api: could not store idempotency response; retaining lock until TTL", "error", err)
 				keepLock = true
 			}
+		} else if handlerCtx.Err() != nil && !buf.wroteHdr {
+			slog.Warn("api: cancelled idempotent handler returned without a response; retaining lock until TTL",
+				"path", r.URL.Path)
+			c.reclaimLock(lk, lockKey)
+			keepLock = true
 		}
 		if !keepLock {
 			c.releaseLock(lk)
@@ -588,7 +600,7 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 func (c *idempotencyConfig) finishAfterGiveUp(lk *cache.Lock, lockKey, resKey string, storable bool, record func() *idempotencyRecord, path string, status int) {
 	held, ok := c.reclaimLock(lk, lockKey)
 	if !ok {
-		slog.Warn("api: idempotency lock renewal failed and another request holds the key; not storing the response",
+		slog.Warn("api: idempotency lock renewal failed and the lock could not be held again (another request holds it, or the store did not answer); not storing the response",
 			"path", path, "status", status)
 		return
 	}

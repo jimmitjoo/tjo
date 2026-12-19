@@ -141,7 +141,8 @@ major version is 0, breaking changes may land in a minor release.
   key. If nothing is stored, the lock is kept for a full TTL, so retries get
   409 until it expires. A handler whose client disconnected and that wrote
   nothing, or a non-2xx, no longer leaves an empty 200 or a 4xx replayed for
-  24h. Each renewal attempt gets half of the time left (at least 50ms), so
+  24h; if it wrote nothing, its lock is kept for a full TTL in the same way,
+  since it may have committed. Each renewal attempt gets half of the time left (at least 50ms), so
   one hung call leaves room for a retry, and `WithIdempotencyLockTTL` raises
   values under 1s to 1s: 2ns gave a renewal interval of 0, and the lock was
   never renewed.
