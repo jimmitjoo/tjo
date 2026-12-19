@@ -109,7 +109,7 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 		t.Fatalf("expected external Stripe checkout script public/js/billing-checkout.js: %v", err)
 	}
 
-	runGo := func(args ...string) {
+	runGo := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("go", args...)
 		cmd.Dir = appDir
@@ -118,12 +118,28 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("go %s failed: %v\n%s", strings.Join(args, " "), err, out)
 		}
+		return string(out)
 	}
 
 	runGo("build", "-o", filepath.Join(work, "demo-bin"), ".")
 	runGo("build", "./...")
 	runGo("vet", "./...")
-	runGo("test", "-race", "-count=1", "-v", "./...")
+	testOut := runGo("test", "-race", "-count=1", "-v", "./...")
+
+	// The team access and route tests (#240) skip on a project that is not on
+	// SQLite; here they must have run.
+	for _, want := range []string{
+		"--- PASS: TestTeamRoutesLookTheSameToANonMemberWhetherOrNotTheTeamExists",
+		"--- PASS: TestATeamOwnerWithoutAMembershipRowIsRefused",
+		"--- PASS: TestSaaSRoutesReachTheirHandlers",
+		"--- PASS: TestSaaSRoutesWithoutStripeKeysCloseBillingOnly",
+		"--- PASS: TestDashboardTeamRoutesRequireAuthAndMembership",
+		"--- PASS: TestBillingEndToEndThroughRouter",
+	} {
+		if !strings.Contains(testOut, want) {
+			t.Errorf("generated saas tests did not report %q", want)
+		}
+	}
 
 	// Regression (Blocker 3): a freshly scaffolded SaaS binary must run
 	// `./demo migrate` cleanly (twice!) without STRIPE_* env vars set, and
