@@ -50,7 +50,7 @@ on SQLite, PostgreSQL, MySQL and MariaDB.
      (#353). On MySQL 8, if two identities of one provider have subjects
      that differ only in trailing spaces, the conversion stops with error
      1062 and changes nothing (#444). Find the pairs with
-     `SELECT MIN(provider) AS provider, CONCAT("[", GROUP_CONCAT(subject ORDER BY subject SEPARATOR "] ["), "]") AS subjects, GROUP_CONCAT(account_id ORDER BY subject) AS accounts FROM tjo_identities GROUP BY provider COLLATE utf8mb4_bin, subject COLLATE utf8mb4_bin HAVING COUNT(*) > 1;`
+     `SELECT MIN(provider) AS provider, CONCAT('[', GROUP_CONCAT(subject ORDER BY subject SEPARATOR '] ['), ']') AS subjects, GROUP_CONCAT(account_id ORDER BY subject) AS accounts FROM tjo_identities GROUP BY provider COLLATE utf8mb4_bin, subject COLLATE utf8mb4_bin HAVING COUNT(*) > 1;`
      (use your table name if you set `WithTable`), delete one row of each
      pair with `DELETE FROM tjo_identities WHERE provider = ? AND BINARY subject = ?`,
      and run `Migrate` again. Real OIDC subjects contain no spaces;
