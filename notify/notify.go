@@ -36,6 +36,7 @@ import (
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/i18n"
+	"github.com/jimmitjoo/tjo/internal/safehttp"
 	"github.com/jimmitjoo/tjo/jobs"
 	"golang.org/x/text/language"
 )
@@ -63,8 +64,12 @@ type Notification interface {
 
 // The method a notification implements for each channel it names.
 type (
-	MailNotification     interface{ ToMail(ctx context.Context, to Recipient) tjo.MailMessage }
-	SMSNotification      interface{ ToSMS(ctx context.Context, to Recipient) string }
+	MailNotification interface {
+		ToMail(ctx context.Context, to Recipient) tjo.MailMessage
+	}
+	SMSNotification interface {
+		ToSMS(ctx context.Context, to Recipient) string
+	}
 	DatabaseNotification interface {
 		ToDatabase(ctx context.Context, to Recipient) map[string]any
 	}
@@ -95,13 +100,40 @@ type Notifier struct {
 
 const jobType = "notify.deliver"
 
+// Option configures a Notifier.
+type Option func(*options)
+
+type options struct {
+	allowPrivateURLs bool
+}
+
+// WithAllowPrivateURLs lets the webhook channel reach loopback and private
+// addresses (for local development and tests). Without it, a webhook to
+// such an address is refused.
+func WithAllowPrivateURLs() Option {
+	return func(o *options) { o.allowPrivateURLs = true }
+}
+
 // New returns a Notifier for app, using its database for the database channel
 // and its job manager for Queue.
-func New(app *tjo.Tjo) *Notifier {
+func New(app *tjo.Tjo, opts ...Option) *Notifier {
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 	n := &Notifier{
-		app:    app,
-		client: &http.Client{Timeout: 10 * time.Second},
-		types:  map[string]func() Notification{},
+		app: app,
+		// The webhook URL may come from a user, so the client is the one
+		// webhook.Outbound uses: no redirects, and no dial to a loopback,
+		// private or other non-public address unless allowed (#356).
+		client: &http.Client{
+			Timeout:       10 * time.Second,
+			Transport:     safehttp.NewTransport(nil, o.allowPrivateURLs, nil),
+			CheckRedirect: safehttp.NoRedirects,
+		},
+		types: map[string]func() Notification{},
 	}
 	if app.Data != nil && app.Data.DB.Pool != nil {
 		n.db, n.dialect = app.Data.DB.Pool, app.Config.Database.Type
