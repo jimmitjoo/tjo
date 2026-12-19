@@ -398,6 +398,12 @@ func TestInboundRedeliveryBetweenFailedRowAndJobSettle(t *testing.T) {
 	eachDB(t, func(t *testing.T, fx *dbFixture) {
 		rig := newRedeliveryRig(t, fx, true)
 		rig.start(t)
+		// Registered after the rig's own cleanup, so it runs before the
+		// worker is shut down: a test that fails before the release below
+		// does not leave Shutdown waiting out its timeout on the held Fail.
+		var once sync.Once
+		release := func() { once.Do(func() { close(rig.q.failRelease) }) }
+		t.Cleanup(release)
 
 		rig.mustSend(t, http.StatusAccepted)
 		receive(t, rig.started, "the first run to start")
@@ -413,7 +419,7 @@ func TestInboundRedeliveryBetweenFailedRowAndJobSettle(t *testing.T) {
 		rig.wantStatus(t, webhook.InboundStatusFailed)
 		rig.wantJobs(t, 1)
 
-		close(rig.q.failRelease)
+		release()
 		receive(t, rig.q.settled, "the failure to be settled")
 
 		rig.mustSend(t, http.StatusAccepted)
@@ -515,7 +521,13 @@ func TestInboundProcessingJobsCarryTheEventsUniqueKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		rig.run(t, errors.New("downstream ERP 503"))
-		rig.mustSend(t, http.StatusAccepted)
+		var rearmed struct{ ID string }
+		if err := json.Unmarshal(rig.mustSend(t, http.StatusAccepted).Body.Bytes(), &rearmed); err != nil {
+			t.Fatal(err)
+		}
+		if rearmed.ID != accepted.ID {
+			t.Fatalf("re-armed 202 id = %q, want the stored event's %q", rearmed.ID, accepted.ID)
+		}
 		rig.run(t, nil)
 
 		want := "webhook-inbound:" + accepted.ID
