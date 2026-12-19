@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -160,7 +161,7 @@ func (w *Worker) processNextJob() {
 	jobCtx, cancelJob := context.WithCancelCause(w.runCtx)
 	stopLease := w.keepLease(cancelJob, held)
 
-	err = w.processor.ProcessJob(jobCtx, job)
+	err = w.processJob(jobCtx, job)
 
 	stopLease()
 	cancelJob(nil)
@@ -187,6 +188,23 @@ func (w *Worker) processNextJob() {
 	if w.ctx.Err() == nil {
 		w.setStatus(WorkerStatusIdle)
 	}
+}
+
+// processJob is ProcessJob with a panic that escapes it made the job's
+// failure. executeJob already recovers the handler's own panics; this is for
+// the rest, ProcessJob's bookkeeping after the handler and the event
+// listeners it calls, which killed the process and left the row claimed for
+// the next instance to crash on (#350). The job's status is left as
+// ProcessJob had it, so a job whose handler succeeded is still completed.
+func (w *Worker) processJob(ctx context.Context, job *Job) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("jobs: processing a job panicked", "worker", w.id, "job", job.ID, "type", job.Type,
+				"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			err = fmt.Errorf("jobs: processing panicked: %v", r)
+		}
+	}()
+	return w.processor.ProcessJob(ctx, job)
 }
 
 // giveBack returns a job this worker holds and is not going to finish.
