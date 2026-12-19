@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -45,11 +44,14 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 	// One answer to which columns this person may read, for the cells, the
 	// sort, the filters and the search alike.
 	cols := p.columnsFor(ctx, resource, "", nil)
-	params := parseListParams(resource, r.URL.Query(), cols)
+	params := p.listParams(ctx, resource, r.URL.Query(), cols)
 
 	rows, total, err := p.list(ctx, resource, params, cols)
 	if err != nil {
-		p.fail(w, err)
+		// A filter value the column cannot hold (3000000000 for an INT on
+		// PostgreSQL) gets here too: a plain 500, the database's words in
+		// the log.
+		p.serverError(w, ctx, resource, err)
 		return
 	}
 
@@ -104,6 +106,7 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		CanWrite:  !resource.ReadOnly && p.allow(ctx, Query{Action: ActionCreate, Resource: resource.slug()}) == nil,
 		BaseURL:   p.url("r", resource.slug()),
 	}
+	page.filterScreen(p, ctx, resource, cols)
 
 	// What the bulk bar offers: delete, and each bulk action, where this
 	// person may do it to at least one row on the page. A row has a
@@ -716,25 +719,9 @@ func pageCount(total int64, perPage int) int {
 }
 
 // queryString rebuilds the list URL with one parameter changed, so paging and
-// sorting keep the filters.
+// sorting keep the search and the filters.
 func (l listPage) queryString(overrides map[string]string) string {
-	q := url.Values{}
-
-	if l.Params.Search != "" {
-		q.Set("q", l.Params.Search)
-	}
-	if l.Params.Sort != "" {
-		q.Set("sort", l.Params.Sort)
-		if l.Params.Desc {
-			q.Set("dir", "desc")
-		}
-	}
-	if l.Params.Page > 1 {
-		q.Set("page", strconv.Itoa(l.Params.Page))
-	}
-	for column, value := range l.Params.Filters {
-		q.Set("f_"+column, value)
-	}
+	q := l.Params.values()
 
 	for key, value := range overrides {
 		if value == "" {

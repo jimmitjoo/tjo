@@ -55,7 +55,9 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 	// Row actions too: their forms and questions on the record's screen,
 	// and the bulk bar, are the markup #172 added.
 	noop := func(admin.Context, string, map[string]any) error { return nil }
-	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets", RowActions: []admin.RowAction{
+	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets", Filters: []admin.Filter{
+		{Field: "name"}, {Field: "id", Kind: admin.FilterRange},
+	}, RowActions: []admin.RowAction{
 		{Name: "polish", Bulk: true, Confirm: true, Run: noop},
 		{Name: "scrap", Danger: true, Confirm: true, Question: `Scrap "it" <now>?`, Run: noop},
 	}})
@@ -72,7 +74,10 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 	assets := regexp.MustCompile(`<(?:link rel="stylesheet" href|script src)="(/admin/_static/[^"]+)"`)
 	types := map[string]string{".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
 
-	for _, path := range []string{"/admin/", "/admin/r/widgets", "/admin/r/widgets/new", "/admin/r/widgets/1"} {
+	// The list with a filter set too: its form, the filter applied and its
+	// remove link, and the notice of one ignored.
+	filtered := "/admin/r/widgets?f_name=sp&f_id.from=abc"
+	for _, path := range []string{"/admin/", "/admin/r/widgets", "/admin/r/widgets/new", "/admin/r/widgets/1", filtered} {
 		rec := fetch(path)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s: %d", path, rec.Code)
@@ -87,6 +92,9 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 		}
 		if path == "/admin/r/widgets" && !strings.Contains(body, `value="polish"`) {
 			t.Errorf("GET %s does not render the bulk action it is scanned for", path)
+		}
+		if path == filtered && (!strings.Contains(body, `class="chip"`) || !strings.Contains(body, `class="note filter-ignored"`)) {
+			t.Errorf("GET %s does not render the filters it is scanned for", path)
 		}
 		for _, v := range csphtml.Check(body) {
 			t.Errorf("GET %s violates the production CSP: %s", path, v)

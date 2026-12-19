@@ -70,16 +70,16 @@ func TestARefusedFieldIsNotAFilterSearchOrSortOracle(t *testing.T) {
 }
 
 // query() appended the filters with AND and the search fields with OrWhere
-// into one flat WHERE, so ?f_published=1&q=post was
-// "published = ? AND title LIKE ? OR body LIKE ?": the filter applied only
+// into one flat WHERE, so ?f_views=0&q=post was
+// "views = ? AND title LIKE ? OR body LIKE ?": the filter applied only
 // to the first search column and every row whose body matched came back.
 func TestSearchDoesNotOverrideFilters(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
-		seed(t, db, driver) // only "First post" is published
+		seed(t, db, driver) // only "First post" has 0 views
 
 		h := testPanel(db, driver, AllowAll).Handler("/admin")
-		if got := rowsOf(get(t, h, "/r/articles?f_published=1&q=post").Body.String()); got != 1 {
-			t.Errorf("published filter plus search returned %d rows, want 1 (the unpublished ones leaked through the OR)", got)
+		if got := rowsOf(get(t, h, "/r/articles?f_views=0&q=post").Body.String()); got != 1 {
+			t.Errorf("views filter plus search returned %d rows, want 1 (the others leaked through the OR)", got)
 		}
 	})
 }
@@ -520,19 +520,21 @@ func TestBelongsToLabelsAreJudgedByTheRelatedResource(t *testing.T) {
 func TestListParametersTakeOnlyReadableColumns(t *testing.T) {
 	r := &Resource{Model: Article{}, Table: "articles"}
 	cols := columns{read: map[string]bool{"id": true, "title": true}}
-	params := parseListParams(r, url.Values{
+	q := url.Values{
 		"sort":    {"body"},
 		"f_body":  {"x"},
 		"f_title": {"y"},
-	}, cols)
+	}
+	params := parseListParams(r, q, cols)
 	if params.Sort != "id" {
 		t.Errorf("sort = %q, want the key", params.Sort)
 	}
-	if _, ok := params.Filters["body"]; ok {
-		t.Error("a filter on an unreadable column was kept")
-	}
-	if params.Filters["title"] != "y" {
-		t.Error("a filter on a readable column was dropped")
+	p := New(Config{Authorizer: AllowAll})
+	p.Register(*r)
+	ctx := Context{Context: context.Background(), Request: httptest.NewRequest("GET", "/", nil)}
+	active, _ := r.parseFilters(q, p.filtersFor(ctx, r, cols), time.UTC)
+	if len(active) != 1 || active[0].Field != "title" || active[0].Values[0] != "y" {
+		t.Errorf("filters = %+v, want title alone", active)
 	}
 	if got := cols.search(r); len(got) != 1 || got[0].Name != "title" {
 		t.Errorf("search fields = %v, want title", got)

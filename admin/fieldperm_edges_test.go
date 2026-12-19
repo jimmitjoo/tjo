@@ -654,18 +654,22 @@ func TestTheAuditNeverRecordsAKeyTheRowDoesNotHave(t *testing.T) {
 
 // The panel's own datetime-local value ("2006-01-02T15:04", what its form
 // writes and readForm reads) is a time filter, not a value dropped as
-// unreadable.
+// unreadable: that minute, in Config.Location.
 func TestTheFormsOwnTimeFormatIsAFilter(t *testing.T) {
-	r := &Resource{Model: Article{}, Table: "articles"}
-	cols := columns{read: map[string]bool{"id": true, "published_at": true}}
-	params := parseListParams(r, url.Values{"f_published_at": {"2026-12-19T10:30"}}, cols)
-	if params.Filters["published_at"] != "2026-12-19T10:30" {
-		t.Fatalf("filters = %v: the panel's own time format was dropped", params.Filters)
+	r := &Resource{Model: Article{}, Table: "articles", Filters: []Filter{{Field: "published_at"}}}
+	active, ignored := r.parseFilters(url.Values{"f_published_at": {"2026-12-19T10:30"}}, r.filters(), time.UTC)
+	if len(active) != 1 || len(ignored) != 0 {
+		t.Fatalf("active %v, ignored %v: the panel's own time format was dropped", active, ignored)
 	}
-	f, _ := r.Field("published_at")
-	v, ok := r.filterValue(f, "2026-12-19T10:30")
-	if at, isTime := v.(time.Time); !ok || !isTime || !at.Equal(time.Date(2026, 12, 19, 10, 30, 0, 0, time.UTC)) {
-		t.Errorf("filterValue = %v, %v", v, ok)
+	a := active[0]
+	if a.From != "2026-12-19T10:30" || a.To != "2026-12-19T10:30" {
+		t.Errorf("from %q to %q", a.From, a.To)
+	}
+	if lo, ok := a.lo.(time.Time); !ok || !lo.Equal(time.Date(2026, 12, 19, 10, 30, 0, 0, time.UTC)) {
+		t.Errorf("from = %v", a.lo)
+	}
+	if hi, ok := a.hi.(time.Time); !ok || !a.hiOpen || !hi.Equal(time.Date(2026, 12, 19, 10, 31, 0, 0, time.UTC)) {
+		t.Errorf("to = %v (open %v), want the next minute, open", a.hi, a.hiOpen)
 	}
 }
 

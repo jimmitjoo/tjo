@@ -49,7 +49,6 @@ var templates = template.Must(template.New("admin").Funcs(template.FuncMap{
 		}
 		return "▴"
 	},
-	"filterValue": func(l listPage, column string) string { return l.Params.Filters[column] },
 	"pageNumbers": pageNumbers,
 	"isChecked":   func(v any) bool { return parseBool(display(v)) },
 }).ParseFS(templateFiles, "templates/*.html"))
@@ -222,6 +221,14 @@ type listPage struct {
 	Pages    int
 	CanWrite bool
 	BaseURL  string
+
+	// FilterInputs are the filter form, Chips the filters applied, and
+	// FilterNotice what was ignored of them. SortDir keeps the sort's
+	// direction on the form.
+	FilterInputs []filterInput
+	Chips        []filterChip
+	FilterNotice string
+	SortDir      string
 
 	// Selectable: some row has a checkbox, so the bulk bar is shown, with
 	// delete when CanDelete and the actions in Bulk.

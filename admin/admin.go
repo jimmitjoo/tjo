@@ -62,6 +62,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jimmitjoo/tjo/database"
 )
@@ -109,6 +110,12 @@ type Config struct {
 	//
 	// Without it the panel relies on its cross-origin protection alone.
 	CSRFToken func(*http.Request) string
+
+	// Location is the time zone a person filters dates in: a date filter
+	// ?f_created_at.to=2026-12-19 is up to the end of that day here. Nil is
+	// UTC. The list's cells are not converted: they are shown as the
+	// database returns them.
+	Location *time.Location
 }
 
 // Panel is a mounted admin.
@@ -139,6 +146,9 @@ type Panel struct {
 	// untypedWarned holds the resources whose rows were found unreadable as
 	// their model, so that is logged once rather than once per row.
 	untypedWarned sync.Map
+
+	// location is Config.Location, never nil.
+	location *time.Location
 }
 
 // Page is a custom screen: the half of an admin panel that is not CRUD.
@@ -194,7 +204,13 @@ func New(cfg Config) *Panel {
 		audit = NewAudit(cfg.DB, cfg.Driver)
 	}
 
+	location := cfg.Location
+	if location == nil {
+		location = time.UTC
+	}
+
 	return &Panel{
+		location:   location,
 		db:         cfg.DB,
 		dialect:    database.DialectFor(cfg.Driver),
 		sqlite:     strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),

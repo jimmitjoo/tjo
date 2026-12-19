@@ -29,13 +29,21 @@ type listParams struct {
 	Sort    string
 	Desc    bool
 	Search  string
-	Filters map[string]string
+
+	// Filters are the filters the request applies, in the resource's
+	// order, and Ignored the ones a value was dropped from.
+	Filters []activeFilter
+	Ignored []Filter
+
+	// PerPageAsked: the URL chose PerPage, so the links keep it.
+	PerPageAsked bool
 }
 
-// parseListParams decodes a list request for a person who may read cols.
+// parseListParams decodes a list request's page, sort and search for a
+// person who may read cols. Its filters are listParams' (Panel.listParams).
 //
-// Sort and filters take only columns in cols.read, and the search reaches
-// only the searchable ones among them (columns.search). Checking Hidden alone
+// The sort takes only a column in cols.read, and the search reaches only
+// the searchable ones among them (columns.search). Checking Hidden alone
 // is how a column the authorizer refused stayed a filter, a sort key and a
 // search column: ?f_body=a narrowing the list is the body, a letter at a
 // time.
@@ -44,8 +52,8 @@ func parseListParams(r *Resource, q url.Values, cols columns) listParams {
 		Page:    1,
 		PerPage: r.perPage(atoiOr(q.Get("per_page"), 0)),
 		Search:  strings.TrimSpace(textParam(q.Get("q"))),
-		Filters: map[string]string{},
 	}
+	p.PerPageAsked = p.PerPage != r.perPage(0)
 
 	if n := atoiOr(q.Get("page"), 1); n > 0 {
 		p.Page = n
@@ -68,21 +76,41 @@ func parseListParams(r *Resource, q url.Values, cols columns) listParams {
 		p.Desc = strings.EqualFold(dir, "desc")
 	}
 
-	// Filters arrive as f_<column>=value, and unknown or unreadable columns
-	// are dropped rather than passed through.
-	for key, values := range q {
-		column, found := strings.CutPrefix(key, "f_")
-		if !found || len(values) == 0 {
-			continue
-		}
-		if f, ok := r.Field(column); ok && cols.read[f.Name] {
-			if _, fits := r.filterValue(f, values[0]); fits {
-				p.Filters[f.Name] = values[0]
-			}
+	return p
+}
+
+// listParams decodes a list request for a person who may read cols: its
+// page, sort and search, and the filters among those this person may use
+// (filtersFor). The list, its links and the export all read one.
+func (p *Panel) listParams(ctx Context, r *Resource, q url.Values, cols columns) listParams {
+	params := parseListParams(r, q, cols)
+	params.Filters, params.Ignored = r.parseFilters(q, p.filtersFor(ctx, r, cols), p.location)
+	return params
+}
+
+// values are the list's parameters as its links carry them, canonical:
+// the search, the sort, the page and the filters.
+func (l listParams) values() url.Values {
+	q := url.Values{}
+	if l.Search != "" {
+		q.Set("q", l.Search)
+	}
+	if l.Sort != "" {
+		q.Set("sort", l.Sort)
+		if l.Desc {
+			q.Set("dir", "desc")
 		}
 	}
-
-	return p
+	if l.Page > 1 {
+		q.Set("page", strconv.Itoa(l.Page))
+	}
+	if l.PerPageAsked {
+		q.Set("per_page", strconv.Itoa(l.PerPage))
+	}
+	for _, f := range l.Filters {
+		f.values(q)
+	}
+	return q
 }
 
 // textParam is a search or filter value, or "" for one no database column
@@ -146,31 +174,39 @@ func (r *Resource) filterValue(f Field, v string) (any, bool) {
 var plainDecimal = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 
 // query builds the list query with the filters applied but no paging, so the
-// same conditions can be counted and fetched.
+// same conditions can be counted, fetched and exported.
 //
-// A text filter and the search box are WhereContainsAny: case-insensitive
-// on every database, with % and _ taken as text, and ANDed as a group. The
-// search used to be Where for its first column and OrWhere for the rest,
-// which made "filter AND a LIKE ? OR b LIKE ?" and let every row matching b
-// past the filters.
+// A contains filter and the search box are WhereContainsAny:
+// case-insensitive on every database, with %, _ and ! taken as text, and
+// ANDed as a group. The search used to be Where for its first column and
+// OrWhere for the rest, which made "filter AND a LIKE ? OR b LIKE ?" and let
+// every row matching b past the filters. Every value is bound: a choice or
+// a relation as an IN list, a boolean as a bool, a range's bounds as the
+// column's type (timeArg for a time).
 func (p *Panel) query(r *Resource, params listParams, cols columns) *database.QueryBuilder {
 	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(r.Table)
 
-	for column, value := range params.Filters {
-		field, _ := r.Field(column)
-
-		switch field.Kind {
-		case KindText, KindLongText, KindEmail, KindURL:
-			qb = qb.WhereContainsAny([]string{column}, value)
-			continue
+	for _, f := range params.Filters {
+		column := f.Field
+		switch f.Kind {
+		case FilterContains:
+			qb = qb.WhereContainsAny([]string{column}, f.Values[0])
+		case FilterBool:
+			qb = qb.Where(column, "=", f.in[0])
+		case FilterChoice, FilterRelation:
+			qb = qb.WhereIn(column, f.in)
+		case FilterRange:
+			if f.lo != nil {
+				qb = qb.Where(column, ">=", p.bindArg(f.lo))
+			}
+			if f.hi != nil {
+				op := "<="
+				if f.hiOpen {
+					op = "<"
+				}
+				qb = qb.Where(column, op, p.bindArg(f.hi))
+			}
 		}
-		bound, _ := r.filterValue(field, value)
-		if _, isTime := bound.(time.Time); isTime && p.sqlite {
-			// SQLite keeps a time as the text it was written as, and
-			// compares text: the value as typed, as before.
-			bound = value
-		}
-		qb = qb.Where(column, "=", bound)
 	}
 
 	if params.Search != "" {
