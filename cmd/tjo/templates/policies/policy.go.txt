@@ -14,11 +14,13 @@ type $POLICYNAME$Policy struct{}
 
 // Can evaluates whether actor may perform ability on subject.
 //
-// Replace authz.Resource with your domain model type (for example
-// models.$POLICYNAME$) once you have one; admin panel resource checks still
-// route here via "$POLICYRESOURCE$", with the record read into that type. Use
-// *models.$POLICYNAME$ to be told a question without a record (a list, a
-// create: nil) from one about a record. A record of any other type is
+// Replace authz.Resource with a POINTER to your domain model type (for
+// example *models.$POLICYNAME$) once you have one: the admin panel passes
+// *models.$POLICYNAME$, read from the row, and nil for a question without a
+// record (a list, a create). Admin panel resource checks still route here
+// via "$POLICYRESOURCE$". A value type (models.$POLICYNAME$) is given the
+// zero value on a list, so a rule such as "not if it is published" allows
+// the column on every row of the list. A record of any other type is
 // refused before Can is called.
 func (p $POLICYNAME$Policy) Can(ctx context.Context, actor authz.Actor, ability string, subject authz.Resource) bool {
 	// A question about one column (the admin panel's field permissions) is
@@ -47,9 +49,9 @@ func (p $POLICYNAME$Policy) Can(ctx context.Context, actor authz.Actor, ability 
 // request, and uses the answer on every screen: a column refused here is
 // not shown, filtered, sorted, searched or accepted from a form.
 //
-// Lists ask without a record (subject.Record is nil), so a rule that
-// depends on the record must return false there; the column then shows on
-// the edit screen only. For example:
+// Lists ask without a record (subject.Record is nil, or the *model is nil
+// once Can takes one), so a rule that depends on the record must return
+// false there; the column then shows on the edit screen only. For example:
 //
 //	if field == "email" && actor.HasRole("warehouse") {
 //		return false

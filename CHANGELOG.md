@@ -129,12 +129,18 @@ major version is 0, breaking changes may land in a minor release.
   letter case: one group, `(LOWER(a) LIKE LOWER(?) ESCAPE '!' OR ...)`, ANDed
   with the rest of the query, with the needle's `%`, `_` and `!` matching
   themselves. No columns match no rows. Tested on SQLite, PostgreSQL, MySQL
-  and MariaDB; SQLite's `LOWER` folds ASCII only.
+  and MariaDB; SQLite's `LOWER` folds ASCII only, and MySQL's and MariaDB's
+  default collations ignore accents as well as case.
+- **`database.QueryBuilder.InsertGetKey` (#172)**: `InsertGetKey(ctx, key,
+  data)` is `InsertGetID` for an integer key with another name (`RETURNING
+  <key>` on PostgreSQL, `LastInsertId` elsewhere). `InsertGetID` is
+  `InsertGetKey(ctx, "id", data)`.
 - **A `Field` hook in `tjo make policy` (#172)**: the generated policy's `Can`
   asks `Field(ctx, actor, ability, field, subject)` first when the question is
   about one column (`authz.FieldFrom(ctx)`), and `Field` allows every column
   until the application says otherwise. Its comment states the admin panel's
-  contract: lists ask without a record.
+  contract: lists ask without a record, and the panel passes `*Model`, so a
+  policy taking the model takes a pointer to it.
 - **Shop starter staff roles (#172)**: the admin panel's staff come from
   `SHOP_ADMIN_USER_IDS`, `SHOP_SUPPORT_USER_IDS` and `SHOP_WAREHOUSE_USER_IDS`
   (an id in two lists stops the app), and a generated `policies` package says
@@ -161,14 +167,25 @@ major version is 0, breaking changes may land in a minor release.
 - **`authz.PolicyFor` refuses a `Resource` whose `Record` is not its type
   (#172)**: it used to call the policy with the zero value of the type.
   `Resource` without a `Record` is still passed the zero value; register the
-  policy for `*T` to be given `nil` there. `authz.Resource` gains `Row`.
+  policy for `*T` to be given `nil` there. `authz.Resource` gains `Row`, and
+  a policy for `map[string]any` is given it when the `Record` is a struct, so
+  an admin policy written for the map the panel used to pass keeps working
+  (without this, its list answered 200 and every record 403). A policy for
+  `*T` given a `T` is given a pointer to a copy.
 - **`admin.PolicyAuthorizer` passes the typed record (#172)**:
   `authz.Resource.Record` is now a pointer to a value of the resource's
   `Model`, filled from the row by `db` tag (`admin.Query.Model`), and the row
   as a map moved to `Resource.Row`. A policy for `authz.Resource` that read
   `Record.(map[string]any)` reads `Row` instead. A row that cannot fill the
   model (a column missing, a value that does not fit) is passed as the map,
-  which a typed policy refuses, and is logged once per resource.
+  which a typed policy refuses, and is logged once per resource with the
+  column and the types, never the value. The panel passes `*Model`: register
+  admin policies for the pointer, since a policy for the value type is given
+  the zero value on a list and a record-dependent column rule then allows
+  the column on every row. Structs the model embeds without a `db` tag are
+  read as their fields, as Go promotes them, in the panel's columns and in
+  the typed record (an embedded struct's fields used to be no columns at
+  all, or its name one).
 - **Admin: has-many blocks and belongs-to labels follow the related resource
   (#172)**: when a registered resource matches the related table, its
   `ActionList`, its per-row `ActionView` and its column permissions decide
@@ -206,7 +223,12 @@ major version is 0, breaking changes may land in a minor release.
 - **Admin audit on PostgreSQL recorded creates with an empty record id
   (#172)**: the id came from `sql.Result.LastInsertId`, which pgx does not
   implement, so `Audit.For` never found a created record's entry (E7). An
-  integer `id` key now comes back from `InsertGetID`.
+  integer key the database generates now comes back from `InsertGetKey`,
+  whatever it is named.
+- **Admin list on PostgreSQL answered 500 to odd query values (#172)**: a NUL
+  byte or invalid UTF-8 in `?q=` or `?f_<column>=`, or a filter value its
+  column cannot be compared with (`?f_views=abc`), is now dropped like a
+  filter on an unknown column, on every database.
 - **The admin package's tests run on MySQL and MariaDB (#172)** as well as
   SQLite and PostgreSQL, with `TJO_TEST_MYSQL_DSN` and `TJO_TEST_MARIADB_DSN`.
 - **Admin panel and ops dashboard under the production CSP (#253)**: with

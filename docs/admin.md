@@ -157,15 +157,29 @@ authz.PolicyFor(gate, "articles", func(ctx context.Context, a authz.Actor, abili
 })
 ```
 
-Register the policy for `*Model` to tell a question without a record (a list,
-a create, a column on a list: `nil`) from a record whose fields are zero.
+**The panel passes `*Model`. Register the policy for `*Model`, not `Model`.**
+Only a pointer tells a question without a record (a list, a create, a column
+on a list: `nil`) from a record whose fields are zero. A policy for the value
+type still works for single records, but on a list it is given the zero
+`Model`: a column rule such as "views is secret on published articles" sees
+an unpublished article there and allows the column on every row of the list,
+the published ones included. `authz.PolicyFor` takes either way round (a `T`
+for a `*T` policy, a `*T` for a `T` one).
 
 The row must fill the model: a column the model names that the row lacks, or a
 value that does not fit its field, leaves `Model` nil, and `PolicyAuthorizer`
 then passes the map, which `authz.PolicyFor` refuses. That is logged once per
-resource. Until this release `PolicyFor` judged the zero value of the type
-instead, and a rule such as "not if it is published" allowed the published
-one.
+resource, with the column and the two types and never the value. Until this
+release `PolicyFor` judged the zero value of the type instead, and a rule such
+as "not if it is published" allowed the published one.
+
+A struct the model embeds without a `db` tag is read as its fields, as Go
+promotes them: they are the panel's columns and they are filled in the typed
+record. An embedded `*struct` the panel cannot allocate (an unexported one)
+is a row that cannot fill the model, not a record with those fields zero.
+
+A policy registered for `map[string]any`, which is what `PolicyAuthorizer`
+passed before, is given `Resource.Row`.
 
 ## Search and filters
 
@@ -180,9 +194,17 @@ column filters match one column. Both are
   one limit: SQLite's `LOWER` folds ASCII only, so on SQLite `Å` and `å` are
   different letters;
 - `%`, `_` and `!` in what was typed match themselves, not any text;
+- on MySQL and MariaDB the column's collation decides the rest, and the
+  default ones (`utf8mb4_0900_ai_ci`, `utf8mb4_general_ci`) ignore accents
+  too: `a` finds `å`, `o` finds `ö`. PostgreSQL and SQLite do not;
 - a search with no searchable column this person may read matches nothing.
 
 Number, boolean, select and belongs-to filters match the value exactly.
+
+A search or filter value no column can hold (a NUL byte, invalid UTF-8) is
+dropped, and so is a filter value its column cannot be compared with (`abc`
+for a number or a time), like a filter on a column the resource does not
+have. PostgreSQL refuses each of them, and a hand-edited URL was a 500.
 
 ## Configuring a resource
 
