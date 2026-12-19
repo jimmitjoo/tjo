@@ -58,7 +58,11 @@ for another mode). `PerOrder: true` rounds once per rate over the whole
 order instead. The two can differ by an öre per line. Three 10-öre items at
 25 % carry 9 öre of VAT rounded per line and 8 rounded per order. Choose the
 one your accounting uses. With `PerOrder`, each line's VAT is a share, and
-the shares sum to the order's VAT.
+the shares sum to the order's VAT. They are shared by largest remainder: each
+line gets its exact VAT rounded down, and the öre still missing go one each
+to the lines that rounding took the most from. So every line is within an öre
+of its own exact VAT and never on the other side of zero, and one article's
+price excluding VAT differs by at most an öre between lines.
 
 Whatever the options, `Net + VAT = Gross` on every line, every rate and the
 order, and the lines add up to the totals. A receipt never disagrees with
