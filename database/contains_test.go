@@ -228,7 +228,8 @@ func TestInsertReturningOnEveryDatabase(t *testing.T) {
 
 		var got any
 		err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_codes").InsertReturning(ctx, "num", &got, map[string]any{"name": "x"})
-		if strings.HasSuffix(t.Name(), "/mysql") {
+		// MySQL, with and without clientFoundRows; MariaDB has RETURNING.
+		if strings.Contains(t.Name(), "/mysql") {
 			if err == nil {
 				t.Fatalf("MySQL has no RETURNING, and InsertReturning gave %v", got)
 			}
