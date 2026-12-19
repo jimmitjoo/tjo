@@ -46,15 +46,10 @@ type claim struct {
 
 // tjoClaims maps a feature row to the fact that settles it.
 //
-// Not every Tjo row is here. "Asset Pipeline" is true because the skeleton
-// repository ships a Tailwind build, and this test cannot see another
-// repository -- so it stays prose, marked as such in the file. A check that
-// reached across repositories would be a check that fails for reasons having
-// nothing to do with the change under test.
-//
-// Every entry is a row this repository can contradict. Adding a capability
-// without updating its row fails here, which is the whole point: #90 will add
-// pprof, and the "PPROF | No" row below is what will notice.
+// Every entry is a row this repository can contradict (including Asset Pipeline
+// via the embedded skeleton in cmd/tjo/skeleton). Adding a capability without
+// updating its row fails here, which is the whole point: #90 added pprof, and
+// the "PPROF | No" row is what noticed.
 var tjoClaims = map[string]claim{
 	"gRPC":                           {find: never},
 	"OpenAPI generation":             {find: sourceContains("api/openapi.go", "func OpenAPI(")},
@@ -81,6 +76,7 @@ var tjoClaims = map[string]claim{
 	"Vector search in query builder": {find: sourceContains("database/vector.go", "func (qb *QueryBuilder) Nearest(")},
 	"MCP server":                     {find: fileExists("cmd/tjo/mcp.go"), count: countMCPTools},
 	"Template Engine":                {find: sourceContains("render/render.go", `"html/template"`)},
+	"Asset Pipeline":                 {find: fileExists("cmd/tjo/skeleton/tailwind.config.js")},
 	"Hot Reload":                     {find: sourceContains("cmd/tjo/main.go", `arg2 == "--watch"`)},
 	"WebDAV":                         {find: never},
 	"OpenTelemetry":                  {find: fileExists("otel/module.go")},
@@ -153,6 +149,54 @@ func TestTheFileListsTheRowsThisTestChecks(t *testing.T) {
 	for feature := range listed {
 		t.Errorf("the file says %q is checked and nothing checks it", feature)
 	}
+}
+
+// Every row of a Markdown table must have as many cells as its header.
+// When GoFr, GoFrame and Encore were added to the table headers, the Overview
+// and Compression rows kept their old cell count and rendered short.
+func TestTablesHaveConsistentColumnCounts(t *testing.T) {
+	lines := strings.Split(comparison(t), "\n")
+	inFence := false
+	headerCols := 0
+	headerLine := 0
+
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+			headerCols = 0
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if !strings.HasPrefix(line, "|") {
+			headerCols = 0
+			continue
+		}
+		cols := countMarkdownCells(line)
+		if headerCols == 0 {
+			headerCols = cols
+			headerLine = i + 1
+			continue
+		}
+		if cols != headerCols {
+			t.Errorf("%s:%d: row has %d cells, header at line %d has %d (%s)",
+				comparisonFile, i+1, cols, headerLine, headerCols, line)
+		}
+	}
+}
+
+func countMarkdownCells(line string) int {
+	trimmed := strings.TrimPrefix(line, "|")
+	trimmed = strings.TrimSuffix(trimmed, "|")
+	count := 1
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '|' && (i == 0 || trimmed[i-1] != '\\') {
+			count++
+		}
+	}
+	return count
 }
 
 // tjoRows parses the feature tables and returns the Tjo column.

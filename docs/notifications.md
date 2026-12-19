@@ -56,8 +56,9 @@ not the language of the request that caused the notification.
 first; `n.MarkRead(ctx, recipientID, id)` marks one read, and only the
 recipient's own.
 
-Signed webhook delivery with a delivery log is #158; until then the webhook
-channel is a plain POST with a ten-second timeout.
+The notification webhook channel sends a plain POST with a ten-second timeout.
+For HMAC-signed webhook delivery with retries and a persistent delivery log,
+use `webhook.Outbound` (see [docs/webhooks.md](webhooks.md)).
 
 **Webhook addresses.** A webhook URL often comes from a user (an endpoint a
 customer configures), so the channel guards it the way `webhook.Outbound`

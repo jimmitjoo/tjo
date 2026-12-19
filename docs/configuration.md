@@ -504,20 +504,17 @@ OTEL_SAMPLE_RATIO=0.1
 
 ---
 
-## Environment-Specific Files
+## Environment-Specific Configuration
 
-You can use different `.env` files for different environments:
-
-```
-.env           # Default, loaded always
-.env.local     # Local overrides (git-ignored)
-.env.test      # Test environment
-.env.production # Production (use with caution)
-```
+`Tjo.New(rootPath)` loads only `<rootPath>/.env` when it exists (and skips
+reading `.env` altogether if `Tjo.Env` is set). It does **not** automatically
+load `.env.local`, `.env.test`, or `.env.production`.
 
 `.env` is optional. When it is missing, the process environment is the whole
-configuration, which is what systemd units and containers provide. `New` reads
-`.env` if it is there and creates nothing.
+configuration, which is what systemd units, containers, and CI provide. `New`
+reads `.env` if it is there and creates nothing. To switch configuration by
+environment, set variables in the process environment, populate `Tjo.Env`, or
+load your own file before calling `New`.
 
 ## Running From the Binary
 
