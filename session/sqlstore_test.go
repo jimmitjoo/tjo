@@ -4,14 +4,11 @@ import (
 	"bytes"
 	"database/sql"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
@@ -188,104 +185,84 @@ func TestSQLStoreSweepLogsError(t *testing.T) {
 	}
 }
 
+// sessionTables is the sessions table each server's scs store expects, and
+// the DBType that picks that store. SQLite has no store of its own.
+var sessionTables = map[testdb.Kind]struct{ dbType, ddl string }{
+	testdb.KindPostgres: {"postgres", `CREATE TABLE IF NOT EXISTS sessions (
+		token TEXT PRIMARY KEY,
+		data BYTEA NOT NULL,
+		expiry TIMESTAMPTZ NOT NULL
+	)`},
+	testdb.KindMySQL: {"mysql", `CREATE TABLE IF NOT EXISTS sessions (
+		token CHAR(43) PRIMARY KEY,
+		data BLOB NOT NULL,
+		expiry TIMESTAMP(6) NOT NULL
+	)`},
+}
+
 // TestSQLStoreIntegration exercises Commit, Find, Delete, All, expired cleanup,
-// and Stop against real PostgreSQL and MySQL instances when their test DSNs are
-// configured (as in CI).
+// and Stop against every server testdb.ForEach gives.
 func TestSQLStoreIntegration(t *testing.T) {
-	cases := []struct {
-		name   string
-		envVar string
-		driver string
-		dbType string
-		ddl    string
-	}{
-		{
-			name:   "postgres",
-			envVar: "TJO_TEST_POSTGRES_DSN",
-			driver: "pgx",
-			dbType: "postgres",
-			ddl: `CREATE TABLE IF NOT EXISTS sessions (
-				token TEXT PRIMARY KEY,
-				data BYTEA NOT NULL,
-				expiry TIMESTAMPTZ NOT NULL
-			)`,
-		},
-		{
-			name:   "mysql",
-			envVar: "TJO_TEST_MYSQL_DSN",
-			driver: "mysql",
-			dbType: "mysql",
-			ddl: `CREATE TABLE IF NOT EXISTS sessions (
-				token CHAR(43) PRIMARY KEY,
-				data BLOB NOT NULL,
-				expiry TIMESTAMP(6) NOT NULL
-			)`,
-		},
-	}
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		tc, ok := sessionTables[e.Kind]
+		if !ok {
+			t.Skip("SESSION_TYPE=database has no SQLite store")
+		}
+		db := e.Open(t)
+		if _, err := db.Exec(tc.ddl); err != nil {
+			t.Fatalf("create sessions table: %v", err)
+		}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dsn := os.Getenv(tc.envVar)
-			if dsn == "" {
-				t.Skipf("%s is not set", tc.envVar)
-			}
+		s := &Session{
+			CookieLifetime: "60",
+			CookieName:     "tjo",
+			SessionType:    "database",
+			DBType:         tc.dbType,
+			DBPool:         db,
+		}
+		mgr, err := s.InitSession()
+		if err != nil {
+			t.Fatalf("InitSession: %v", err)
+		}
+		defer Stop(mgr)
 
-			db := testdb.Open(t, tc.driver, dsn)
-			if _, err := db.Exec(tc.ddl); err != nil {
-				t.Fatalf("create sessions table: %v", err)
-			}
+		if err := mgr.Store.Commit("live-tok", []byte("payload"), time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("Commit live: %v", err)
+		}
+		if err := mgr.Store.Commit("stale-tok", []byte("old"), time.Now().Add(-time.Minute)); err != nil {
+			t.Fatalf("Commit stale: %v", err)
+		}
 
-			s := &Session{
-				CookieLifetime: "60",
-				CookieName:     "tjo",
-				SessionType:    "database",
-				DBType:         tc.dbType,
-				DBPool:         db,
-			}
-			mgr, err := s.InitSession()
-			if err != nil {
-				t.Fatalf("InitSession: %v", err)
-			}
-			defer Stop(mgr)
+		data, found, err := mgr.Store.Find("live-tok")
+		if err != nil || !found || string(data) != "payload" {
+			t.Fatalf("Find(live-tok) = (%q, %v, %v), want (payload, true, nil)", data, found, err)
+		}
+		if _, found, err := mgr.Store.Find("stale-tok"); err != nil || found {
+			t.Fatalf("Find(stale-tok) = (found=%v, err=%v), want (false, nil)", found, err)
+		}
 
-			if err := mgr.Store.Commit("live-tok", []byte("payload"), time.Now().Add(time.Hour)); err != nil {
-				t.Fatalf("Commit live: %v", err)
-			}
-			if err := mgr.Store.Commit("stale-tok", []byte("old"), time.Now().Add(-time.Minute)); err != nil {
-				t.Fatalf("Commit stale: %v", err)
-			}
+		// Trigger the cleanup query directly so we do not wait 5 minutes.
+		store, ok := mgr.Store.(*sqlStore)
+		if !ok {
+			t.Fatalf("store has type %T, want *sqlStore", mgr.Store)
+		}
+		if _, err := db.Exec(store.deleteSQL); err != nil {
+			t.Fatalf("delete expired sessions: %v", err)
+		}
 
-			data, found, err := mgr.Store.Find("live-tok")
-			if err != nil || !found || string(data) != "payload" {
-				t.Fatalf("Find(live-tok) = (%q, %v, %v), want (payload, true, nil)", data, found, err)
-			}
-			if _, found, err := mgr.Store.Find("stale-tok"); err != nil || found {
-				t.Fatalf("Find(stale-tok) = (found=%v, err=%v), want (false, nil)", found, err)
-			}
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM sessions").Scan(&count); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("remaining sessions = %d, want 1 (live-tok only)", count)
+		}
 
-			// Trigger the cleanup query directly so we do not wait 5 minutes.
-			store, ok := mgr.Store.(*sqlStore)
-			if !ok {
-				t.Fatalf("store has type %T, want *sqlStore", mgr.Store)
-			}
-			if _, err := db.Exec(store.deleteSQL); err != nil {
-				t.Fatalf("delete expired sessions: %v", err)
-			}
-
-			var count int
-			if err := db.QueryRow("SELECT COUNT(*) FROM sessions").Scan(&count); err != nil {
-				t.Fatalf("count sessions: %v", err)
-			}
-			if count != 1 {
-				t.Errorf("remaining sessions = %d, want 1 (live-tok only)", count)
-			}
-
-			if err := mgr.Store.Delete("live-tok"); err != nil {
-				t.Fatalf("Delete: %v", err)
-			}
-			if _, found, err := mgr.Store.Find("live-tok"); err != nil || found {
-				t.Errorf("Find after Delete = (found=%v, err=%v), want (false, nil)", found, err)
-			}
-		})
-	}
+		if err := mgr.Store.Delete("live-tok"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if _, found, err := mgr.Store.Find("live-tok"); err != nil || found {
+			t.Errorf("Find after Delete = (found=%v, err=%v), want (false, nil)", found, err)
+		}
+	})
 }
