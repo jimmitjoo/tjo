@@ -194,7 +194,10 @@ func LoadFrom(lookup func(key string) (string, bool)) (*Config, error) {
 	// Cookie config
 	cfg.Cookie.Name = s.def("COOKIE_NAME", "tjo_session")
 	cfg.Cookie.Lifetime = s.int("COOKIE_LIFETIME", 1440) // 24 hours default
-	cfg.Cookie.Persist = s.bool("COOKIE_PERSISTS", true)
+	// COOKIE_PERSIST is the spelling the .env template and the documentation
+	// teach; COOKIE_PERSISTS is what this used to read and what existing .env
+	// files hold, so it stays a fallback (issue #338).
+	cfg.Cookie.Persist = s.boolWithLegacy("COOKIE_PERSIST", "COOKIE_PERSISTS", true)
 	cfg.Cookie.Secure = s.bool("COOKIE_SECURE", true)
 	cfg.Cookie.Domain = s.get("COOKIE_DOMAIN")
 
@@ -425,6 +428,15 @@ func (s *source) bool(key string, defaultVal bool) bool {
 		return defaultVal
 	}
 	return b
+}
+
+// boolWithLegacy reads key, or legacyKey when key is unset: legacyKey is an
+// old spelling that existing .env files still hold and must keep working.
+func (s *source) boolWithLegacy(key, legacyKey string, defaultVal bool) bool {
+	if val := s.get(key); val != "" {
+		return s.bool(key, defaultVal)
+	}
+	return s.bool(legacyKey, defaultVal)
 }
 
 func (s *source) int(key string, defaultVal int) int {

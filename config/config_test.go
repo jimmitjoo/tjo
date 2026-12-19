@@ -126,6 +126,39 @@ func TestEmptyKeyIsRefusedOutsideDebug(t *testing.T) {
 	})
 }
 
+// TestCookiePersistSpellings covers issue #338. Config read COOKIE_PERSISTS
+// while the .env template and the documentation teach COOKIE_PERSIST, so a
+// project following its own template with COOKIE_PERSIST=false silently ran
+// with persistence on. The documented spelling now wins; the old one stays a
+// fallback for existing apps whose .env holds it.
+func TestCookiePersistSpellings(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{name: "documented spelling false", env: map[string]string{"COOKIE_PERSIST": "false"}, want: false},
+		{name: "documented spelling true", env: map[string]string{"COOKIE_PERSIST": "true"}, want: true},
+		{name: "legacy spelling false", env: map[string]string{"COOKIE_PERSISTS": "false"}, want: false},
+		{name: "documented spelling wins over legacy", env: map[string]string{"COOKIE_PERSIST": "true", "COOKIE_PERSISTS": "false"}, want: true},
+		{name: "default when unset", env: nil, want: true},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, tt.env)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Cookie.Persist != tt.want {
+				t.Errorf("Cookie.Persist = %v, want %v", cfg.Cookie.Persist, tt.want)
+			}
+		})
+	}
+}
+
 // TestBothOTelMetricsSpellingsEnableMetrics: the framework read
 // OTEL_ENABLE_METRICS and the otel module OTEL_METRICS_ENABLED, which the
 // module's documentation taught. Now that the module takes what .env holds from
