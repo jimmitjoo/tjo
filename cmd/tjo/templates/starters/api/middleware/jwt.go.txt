@@ -2,11 +2,18 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+// MinJWTSecretLength is the minimum byte length required for HMAC-SHA256 JWT
+// signing keys. Anything shorter (including empty) causes the API to fail
+// closed with 503 rather than falling back to a public secret.
+const MinJWTSecretLength = 32
 
 type Claims struct {
 	UserID int    `json:"user_id"`
@@ -14,36 +21,79 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
-// JWTAuth middleware validates JWT tokens
+type claimsContextKey struct{}
+
+// WithClaims returns a copy of ctx carrying the authenticated JWT claims.
+func WithClaims(ctx context.Context, claims *Claims) context.Context {
+	return context.WithValue(ctx, claimsContextKey{}, claims)
+}
+
+// ClaimsFromContext retrieves the authenticated JWT claims stored by JWTAuth.
+func ClaimsFromContext(ctx context.Context) (*Claims, bool) {
+	claims, ok := ctx.Value(claimsContextKey{}).(*Claims)
+	return claims, ok && claims != nil
+}
+
+// RequireJWTSecret fails closed with 503 Service Unavailable whenever
+// JWT_SECRET is unset or shorter than MinJWTSecretLength. Mounting it ahead of
+// the API routes lets the application still boot while refusing every API
+// request until a real signing key is configured.
+func RequireJWTSecret(jwtSecret string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(jwtSecret) < MinJWTSecretLength {
+				writeJSONError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// JWTAuth middleware validates HS256 bearer JWT tokens and attaches the parsed
+// claims to the request context.
 func JWTAuth(jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHeader := r.Header.Get("Authorization")
-			if authHeader == "" {
-				http.Error(w, `{"error": "Missing authorization header"}`, http.StatusUnauthorized)
+			if len(jwtSecret) < MinJWTSecretLength {
+				writeJSONError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
 				return
 			}
 
-			parts := strings.Split(authHeader, " ")
-			if len(parts) != 2 || parts[0] != "Bearer" {
-				http.Error(w, `{"error": "Invalid authorization header format"}`, http.StatusUnauthorized)
+			authHeader := r.Header.Get("Authorization")
+			if authHeader == "" {
+				writeJSONError(w, http.StatusUnauthorized, "Missing authorization header")
+				return
+			}
+
+			parts := strings.SplitN(authHeader, " ", 2)
+			if len(parts) != 2 || parts[0] != "Bearer" || strings.TrimSpace(parts[1]) == "" {
+				writeJSONError(w, http.StatusUnauthorized, "Invalid authorization header format")
 				return
 			}
 
 			tokenString := parts[1]
 			claims := &Claims{}
 
-			token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-				return []byte(jwtSecret), nil
-			})
+			token, err := jwt.ParseWithClaims(
+				tokenString,
+				claims,
+				func(token *jwt.Token) (any, error) {
+					if token.Method == nil || token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+						return nil, errors.New("unexpected signing method")
+					}
+					return []byte(jwtSecret), nil
+				},
+				jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+				jwt.WithExpirationRequired(),
+			)
 
-			if err != nil || !token.Valid {
-				http.Error(w, `{"error": "Invalid or expired token"}`, http.StatusUnauthorized)
+			if err != nil || token == nil || !token.Valid || claims.UserID <= 0 {
+				writeJSONError(w, http.StatusUnauthorized, "Invalid or expired token")
 				return
 			}
 
-			// Add claims to context
-			ctx := context.WithValue(r.Context(), "claims", claims)
+			ctx := WithClaims(r.Context(), claims)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -61,29 +111,48 @@ func RateLimit(requestsPerMinute int) func(http.Handler) http.Handler {
 	}
 }
 
-// CORS middleware adds CORS headers for API access
+// CORS middleware adds CORS headers for API access from the configured
+// allowlist. An empty list denies all cross-origin access. A literal "*"
+// entry sends Access-Control-Allow-Origin: * without reflecting Origin and
+// without credentials. Vary: Origin is always included so shared caches do not
+// mix responses across origins.
 func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
+	wildcard := false
+	allowedSet := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		o = strings.TrimSpace(o)
+		if o == "" {
+			continue
+		}
+		if o == "*" {
+			wildcard = true
+			continue
+		}
+		allowedSet[o] = struct{}{}
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			origin := r.Header.Get("Origin")
+			ensureVaryOrigin(w.Header())
 
-			// Check if origin is allowed
-			allowed := false
-			for _, o := range allowedOrigins {
-				if o == "*" || o == origin {
-					allowed = true
-					break
+			origin := r.Header.Get("Origin")
+			var allowOrigin string
+			if wildcard {
+				allowOrigin = "*"
+			} else if origin != "" {
+				if _, ok := allowedSet[origin]; ok {
+					allowOrigin = origin
 				}
 			}
 
-			if allowed {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
+			if allowOrigin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 				w.Header().Set("Access-Control-Max-Age", "86400")
 			}
 
-			if r.Method == "OPTIONS" {
+			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -91,4 +160,22 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func ensureVaryOrigin(h http.Header) {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "Origin") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Origin")
+}
+
+func writeJSONError(w http.ResponseWriter, code int, message string) {
+	body, _ := json.Marshal(map[string]string{"error": message})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
 }

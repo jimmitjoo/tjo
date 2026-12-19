@@ -4,12 +4,14 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	v1 "${APP_NAME}/handlers/api/v1"
 	"${APP_NAME}/middleware"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo/api"
+	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/validate"
 )
 
@@ -27,14 +29,14 @@ var loginOp = api.Op{
 	Tags:     []string{"auth"},
 	Request:  v1.LoginRequest{},
 	Response: v1.LoginResponse{},
-	Errors:   []int{http.StatusBadRequest, http.StatusUnauthorized},
+	Errors:   []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusServiceUnavailable},
 }
 
 var refreshOp = api.Op{
 	Summary:  "Exchange a token for a fresh one",
 	Tags:     []string{"auth"},
 	Response: v1.LoginResponse{},
-	Errors:   []int{http.StatusUnauthorized},
+	Errors:   []int{http.StatusUnauthorized, http.StatusServiceUnavailable},
 }
 
 // apiInfo is the document's metadata.
@@ -44,20 +46,33 @@ var apiInfo = api.Info{
 	Description: "Generated from the routes this application registers.",
 }
 
-// apiRoutes sets up API routes with versioning
-func apiRoutes(mux *chi.Mux) {
+// apiRoutes sets up API routes with versioning.
+//
+// JWT_SECRET must be at least 32 bytes. Without a valid secret, the routes are
+// still registered (so the application boots and OpenAPI inspection works),
+// while RequireJWTSecret answers 503 to every request under /api/v1 instead of
+// falling back to a public key.
+func apiRoutes(mux *chi.Mux, accounts auth.AccountStore) {
 	jwtSecret := os.Getenv("JWT_SECRET")
-	if jwtSecret == "" {
-		jwtSecret = "your-secret-key-change-in-production"
+	if len(jwtSecret) < middleware.MinJWTSecretLength {
+		log.Printf("api: JWT_SECRET is unset or shorter than %d bytes; /api/v1 routes will answer 503 until it is set", middleware.MinJWTSecretLength)
 	}
 
-	authHandler := &v1.AuthHandler{JWTSecret: jwtSecret}
+	allowedOrigins := parseAllowedOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))
+
+	authHandler := &v1.AuthHandler{
+		JWTSecret: jwtSecret,
+		Accounts:  accounts,
+	}
 	resourceHandler := &v1.ResourceHandler{}
 
 	// API v1 routes
 	mux.Route("/api/v1", func(r chi.Router) {
-		// CORS for API
-		r.Use(middleware.CORS([]string{"*"}))
+		// CORS for API, read from CORS_ALLOWED_ORIGINS.
+		r.Use(middleware.CORS(allowedOrigins))
+
+		// Fail closed until JWT_SECRET is configured with at least 32 bytes.
+		r.Use(middleware.RequireJWTSecret(jwtSecret))
 
 		// Public routes.
 		//
@@ -78,13 +93,23 @@ func apiRoutes(mux *chi.Mux) {
 
 	// The OpenAPI document is deliberately not mounted.
 	//
-	// It is a map of the attack surface -- every path, every parameter, every
-	// field name -- so publishing it is a decision rather than a default, the
-	// same rule the ops dashboard follows. Uncomment this behind whatever
+	// It is a map of the attack surface: every path, every parameter, every
+	// field name. Publishing it is a decision rather than a default, the same
+	// rule the ops dashboard follows. Uncomment this behind whatever
 	// authorisation the rest of your admin surface uses, or serve it only when
 	// DEBUG is set:
 	//
 	//	mux.Method("GET", "/openapi.json", openAPIDocument(mux))
+}
+
+func parseAllowedOrigins(raw string) []string {
+	var origins []string
+	for _, entry := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			origins = append(origins, trimmed)
+		}
+	}
+	return origins
 }
 
 // openAPIDocument builds the handler that serves the document.
