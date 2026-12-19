@@ -228,6 +228,7 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestNobodySeesAnOrdersSecrets",
 		"--- PASS: TestTheWarehouseMayNotChangeAPrice",
 		"--- PASS: TestEveryAdminScreenPassesTheCSPScanForEveryRole",
+		"--- PASS: TestEveryRoleGetsOnlyWhatItsPolicyAllows",
 		"--- PASS: TestStaffRolesComeFromTheirOwnLists",
 	} {
 		if !strings.Contains(out, want) {

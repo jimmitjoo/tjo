@@ -1013,3 +1013,123 @@ func TestEveryAdminScreenPassesTheCSPScanForEveryRole(t *testing.T) {
 		}
 	}
 }
+
+// Every role against every admin screen and write, through the router: what
+// each role may do is the policies package, and this walks all of it, so a
+// rule that is loosened anywhere fails here. Outsiders (a signed-in
+// customer) get nothing; nobody deletes or writes an order through its
+// resource; only an admin edits a product or rebuilds the search index;
+// support does not keep the stock; and each order action is refused to the
+// roles it is not for.
+func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	order := addOrder(t, a.Shop, "order-one", "zed@kund.example", 10000)
+	addOrder(t, a.Shop, "order-two", "ada@kund.example", 20000)
+
+	status := func(pid string) string {
+		var s string
+		a.Shop.DB.QueryRow("SELECT status FROM orders WHERE public_id = ?", pid).Scan(&s)
+		return s
+	}
+	roles := map[string]int{"admin": testAdminID, "support": testSupportID, "warehouse": testWarehouseID, "customer": testCustomerID}
+
+	screens := []string{
+		"/admin/",
+		"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/r/products/new",
+		"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/r/variants/new",
+		"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order), "/admin/r/orders/new",
+		"/admin/p/stock", "/admin/p/search", "/admin/p/order-actions",
+		"/admin/r/orders?q=KUND", "/admin/r/orders?q=zed%40", "/admin/r/orders?f_email=zed", "/admin/r/orders?f_EMAIL=zed",
+		"/admin/r/orders?sort=email&dir=asc", "/admin/r/orders?q=SECRET", "/admin/r/orders?q=ck-",
+	}
+	for _, who := range []string{"admin", "support", "warehouse", "customer"} {
+		login(t, app, roles[who])
+		for _, path := range screens {
+			res := app.Get(path)
+			body := res.Body.String()
+			if strings.Contains(body, "-SECRET") {
+				t.Errorf("%s: %s shows an order secret", who, path)
+			}
+			if who == "warehouse" && strings.Contains(body, "kund.example") {
+				t.Errorf("warehouse: %s shows an email", path)
+			}
+			if who == "warehouse" && strings.Contains(path, "zed") && strings.Contains(body, "order-one") && !strings.Contains(body, "order-two") {
+				t.Errorf("warehouse: %s searched or filtered by the email", path)
+			}
+			if who == "customer" && res.Code == http.StatusOK {
+				t.Errorf("customer: %s = 200", path)
+			}
+		}
+
+		// Deletes, single and bulk, for every resource.
+		for _, del := range []struct {
+			path string
+			form url.Values
+		}{
+			{fmt.Sprintf("/admin/r/products/%d/delete", f.mug), url.Values{}},
+			{fmt.Sprintf("/admin/r/variants/%d/delete", f.mugBlue), url.Values{}},
+			{fmt.Sprintf("/admin/r/orders/%d/delete", order), url.Values{}},
+			{"/admin/r/products/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mug, 10)}}},
+			{"/admin/r/variants/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}},
+			{"/admin/r/orders/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(order, 10)}}},
+		} {
+			if res := app.Post(del.path, del.form); res.Code == http.StatusSeeOther {
+				t.Errorf("%s: POST %s = 303", who, del.path)
+			}
+		}
+		for table, id := range map[string]int64{"products": f.mug, "product_variants": f.mugBlue, "orders": order} {
+			var n int
+			a.Shop.DB.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE id = ?", id).Scan(&n)
+			if n != 1 {
+				t.Fatalf("%s deleted from %s", who, table)
+			}
+		}
+
+		// An order is written by its actions only, never through the resource.
+		if res := app.Post(fmt.Sprintf("/admin/r/orders/%d", order), url.Values{"status": {"refunded"}}); res.Code == http.StatusSeeOther {
+			t.Errorf("%s: order update = 303", who)
+		}
+
+		// A product is an admin's.
+		res := app.Post(fmt.Sprintf("/admin/r/products/%d", f.mug), url.Values{"name": {"Product mug"}, "slug": {"mug"}, "description": {"About mug"}, "vat_category": {"standard"}, "published": {"on"}})
+		if who != "admin" && res.Code == http.StatusSeeOther {
+			t.Errorf("%s may update a product", who)
+		}
+
+		// The stock is the admin's and the warehouse's; the search index the
+		// admin's.
+		res = app.Post("/admin/p/stock", url.Values{})
+		if (who == "support" || who == "customer") && res.Code == http.StatusSeeOther {
+			t.Errorf("%s may post the stock page", who)
+		}
+		res = app.Post("/admin/p/search", url.Values{})
+		if who != "admin" && res.Code == http.StatusSeeOther {
+			t.Errorf("%s may rebuild the search index", who)
+		}
+	}
+
+	// Order actions a role is not for, posted by hand.
+	for _, c := range []struct{ who, do string }{
+		{"warehouse", "refund"}, {"warehouse", "cancel"}, {"warehouse", "receipt"},
+		{"support", "refund"}, {"support", "fulfil"},
+		{"customer", "cancel"}, {"customer", "fulfil"},
+	} {
+		login(t, app, roles[c.who])
+		before := status("order-two")
+		res := app.Post("/admin/p/order-actions", url.Values{"order": {"order-two"}, "do": {c.do}})
+		loc := res.Header().Get("Location")
+		if status("order-two") != before {
+			t.Errorf("%s %s changed the order: %s -> %s", c.who, c.do, before, status("order-two"))
+		}
+		if c.who != "customer" && !strings.Contains(loc, "may+not") {
+			t.Errorf("%s %s was not refused by role: %d %s", c.who, c.do, res.Code, loc)
+		}
+		if c.who == "customer" && res.Code == http.StatusSeeOther {
+			t.Errorf("customer %s = 303", c.do)
+		}
+		if strings.Contains(loc, "kund") {
+			t.Errorf("the redirect carries the email: %s", loc)
+		}
+	}
+}
