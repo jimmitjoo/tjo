@@ -62,8 +62,10 @@ func MailFromEnv(getenv func(string) string, debug bool, appMailer tjo.Mailer, d
 	return &fromMailer{next: appMailer, from: strings.TrimSpace(getenv("MAIL_FROM_ADDRESS")), name: strings.TrimSpace(getenv("MAIL_FROM_NAME"))}, nil
 }
 
-// fromMailer sets the sender, which the email module's SMTP path does not
-// fill in by itself (#272).
+// fromMailer sets the sender from MAIL_FROM_ADDRESS and MAIL_FROM_NAME. The
+// email module fills an empty From itself since the framework's #272 (before
+// that, not over SMTP), but appMailer is any tjo.Mailer the application
+// registers, and receipts must not go out without a sender.
 type fromMailer struct {
 	next       tjo.Mailer
 	from, name string
