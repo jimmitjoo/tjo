@@ -321,3 +321,73 @@ func TestGateConcurrentUseRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A named policy given a Resource whose Record is not its type used to be
+// handed the zero value of the type, so every rule that says no for some
+// records ("not if it is published") said yes. It is refused instead: a
+// policy cannot judge a record it was not given.
+func TestPolicyForRefusesARecordOfAnotherType(t *testing.T) {
+	gate := authz.New()
+	var judged []testOrder
+	authz.PolicyFor(gate, "orders", func(_ context.Context, actor authz.Actor, ability string, o testOrder) bool {
+		judged = append(judged, o)
+		return actor.HasRole("member") && !o.Public
+	})
+	ctx := authz.WithActor(context.Background(), authz.Actor{ID: "alice", Role: "member"})
+
+	public := testOrder{ID: "ord-1", Public: true}
+	for name, record := range map[string]any{
+		"a map":           map[string]any{"ID": "ord-1", "Public": true},
+		"another struct":  struct{ Public bool }{true},
+		"a nil typed map": map[string]any(nil),
+		"a string":        "ord-1",
+	} {
+		judged = nil
+		if gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: record}) {
+			t.Errorf("a Record that is %s was allowed", name)
+		}
+		if len(judged) != 0 {
+			t.Errorf("a Record that is %s was judged as %+v", name, judged)
+		}
+	}
+
+	// The record's own type, by value and by pointer, is judged.
+	if gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: public}) {
+		t.Error("the public order was allowed")
+	}
+	if gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: &public}) {
+		t.Error("the public order, by pointer, was allowed")
+	}
+	if !gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: testOrder{ID: "ord-2"}}) {
+		t.Error("a private order was refused")
+	}
+
+	// No record at all is the collection-level question, judged with the
+	// zero value as before.
+	if !gate.Allows(ctx, "list", authz.Resource{Name: "orders"}) {
+		t.Error("the collection-level question was refused")
+	}
+}
+
+// A policy registered for *T is given nil for a collection-level question,
+// which is how a field rule that depends on the record tells "no record"
+// from a record whose fields are zero.
+func TestPolicyForAPointerTypeGetsNilWithoutARecord(t *testing.T) {
+	gate := authz.New()
+	var got []*testOrder
+	authz.PolicyFor(gate, "orders", func(_ context.Context, _ authz.Actor, _ string, o *testOrder) bool {
+		got = append(got, o)
+		return o != nil && o.Public
+	})
+	ctx := authz.WithActor(context.Background(), authz.Actor{ID: "alice"})
+
+	if gate.Allows(ctx, "view", authz.Resource{Name: "orders", Field: "email"}) {
+		t.Error("the column without a record was allowed")
+	}
+	if !gate.Allows(ctx, "view", authz.Resource{Name: "orders", Field: "email", Record: &testOrder{Public: true}}) {
+		t.Error("the column of a public order was refused")
+	}
+	if len(got) != 2 || got[0] != nil || got[1] == nil {
+		t.Errorf("the policy was given %v, want nil and then the order", got)
+	}
+}

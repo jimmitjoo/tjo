@@ -68,10 +68,18 @@ func (a Actor) HasScope(scope string) bool {
 // Resource identifies a named resource when checking collection-level abilities
 // (such as "list" or "create" before a struct exists) or when bridging from
 // generic callers such as the admin panel.
+//
+// Field names one column when the question is about it (the admin panel's
+// field permissions); a policy reads it with FieldFrom. Record is the record
+// the question is about, as the policy's own type: the admin panel fills it
+// with a value of its resource's Model, read from the row. Nil means no
+// record (a list, a create, a column for any record). Row is the same record
+// as the panel read it, column by column, for a policy that is not typed.
 type Resource struct {
 	Name   string
 	Field  string
 	Record any
+	Row    map[string]any
 }
 
 // Rule decides whether actor may perform a named gate ability on subject.
@@ -151,8 +159,16 @@ func (g *Gate) Define(ability string, rule Rule) {
 // PolicyFor registers one typed policy for subjects of Go type T (matching
 // both T and non-nil *T). When name is non-empty, Resource{Name: name} checks
 // (such as collection-level checks and admin panel queries) also route to this
-// policy, passing Resource.Record as T when it matches or the zero T otherwise
-// (with Resource.Field available via FieldFrom(ctx)).
+// policy, with Resource.Field available via FieldFrom(ctx):
+//
+//   - a T is passed the Resource itself;
+//   - a Resource whose Record is a T (or *T) is passed the Record;
+//   - a Resource with no Record is passed the zero T: the collection-level
+//     question. Register the policy for *T to be told this apart from a
+//     record, since the zero *T is nil;
+//   - a Resource whose Record is anything else is refused without calling
+//     fn. This used to pass the zero T, and a rule such as "not if it is
+//     published" then judged an empty record and allowed it.
 //
 // Panics if gate or fn is nil.
 func PolicyFor[T any](gate *Gate, name string, fn func(ctx context.Context, actor Actor, ability string, subject T) bool) {
@@ -187,6 +203,10 @@ func PolicyFor[T any](gate *Gate, name string, fn func(ctx context.Context, acto
 					if val, ok := unwrapTyped[T](res.Record); ok {
 						return fn(ctx, actor, ability, val)
 					}
+					// A record this policy cannot read is not a record
+					// without fields: judging the zero T would let every
+					// rule that refuses some records allow this one.
+					return false
 				}
 				var zero T
 				return fn(ctx, actor, ability, zero)
