@@ -476,6 +476,14 @@ func TestPlaceOrderFoldsOnlyASCIILetters(t *testing.T) {
 	if a, b := customer("EVA@Example.com"), customer("eva@example.com"); a != b {
 		t.Error("ASCII letters in another case are two customers")
 	}
+	// Every ASCII capital, A and Z too, is folded.
+	alphabet := customer("ABCDEFGHIJKLMNOPQRSTUVWXYZ@x.com")
+	if got := stored(alphabet); got != "abcdefghijklmnopqrstuvwxyz@x.com" {
+		t.Errorf("the alphabet is stored as %q, want it lower-cased", got)
+	}
+	if customer("abcdefghijklmnopqrstuvwxyz@x.com") != alphabet {
+		t.Error("the alphabet in lower case is another customer")
+	}
 	for _, pair := range [][2]string{
 		{"kim@example.com", "\u212Aim@example.com"}, // the Kelvin sign
 		{"ida@example.com", "\u0130DA@example.com"}, // a dotted capital I

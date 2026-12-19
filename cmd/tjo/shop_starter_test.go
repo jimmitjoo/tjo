@@ -430,7 +430,9 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 			// customer, and É and é, ß and ss, or the Kelvin sign and K are
 			// two, on every database.
 			emails := []string{"Kim@Example.com", "kim@example.com", "ada@example.com",
-				"\u00c9VA@example.com", "\u00e9va@example.com", "stra\u00dfe@example.de", "strasse@example.de", "\u212Aim@example.com"}
+				"\u00c9VA@example.com", "\u00e9va@example.com", "stra\u00dfe@example.de", "strasse@example.de", "\u212Aim@example.com",
+				// Every ASCII capital, A and Z too, is folded.
+				"ABCDEFGHIJKLMNOPQRSTUVWXYZ@x.com"}
 			foldASCII := func(s string) string {
 				b := []byte(s)
 				for i, c := range b {
