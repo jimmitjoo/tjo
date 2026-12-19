@@ -379,6 +379,11 @@ func (p *Panel) related(ctx Context, parent *Resource, h HasMany, id string) (bl
 	}
 
 	cols := p.columnsFor(ctx, rel, "", nil)
+	// The block says which rows point at this record, and that is their
+	// foreign key: no block for someone who may not read it.
+	if !cols.read[h.ForeignKey] {
+		return block, false, nil
+	}
 	var fields []Field
 	if len(h.Columns) > 0 {
 		for _, c := range h.Columns {
@@ -477,6 +482,11 @@ func formatted(f Field, v any) string {
 	return display(v)
 }
 
+// maxReturnLength caps a return parameter: a resource name and a key fit
+// in it many times over, and a longer one is no return at all rather than
+// a Location header of whatever length a link chose.
+const maxReturnLength = 512
+
 // returnTo is where a form goes back to: the record its return parameter
 // names, as "<resource>/<id>", or "" for none.
 //
@@ -489,6 +499,9 @@ func formatted(f Field, v any) string {
 // page's best friend, and the panel's login is worth phishing for.
 func (p *Panel) returnTo(r *http.Request) (target, param string) {
 	raw := r.URL.Query().Get("return")
+	if len(raw) > maxReturnLength {
+		return "", ""
+	}
 	name, id, found := strings.Cut(raw, "/")
 	if !found || id == "" || id == "." || id == ".." || textParam(id) == "" ||
 		strings.ContainsAny(id, "/\\%") || strings.ContainsFunc(id, func(c rune) bool { return c < 0x20 || c == 0x7f }) {

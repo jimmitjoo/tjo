@@ -348,6 +348,8 @@ HasMany: []admin.HasMany{{
 With a registered related resource, the block is that resource's:
 
 - it needs `ActionList` on it, or there is no block;
+- it needs the foreign key to be readable, or there is no block: the block says
+  which rows point at this record, and that is the foreign key;
 - its columns are the ones it lets this person read;
 - its rows are the ones it lets them view, and each links to its own screen.
 
@@ -355,8 +357,10 @@ The rows are ordered before `Limit` cuts them: by `OrderBy`, or by the related
 key, descending (the newest first). `OrderBy` on a column the person may not
 read is not used, and the key, descending, is. For a table that is not a
 registered resource there is no default order; set `OrderBy`. A relation that
-names a resource the panel does not have, an `OrderBy` that resource lacks, or
-`Add` without a registered resource is an error from `Err` and `Handler`.
+names a resource the panel does not have, an `OrderBy` that resource lacks, an
+`OrderBy` named like a credential (`password`, `token`, `secret` and the like,
+which are never shown either), or `Add` without a registered resource is an
+error from `Err` and `Handler`.
 
 **`Add`** shows an "Add &lt;singular&gt;" button to someone who may create the
 related resource and write its foreign key. It opens
@@ -369,9 +373,12 @@ related resource and write its foreign key. It opens
 - **`return`** sends the save, and the form's back and cancel links, to that
   record. It is read as a registered resource and an id, and the panel builds
   the URL itself. Anything else is ignored and the save goes to the list as
-  usual: another host, `//`, `..`, an unknown resource, or a `/`, `\` or `%`
-  in the id. A redirect that goes wherever a link says is a phishing page's
-  best friend.
+  usual: another host, `//`, `..`, an unknown resource, a `/`, `\`, `%` or
+  control character in the id, or a `return` longer than 512 bytes. A
+  redirect that goes wherever a link says is a phishing page's best friend.
+  Each row of a has-many block links with a `return` too, so the edit screen
+  it opens saves, and deletes, back to the record the block is on (a delete
+  that returned to the record it deleted goes to the list).
 
 Has-many is a list with links, not an inline formset: rows are created and
 edited on their own screens.

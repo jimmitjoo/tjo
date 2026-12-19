@@ -135,7 +135,8 @@ type HasMany struct {
 	// descending: the newest first. A column the person may not read is not
 	// used (the key, descending, is), because an order is a little of the
 	// column too. For a table that is not a registered resource there is no
-	// default: say OrderBy.
+	// default: say OrderBy. A column named like a credential (password,
+	// token, secret and the like) is refused at registration.
 	OrderBy string
 	Desc    bool
 
@@ -640,6 +641,12 @@ func (r *Resource) validate() error {
 	for _, h := range r.HasMany {
 		if !safeIdentifier(h.Table) || !safeIdentifier(h.ForeignKey) || (h.OrderBy != "" && !safeIdentifier(h.OrderBy)) {
 			return fmt.Errorf("admin: has-many on %q names an unusable identifier", r.Table)
+		}
+		// A credential is never shown, so it is never the order either: an
+		// order is a little of the column, and for a table the panel does
+		// not know there is no rule to ask.
+		if sensitiveColumns[h.OrderBy] {
+			return fmt.Errorf("admin: has-many on %q is ordered by %q, a column that is never shown", r.Table, h.OrderBy)
 		}
 		for _, c := range h.Columns {
 			if !safeIdentifier(c) {

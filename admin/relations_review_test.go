@@ -102,3 +102,102 @@ func TestTheDeleteFormAfterAReturnDeletes(t *testing.T) {
 		}
 	})
 }
+
+// A has-many block says which rows point at this record, which is its
+// foreign key column: shown only to someone who may read that column.
+func TestHasManyNeedsTheForeignKeyToBeReadable(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		p := New(Config{DB: db, Driver: driver, Authorizer: denyWhen(func(q Query) bool {
+			return q.Resource == "articles" && q.Field == "author_id"
+		})})
+		p.Register(
+			Resource{Model: Article{}, Table: "articles"},
+			Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{
+				Table: "articles", Resource: "articles", ForeignKey: "author_id", Columns: []string{"id", "title"},
+			}}},
+		)
+		h := p.Handler("/admin")
+		if strings.Contains(get(t, h, "/r/articles/1").Body.String(), `id="author_id"`) {
+			t.Fatal("setup: author_id should be refused on the article")
+		}
+		if body := get(t, h, "/r/authors/1").Body.String(); strings.Contains(body, "First post") {
+			t.Error("the block shows the articles although articles.author_id may not be read")
+		}
+	})
+}
+
+// A has-many is not ordered by a column it may not show: a hidden one or
+// one refused for any record falls back to the key, and a credential-named
+// OrderBy is refused at registration (for a table the panel does not know,
+// it would be ordered by and never shown).
+func TestHasManyIsNeverOrderedByAColumnItCannotShow(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		mustExec(t, db, `UPDATE articles SET secret = 'b' WHERE id = 1`)
+		mustExec(t, db, `UPDATE articles SET secret = 'c' WHERE id = 2`)
+		mustExec(t, db, `UPDATE articles SET secret = 'a' WHERE id = 3`)
+
+		order := func(body string) string {
+			var out []string
+			for _, m := range regexp.MustCompile(`(First|Second|Third) post`).FindAllStringSubmatch(body, -1) {
+				out = append(out, m[1])
+			}
+			return strings.Join(out, ",")
+		}
+		build := func(h HasMany, a Authorizer) http.Handler {
+			p := New(Config{DB: db, Driver: driver, Authorizer: a})
+			p.Register(Resource{Model: Article{}, Table: "articles"}, Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{h}})
+			if err := p.Err(); err != nil {
+				t.Fatal(err)
+			}
+			return p.Handler("/admin")
+		}
+
+		bodyRefusedOnNil := denyWhen(func(q Query) bool { return q.Resource == "articles" && q.Field == "body" && q.Record == nil })
+		if got := order(get(t, build(HasMany{Table: "articles", Resource: "articles", ForeignKey: "author_id", Columns: []string{"title"}, OrderBy: "body"}, bodyRefusedOnNil), "/r/authors/1").Body.String()); got != "Third,Second,First" {
+			t.Errorf("OrderBy a column refused for any record: order %s", got)
+		}
+
+		for _, registered := range []bool{true, false} {
+			p := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+			if registered {
+				p.Register(Resource{Model: Article{}, Table: "articles"})
+			}
+			p.Register(Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{Table: "articles", ForeignKey: "author_id", Columns: []string{"title"}, OrderBy: "secret"}}})
+			if p.Err() == nil {
+				t.Errorf("registered %v: OrderBy secret is accepted", registered)
+			}
+		}
+	})
+}
+
+// The id in return is path-escaped: a ? or # in it is part of the id, not
+// a query or fragment of the redirect. A control character, or a return
+// longer than the cap, is no return at all.
+func TestReturnEscapesTheIDAndRefusesTheOdd(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		h := testPanel(db, driver, AllowAll).Handler("/admin")
+		for raw, want := range map[string]string{
+			"authors/1?x=y":                         "/admin/r/authors/1%3Fx=y",
+			"authors/1#top":                         "/admin/r/authors/1%23top",
+			"authors/a b":                           "/admin/r/authors/a%20b",
+			"authors/1\t":                           "/admin/r/articles",
+			"authors/1\r\nSet-Cookie: x=1":          "/admin/r/articles",
+			"authors/1\x7f":                         "/admin/r/articles",
+			"authors/" + strings.Repeat("9", 600):   "/admin/r/articles",
+			"authors/" + strings.Repeat("9", 70000): "/admin/r/articles",
+		} {
+			out := post(t, h, "/r/articles?return="+url.QueryEscape(raw), url.Values{"title": {"R"}, "author_id": {"1"}})
+			if loc := out.Header().Get("Location"); loc != want {
+				t.Errorf("return=%.20q (%d bytes) went to %q, want %q", raw, len(raw), loc, want)
+			}
+		}
+		// Just under the cap is a return.
+		ok := "authors/" + strings.Repeat("9", maxReturnLength-len("authors/"))
+		if loc := post(t, h, "/r/articles?return="+url.QueryEscape(ok), url.Values{"title": {"R"}, "author_id": {"1"}}).Header().Get("Location"); loc != "/admin/r/"+ok {
+			t.Errorf("a return of exactly maxReturnLength bytes went to %.40q", loc)
+		}
+	})
+}
