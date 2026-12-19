@@ -15,6 +15,10 @@ Fixes #(issue number)
 - [ ] Refactoring (no functional changes)
 - [ ] Test improvement
 
+## Design (money, locks, state or third-party calls only)
+
+Invariants, what happens when an answer is lost, on restart and on two concurrent calls. See AGENTS.md.
+
 ## Changes Made
 
 - Change 1
@@ -44,6 +48,7 @@ Describe the tests you ran to verify your changes:
 - [ ] My commits have clear, descriptive messages
 - [ ] I have rebased on the latest `main` branch
 - [ ] If AI tools helped, I have named them below, and I have built and run the tests myself
+- [ ] I have gone through the failure checklist in AGENTS.md
 
 ## Screenshots (if applicable)
 
