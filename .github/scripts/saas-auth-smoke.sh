@@ -14,6 +14,11 @@ log="$work/app.log"
 bin="$work/saas-auth-app"
 pid=""
 
+# Bound every HTTP probe so a wedged server fails fast instead of hanging CI.
+curl() {
+  command curl --connect-timeout 5 --max-time 15 "$@"
+}
+
 cleanup() {
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true

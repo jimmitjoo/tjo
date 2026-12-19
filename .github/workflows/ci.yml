@@ -284,6 +284,7 @@ jobs:
   scaffold:
     name: scaffold ${{ matrix.template }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false

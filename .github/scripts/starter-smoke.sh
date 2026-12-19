@@ -14,6 +14,12 @@ work=$(mktemp -d)
 log="$work/app.log"
 pid=""
 
+# Bound every HTTP probe so a server that accepts connections but never answers
+# fails fast instead of hanging the CI job until GitHub's 360-minute limit.
+curl() {
+  command curl --connect-timeout 5 --max-time 15 "$@"
+}
+
 cleanup() {
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
