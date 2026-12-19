@@ -139,7 +139,7 @@ point of re-checking.
 | **GitHub Stars** | New | 89.7k | 32.9k | 41.1k | 8.4k | 32.5k | 13.2k | 25.5k | 20.7k | 13.3k | 12.9k |
 | **Type** | Full-stack | Minimalist | Minimalist | Minimalist | Full-stack | Full-stack | Full-stack | Feature-rich | Microservice | Full-stack | Infra-from-code |
 | **Philosophy** | Laravel for Go | Express for Go | Balanced | Express for Go | Rails for Go | Django for Go | Play for Go | All-in-one | Observability-first | Batteries-included | Declarative cloud |
-| **Go Version** | 1.26+ | 1.20+ | 1.18+ | 1.25+ | Latest 2 | 1.20+ | 1.18+ | 1.20+ | 1.22+ | 1.20+ | 1.21+ |
+| **Go Version** | 1.26+ | 1.20+ | 1.18+ | 1.25+ | Latest 2 | 1.20+ | 1.18+ | 1.20+ | 1.27.0 | 1.25.0 | 1.27.4 |
 | **HTTP Engine** | net/http (Chi) | net/http | net/http | fasthttp | net/http | net/http | net/http | net/http | net/http | net/http | net/http (httprouter) |
 | **Last push** | Active | 2026-12-14 | 2026-12-12 | 2026-12-18 | 2026-03-21 | 2026-12-14 | **2023-10-28** | 2026-12-01 | 2026-12-18 | 2026-12-16 | 2026-12-18 |
 

@@ -158,7 +158,8 @@ tx.Commit() // Transaction span ends here
 | `QueryRow` | `db.query_row` | db.system, db.statement |
 | `Exec` | `db.insert/update/delete` | db.system, db.statement, db.rows_affected |
 | `Begin/Commit/Rollback` | `db.transaction` | db.transaction.status |
-| `tx.Query` / `tx.Exec` | `db.tx.query`, `db.tx.insert/update/delete` | db.system, db.statement, db.operation |
+| `tx.Query` | `db.tx.query` | db.system, db.statement |
+| `tx.Exec` | `db.tx.insert/update/delete` | db.system, db.statement, db.operation |
 | `Prepare` | `db.prepare` | db.statement |
 
 ---
