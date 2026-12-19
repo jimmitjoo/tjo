@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
@@ -87,25 +88,41 @@ func eachDB(t *testing.T, fn func(t *testing.T, fx *dbFixture)) {
 		})
 	}
 
-	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
-		t.Run("mysql", func(t *testing.T) {
-			db, err := sql.Open("mysql", testdb.MySQL(t, dsn))
-			if err != nil {
-				t.Fatal(err)
+	for _, server := range []struct{ name, env string }{
+		{"mysql", "TJO_TEST_MYSQL_DSN"},
+		{"mariadb", "TJO_TEST_MARIADB_DSN"},
+	} {
+		dsn := os.Getenv(server.env)
+		if dsn == "" {
+			continue
+		}
+		// clientFoundRows=true makes MySQL count a row an upsert found but did
+		// not change as affected, so a decision taken from a row count can
+		// hold in one mode and not the other (AGENTS.md item 2, #439).
+		for _, foundRows := range []bool{false, true} {
+			name := server.name
+			if foundRows {
+				name += "-foundrows"
 			}
-			run(t, db, jobs.DialectMySQL)
-		})
+			t.Run(name, func(t *testing.T) {
+				db, err := sql.Open("mysql", mysqlDSN(t, testdb.MySQL(t, dsn), foundRows))
+				if err != nil {
+					t.Fatal(err)
+				}
+				run(t, db, jobs.DialectMySQL)
+			})
+		}
 	}
+}
 
-	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
-		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", testdb.MySQL(t, dsn))
-			if err != nil {
-				t.Fatal(err)
-			}
-			run(t, db, jobs.DialectMySQL)
-		})
+func mysqlDSN(t *testing.T, dsn string, foundRows bool) string {
+	t.Helper()
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
+	cfg.ClientFoundRows = foundRows
+	return cfg.FormatDSN()
 }
 
 func waitUntil(t *testing.T, desc string, cond func() bool) {
