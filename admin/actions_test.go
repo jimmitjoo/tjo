@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1299,6 +1300,65 @@ func TestAFormThatCannotBeReadIsABadRequest(t *testing.T) {
 		}
 		if got := featured.got(); len(got) != 0 {
 			t.Errorf("Run got %q", got)
+		}
+	})
+}
+
+// Every way PostgreSQL refuses a key's value is a record that does not
+// exist: invalid input (22P02), out of range for the type (22003), and for
+// a time key a malformed (22007) or impossible (22008) time.
+func TestEveryKeyTheDatabaseRefusesIs404(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles"},
+			Resource{Model: Article{}, Table: "articles", Name: "dated", PrimaryKey: "created_at"},
+			Resource{Model: Author{}, Table: "authors"})
+		h := panel.Handler("/admin")
+		for _, path := range []string{
+			"/r/articles/abc",                  // 22P02
+			"/r/articles/99999999999999999999", // 22003
+			"/r/dated/not-a-time",              // 22007
+			"/r/dated/2026-13-45",              // 22008
+		} {
+			res := get(t, h, path)
+			if res.Code != http.StatusNotFound || strings.TrimSpace(res.Body.String()) != "404 page not found" {
+				t.Errorf("GET %s = %d %q, want a plain 404", path, res.Code, strings.TrimSpace(res.Body.String()))
+			}
+		}
+	})
+}
+
+// A multipart body cut short is a form that cannot be read: 400, and
+// nothing saved.
+func TestATruncatedMultipartIsABadRequest(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		if driver != "sqlite" {
+			t.Skip("no database question")
+		}
+		seed(t, db, driver)
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles"}, Resource{Model: Author{}, Table: "authors"})
+		h := panel.Handler("/admin")
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("title", "Cut short")
+		_ = mw.WriteField("body", strings.Repeat("x", 4096))
+		_ = mw.Close()
+		cut := body.Bytes()[:body.Len()/2]
+		for _, path := range []string{"/r/articles/2", "/r/articles"} {
+			r := httptest.NewRequest("POST", path, bytes.NewReader(cut))
+			r.Header.Set("Content-Type", mw.FormDataContentType())
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, r)
+			if res.Code != http.StatusBadRequest || strings.TrimSpace(res.Body.String()) != "400 bad request" {
+				t.Errorf("POST %s with a truncated multipart = %d %q, want a plain 400", path, res.Code, strings.TrimSpace(res.Body.String()))
+			}
+		}
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM articles WHERE title = 'Cut short'`).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%d articles saved from a truncated form (%v)", n, err)
 		}
 	})
 }
