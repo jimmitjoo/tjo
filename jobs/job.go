@@ -10,13 +10,13 @@ import (
 type JobStatus string
 
 const (
-	JobStatusPending    JobStatus = "pending"
-	JobStatusRunning    JobStatus = "running"
-	JobStatusCompleted  JobStatus = "completed"
-	JobStatusFailed     JobStatus = "failed"
-	JobStatusRetrying   JobStatus = "retrying"
-	JobStatusCancelled  JobStatus = "cancelled"
-	JobStatusScheduled  JobStatus = "scheduled"
+	JobStatusPending   JobStatus = "pending"
+	JobStatusRunning   JobStatus = "running"
+	JobStatusCompleted JobStatus = "completed"
+	JobStatusFailed    JobStatus = "failed"
+	JobStatusRetrying  JobStatus = "retrying"
+	JobStatusCancelled JobStatus = "cancelled"
+	JobStatusScheduled JobStatus = "scheduled"
 )
 
 type Priority int
@@ -196,11 +196,11 @@ func (j *Job) IsReady() bool {
 	if j.Status != JobStatusPending && j.Status != JobStatusScheduled {
 		return false
 	}
-	
+
 	if j.ScheduledAt != nil {
 		return time.Now().After(*j.ScheduledAt)
 	}
-	
+
 	return j.Status == JobStatusPending
 }
 
@@ -208,14 +208,14 @@ func (j *Job) Duration() time.Duration {
 	if j.StartedAt == nil {
 		return 0
 	}
-	
+
 	endTime := time.Now()
 	if j.CompletedAt != nil {
 		endTime = *j.CompletedAt
 	} else if j.FailedAt != nil {
 		endTime = *j.FailedAt
 	}
-	
+
 	return endTime.Sub(*j.StartedAt)
 }
 
@@ -237,12 +237,12 @@ func (j *Job) GetPayloadString(key string) (string, error) {
 	if !exists {
 		return "", fmt.Errorf("key %s not found in payload", key)
 	}
-	
+
 	str, ok := value.(string)
 	if !ok {
 		return "", fmt.Errorf("key %s is not a string", key)
 	}
-	
+
 	return str, nil
 }
 
@@ -251,7 +251,7 @@ func (j *Job) GetPayloadInt(key string) (int, error) {
 	if !exists {
 		return 0, fmt.Errorf("key %s not found in payload", key)
 	}
-	
+
 	switch v := value.(type) {
 	case int:
 		return v, nil
@@ -316,40 +316,40 @@ func GetMetadata[T any](j *Job, key string) (T, error) {
 
 func (j *Job) Clone() *Job {
 	clone := *j
-	
+
 	if j.Payload != nil {
 		clone.Payload = make(map[string]interface{})
 		for k, v := range j.Payload {
 			clone.Payload[k] = v
 		}
 	}
-	
+
 	if j.Metadata != nil {
 		clone.Metadata = make(map[string]interface{})
 		for k, v := range j.Metadata {
 			clone.Metadata[k] = v
 		}
 	}
-	
+
 	if j.ScheduledAt != nil {
 		scheduledAt := *j.ScheduledAt
 		clone.ScheduledAt = &scheduledAt
 	}
-	
+
 	if j.StartedAt != nil {
 		startedAt := *j.StartedAt
 		clone.StartedAt = &startedAt
 	}
-	
+
 	if j.CompletedAt != nil {
 		completedAt := *j.CompletedAt
 		clone.CompletedAt = &completedAt
 	}
-	
+
 	if j.FailedAt != nil {
 		failedAt := *j.FailedAt
 		clone.FailedAt = &failedAt
 	}
-	
+
 	return &clone
 }

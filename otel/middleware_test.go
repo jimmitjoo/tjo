@@ -268,9 +268,9 @@ func TestGetClientIP(t *testing.T) {
 
 func TestScheme(t *testing.T) {
 	tests := []struct {
-		name   string
-		setup  func(*http.Request)
-		want   string
+		name  string
+		setup func(*http.Request)
+		want  string
 	}{
 		{
 			name:  "HTTP",

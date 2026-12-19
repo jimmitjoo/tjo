@@ -47,7 +47,7 @@ func (sr *SeederRegistry) Register(name string, seeder Seeder) {
 // RunAll executes all registered seeders
 func (sr *SeederRegistry) RunAll(db *sql.DB) error {
 	log.Println("Starting database seeding...")
-	
+
 	for name, seeder := range sr.seeders {
 		log.Printf("Running seeder: %s", name)
 		if err := seeder.Run(db); err != nil {
@@ -55,7 +55,7 @@ func (sr *SeederRegistry) RunAll(db *sql.DB) error {
 		}
 		log.Printf("Seeder %s completed successfully", name)
 	}
-	
+
 	log.Println("Database seeding completed!")
 	return nil
 }
@@ -66,12 +66,12 @@ func (sr *SeederRegistry) Run(db *sql.DB, name string) error {
 	if !exists {
 		return fmt.Errorf("seeder %s not found", name)
 	}
-	
+
 	log.Printf("Running seeder: %s", name)
 	if err := seeder.Run(db); err != nil {
 		return fmt.Errorf("seeder %s failed: %w", name, err)
 	}
-	
+
 	log.Printf("Seeder %s completed successfully", name)
 	return nil
 }
@@ -204,11 +204,11 @@ func (bs *BaseSeeder) TruncateTable(db *sql.DB) error {
 
 	// Use DELETE for better compatibility across databases
 	query := fmt.Sprintf("DELETE FROM %s", bs.TableName)
-	
+
 	if _, err := db.Exec(query); err != nil {
 		return fmt.Errorf("failed to truncate table %s: %w", bs.TableName, err)
 	}
-	
+
 	log.Printf("Truncated table: %s", bs.TableName)
 	return nil
 }
@@ -225,12 +225,12 @@ func (bs *BaseSeeder) DropAndRecreateTable(db *sql.DB, createSQL string) error {
 	if _, err := db.Exec(dropQuery); err != nil {
 		return fmt.Errorf("failed to drop table %s: %w", bs.TableName, err)
 	}
-	
+
 	// Create table
 	if _, err := db.Exec(createSQL); err != nil {
 		return fmt.Errorf("failed to create table %s: %w", bs.TableName, err)
 	}
-	
+
 	log.Printf("Dropped and recreated table: %s", bs.TableName)
 	return nil
 }
@@ -258,26 +258,26 @@ func NewFactory() *Factory {
 func (f *Factory) Create(count int, template map[string]interface{}) *Factory {
 	for i := 0; i < count; i++ {
 		record := make(map[string]interface{})
-		
+
 		// Copy template data
 		for key, value := range template {
 			record[key] = f.processValue(value, i)
 		}
-		
+
 		f.data = append(f.data, record)
 	}
-	
+
 	return f
 }
 
 // CreateOne adds a single record to the factory
 func (f *Factory) CreateOne(record map[string]interface{}) *Factory {
 	processedRecord := make(map[string]interface{})
-	
+
 	for key, value := range record {
 		processedRecord[key] = f.processValue(value, 0)
 	}
-	
+
 	f.data = append(f.data, processedRecord)
 	return f
 }
@@ -293,7 +293,7 @@ func (f *Factory) processValue(value interface{}, index int) interface{} {
 			return results[0].Interface()
 		}
 	}
-	
+
 	return value
 }
 
@@ -322,7 +322,7 @@ func (fake *Faker) Name() func(int) interface{} {
 		"John Doe", "Jane Smith", "Bob Johnson", "Alice Brown", "Charlie Wilson",
 		"Diana Davis", "Eve Miller", "Frank Garcia", "Grace Martinez", "Henry Anderson",
 	}
-	
+
 	return func(index int) interface{} {
 		return names[index%len(names)]
 	}
@@ -331,7 +331,7 @@ func (fake *Faker) Name() func(int) interface{} {
 // Email returns a function that generates emails
 func (fake *Faker) Email() func(int) interface{} {
 	domains := []string{"example.com", "test.org", "demo.net"}
-	
+
 	return func(index int) interface{} {
 		domain := domains[index%len(domains)]
 		return fmt.Sprintf("user%d@%s", index+1, domain)
@@ -382,11 +382,11 @@ func (us *UserSeeder) Run(db *sql.DB) error {
 	if err := us.TruncateTable(db); err != nil {
 		return err
 	}
-	
+
 	// Create fake data using factory
 	faker := NewFaker()
 	factory := NewFactory()
-	
+
 	factory.Create(100, map[string]interface{}{
 		"name":       faker.Name(),
 		"email":      faker.Email(),
@@ -395,7 +395,7 @@ func (us *UserSeeder) Run(db *sql.DB) error {
 		"created_at": faker.Now(),
 		"updated_at": faker.Now(),
 	})
-	
+
 	// Add some specific users
 	factory.CreateOne(map[string]interface{}{
 		"name":       "Admin User",
@@ -405,7 +405,7 @@ func (us *UserSeeder) Run(db *sql.DB) error {
 		"created_at": faker.Now(),
 		"updated_at": faker.Now(),
 	})
-	
+
 	// Insert all data
 	return us.BulkInsert(db, factory.GetData())
 }
@@ -420,9 +420,9 @@ func RunSeeder(db *sql.DB, seeder Seeder) error {
 // CreateSeederRegistry creates and registers common seeders
 func CreateSeederRegistry() *SeederRegistry {
 	registry := NewSeederRegistry()
-	
+
 	// Register common seeders
 	registry.Register("users", NewUserSeeder())
-	
+
 	return registry
 }

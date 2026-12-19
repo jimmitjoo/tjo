@@ -202,12 +202,12 @@ func TestBatchFiresThenAndFinallyExactlyOnceUnderConcurrency(t *testing.T) {
 
 		const n = 20
 		var (
-			processed      atomic.Int32
-			thenCalls      atomic.Int32
-			catchCalls     atomic.Int32
-			finallyCalls   atomic.Int32
-			thenJobRan     atomic.Int32
-			finallyJobRan  atomic.Int32
+			processed     atomic.Int32
+			thenCalls     atomic.Int32
+			catchCalls    atomic.Int32
+			finallyCalls  atomic.Int32
+			thenJobRan    atomic.Int32
+			finallyJobRan atomic.Int32
 		)
 
 		proc := NewJobProcessor(DefaultRetryConfig())

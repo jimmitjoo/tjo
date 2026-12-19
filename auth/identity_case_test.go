@@ -68,7 +68,7 @@ func TestMigrateMakesAnExistingIdentityTableCaseSensitive(t *testing.T) {
 		) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(`INSERT INTO `+s.table+` (provider, subject, account_id, created_at) VALUES ('google', 'g-1', 'account-old', NOW())`); err != nil {
+		if _, err := db.Exec(`INSERT INTO ` + s.table + ` (provider, subject, account_id, created_at) VALUES ('google', 'g-1', 'account-old', NOW())`); err != nil {
 			t.Fatal(err)
 		}
 		for i := 0; i < 2; i++ { // twice: the second finds nothing to do

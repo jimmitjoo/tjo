@@ -1540,11 +1540,11 @@ func TestIdempotencyRenewalSurvivesOneHungAttempt(t *testing.T) {
 }
 
 // Regression tests for PR #203 security and reliability review:
-// - Empty caller (no authz.Actor and no WithIdempotencyCaller) must fail closed
-//   with 400 rather than sharing an "anon" scope across cookie-session users.
-// - Transient 4xx (401, 403, 408, 409, 429) must NOT be cached.
-// - Set-Cookie must NOT be replayed on cached responses.
-// - Oversized responses must NOT allow the handler to execute twice on retry.
+//   - Empty caller (no authz.Actor and no WithIdempotencyCaller) must fail closed
+//     with 400 rather than sharing an "anon" scope across cookie-session users.
+//   - Transient 4xx (401, 403, 408, 409, 429) must NOT be cached.
+//   - Set-Cookie must NOT be replayed on cached responses.
+//   - Oversized responses must NOT allow the handler to execute twice on retry.
 func TestIdempotencySecurityAndReliabilityRegressions(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addr := mr.Addr()
@@ -1759,12 +1759,12 @@ func TestIdempotencySessionCallerScopesCookieUsersAndRejectsLoggedOut(t *testing
 
 type nonLockingCache struct{}
 
-func (nonLockingCache) Has(context.Context, string) (bool, error)              { return false, nil }
-func (nonLockingCache) Get(context.Context, string) (any, error)               { return nil, cache.ErrNotFound }
-func (nonLockingCache) Set(context.Context, string, any, ...int) error         { return nil }
-func (nonLockingCache) Forget(context.Context, string) error                   { return nil }
-func (nonLockingCache) EmptyByMatch(context.Context, string) error             { return nil }
-func (nonLockingCache) Flush(context.Context) error                            { return nil }
+func (nonLockingCache) Has(context.Context, string) (bool, error)      { return false, nil }
+func (nonLockingCache) Get(context.Context, string) (any, error)       { return nil, cache.ErrNotFound }
+func (nonLockingCache) Set(context.Context, string, any, ...int) error { return nil }
+func (nonLockingCache) Forget(context.Context, string) error           { return nil }
+func (nonLockingCache) EmptyByMatch(context.Context, string) error     { return nil }
+func (nonLockingCache) Flush(context.Context) error                    { return nil }
 
 // slowRecheck delays the second read of the store: the double-check the
 // middleware makes after taking the lock, as a slow store does under load.

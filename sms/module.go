@@ -27,9 +27,9 @@ type Module struct {
 
 // Config holds SMS module configuration
 type Config struct {
-	Provider   string
-	Vonage     VonageConfig
-	Twilio     TwilioConfig
+	Provider string
+	Vonage   VonageConfig
+	Twilio   TwilioConfig
 }
 
 // VonageConfig holds Vonage-specific configuration

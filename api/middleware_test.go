@@ -204,7 +204,7 @@ func TestCORS(t *testing.T) {
 				if allowOrigin != want {
 					t.Errorf("CORS() Allow-Origin = %v, want %v", allowOrigin, want)
 				}
-				
+
 				if tt.method == "OPTIONS" && w.Code != http.StatusNoContent {
 					t.Errorf("CORS() OPTIONS status = %v, want %v", w.Code, http.StatusNoContent)
 				}
@@ -219,8 +219,8 @@ func TestCORS(t *testing.T) {
 
 func TestSecureHeaders(t *testing.T) {
 	tests := []struct {
-		name   string
-		tls    bool
+		name     string
+		tls      bool
 		wantHSTS bool
 	}{
 		{
@@ -389,7 +389,7 @@ func TestRequireAuth(t *testing.T) {
 
 func TestGetAPIVersion(t *testing.T) {
 	ctx := context.Background()
-	
+
 	// Test with no version
 	version := GetAPIVersion(ctx)
 	if version != "" {
@@ -406,7 +406,7 @@ func TestGetAPIVersion(t *testing.T) {
 
 func TestGetRequestStartTime(t *testing.T) {
 	ctx := context.Background()
-	
+
 	// Test with no start time
 	startTime := GetRequestStartTime(ctx)
 	if !startTime.IsZero() {
@@ -424,7 +424,7 @@ func TestGetRequestStartTime(t *testing.T) {
 
 func TestChainMiddleware(t *testing.T) {
 	var order []string
-	
+
 	middleware1 := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			order = append(order, "m1-before")
@@ -432,7 +432,7 @@ func TestChainMiddleware(t *testing.T) {
 			order = append(order, "m1-after")
 		})
 	}
-	
+
 	middleware2 := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			order = append(order, "m2-before")
@@ -440,7 +440,7 @@ func TestChainMiddleware(t *testing.T) {
 			order = append(order, "m2-after")
 		})
 	}
-	
+
 	handler := ChainMiddleware(middleware1, middleware2)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		order = append(order, "handler")
 		w.WriteHeader(http.StatusOK)
@@ -448,20 +448,21 @@ func TestChainMiddleware(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/", nil)
-	
+
 	handler.ServeHTTP(w, r)
 
 	expected := []string{"m1-before", "m2-before", "handler", "m2-after", "m1-after"}
 	if len(order) != len(expected) {
 		t.Fatalf("ChainMiddleware() order length = %v, want %v", len(order), len(expected))
 	}
-	
+
 	for i, v := range expected {
 		if order[i] != v {
 			t.Errorf("ChainMiddleware() order[%d] = %v, want %v", i, order[i], v)
 		}
 	}
 }
+
 // A handler that panics with http.ErrAbortHandler is asking the server to
 // break the connection off; ErrorHandler passes it on rather than ending
 // the response cleanly with an error body.

@@ -95,11 +95,11 @@ func JSON(w http.ResponseWriter, status int, data interface{}, opts ...ResponseO
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	
+
 	for _, opt := range opts {
 		opt(response)
 	}
-	
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	return json.NewEncoder(w).Encode(response)
@@ -112,11 +112,11 @@ func XML(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOp
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	
+
 	for _, opt := range opts {
 		opt(response)
 	}
-	
+
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	return xml.NewEncoder(w).Encode(response)
@@ -133,11 +133,11 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 		},
 		Timestamp: time.Now().Unix(),
 	}
-	
+
 	for _, opt := range opts {
 		opt(response)
 	}
-	
+
 	// Check Accept header for response format
 	accept := w.Header().Get("Accept")
 	if accept == "application/xml" {
@@ -145,7 +145,7 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 		w.WriteHeader(status)
 		return xml.NewEncoder(w).Encode(response)
 	}
-	
+
 	// Default to JSON
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -156,7 +156,7 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 func ValidationErrors(w http.ResponseWriter, errors []ValidationError, opts ...ResponseOption) error {
 	details := make(map[string]interface{})
 	details["validation_errors"] = errors
-	
+
 	return Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", details, opts...)
 }
 
@@ -208,6 +208,7 @@ func RawJSON(w http.ResponseWriter, status int, data interface{}) error {
 	w.WriteHeader(status)
 	return json.NewEncoder(w).Encode(data)
 }
+
 // Invalid answers 422 with each field's message, for input that was readable
 // but broke validation rules. It uses the same envelope as ValidationErrors,
 // which answers 400 for applications written before 422 was used.

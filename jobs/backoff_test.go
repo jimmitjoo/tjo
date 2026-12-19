@@ -50,9 +50,9 @@ func TestAFailureNeverPanicsOnItsBackoff(t *testing.T) {
 
 func TestBackoffDoublesAndStopsAtTheCap(t *testing.T) {
 	for _, c := range []struct {
-		attempt       int
-		base, max     time.Duration
-		least, most   time.Duration
+		attempt     int
+		base, max   time.Duration
+		least, most time.Duration
 	}{
 		{1, time.Second, time.Hour, time.Second, time.Second * 11 / 10},
 		{3, time.Second, time.Hour, 4 * time.Second, 4 * time.Second * 11 / 10},

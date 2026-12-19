@@ -67,9 +67,9 @@ func TestTwoAppInstancesShareDistributedSchedulerAndReportToOps(t *testing.T) {
 	appB := newDatabaseCacheApp(t, dbPath)
 
 	var (
-		runs    atomic.Int32
-		perSec  = map[int64]int{}
-		secMu   sync.Mutex
+		runs   atomic.Int32
+		perSec = map[int64]int{}
+		secMu  sync.Mutex
 	)
 	tickTask := func(context.Context) error {
 		runs.Add(1)

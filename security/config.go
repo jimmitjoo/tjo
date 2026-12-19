@@ -12,36 +12,36 @@ import (
 type Config struct {
 	// Environment
 	Environment string // development, staging, production
-	
+
 	// Rate limiting
 	RateLimit RateLimitConfig
-	
+
 	// Security headers
 	Headers SecurityConfig
-	
+
 	// CSRF protection
 	CSRF CSRFConfig
-	
+
 	// IP throttling
 	Throttle ThrottleConfig
-	
+
 	// General security settings
-	EnableRateLimit   bool
-	EnableHeaders     bool
-	EnableCSRF        bool
-	EnableThrottling  bool
-	EnableCORS        bool
-	EnableIPFilter    bool
-	
+	EnableRateLimit  bool
+	EnableHeaders    bool
+	EnableCSRF       bool
+	EnableThrottling bool
+	EnableCORS       bool
+	EnableIPFilter   bool
+
 	// Request limits
 	MaxRequestSize int64         // Maximum request body size
 	RequestTimeout time.Duration // Request timeout
-	
+
 	// IP filtering
 	TrustedProxies []string
 	BlockedIPs     []string
 	AllowedIPs     []string
-	
+
 	// API security
 	APIKeyRequired bool
 	APIKeyHeader   string
@@ -71,7 +71,7 @@ func DefaultRateLimitConfig() RateLimitConfig {
 func LoadFromEnv() Config {
 	config := Config{
 		Environment: getEnvString("ENVIRONMENT", "development"),
-		
+
 		// Default enable settings based on environment
 		EnableRateLimit:  getEnvBool("SECURITY_RATE_LIMIT", true),
 		EnableHeaders:    getEnvBool("SECURITY_HEADERS", true),
@@ -79,27 +79,27 @@ func LoadFromEnv() Config {
 		EnableThrottling: getEnvBool("SECURITY_THROTTLING", true),
 		EnableCORS:       getEnvBool("SECURITY_CORS", true),
 		EnableIPFilter:   getEnvBool("SECURITY_IP_FILTER", false),
-		
+
 		// Request limits
 		MaxRequestSize: getEnvInt64("MAX_REQUEST_SIZE", 10*1024*1024), // 10MB
 		RequestTimeout: time.Duration(getEnvInt("REQUEST_TIMEOUT", 30)) * time.Second,
-		
+
 		// IP filtering
 		TrustedProxies: getEnvStringSlice("TRUSTED_PROXIES", []string{"127.0.0.1", "::1"}),
 		BlockedIPs:     getEnvStringSlice("BLOCKED_IPS", []string{}),
 		AllowedIPs:     getEnvStringSlice("ALLOWED_IPS", []string{}),
-		
+
 		// API security
 		APIKeyRequired: getEnvBool("API_KEY_REQUIRED", false),
 		APIKeyHeader:   getEnvString("API_KEY_HEADER", "X-API-Key"),
 	}
-	
+
 	// Load specific configurations
 	config.RateLimit = loadRateLimitConfig()
 	config.Headers = loadSecurityHeadersConfig(config.Environment)
 	config.CSRF = loadCSRFConfig(config.Environment)
 	config.Throttle = loadThrottleConfig()
-	
+
 	return config
 }
 
@@ -117,7 +117,7 @@ func loadRateLimitConfig() RateLimitConfig {
 // loadSecurityHeadersConfig loads security headers configuration
 func loadSecurityHeadersConfig(environment string) SecurityConfig {
 	var config SecurityConfig
-	
+
 	if environment == "production" {
 		config = ProductionSecurityConfig()
 	} else if environment == "development" {
@@ -125,58 +125,58 @@ func loadSecurityHeadersConfig(environment string) SecurityConfig {
 	} else {
 		config = DefaultSecurityConfig()
 	}
-	
+
 	// Override with environment variables if set
 	if csp := os.Getenv("CSP_POLICY"); csp != "" {
 		config.ContentSecurityPolicy = csp
 	}
-	
+
 	if hstsMaxAge := getEnvInt("HSTS_MAX_AGE", 0); hstsMaxAge > 0 {
 		config.HSTSMaxAge = hstsMaxAge
 	}
-	
+
 	config.HSTSIncludeSubdomains = getEnvBool("HSTS_INCLUDE_SUBDOMAINS", config.HSTSIncludeSubdomains)
 	config.HSTSPreload = getEnvBool("HSTS_PRELOAD", config.HSTSPreload)
-	
+
 	if frameOptions := os.Getenv("FRAME_OPTIONS"); frameOptions != "" {
 		config.FrameOptions = frameOptions
 	}
-	
+
 	config.ContentTypeNosniff = getEnvBool("CONTENT_TYPE_NOSNIFF", config.ContentTypeNosniff)
 	config.XSSProtection = getEnvBool("XSS_PROTECTION", config.XSSProtection)
-	
+
 	if xssMode := os.Getenv("XSS_PROTECTION_MODE"); xssMode != "" {
 		config.XSSProtectionMode = xssMode
 	}
-	
+
 	if referrerPolicy := os.Getenv("REFERRER_POLICY"); referrerPolicy != "" {
 		config.ReferrerPolicy = referrerPolicy
 	}
-	
+
 	if permissionsPolicy := os.Getenv("PERMISSIONS_POLICY"); permissionsPolicy != "" {
 		config.PermissionsPolicy = permissionsPolicy
 	}
-	
+
 	// CORS configuration
 	config.AllowedOrigins = getEnvStringSlice("CORS_ALLOWED_ORIGINS", config.AllowedOrigins)
 	config.AllowedMethods = getEnvStringSlice("CORS_ALLOWED_METHODS", config.AllowedMethods)
 	config.AllowedHeaders = getEnvStringSlice("CORS_ALLOWED_HEADERS", config.AllowedHeaders)
 	config.AllowedCredentials = getEnvBool("CORS_ALLOW_CREDENTIALS", config.AllowedCredentials)
 	config.MaxAge = getEnvInt("CORS_MAX_AGE", config.MaxAge)
-	
+
 	return config
 }
 
 // loadCSRFConfig loads CSRF configuration
 func loadCSRFConfig(environment string) CSRFConfig {
 	var config CSRFConfig
-	
+
 	if environment == "development" {
 		config = DevelopmentCSRFConfig()
 	} else {
 		config = DefaultCSRFConfig()
 	}
-	
+
 	// Override with environment variables
 	config.TokenLength = getEnvInt("CSRF_TOKEN_LENGTH", config.TokenLength)
 	config.CookieName = getEnvString("CSRF_COOKIE_NAME", config.CookieName)
@@ -190,14 +190,14 @@ func loadCSRFConfig(environment string) CSRFConfig {
 	config.ExemptPaths = getEnvStringSlice("CSRF_EXEMPT_PATHS", config.ExemptPaths)
 	config.ExemptGlobs = getEnvStringSlice("CSRF_EXEMPT_GLOBS", config.ExemptGlobs)
 	config.ExemptMethods = getEnvStringSlice("CSRF_EXEMPT_METHODS", config.ExemptMethods)
-	
+
 	return config
 }
 
 // loadThrottleConfig loads IP throttling configuration
 func loadThrottleConfig() ThrottleConfig {
 	config := DefaultThrottleConfig()
-	
+
 	config.RequestsPerMinute = getEnvInt("THROTTLE_RPM", config.RequestsPerMinute)
 	config.BurstSize = getEnvInt("THROTTLE_BURST", config.BurstSize)
 	config.WindowSize = time.Duration(getEnvInt("THROTTLE_WINDOW", 60)) * time.Second
@@ -213,7 +213,7 @@ func loadThrottleConfig() ThrottleConfig {
 	config.BlacklistedIPs = getEnvStringSlice("THROTTLE_BLACKLIST", config.BlacklistedIPs)
 	config.TrustedProxyHeaders = getEnvStringSlice("THROTTLE_PROXY_HEADERS", config.TrustedProxyHeaders)
 	config.TrustedProxies = getEnvStringSlice("THROTTLE_TRUSTED_PROXIES", config.TrustedProxies)
-	
+
 	return config
 }
 
@@ -266,14 +266,14 @@ func getEnvStringSlice(key string, defaultValue []string) []string {
 func DevelopmentConfig() Config {
 	config := LoadFromEnv()
 	config.Environment = "development"
-	
+
 	// More lenient settings for development
 	config.Headers = DevelopmentSecurityConfig()
 	config.CSRF = DevelopmentCSRFConfig()
 	config.RateLimit.RequestsPerMinute = 300 // Higher limits for dev
 	config.Throttle.RequestsPerMinute = 200
 	config.EnableIPFilter = false
-	
+
 	return config
 }
 
@@ -281,13 +281,13 @@ func DevelopmentConfig() Config {
 func ProductionConfig() Config {
 	config := LoadFromEnv()
 	config.Environment = "production"
-	
+
 	// Stricter settings for production
 	config.Headers = ProductionSecurityConfig()
 	config.CSRF = DefaultCSRFConfig()
 	config.EnableIPFilter = true
 	config.APIKeyRequired = true // Require API keys in production
-	
+
 	return config
 }
 
@@ -296,7 +296,7 @@ func StagingConfig() Config {
 	config := ProductionConfig() // Same as production but with some relaxed settings
 	config.Environment = "staging"
 	config.APIKeyRequired = false // Optional API keys in staging
-	
+
 	return config
 }
 
@@ -311,7 +311,7 @@ func (c *Config) ValidateConfig() error {
 			return fmt.Errorf("rate limit burst size must be positive")
 		}
 	}
-	
+
 	// Validate CSRF
 	if c.EnableCSRF {
 		if c.CSRF.TokenLength < 16 {
@@ -321,7 +321,7 @@ func (c *Config) ValidateConfig() error {
 			return fmt.Errorf("CSRF cookie max age cannot be negative")
 		}
 	}
-	
+
 	// Validate throttling
 	if c.EnableThrottling {
 		if c.Throttle.RequestsPerMinute <= 0 {
@@ -331,38 +331,38 @@ func (c *Config) ValidateConfig() error {
 			return fmt.Errorf("suspicious threshold must be positive")
 		}
 	}
-	
+
 	// Validate request limits
 	if c.MaxRequestSize <= 0 {
 		return fmt.Errorf("max request size must be positive")
 	}
-	
+
 	if c.RequestTimeout <= 0 {
 		return fmt.Errorf("request timeout must be positive")
 	}
-	
+
 	return nil
 }
 
 // GetSecuritySummary returns a summary of enabled security features
 func (c *Config) GetSecuritySummary() map[string]interface{} {
 	return map[string]interface{}{
-		"environment":     c.Environment,
-		"rate_limiting":   c.EnableRateLimit,
+		"environment":      c.Environment,
+		"rate_limiting":    c.EnableRateLimit,
 		"security_headers": c.EnableHeaders,
-		"csrf_protection": c.EnableCSRF,
-		"ip_throttling":   c.EnableThrottling,
-		"cors_enabled":    c.EnableCORS,
-		"ip_filtering":    c.EnableIPFilter,
+		"csrf_protection":  c.EnableCSRF,
+		"ip_throttling":    c.EnableThrottling,
+		"cors_enabled":     c.EnableCORS,
+		"ip_filtering":     c.EnableIPFilter,
 		"api_key_required": c.APIKeyRequired,
 		"max_request_size": c.MaxRequestSize,
-		"request_timeout": c.RequestTimeout.String(),
+		"request_timeout":  c.RequestTimeout.String(),
 		"features": map[string]interface{}{
 			"progressive_throttling": c.Throttle.EnableProgressive,
 			"suspicious_detection":   c.Throttle.EnableSuspiciousDetection,
-			"subnet_limiting":       c.Throttle.EnableSubnetLimiting,
-			"hsts_enabled":          c.Headers.HSTSMaxAge > 0,
-			"csp_enabled":           c.Headers.ContentSecurityPolicy != "",
+			"subnet_limiting":        c.Throttle.EnableSubnetLimiting,
+			"hsts_enabled":           c.Headers.HSTSMaxAge > 0,
+			"csp_enabled":            c.Headers.ContentSecurityPolicy != "",
 		},
 	}
 }

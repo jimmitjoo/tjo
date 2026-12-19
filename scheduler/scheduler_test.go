@@ -226,12 +226,12 @@ func TestOnOneInstanceLiveTwoInstancesRunOncePerTick(t *testing.T) {
 
 type nonLockingCache struct{}
 
-func (nonLockingCache) Has(context.Context, string) (bool, error)         { return false, nil }
-func (nonLockingCache) Get(context.Context, string) (any, error)          { return nil, cache.ErrNotFound }
-func (nonLockingCache) Set(context.Context, string, any, ...int) error    { return nil }
-func (nonLockingCache) Forget(context.Context, string) error              { return nil }
-func (nonLockingCache) EmptyByMatch(context.Context, string) error        { return nil }
-func (nonLockingCache) Flush(context.Context) error                       { return nil }
+func (nonLockingCache) Has(context.Context, string) (bool, error)      { return false, nil }
+func (nonLockingCache) Get(context.Context, string) (any, error)       { return nil, cache.ErrNotFound }
+func (nonLockingCache) Set(context.Context, string, any, ...int) error { return nil }
+func (nonLockingCache) Forget(context.Context, string) error           { return nil }
+func (nonLockingCache) EmptyByMatch(context.Context, string) error     { return nil }
+func (nonLockingCache) Flush(context.Context) error                    { return nil }
 
 func TestOnOneInstanceFailsClosedWithoutLocker(t *testing.T) {
 	// Neither a nil cache nor a cache without cache.Locker may silently accept

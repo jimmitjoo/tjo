@@ -328,8 +328,8 @@ const (
 // schemaObject is a table, column or index the queue needs, and how to make it.
 type schemaObject struct {
 	name     string
-	indexOn  string   // the table, when this is an index
-	columnOn string   // the table, when this is a column added via ALTER TABLE
+	indexOn  string        // the table, when this is an index
+	columnOn string        // the table, when this is a column added via ALTER TABLE
 	typesOn  string        // the table, when this is the MySQL types of its columns
 	types    []mysqlColumn // those columns
 	required bool          // fail migration instead of warning if an index cannot be created

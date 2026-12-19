@@ -59,14 +59,14 @@ func TestGauge(t *testing.T) {
 	// Test increment/decrement
 	gauge.Inc()
 	assert.Equal(t, int64(11), gauge.Get())
-	
+
 	gauge.Dec()
 	assert.Equal(t, int64(10), gauge.Get())
 
 	// Test add/subtract
 	gauge.Add(5)
 	assert.Equal(t, int64(15), gauge.Get())
-	
+
 	gauge.Sub(3)
 	assert.Equal(t, int64(12), gauge.Get())
 }
@@ -80,18 +80,18 @@ func TestHistogram(t *testing.T) {
 	assert.Equal(t, labels, histogram.Labels())
 
 	// Test observations
-	histogram.Observe(0.1)   // 100ms
-	histogram.Observe(0.05)  // 50ms
-	histogram.Observe(0.2)   // 200ms
-	histogram.Observe(1.5)   // 1500ms
+	histogram.Observe(0.1)  // 100ms
+	histogram.Observe(0.05) // 50ms
+	histogram.Observe(0.2)  // 200ms
+	histogram.Observe(1.5)  // 1500ms
 
 	value := histogram.Value().(map[string]interface{})
-	
+
 	assert.Equal(t, int64(4), value["count"])
 	assert.Equal(t, int64(1850), value["sum"]) // Sum in milliseconds
 
 	buckets := value["buckets"].(map[string]int64)
-	
+
 	// Check bucket counts (cumulative)
 	assert.Equal(t, int64(0), buckets["0.025"]) // 0 observations <= 0.025
 	assert.Equal(t, int64(2), buckets["0.100"]) // 2 observations <= 0.100 (0.05, 0.1)
@@ -118,7 +118,7 @@ func TestHistogramWithCustomBuckets(t *testing.T) {
 
 func TestMetricRegistry(t *testing.T) {
 	registry := NewMetricRegistry()
-	
+
 	counter := NewCounter("test_counter", nil)
 	gauge := NewGauge("test_gauge", nil)
 
@@ -157,7 +157,7 @@ func TestMetricRegistry(t *testing.T) {
 func TestDefaultRegistry(t *testing.T) {
 	registry := GetDefaultRegistry()
 	assert.NotNil(t, registry)
-	
+
 	// Should return the same instance
 	registry2 := GetDefaultRegistry()
 	assert.Equal(t, registry, registry2)
@@ -165,7 +165,7 @@ func TestDefaultRegistry(t *testing.T) {
 
 func TestApplicationMetrics(t *testing.T) {
 	appMetrics := NewApplicationMetrics()
-	
+
 	assert.NotNil(t, appMetrics.RequestsTotal)
 	assert.NotNil(t, appMetrics.RequestDuration)
 	assert.NotNil(t, appMetrics.ResponseStatusCodes)
@@ -178,23 +178,23 @@ func TestApplicationMetrics(t *testing.T) {
 
 	_, ok := registry.Get("http_requests_total")
 	assert.True(t, ok)
-	
+
 	_, ok = registry.Get("http_request_duration_seconds")
 	assert.True(t, ok)
-	
+
 	_, ok = registry.Get("http_response_status_codes")
 	assert.True(t, ok)
-	
+
 	_, ok = registry.Get("http_active_connections")
 	assert.True(t, ok)
-	
+
 	_, ok = registry.Get("application_errors_total")
 	assert.True(t, ok)
 }
 
 func TestHealthStatus(t *testing.T) {
 	monitor := NewHealthMonitor("1.0.0")
-	
+
 	// Test healthy status with no checks
 	status := monitor.CheckHealth()
 	assert.Equal(t, "healthy", status.Status)
@@ -230,7 +230,7 @@ func TestHealthStatus(t *testing.T) {
 	assert.Equal(t, "unhealthy", status.Status)
 	assert.Len(t, status.Checks, 2)
 	assert.Equal(t, "unhealthy", status.Checks["failing"].Status)
-	
+
 	// Remove check
 	monitor.RemoveCheck("failing")
 	status = monitor.CheckHealth()
@@ -241,7 +241,7 @@ func TestHealthStatus(t *testing.T) {
 func TestDefaultHealthMonitor(t *testing.T) {
 	monitor := GetDefaultHealthMonitor()
 	assert.NotNil(t, monitor)
-	
+
 	// Should return the same instance
 	monitor2 := GetDefaultHealthMonitor()
 	assert.Equal(t, monitor, monitor2)
@@ -252,7 +252,7 @@ func TestDatabaseHealthChecker(t *testing.T) {
 	healthyChecker := DatabaseHealthChecker(func() error {
 		return nil
 	})
-	
+
 	check := healthyChecker()
 	assert.Equal(t, "healthy", check.Status)
 	assert.Equal(t, "Database connection successful", check.Message)
@@ -261,7 +261,7 @@ func TestDatabaseHealthChecker(t *testing.T) {
 	unhealthyChecker := DatabaseHealthChecker(func() error {
 		return assert.AnError
 	})
-	
+
 	check = unhealthyChecker()
 	assert.Equal(t, "unhealthy", check.Status)
 	assert.Equal(t, "Database connection failed", check.Message)
@@ -273,7 +273,7 @@ func TestRedisHealthChecker(t *testing.T) {
 	healthyChecker := RedisHealthChecker(func() error {
 		return nil
 	})
-	
+
 	check := healthyChecker()
 	assert.Equal(t, "healthy", check.Status)
 	assert.Equal(t, "Redis connection successful", check.Message)
@@ -282,7 +282,7 @@ func TestRedisHealthChecker(t *testing.T) {
 	unhealthyChecker := RedisHealthChecker(func() error {
 		return assert.AnError
 	})
-	
+
 	check = unhealthyChecker()
 	assert.Equal(t, "unhealthy", check.Status)
 	assert.Equal(t, "Redis connection failed", check.Message)
@@ -292,10 +292,10 @@ func TestMetricsHandler(t *testing.T) {
 	registry := NewMetricRegistry()
 	counter := NewCounter("test_requests", map[string]string{"method": "GET"})
 	gauge := NewGauge("active_users", nil)
-	
+
 	counter.Add(10)
 	gauge.Set(5)
-	
+
 	registry.Register(counter)
 	registry.Register(gauge)
 
@@ -396,9 +396,9 @@ func TestLivenessHandler(t *testing.T) {
 func TestConcurrentMetrics(t *testing.T) {
 	counter := NewCounter("concurrent_test", nil)
 	gauge := NewGauge("concurrent_gauge", nil)
-	
+
 	var wg sync.WaitGroup
-	
+
 	// Concurrent counter increments
 	for i := 0; i < 100; i++ {
 		wg.Add(1)
@@ -407,7 +407,7 @@ func TestConcurrentMetrics(t *testing.T) {
 			counter.Inc()
 		}()
 	}
-	
+
 	// Concurrent gauge operations
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
@@ -417,18 +417,18 @@ func TestConcurrentMetrics(t *testing.T) {
 			gauge.Dec()
 		}()
 	}
-	
+
 	wg.Wait()
-	
+
 	assert.Equal(t, int64(100), counter.Get())
 	assert.Equal(t, int64(0), gauge.Get()) // Should be back to 0
 }
 
 func TestHistogramConcurrency(t *testing.T) {
 	histogram := NewHistogram("concurrent_histogram", nil)
-	
+
 	var wg sync.WaitGroup
-	
+
 	// Concurrent observations
 	for i := 0; i < 1000; i++ {
 		wg.Add(1)
@@ -437,12 +437,12 @@ func TestHistogramConcurrency(t *testing.T) {
 			histogram.Observe(float64(val) / 1000.0) // Values 0.000 to 0.999
 		}(i)
 	}
-	
+
 	wg.Wait()
-	
+
 	value := histogram.Value().(map[string]interface{})
 	assert.Equal(t, int64(1000), value["count"])
-	
+
 	// Sum should be approximately 499.5 (sum of 0 to 999 / 1000)
 	sum := value["sum"].(int64)
 	assert.InDelta(t, 499500, sum, 100) // Allow some tolerance
