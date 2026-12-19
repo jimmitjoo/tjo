@@ -182,9 +182,9 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		// created_at and came out in no particular order, and a delay or a
 		// backoff could fire up to half a second early.
 		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
-			id           VARCHAR(191) PRIMARY KEY,
-			queue        VARCHAR(191) NOT NULL,
-			type         VARCHAR(191) NOT NULL,
+			id           ` + mysqlKey + ` PRIMARY KEY,
+			queue        ` + mysqlKey + ` NOT NULL,
+			type         ` + mysqlKey + ` NOT NULL,
 			priority     INT NOT NULL DEFAULT 0,
 			payload      TEXT NOT NULL,
 			status       VARCHAR(32) NOT NULL,
@@ -192,11 +192,11 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			max_attempts INT NOT NULL DEFAULT 3,
 			scheduled_at DATETIME(6) NULL,
 			locked_at    DATETIME(6) NULL,
-			locked_by    VARCHAR(191) NULL,
+			locked_by    ` + mysqlKey + ` NULL,
 			last_error   TEXT NULL,
-			unique_key      VARCHAR(191) NULL,
-			unique_key_orig VARCHAR(191) NULL,
-			batch_id        VARCHAR(191) NULL,
+			unique_key      ` + mysqlKey + ` NULL,
+			unique_key_orig ` + mysqlKey + ` NULL,
+			batch_id        ` + mysqlKey + ` NULL,
 			wake_requested  BOOLEAN NOT NULL DEFAULT FALSE,
 			created_at   DATETIME(6) NOT NULL,
 			updated_at   DATETIME(6) NOT NULL
@@ -227,9 +227,9 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 	var addUniqueCol, addUniqueOrigCol, addBatchCol, addWakeCol, uniqueIdx, batchIdx string
 	switch q.dialect {
 	case DialectMySQL:
-		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key VARCHAR(191) NULL`
-		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig VARCHAR(191) NULL`
-		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id VARCHAR(191) NULL`
+		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key ` + mysqlKey + ` NULL`
+		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig ` + mysqlKey + ` NULL`
+		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id ` + mysqlKey + ` NULL`
 		addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested BOOLEAN NOT NULL DEFAULT FALSE`
 		// MySQL and MariaDB have no partial unique indexes; NULLs are distinct,
 		// so clearing unique_key on terminal status (and in sweep for rows left
@@ -272,6 +272,10 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		schemaObject{name: "batch_id", columnOn: "tjo_jobs", ddl: addBatchCol},
 		// Set by Notify on a running workflow, read by Park (#349).
 		schemaObject{name: "wake_requested", columnOn: "tjo_jobs", ddl: addWakeCol},
+		binaryKeys("tjo_jobs",
+			keyColumn{name: "id"}, keyColumn{name: "queue"}, keyColumn{name: "type"},
+			keyColumn{name: "locked_by", null: true}, keyColumn{name: "unique_key", null: true},
+			keyColumn{name: "unique_key_orig", null: true}, keyColumn{name: "batch_id", null: true}),
 		schemaObject{name: claimIndex, indexOn: "tjo_jobs", ddl: index},
 		schemaObject{name: uniqueIndex, indexOn: "tjo_jobs", required: true, ddl: uniqueIdx},
 		schemaObject{name: batchIndex, indexOn: "tjo_jobs", ddl: batchIdx},
@@ -319,10 +323,45 @@ const (
 // schemaObject is a table, column or index the queue needs, and how to make it.
 type schemaObject struct {
 	name     string
-	indexOn  string // the table, when this is an index
-	columnOn string // the table, when this is a column added via ALTER TABLE
-	required bool   // fail migration instead of warning if an index cannot be created
+	indexOn  string   // the table, when this is an index
+	columnOn string   // the table, when this is a column added via ALTER TABLE
+	keysOn   string   // the table, when this is the binary collation of keys
+	keys     []string // those key columns
+	required bool     // fail migration instead of warning if an index cannot be created
 	ddl      string
+}
+
+// mysqlKey is the MySQL type of a column rows are looked up by. Binary, so a
+// key is the bytes it was given, as on Postgres and SQLite; the server's
+// default collation ignores case and accents (#351).
+const mysqlKey = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+
+// keyColumn is a column of mysqlKey type.
+type keyColumn struct {
+	name string
+	null bool
+}
+
+// binaryKeys is a table's key columns being binary, which MySQL tables made
+// before #351 are not. One ALTER TABLE converts them all: the table is
+// rebuilt once, and atomically. Other dialects compare bytes already.
+//
+// The ALTER can fail on MySQL 8 when two rows differ only in trailing spaces:
+// its default collation is NO PAD and utf8mb4_bin is PAD SPACE, so the two
+// become one key. Migrate then fails with the duplicate and the DDL.
+func binaryKeys(table string, columns ...keyColumn) schemaObject {
+	o := schemaObject{name: table + " key collation", keysOn: table}
+	modify := make([]string, len(columns))
+	for i, c := range columns {
+		null := " NOT NULL"
+		if c.null {
+			null = " NULL"
+		}
+		o.keys = append(o.keys, c.name)
+		modify[i] = "MODIFY " + c.name + " " + mysqlKey + null
+	}
+	o.ddl = "ALTER TABLE " + table + " " + strings.Join(modify, ", ")
+	return o
 }
 
 // ensureSchema creates the objects that do not exist, and runs no DDL at all
@@ -382,8 +421,20 @@ func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject)
 	var (
 		query string
 		args  []any
+		want  = 1
 	)
 	switch {
+	case o.keysOn != "" && dialect != DialectMySQL:
+		return true, nil
+	case o.keysOn != "":
+		query = `SELECT COUNT(*) FROM information_schema.columns
+		         WHERE table_schema = DATABASE() AND table_name = ? AND collation_name = 'utf8mb4_bin'
+		           AND column_name IN (?` + strings.Repeat(", ?", len(o.keys)-1) + `)`
+		args = []any{o.keysOn}
+		for _, k := range o.keys {
+			args = append(args, k)
+		}
+		want = len(o.keys)
 	case o.columnOn != "" && dialect == DialectPostgres:
 		query = `SELECT COUNT(*) FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped`
 		args = []any{o.columnOn, o.name}
@@ -414,7 +465,7 @@ func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject)
 	if err := db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return false, err
 	}
-	return n > 0, nil
+	return n >= want, nil
 }
 
 // activeUniquePredicate is the partial unique index filter on PostgreSQL and

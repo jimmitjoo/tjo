@@ -166,8 +166,8 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 		// checkpoints written in the same second came back in either order.
 		stmts = []string{
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_steps (
-				job_id     VARCHAR(191) NOT NULL,
-				name       VARCHAR(191) NOT NULL,
+				job_id     ` + mysqlKey + ` NOT NULL,
+				name       ` + mysqlKey + ` NOT NULL,
 				status     VARCHAR(32) NOT NULL,
 				result     TEXT,
 				attempts   INT NOT NULL DEFAULT 0,
@@ -176,8 +176,8 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 				PRIMARY KEY (job_id, name)
 			)`,
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_events (
-				job_id     VARCHAR(191) NOT NULL,
-				name       VARCHAR(191) NOT NULL,
+				job_id     ` + mysqlKey + ` NOT NULL,
+				name       ` + mysqlKey + ` NOT NULL,
 				payload    TEXT,
 				created_at DATETIME(6) NOT NULL,
 				PRIMARY KEY (job_id, name)
@@ -210,6 +210,8 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 	return ensureSchema(ctx, ws.db, ws.dialect,
 		schemaObject{name: "tjo_workflow_steps", ddl: stmts[0]},
 		schemaObject{name: "tjo_workflow_events", ddl: stmts[1]},
+		binaryKeys("tjo_workflow_steps", keyColumn{name: "job_id"}, keyColumn{name: "name"}),
+		binaryKeys("tjo_workflow_events", keyColumn{name: "job_id"}, keyColumn{name: "name"}),
 	)
 }
 
