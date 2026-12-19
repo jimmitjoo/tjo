@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"html"
 	"net/http"
 	"net/url"
@@ -172,6 +173,84 @@ func TestHasManyIsNeverOrderedByAColumnItCannotShow(t *testing.T) {
 	})
 }
 
+// For a table the panel does not know, OrderBy is the order.
+func TestAnUnregisteredHasManyIsOrderedByOrderBy(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		p := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		p.Register(Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{
+			Table: "articles", ForeignKey: "author_id", Columns: []string{"title"}, OrderBy: "title", Desc: true, Limit: 2,
+		}}})
+		body := get(t, p.Handler("/admin"), "/r/authors/1").Body.String()
+		if !strings.Contains(body, "Third post") || strings.Contains(body, "First post") {
+			t.Error("OrderBy title, descending, did not order an unregistered table before the limit")
+		}
+	})
+}
+
+// A row of a block says Edit to whoever may update it and View to anyone
+// else, as the list does.
+func TestHasManyRowsSayEditOnlyWhereTheyMayBeUpdated(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		build := func(a Authorizer) string {
+			p := New(Config{DB: db, Driver: driver, Authorizer: a})
+			p.Register(Resource{Model: Article{}, Table: "articles"}, Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{
+				Table: "articles", ForeignKey: "author_id", Columns: []string{"title"},
+			}}})
+			return get(t, p.Handler("/admin"), "/r/authors/1").Body.String()
+		}
+		row := regexp.MustCompile(`href="/admin/r/articles/3\?[^"]*">([A-Za-z]+)</a>`)
+		label := func(body string) string {
+			if m := row.FindStringSubmatch(body); m != nil {
+				return m[1]
+			}
+			return ""
+		}
+		if got := label(build(AllowAll)); got != "Edit" {
+			t.Errorf("an updatable row says %q, want Edit", got)
+		}
+		noThird := denyWhen(func(q Query) bool {
+			return q.Resource == "articles" && q.Action == ActionUpdate && q.Record != nil && display(q.Record["title"]) == "Third post"
+		})
+		if got := label(build(noThird)); got != "View" {
+			t.Errorf("a row the person may not update says %q, want View", got)
+		}
+	})
+}
+
+// Add is shown only to someone who may create the related resource as a
+// whole (not just write its foreign key), and never into a ReadOnly one.
+func TestAddNeedsCreateOnARelatedResourceThatIsNotReadOnly(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		build := func(articles Resource, a Authorizer) http.Handler {
+			p := New(Config{DB: db, Driver: driver, Authorizer: a})
+			p.Register(articles, Resource{Model: Author{}, Table: "authors", HasMany: []HasMany{{Table: "articles", Resource: "articles", ForeignKey: "author_id", Add: true}}})
+			return p.Handler("/admin")
+		}
+		articles := Resource{Model: Article{}, Table: "articles"}
+
+		noCreate := denyWhen(func(q Query) bool { return q.Resource == "articles" && q.Action == ActionCreate && q.Field == "" })
+		h := build(articles, noCreate)
+		if strings.Contains(get(t, h, "/r/authors/1").Body.String(), "Add Article") {
+			t.Error("Add is shown without ActionCreate")
+		}
+		if rec := get(t, h, "/r/articles/new?author_id=1"); rec.Code != http.StatusForbidden {
+			t.Errorf("the new form without ActionCreate = %d", rec.Code)
+		}
+
+		readOnly := articles
+		readOnly.ReadOnly = true
+		if strings.Contains(get(t, build(readOnly, AllowAll), "/r/authors/1").Body.String(), "Add Article") {
+			t.Error("Add is shown into a ReadOnly resource")
+		}
+		if !strings.Contains(get(t, build(articles, AllowAll), "/r/authors/1").Body.String(), "Add Article") {
+			t.Error("precondition: Add is shown when allowed")
+		}
+	})
+}
+
 // The id in return is path-escaped: a ? or # in it is part of the id, not
 // a query or fragment of the redirect. A control character, or a return
 // longer than the cap, is no return at all.
@@ -198,6 +277,64 @@ func TestReturnEscapesTheIDAndRefusesTheOdd(t *testing.T) {
 		ok := "authors/" + strings.Repeat("9", maxReturnLength-len("authors/"))
 		if loc := post(t, h, "/r/articles?return="+url.QueryEscape(ok), url.Values{"title": {"R"}, "author_id": {"1"}}).Header().Get("Location"); loc != "/admin/r/"+ok {
 			t.Errorf("a return of exactly maxReturnLength bytes went to %.40q", loc)
+		}
+	})
+}
+
+// A belongs-to into a table the panel does not know is labelled for the
+// keys on the page however many rows it has, and past the limit is a key
+// input with the current label.
+func TestAnUnregisteredRelationIsLabelledPastTheLimit(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		names := make([]string, 500)
+		for i := range names {
+			names[i] = fmt.Sprintf("Author %03d", i+1)
+		}
+		addAuthors(t, db, names...)
+		addAuthors(t, db, "Zz last")
+		last := authorID(t, db, "Zz last")
+		mustExec(t, db, fmt.Sprintf(`UPDATE articles SET author_id = %d WHERE title = 'First post'`, last))
+
+		// Only articles: authors is a table the panel knows nothing about.
+		p := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		p.Register(Resource{Model: Article{}, Table: "articles"})
+		h := p.Handler("/admin")
+
+		if !strings.Contains(get(t, h, "/r/articles").Body.String(), "Zz last") {
+			t.Error("the list does not label a key past the first 500 rows of an unregistered table")
+		}
+		edit := get(t, h, "/r/articles/1").Body.String()
+		if strings.Contains(edit, `<select id="author_id"`) || !strings.Contains(edit, fmt.Sprintf(`name="author_id" value="%d"`, last)) {
+			t.Error("an unregistered relation past the limit is not a key input")
+		}
+		if !strings.Contains(edit, "Zz last") {
+			t.Error("the key input does not show the current label")
+		}
+	})
+}
+
+// A belongs-to the form shows read only shows the related row's label, to
+// whoever may read it, and the key to anyone else.
+func TestAReadOnlyBelongsToShowsItsLabel(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		build := func(a Authorizer) string {
+			p := New(Config{DB: db, Driver: driver, Authorizer: a})
+			p.Register(
+				Resource{Model: Article{}, Table: "articles", FieldOverrides: map[string]Field{
+					"author_id": {Kind: KindSelect, Label: "Author", ReadOnly: true, Relation: &BelongsTo{Table: "authors", Key: "id", Label: "name"}},
+				}},
+				Resource{Model: Author{}, Table: "authors"},
+			)
+			return get(t, p.Handler("/admin"), "/r/articles/1").Body.String()
+		}
+		if body := build(AllowAll); !strings.Contains(body, `<div class="ro" id="author_id">Ada</div>`) {
+			t.Error("a read-only belongs-to does not show the related row's label")
+		}
+		noName := denyWhen(func(q Query) bool { return q.Resource == "authors" && q.Field == "name" })
+		if body := build(noName); !strings.Contains(body, `<div class="ro" id="author_id">1</div>`) || strings.Contains(body, "Ada") {
+			t.Error("a read-only belongs-to shows a label its column refuses")
 		}
 	})
 }
