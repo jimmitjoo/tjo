@@ -6,71 +6,73 @@ import (
 	"strings"
 )
 
-// CORS handles Cross-Origin Resource Sharing
+// CORS handles Cross-Origin Resource Sharing using DefaultCORSConfig.
 func CORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		config := DefaultCORSConfig()
-		applyCORS(w, r, config)
-		
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		
-		next.ServeHTTP(w, r)
-	})
+	return CORSWithConfig(DefaultCORSConfig())(next)
 }
 
-// CORSWithConfig creates a CORS middleware with custom configuration
+// CORSWithConfig creates a CORS middleware with custom configuration.
 func CORSWithConfig(config CORSConfig) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			applyCORS(w, r, config)
-			
-			if r.Method == http.MethodOptions {
+			allowed := applyCORS(w, r, config)
+
+			isPreflight := r.Method == http.MethodOptions &&
+				r.Header.Get("Origin") != "" &&
+				r.Header.Get("Access-Control-Request-Method") != ""
+			if allowed && isPreflight {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			
+
 			next.ServeHTTP(w, r)
 		})
 	}
 }
 
-func applyCORS(w http.ResponseWriter, r *http.Request, config CORSConfig) {
+func applyCORS(w http.ResponseWriter, r *http.Request, config CORSConfig) bool {
 	origin := r.Header.Get("Origin")
-	
-	// Set allowed origins
-	if len(config.AllowedOrigins) == 0 || contains(config.AllowedOrigins, "*") {
+	wildcard := len(config.AllowedOrigins) == 0 || contains(config.AllowedOrigins, "*")
+
+	var allowed bool
+	if wildcard {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-	} else if contains(config.AllowedOrigins, origin) {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
+		allowed = true
+	} else {
+		// The response depends on the request Origin, so shared caches must not
+		// reuse one origin's CORS answer (or lack of one) for another.
+		w.Header().Add("Vary", "Origin")
+		if origin != "" && contains(config.AllowedOrigins, origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			allowed = true
+		}
 	}
-	
-	// Set allowed methods
+
+	if !allowed {
+		return false
+	}
+
 	if len(config.AllowedMethods) > 0 {
 		w.Header().Set("Access-Control-Allow-Methods", strings.Join(config.AllowedMethods, ", "))
 	}
-	
-	// Set allowed headers
+
 	if len(config.AllowedHeaders) > 0 {
 		w.Header().Set("Access-Control-Allow-Headers", strings.Join(config.AllowedHeaders, ", "))
 	}
-	
-	// Set exposed headers
+
 	if len(config.ExposedHeaders) > 0 {
 		w.Header().Set("Access-Control-Expose-Headers", strings.Join(config.ExposedHeaders, ", "))
 	}
-	
-	// Set credentials
+
 	if config.AllowCredentials {
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 	}
-	
-	// Set max age
+
 	if config.MaxAge > 0 {
 		w.Header().Set("Access-Control-Max-Age", strconv.Itoa(config.MaxAge))
 	}
+
+	return true
 }
 
 type CORSConfig struct {
@@ -84,12 +86,12 @@ type CORSConfig struct {
 
 func DefaultCORSConfig() CORSConfig {
 	return CORSConfig{
-		AllowedOrigins: []string{"*"},
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
-		ExposedHeaders: []string{},
+		AllowedOrigins:   []string{"*"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
+		ExposedHeaders:   []string{},
 		AllowCredentials: false,
-		MaxAge: 86400, // 24 hours
+		MaxAge:           86400, // 24 hours
 	}
 }
 

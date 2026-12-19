@@ -1,7 +1,9 @@
 package main
 
 import (
+	"go/format"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -690,6 +692,218 @@ func TestMiddlewareGeneration(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "must give the middleware a name")
 	})
+}
+
+// Regression (#327): generate the CORS middleware into a scratch module, verify
+// it is gofmt-clean, and exercise real HTTP requests through it:
+//   - Access-Control-Max-Age is decimal ("86400"), not a Unicode code point
+//   - Vary: Origin is added whenever the response depends on the request Origin
+//   - Only real preflight requests (OPTIONS with Origin and
+//     Access-Control-Request-Method from an allowed origin) are short-circuited
+//     with 204; non-preflight OPTIONS and disallowed preflights pass to next.
+func TestGeneratedCORSMiddlewareBehavior(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module corscheck\n\ngo 1.26\n"), 0o644))
+	t.Chdir(dir)
+
+	origRoot := cfg.RootPath
+	cfg.RootPath = dir
+	t.Cleanup(func() { cfg.RootPath = origRoot })
+
+	require.NoError(t, doMiddleware("cors"))
+
+	generatedPath := filepath.Join(dir, "middleware", "cors.go")
+	raw, err := os.ReadFile(generatedPath)
+	require.NoError(t, err)
+
+	formatted, err := format.Source(raw)
+	require.NoError(t, err, "generated middleware/cors.go must parse")
+	assert.Equal(t, string(formatted), string(raw), "generated middleware/cors.go must be gofmt-clean")
+
+	testSrc := `package middleware
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"testing"
+)
+
+func TestGeneratedCORSBehavior(t *testing.T) {
+	t.Run("default CORS preflight sends decimal Max-Age and short-circuits", func(t *testing.T) {
+		nextCalled := false
+		h := CORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+		req.Header.Set("Origin", "https://app.example")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", rec.Code)
+		}
+		if nextCalled {
+			t.Fatal("preflight invoked next handler")
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want *", got)
+		}
+		if got := rec.Header().Get("Access-Control-Max-Age"); got != "86400" {
+			t.Errorf("Access-Control-Max-Age = %q, want \"86400\"", got)
+		}
+	})
+
+	t.Run("default CORS does not short-circuit non-preflight OPTIONS", func(t *testing.T) {
+		nextCalled := false
+		h := CORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if !nextCalled {
+			t.Fatal("non-preflight OPTIONS was short-circuited instead of reaching next")
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+
+	cfg := CORSConfig{
+		AllowedOrigins:   []string{"https://app.example"},
+		AllowedMethods:   []string{"GET", "POST", "OPTIONS"},
+		AllowedHeaders:   []string{"Authorization", "Content-Type"},
+		ExposedHeaders:   []string{"X-Request-ID"},
+		AllowCredentials: true,
+		MaxAge:           86400,
+	}
+
+	t.Run("explicit origin preflight reflects origin with Vary: Origin and decimal Max-Age", func(t *testing.T) {
+		nextCalled := false
+		h := CORSWithConfig(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+		req.Header.Set("Origin", "https://app.example")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		rec := httptest.NewRecorder()
+		rec.Header().Add("Vary", "Accept-Encoding")
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", rec.Code)
+		}
+		if nextCalled {
+			t.Fatal("allowed preflight invoked next handler")
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want https://app.example", got)
+		}
+		if got := rec.Header().Get("Access-Control-Max-Age"); got != "86400" {
+			t.Errorf("Access-Control-Max-Age = %q, want \"86400\"", got)
+		}
+		vary := rec.Header().Values("Vary")
+		if !slices.Contains(vary, "Origin") || !slices.Contains(vary, "Accept-Encoding") {
+			t.Errorf("Vary = %v, want both Accept-Encoding and Origin", vary)
+		}
+	})
+
+	t.Run("disallowed origin preflight gets Vary: Origin, no CORS headers, and is not 204", func(t *testing.T) {
+		nextCalled := false
+		h := CORSWithConfig(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+
+		req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if !nextCalled {
+			t.Fatal("disallowed preflight was short-circuited with 204")
+		}
+		if rec.Code == http.StatusNoContent {
+			t.Fatalf("disallowed preflight got 204")
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want empty", got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Errorf("Access-Control-Allow-Credentials = %q, want empty", got)
+		}
+		if !slices.Contains(rec.Header().Values("Vary"), "Origin") {
+			t.Errorf("Vary = %v, want Origin", rec.Header().Values("Vary"))
+		}
+	})
+
+	t.Run("non-preflight OPTIONS with allowed origin reaches next handler", func(t *testing.T) {
+		nextCalled := false
+		h := CORSWithConfig(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+		req.Header.Set("Origin", "https://app.example")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if !nextCalled {
+			t.Fatal("non-preflight OPTIONS was short-circuited instead of reaching next")
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want https://app.example", got)
+		}
+		if !slices.Contains(rec.Header().Values("Vary"), "Origin") {
+			t.Errorf("Vary = %v, want Origin", rec.Header().Values("Vary"))
+		}
+	})
+
+	t.Run("GET with explicit origin adds Vary: Origin for both allowed and disallowed origins", func(t *testing.T) {
+		h := CORSWithConfig(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		for _, tc := range []struct {
+			origin   string
+			wantACAO string
+		}{
+			{"https://app.example", "https://app.example"},
+			{"https://evil.example", ""},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/items", nil)
+			req.Header.Set("Origin", tc.origin)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != tc.wantACAO {
+				t.Errorf("origin %q: ACAO = %q, want %q", tc.origin, got, tc.wantACAO)
+			}
+			if !slices.Contains(rec.Header().Values("Vary"), "Origin") {
+				t.Errorf("origin %q: Vary = %v, want Origin", tc.origin, rec.Header().Values("Vary"))
+			}
+		}
+	})
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "middleware", "cors_test.go"), []byte(testSrc), 0o644))
+
+	cmd := exec.Command("go", "test", "-race", "-v", "./middleware")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "generated CORS middleware tests failed:\n%s", out)
 }
 
 func TestDockerGeneration(t *testing.T) {
