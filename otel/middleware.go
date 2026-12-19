@@ -142,14 +142,19 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 //
 // The userinfo goes too. A server's r.URL is usually just a path, but a client
 // may send an absolute-form target (GET http://user:pass@host/ HTTP/1.1), and
-// net/http parses its password into r.URL.User.
+// net/http parses its password into r.URL.User. Without the "//"
+// (GET http:user:pass@host/ HTTP/1.1) it parses an opaque URL instead, and
+// the whole of it, password included, is r.URL.Opaque, which is dropped as
+// well. ForceQuery is cleared so an empty query does not leave a bare "?".
+//
+// There is no fragment to clear: http.ReadRequest never parses one, and a
+// "#" in a request target stays in the path.
 func sanitizeURL(r *http.Request) string {
 	u := *r.URL
 	u.User = nil
+	u.Opaque = ""
 	u.RawQuery = ""
 	u.ForceQuery = false
-	u.Fragment = ""
-	u.RawFragment = ""
 	return u.String()
 }
 

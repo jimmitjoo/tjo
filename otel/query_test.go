@@ -38,6 +38,7 @@ func TestSpansCarryNoQueryValues(t *testing.T) {
 		resetToken  = "resettokenresettokenresettoken42"
 		bareKey     = "barekeysecretbarekeysecretbare77"
 		password    = "userinfopasswordnottobeexported9"
+		opaque      = "opaqueurlsecretopaqueurlsecret55"
 	)
 	requests := []*http.Request{
 		httptest.NewRequest(http.MethodPost, "/webhooks/klarna?token="+klarnaToken, strings.NewReader("{}")),
@@ -46,8 +47,13 @@ func TestSpansCarryNoQueryValues(t *testing.T) {
 		// An absolute-form request target, which a client may send and the
 		// server parses with its userinfo: http.url is built from r.URL.
 		httptest.NewRequest(http.MethodGet, "http://admin:"+password+"@example.com/reset-password", nil),
+		// The same with no "//": net/http parses it as an opaque URL, and
+		// the secret lands in r.URL.Opaque.
+		httptest.NewRequest(http.MethodGet, "http:"+opaque+"@example.com/reset-password", nil),
+		// An empty query sets ForceQuery, which would print a bare "?".
+		httptest.NewRequest(http.MethodGet, "/reset-password?", nil),
 	}
-	secrets := []string{klarnaToken, resetToken, bareKey, password, "a@example.com", "a%40example.com"}
+	secrets := []string{klarnaToken, resetToken, bareKey, password, opaque, "a@example.com", "a%40example.com"}
 
 	for _, req := range requests {
 		app.HTTP.Router.ServeHTTP(httptest.NewRecorder(), req)
@@ -78,6 +84,9 @@ func TestSpansCarryNoQueryValues(t *testing.T) {
 		for _, a := range s.Attributes() {
 			if a.Key == "http.query" {
 				t.Errorf("span %q still has http.query = %q", s.Name(), a.Value.Emit())
+			}
+			if v := a.Value.Emit(); (a.Key == "http.url" || a.Key == "http.target") && strings.Contains(v, "?") {
+				t.Errorf("span %q attribute %s = %q has a query", s.Name(), a.Key, v)
 			}
 		}
 	}
