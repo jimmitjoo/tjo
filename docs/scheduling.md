@@ -97,17 +97,22 @@ Two older methods schedule with a cron inside the process, with no lock:
   instances run a nightly job three times. It is deprecated (#363).
 
 For work that must happen once per tick, use `app.Schedule` with
-`OnOneInstance()`, as in `Dispatch` above. A `Jobs.ScheduleCron` expression has
-six fields, seconds first, and `app.Schedule` takes five, so drop the seconds:
+`OnOneInstance()`, as in `Dispatch` above. It needs a shared cache
+(`CACHE=database` or `CACHE=redis`), and without one `Dispatch` returns
+`scheduler.ErrNoLocker` rather than schedule a job that would run on every
+instance, so check the error. A `Jobs.ScheduleCron` expression has six fields,
+seconds first, and `app.Schedule` takes five, so drop the seconds:
 
 ```go
 // Before: every instance enqueues one, at local midnight.
 app.Background.Jobs.ScheduleCron("0 0 0 * * *", "cleanup", "maintenance", payload)
 
 // After: one job per tick across instances, at midnight UTC.
-app.Schedule.Dispatch("cleanup", "0 0 * * *", func() *jobs.Job {
+if err := app.Schedule.Dispatch("cleanup", "0 0 * * *", func() *jobs.Job {
     return jobs.NewJob("cleanup", "maintenance", payload)
-}, scheduler.OnOneInstance())
+}, scheduler.OnOneInstance()); err != nil {
+    return err
+}
 ```
 
 ## Missed runs after downtime

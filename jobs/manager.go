@@ -323,12 +323,16 @@ func (jm *JobManager) EnqueueAt(job *Job, at time.Time) error {
 //
 // Deprecated: use app.Schedule.Dispatch with scheduler.OnOneInstance(), which
 // enqueues one job per tick across instances, in UTC, and shows each run in
-// /admin/ops (docs/scheduling.md). Its expressions have five fields, so drop
-// the seconds:
+// /admin/ops (docs/scheduling.md). OnOneInstance needs a shared cache
+// (CACHE=database or CACHE=redis), and Dispatch returns
+// scheduler.ErrNoLocker without one, so check its error. Its expressions have
+// five fields, so drop the seconds:
 //
-//	app.Schedule.Dispatch("cleanup", "0 0 * * *", func() *jobs.Job {
+//	if err := app.Schedule.Dispatch("cleanup", "0 0 * * *", func() *jobs.Job {
 //		return jobs.NewJob("cleanup", "maintenance", payload)
-//	}, scheduler.OnOneInstance())
+//	}, scheduler.OnOneInstance()); err != nil {
+//		return err
+//	}
 func (jm *JobManager) ScheduleCron(cronExpr string, jobType string, queue string, payload map[string]interface{}) (cron.EntryID, error) {
 	return jm.scheduler.AddFunc(cronExpr, func() {
 		job := NewJob(jobType, queue, payload)

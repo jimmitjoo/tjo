@@ -181,11 +181,15 @@ func ExampleSetup(manager *JobManager) {
 	})
 	
 	// A recurring job is scheduled on app.Schedule, which enqueues one job
-	// per tick across instances (docs/scheduling.md):
+	// per tick across instances when the app has a shared cache
+	// (CACHE=database or CACHE=redis), and returns scheduler.ErrNoLocker
+	// without one (docs/scheduling.md):
 	//
-	//	app.Schedule.Dispatch("cleanup-notifications", "0 0 * * *", func() *jobs.Job {
+	//	if err := app.Schedule.Dispatch("cleanup-notifications", "0 0 * * *", func() *jobs.Job {
 	//		return jobs.NewJob("cleanup_notifications", "maintenance", map[string]any{"days_old": 30})
-	//	}, scheduler.OnOneInstance())
+	//	}, scheduler.OnOneInstance()); err != nil {
+	//		return err
+	//	}
 	
 	log.Println("Background job system initialized with example handlers")
 }
