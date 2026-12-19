@@ -16,13 +16,17 @@ import (
 // or a BulkAction's. "run:" and the name, which is what the audit trail
 // records as the entry's action too.
 //
-// Closed unless granted. DefaultPermissions maps none of them, and
-// RoleAuthorizer refuses an action its map does not mention, so an action
-// added to a resource is refused to everyone until somebody writes down
-// who may run it:
+// DefaultPermissions maps none of them, and RoleAuthorizer refuses (and
+// logs, once) an action its map does not mention, so there an action added
+// to a resource is refused to everyone until somebody writes down who may
+// run it:
 //
 //	permissions := admin.DefaultPermissions()
 //	permissions[admin.RunAction("refund")] = auth.PermManageOrg
+//
+// An AuthorizerFunc answers what it is written to: one that refuses some
+// actions and allows the rest grants every RunAction, so refuse those it
+// does not name with strings.HasPrefix(string(q.Action), "run:").
 func RunAction(name string) Action { return Action("run:" + name) }
 
 // MaxActionName is the longest name an action may have: "run:" and the name

@@ -72,9 +72,20 @@ Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
     if q.Record != nil && q.Record["organization_id"] != currentOrg(ctx) {
         return admin.ErrForbidden
     }
+    // An action is refused unless it is named here, or every action added
+    // to a resource later is granted to everyone this function lets in.
+    if strings.HasPrefix(string(q.Action), "run:") && q.Action != admin.RunAction("publish") {
+        return admin.ErrForbidden
+    }
     return nil
 }),
 ```
+
+A function that refuses what it forbids and allows the rest grants every
+`run:` action it does not mention, so it says which actions it grants and
+refuses the others, as above. `RoleAuthorizer` refuses an action its map
+does not name on its own, and so does a policy that returns false for an
+ability it does not know.
 
 An anonymous visitor gets 404 (`admin.ErrUnauthenticated`); a known account
 without the permission gets 403 (`admin.ErrForbidden`). Hiding the panel from
@@ -111,6 +122,9 @@ why there is one answer and not one check per screen.
 Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
     if q.Resource == "orders" && q.Field == "email" && !isSupport(ctx) {
         return admin.ErrForbidden // not shown, filtered, sorted, searched or written
+    }
+    if strings.HasPrefix(string(q.Action), "run:") {
+        return admin.ErrForbidden // no action is granted here
     }
     return nil
 }),
@@ -493,10 +507,13 @@ admin.Resource{
 
 The permission is `admin.RunAction(name)`, which is `"run:" + name`, asked
 about the record (with `Query.Record` and `Query.Model` set, as for an
-update). It is closed unless granted: `DefaultPermissions` maps no action,
-and `RoleAuthorizer` refuses an action its map does not name, so an action
-added to a resource is refused to everyone until somebody writes down who may
-run it:
+update). `DefaultPermissions` maps no action, `RoleAuthorizer` refuses (and
+logs, once) an action its map does not name, and a policy refuses an
+ability it does not know when it ends in `return false`, so with either an
+action added to a resource is refused to everyone until somebody writes
+down who may run it. An `AuthorizerFunc` grants what it does not refuse:
+refuse the `run:` actions it does not name (see
+[the example above](#it-will-not-serve-without-an-authorizer)).
 
 ```go
 permissions := admin.DefaultPermissions()
@@ -570,9 +587,15 @@ done to it. The history shows the entry as `run:refund` with `result: ok`.
 
 Before #172 a `BulkAction` was checked with `ActionUpdate` on each selected
 record, so whoever could edit a record could run every bulk action on it.
-It is now checked with `RunAction(Name)`, like a row action, and fails
-closed: a deployment that grants nothing for it refuses it, with 403, and the
-list no longer offers it. It is audited as `run:<name>` with the result,
+It is now checked with `RunAction(Name)`, like a row action. Under
+`RoleAuthorizer`, and a policy that answers false to what it does not know,
+that is closed until granted: a deployment that grants nothing for it
+refuses it, with 403, the list no longer offers it, and `RoleAuthorizer`
+logs the unmapped action once.
+**An `AuthorizerFunc` is what you wrote**: one that refuses some actions and
+allows the rest (refuse `create`, `update` and `delete` to a viewer, say)
+now grants every bulk action to whoever it lets in, where `ActionUpdate`
+used to refuse them. It is audited as `run:<name>` with the result,
 where it used to be `update` with `{"bulk_action": "<name>"}` (old entries
 still show). Its name follows the row action rules above.
 
@@ -583,9 +606,17 @@ To upgrade:
    `ActionUpdate` maps to in `DefaultPermissions`); with a policy, allow
    `"run:publish"` where it allowed `"update"`; with an `AuthorizerFunc`,
    answer `q.Action == admin.RunAction("publish")`.
-2. Rename an action whose name is not 1 to 28 of `a-z`, `0-9` and `_`, or
+2. In an `AuthorizerFunc` that allows what it does not refuse, refuse the
+   actions it does not grant, before its final `return nil`:
+
+   ```go
+   if strings.HasPrefix(string(q.Action), "run:") && q.Action != admin.RunAction("publish") {
+       return admin.ErrForbidden
+   }
+   ```
+3. Rename an action whose name is not 1 to 28 of `a-z`, `0-9` and `_`, or
    the panel refuses to serve (`Panel.Err` says which).
-3. A `Confirm` bulk action asks the catalogue's `admin.bulk_action_confirm`
+4. A `Confirm` bulk action asks the catalogue's `admin.bulk_action_confirm`
    (#277), or its new `Question`, instead of fixed English; the text in the
    English catalogue is unchanged.
 

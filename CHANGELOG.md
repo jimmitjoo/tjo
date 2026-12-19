@@ -207,9 +207,10 @@ major version is 0, breaking changes may land in a minor release.
   record from its screen (`POST {mount}/r/{resource}/{id}/run/{name}`), and
   with `Bulk` to the rows selected on the list. Each is `admin.RowAction{Name,
   Label, Confirm, Question, Danger, Bulk, When, Run}`. The permission is
-  `admin.RunAction(name)` (`"run:<name>"`), asked about the record, and closed
-  unless granted: `DefaultPermissions` maps none and `RoleAuthorizer` refuses
-  an unmapped action. `When` is asked to draw the button and again on the
+  `admin.RunAction(name)` (`"run:<name>"`), asked about the record:
+  `DefaultPermissions` maps none, and `RoleAuthorizer` refuses an unmapped
+  action and logs it once (an `AuthorizerFunc` grants what it does not
+  refuse: see the breaking change below). `When` is asked to draw the button and again on the
   POST (false is 422, and `Run` is not called). A bulk authorizes every
   selected id before anything runs, skips the rows `When` refuses, and
   reports `?ran=<name>&ok=N&failed=N&skipped=N` as integers. Only an
@@ -240,8 +241,12 @@ major version is 0, breaking changes may land in a minor release.
 
 - **Breaking: `admin.BulkAction` is checked with `RunAction(Name)`, not
   `ActionUpdate` (#172)**: whoever could edit a record could run every bulk
-  action on it; now a bulk action is refused, with 403, and not offered, until
-  it is granted. It is audited as `run:<name>` with `{"result": ...}` instead
+  action on it. Under `RoleAuthorizer`, and a policy that returns false for
+  an ability it does not know, a bulk action is now refused, with 403, and
+  not offered, until it is granted, and `RoleAuthorizer` logs the unmapped
+  action once. **An `AuthorizerFunc` that refuses some actions and allows the
+  rest now grants every bulk action** to whoever it lets in (step 2). It is
+  audited as `run:<name>` with `{"result": ...}` instead
   of `update` with `{"bulk_action": ...}`, its error's text is logged and no
   longer shown (every selected row counts as failed), and the list is told
   `?ran=<name>&ok=N&failed=N&skipped=N`. To upgrade:
@@ -250,10 +255,14 @@ major version is 0, breaking changes may land in a minor release.
      `ActionUpdate` maps to in `DefaultPermissions`); with a policy, allow
      `"run:publish"` where it allowed `"update"`; with an `AuthorizerFunc`,
      answer `admin.RunAction("publish")`;
-  2. rename a bulk action whose name is not 1 to 28 of `a-z`, `0-9` and `_`
+  2. in an `AuthorizerFunc` that allows what it does not refuse, refuse the
+     actions it does not grant before its final `return nil`:
+     `if strings.HasPrefix(string(q.Action), "run:") && q.Action !=
+     admin.RunAction("publish") { return admin.ErrForbidden }`;
+  3. rename a bulk action whose name is not 1 to 28 of `a-z`, `0-9` and `_`
      (`Panel.Err` names it), and one called like a row action of the same
      resource;
-  3. nothing for the confirmation: a `Confirm` bulk action now asks the
+  4. nothing for the confirmation: a `Confirm` bulk action now asks the
      catalogue's `admin.bulk_action_confirm` (`{label} the selected
      records?`, the same English as before) or its new `Question`, so a
      translated panel asks in its language (#277).

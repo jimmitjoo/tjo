@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -786,11 +787,14 @@ func TestABulkActionNeedsItsRunPermission(t *testing.T) {
 			t.Fatalf("publish ran for an editor: %v", got)
 		}
 
+		// Granted by name, and nothing else written: a function that
+		// refused only the writes would grant every run: action too.
 		runner := AuthorizerFunc(func(_ Context, q Query) error {
-			if q.Action == ActionUpdate || q.Action == ActionCreate || q.Action == ActionDelete {
-				return ErrForbidden
+			switch q.Action {
+			case ActionList, ActionView, RunAction("publish"):
+				return nil
 			}
-			return nil
+			return ErrForbidden
 		})
 		panel, _, published = actionPanel(t, db, driver, runner, false, nil)
 		h = panel.Handler("/admin")
@@ -1071,5 +1075,88 @@ func TestTheHistoryKeepsOnlyItsOwnShapes(t *testing.T) {
 		if len(e.Changes) != 0 {
 			t.Errorf("entry %d (%s) shows a refused column: %s", i, e.Action, e.Summary())
 		}
+	}
+}
+
+// The authorizer in docs/admin.md's examples refuses an action it does not
+// name: written the obvious way (refuse what is forbidden, allow the rest),
+// every run: action would be granted to everyone the function lets in.
+func TestTheDocumentedAuthorizersRefuseActions(t *testing.T) {
+	doc, err := os.ReadFile("../docs/admin.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := strings.Split(string(doc), "```go")
+	found := 0
+	for _, block := range blocks[1:] {
+		code, _, _ := strings.Cut(block, "```")
+		if !strings.Contains(code, "admin.AuthorizerFunc(") {
+			continue
+		}
+		found++
+		if !strings.Contains(code, `strings.HasPrefix(string(q.Action), "run:")`) {
+			t.Errorf("an AuthorizerFunc example in docs/admin.md does not refuse run: actions:\n%s", code)
+		}
+	}
+	if found == 0 {
+		t.Fatal("no AuthorizerFunc example in docs/admin.md")
+	}
+
+	// The organisation example, as the docs write it.
+	currentOrg := func(Context) any { return int64(1) }
+	documented := AuthorizerFunc(func(ctx Context, q Query) error {
+		if q.Record != nil && q.Record["organization_id"] != currentOrg(ctx) {
+			return ErrForbidden
+		}
+		if strings.HasPrefix(string(q.Action), "run:") && q.Action != RunAction("publish") {
+			return ErrForbidden
+		}
+		return nil
+	})
+	bg := Context{Context: context.Background()}
+	record := map[string]any{"organization_id": int64(1)}
+	if err := documented.Allow(bg, Query{Action: RunAction("refund"), Record: record}); !errors.Is(err, ErrForbidden) {
+		t.Errorf("run:refund = %v, want ErrForbidden", err)
+	}
+	if err := documented.Allow(bg, Query{Action: RunAction("publish"), Record: record}); err != nil {
+		t.Errorf("run:publish = %v, want it granted", err)
+	}
+	if err := documented.Allow(bg, Query{Action: ActionUpdate, Record: record}); err != nil {
+		t.Errorf("update = %v, want it allowed", err)
+	}
+}
+
+// RoleAuthorizer refuses a run: action its map does not name, and says so
+// in the log once per action, so a bulk action that stopped working after
+// the upgrade is not a mystery.
+func TestRoleAuthorizerLogsAnUnmappedActionOnce(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+
+	bg := Context{Context: context.Background()}
+	signedIn := func(Context) (string, string, error) { return "org", "acct", nil }
+	roles := RoleAuthorizer(nil, nil, signedIn, DefaultPermissions())
+	for range 3 {
+		if err := roles.Allow(bg, Query{Action: RunAction("publish")}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("an unmapped run:publish = %v", err)
+		}
+	}
+	_ = roles.Allow(bg, Query{Action: RunAction("refund")})
+	_ = roles.Allow(bg, Query{Action: "export"})
+
+	anonymous := RoleAuthorizer(nil, nil, func(Context) (string, string, error) { return "", "", ErrUnauthenticated }, DefaultPermissions())
+	_ = anonymous.Allow(bg, Query{Action: RunAction("scrap")})
+
+	got := logs.String()
+	if n := strings.Count(got, "admin: run:publish is not in the permissions map"); n != 1 {
+		t.Errorf("run:publish is logged %d times, want once:\n%s", n, got)
+	}
+	if !strings.Contains(got, "admin: run:refund is not in the permissions map") {
+		t.Errorf("run:refund is not logged:\n%s", got)
+	}
+	if strings.Contains(got, "export") || strings.Contains(got, "scrap") {
+		t.Errorf("logged something other than a signed-in person's run: action:\n%s", got)
 	}
 }
