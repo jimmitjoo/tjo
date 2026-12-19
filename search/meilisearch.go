@@ -176,114 +176,141 @@ func (m *Meilisearch) Index(ctx context.Context, index string, docs ...Document)
 }
 
 func (m *Meilisearch) ensureFilterables(ctx context.Context, index string, keys map[string]bool) error {
-	// Fast path: all keys already registered on this instance.
-	m.mu.Lock()
-	known, initialized := m.filterables[index]
-	if initialized {
-		missing := false
-		for k := range keys {
-			if !known[k] {
-				missing = true
-				break
-			}
-		}
-		if !missing {
-			m.mu.Unlock()
-			return nil
-		}
-	}
-	m.mu.Unlock()
-
-	// Serialize server-side filterable updates so concurrent Index calls with
-	// distinct new keys never overwrite each other's filterable-attributes list.
-	m.filterMu.Lock()
-	defer m.filterMu.Unlock()
-
-	m.mu.Lock()
-	known, initialized = m.filterables[index]
-	if initialized {
-		missing := false
-		for k := range keys {
-			if !known[k] {
-				missing = true
-				break
-			}
-		}
-		if !missing {
-			m.mu.Unlock()
-			return nil
-		}
-	}
-	m.mu.Unlock()
-
-	// Seed from the server once per index so another process's filterable
-	// attributes are never overwritten.
-	if !initialized {
-		var existing []string
-		err := m.doJSON(ctx, http.MethodGet,
-			"/indexes/"+url.PathEscape(index)+"/settings/filterable-attributes",
-			nil, &existing)
-		if err != nil && !isMeiliIndexNotFound(err) {
-			return err
-		}
-		m.mu.Lock()
-		if m.filterables[index] == nil {
-			m.filterables[index] = map[string]bool{}
-		}
-		for _, attr := range existing {
-			if after, ok := strings.CutPrefix(attr, "attributes."); ok {
-				m.filterables[index][after] = true
-			}
-		}
-		m.mu.Unlock()
-	}
-
-	m.mu.Lock()
-	known = m.filterables[index]
-	missing := false
-	for k := range keys {
-		if !known[k] {
-			missing = true
-			break
-		}
-	}
-	if !missing {
-		m.mu.Unlock()
+	if m.knowsFilterable(index, keys) {
 		return nil
 	}
-	merged := make([]string, 0, len(known)+len(keys))
-	seen := map[string]bool{}
-	for k := range known {
-		seen[k] = true
-		merged = append(merged, "attributes."+k)
-	}
-	for k := range keys {
-		if !seen[k] {
-			seen[k] = true
-			merged = append(merged, "attributes."+k)
-		}
-	}
-	sort.Strings(merged)
-	m.mu.Unlock()
 
-	var ref meiliTaskRef
-	if err := m.doJSON(ctx, http.MethodPut,
-		"/indexes/"+url.PathEscape(index)+"/settings/filterable-attributes",
-		merged, &ref); err != nil {
+	// One read-merge-write at a time in this process, so concurrent Index
+	// calls with distinct new keys do not overwrite each other.
+	m.filterMu.Lock()
+	defer m.filterMu.Unlock()
+	if m.knowsFilterable(index, keys) {
+		return nil
+	}
+
+	// Meilisearch replaces the whole setting on PUT, so it is read right
+	// before every write and written back with every entry it had. Reading
+	// it once per process and writing back that copy lost what another
+	// instance had added since, and decoding it as strings failed on the
+	// object rules of v1.14 (#378).
+	path := "/indexes/" + url.PathEscape(index) + "/settings/filterable-attributes"
+	var setting []json.RawMessage
+	if err := m.doJSON(ctx, http.MethodGet, path, nil, &setting); err != nil && !isMeiliIndexNotFound(err) {
 		return err
 	}
-	if m.waitForTasks && ref.TaskUID != nil {
-		if err := m.waitTask(ctx, *ref.TaskUID); err != nil {
+	patterns := filterablePatterns(setting)
+
+	var add []string
+	for k := range keys {
+		if !coveredBy(patterns, "attributes."+k) {
+			add = append(add, k)
+		}
+	}
+	if len(add) > 0 {
+		sort.Strings(add)
+		for _, k := range add {
+			entry, err := json.Marshal("attributes." + k)
+			if err != nil {
+				return err
+			}
+			// After what is there, so a rule someone set first still wins.
+			setting = append(setting, entry)
+		}
+		var ref meiliTaskRef
+		if err := m.doJSON(ctx, http.MethodPut, path, setting, &ref); err != nil {
 			return err
+		}
+		if m.waitForTasks && ref.TaskUID != nil {
+			if err := m.waitTask(ctx, *ref.TaskUID); err != nil {
+				return err
+			}
 		}
 	}
 
 	m.mu.Lock()
+	if m.filterables[index] == nil {
+		m.filterables[index] = map[string]bool{}
+	}
 	for k := range keys {
 		m.filterables[index][k] = true
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+// knowsFilterable reports whether this instance has seen every key as
+// filterable on index.
+func (m *Meilisearch) knowsFilterable(index string, keys map[string]bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	known := m.filterables[index]
+	for k := range keys {
+		if !known[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// forgetFilterables drops what this instance knows about index, so the next
+// Index reads the setting again.
+func (m *Meilisearch) forgetFilterables(index string) {
+	m.mu.Lock()
+	delete(m.filterables, index)
+	m.mu.Unlock()
+}
+
+// filterablePatterns returns the attribute patterns of a filterable-attributes
+// setting: a plain entry is one, and an object rule (Meilisearch v1.14) has
+// its attributePatterns. An entry of another shape is kept by the caller and
+// covers nothing.
+func filterablePatterns(setting []json.RawMessage) []string {
+	var patterns []string
+	for _, entry := range setting {
+		var plain string
+		if json.Unmarshal(entry, &plain) == nil {
+			patterns = append(patterns, plain)
+			continue
+		}
+		var rule struct {
+			AttributePatterns []string `json:"attributePatterns"`
+		}
+		if json.Unmarshal(entry, &rule) == nil {
+			patterns = append(patterns, rule.AttributePatterns...)
+		}
+	}
+	return patterns
+}
+
+// coveredBy reports whether one of patterns matches attr, with * standing
+// for any run of characters, as in Meilisearch's attribute patterns.
+func coveredBy(patterns []string, attr string) bool {
+	for _, p := range patterns {
+		if matchPattern(p, attr) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchPattern(pattern, s string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == s
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	last := parts[len(parts)-1]
+	for _, part := range parts[1 : len(parts)-1] {
+		i := strings.Index(s, part)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(part):]
+	}
+	return strings.HasSuffix(s, last)
 }
 
 // Delete removes documents by ID from the named Meilisearch index.
@@ -421,7 +448,13 @@ func (m *Meilisearch) Search(ctx context.Context, index string, q Query) (*Resul
 	err = m.doJSON(ctx, http.MethodPost,
 		"/indexes/"+url.PathEscape(index)+"/search",
 		reqBody, &raw)
-	if isMeiliIndexNotFound(err) || isMeiliUnindexedFilter(err) {
+	if isMeiliUnindexedFilter(err) {
+		// The setting lacks an attribute this instance took as filterable:
+		// someone removed it. The next Index reads it again and puts it back.
+		m.forgetFilterables(index)
+		return &Result{Hits: []Hit{}, Facets: emptyFacets(q.Facets)}, nil
+	}
+	if isMeiliIndexNotFound(err) {
 		return &Result{Hits: []Hit{}, Facets: emptyFacets(q.Facets)}, nil
 	}
 	if err != nil {
