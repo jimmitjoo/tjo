@@ -321,21 +321,26 @@ major version is 0, breaking changes may land in a minor release.
   (`admin.metric_unavailable`) and is logged with `slog.Error`, never on the
   page. Requests at once share one call, `CacheFor` keeps a success by name
   (failures are not kept), and a `Value` that ignores its context is not
-  called again until it returns. A `Value` must not depend on who asks: the
-  value is shared, the permission check is not. `Link` is `r/<resource>`
-  with the list's query or `p/<page>`, rebuilt under the mount, shown only
-  to whoever may follow it; `Err` refuses any other link, and a list link
-  whose filters or values the list would not honour. Labels translate under
+  called again until it returns. A `Value` gets a context of its own with
+  no request values (no `authz` actor): the value is shared, the permission
+  check is not, so a per-person figure belongs on a custom page. `Link` is
+  `r/<resource>` with filters and a sort, or `p/<page>`, rebuilt under the
+  mount, shown only to whoever may follow it; `Err` refuses any other link,
+  a search, direction or page in it, and filters or values the list would
+  not honour. Labels translate under
   `admin.metric.<name>`. The `.metrics` grid is in the panel's stylesheet.
 - **Shop starter dashboard (#172)**: the panel's front page shows orders
   placed today, revenue over today and the 29 days before (the `paid` and
   `fulfilled` orders in the shop's currency, as money; refunded, in review,
-  pending and cancelled orders are left out; kept for a minute), orders
-  awaiting fulfilment and in review (each linking to the orders list
-  filtered by that status), and customers. The days are the panel's
-  `Location` (UTC), the days the orders' date filter means. Every role sees
-  the order cards; the warehouse, which has no customers, gets no customers
-  card. Tested on SQLite, PostgreSQL, MySQL and MariaDB.
+  pending and cancelled orders are left out, and a partial refund made at
+  the provider is not seen; kept for a minute), orders awaiting fulfilment
+  and in review (each linking to the orders list filtered by that status),
+  and customers. Revenue is the admins' alone (the policy ability
+  `revenue`); every role sees the order counts, and the warehouse, which has
+  no customers, gets no customers card. The days are
+  `backoffice.Options.Location` (UTC when nil), the days the orders' date
+  filter means, daylight saving days included. Tested on SQLite,
+  PostgreSQL, MySQL and MariaDB.
 
 ### Changed
 

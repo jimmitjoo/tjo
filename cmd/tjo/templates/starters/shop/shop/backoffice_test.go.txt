@@ -41,12 +41,19 @@ type office struct {
 // and one support user.
 func newOffice(t *testing.T, s *shop.Shop) *office {
 	t.Helper()
+	return newOfficeIn(t, s, nil)
+}
+
+// newOfficeIn is newOffice with its days in loc (nil for UTC).
+func newOfficeIn(t *testing.T, s *shop.Shop, loc *time.Location) *office {
+	t.Helper()
 	s.Config.AdminUserIDs = []int{staffAdmin}
 	s.Config.WarehouseUserIDs = []int{staffWarehouse}
 	s.Config.SupportUserIDs = []int{staffSupport}
 	panel, err := backoffice.New(s, backoffice.Options{
 		UserID:    func(ctx context.Context) int { id, _ := ctx.Value(staffKey{}).(int); return id },
 		CSRFToken: func(*http.Request) string { return "token" },
+		Location:  loc,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -627,9 +634,10 @@ func listedPIDs(body string, pids ...string) []string {
 // The dashboard's cards on every database the shop runs on, as each role
 // sees them: the orders placed today (in the panel's time zone, the day
 // the orders list's date filter means), the revenue of the last 30 days
-// (paid and sent orders in the shop's currency, as money), the orders
-// awaiting fulfilment and in review, each linking to the list filtered to
-// just those, and the customers, which the warehouse does not see.
+// (paid and sent orders in the shop's currency, as money; the admins'
+// alone), the orders awaiting fulfilment and in review, each linking to
+// the list filtered to just those, and the customers, which the warehouse
+// does not see.
 func TestTheDashboardCardsOnEveryDatabase(t *testing.T) {
 	// Not the machine's day, so a card that read the machine's clock
 	// instead of the shop's would count nothing.
@@ -685,8 +693,8 @@ func TestTheDashboardCardsOnEveryDatabase(t *testing.T) {
 	}
 	for who, sees := range map[int][]string{
 		staffAdmin:     {"Orders today", "Revenue, 30 days", "Awaiting fulfilment", "Needs review", "Customers"},
-		staffSupport:   {"Orders today", "Revenue, 30 days", "Awaiting fulfilment", "Needs review", "Customers"},
-		staffWarehouse: {"Orders today", "Revenue, 30 days", "Awaiting fulfilment", "Needs review"},
+		staffSupport:   {"Orders today", "Awaiting fulfilment", "Needs review", "Customers"},
+		staffWarehouse: {"Orders today", "Awaiting fulfilment", "Needs review"},
 	} {
 		page := o.get(t, who, "/admin/")
 		values, links := dashboardCards(page)
@@ -700,6 +708,15 @@ func TestTheDashboardCardsOnEveryDatabase(t *testing.T) {
 		}
 		if who == staffWarehouse && strings.Contains(page, "/admin/r/customers") {
 			t.Error("the warehouse's dashboard links to the customers")
+		}
+		if who != staffAdmin && strings.Contains(page, revenue) {
+			t.Errorf("user %d is shown the revenue", who)
+		}
+		// No filter is "today" on every day, so the card has no link: a
+		// list of every order behind a card that counts today's would not
+		// be what it says.
+		if link := links["Orders today"]; link != "" {
+			t.Errorf("user %d: Orders today links to %q", who, link)
 		}
 
 		// The links are to the list filtered to what the card counts.
@@ -721,5 +738,87 @@ func TestTheDashboardCardsOnEveryDatabase(t *testing.T) {
 	// Today is the day the orders list's date filter means.
 	if got := listedPIDs(o.get(t, staffAdmin, "/admin/r/orders?f_created_at=2031-03-10"), all...); len(got) != 3 {
 		t.Errorf("the orders list for today has %v, and the card says 3", got)
+	}
+}
+
+// The cards' days are the panel's Location: in Stockholm, the 23-hour day
+// the clocks go forward and the 25-hour day they go back are the days the
+// orders list's ?f_created_at= means, and the revenue's 30 days run from
+// local midnight across the change.
+func TestTheDashboardCardsKeepThePanelsTimeZone(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Stockholm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const text = "2006-01-02 15:04:05"
+	for _, c := range []struct {
+		name  string
+		day   string    // the local day the clock is in
+		start time.Time // its first second, in UTC
+		hours int
+	}{
+		{"spring forward", "2031-03-30", time.Date(2031, 3, 29, 23, 0, 0, 0, time.UTC), 23},
+		{"fall back", "2031-10-26", time.Date(2031, 10, 25, 22, 0, 0, 0, time.UTC), 25},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			end := c.start.Add(time.Duration(c.hours) * time.Hour)
+			now := c.start.Add(12 * time.Hour)
+			s := newShopAt(t, func() time.Time { return now })
+			o := newOfficeIn(t, s, loc)
+			// The window's first local midnight, 29 days back, in UTC.
+			y, m, d := now.In(loc).Date()
+			first := time.Date(y, m, d, 0, 0, 0, 0, loc).AddDate(0, 0, -29).UTC()
+
+			placed := map[string]time.Time{
+				"before-today": c.start.Add(-time.Second),
+				"first-second": c.start,
+				"last-second":  end.Add(-time.Second),
+				"after-today":  end,
+				"window-first": first,
+				"window-early": first.Add(-time.Second),
+			}
+			totals := map[string]int64{"before-today": 100, "first-second": 200, "last-second": 400, "after-today": 800, "window-first": 1600, "window-early": 3200}
+			var pids []string
+			for pid, at := range placed {
+				placeOrderAt(t, s, pid, pid+"@kund.example", totals[pid], shop.OrderPaid, at)
+				// As checkout leaves it on SQLite: CURRENT_TIMESTAMP's text, in UTC.
+				execSQL(t, s, "UPDATE orders SET created_at = '"+at.UTC().Format(text)+"' WHERE public_id = ?", pid)
+				pids = append(pids, pid)
+			}
+
+			values, _ := dashboardCards(o.get(t, staffAdmin, "/admin/"))
+			if got := values["Orders today"]; got != "2" {
+				t.Errorf("Orders today = %q, want 2 (the first and the last second of the %d-hour day)", got, c.hours)
+			}
+			if got := listedPIDs(o.get(t, staffAdmin, "/admin/r/orders?f_created_at="+c.day), pids...); len(got) != 2 {
+				t.Errorf("?f_created_at=%s lists %v, and the card counts 2", c.day, got)
+			}
+			// Today's two, yesterday's, and the window's first: not after
+			// today, nor before the window.
+			if got, want := values["Revenue, 30 days"], s.Format(s.Money(100+200+400+1600)); got != want {
+				t.Errorf("Revenue, 30 days = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The revenue card is kept for a minute: an order paid meanwhile is not
+// in it until then, while the counts, which are not kept, have it.
+func TestTheRevenueCardIsKeptForAMinute(t *testing.T) {
+	now := time.Date(2031, 3, 10, 15, 30, 0, 0, time.UTC)
+	s := newShopAt(t, func() time.Time { return now })
+	o := newOffice(t, s)
+	placeOrderAt(t, s, "first", "a@kund.example", 10000, shop.OrderPaid, now.Add(-time.Hour))
+	values, _ := dashboardCards(o.get(t, staffAdmin, "/admin/"))
+	if values["Revenue, 30 days"] != s.Format(s.Money(10000)) || values["Awaiting fulfilment"] != "1" {
+		t.Fatalf("first: %v", values)
+	}
+	placeOrderAt(t, s, "second", "b@kund.example", 5000, shop.OrderPaid, now.Add(-time.Minute))
+	values, _ = dashboardCards(o.get(t, staffAdmin, "/admin/"))
+	if got := values["Revenue, 30 days"]; got != s.Format(s.Money(10000)) {
+		t.Errorf("within the minute the revenue is %q, want the kept %q", got, s.Format(s.Money(10000)))
+	}
+	if got := values["Awaiting fulfilment"]; got != "2" {
+		t.Errorf("Awaiting fulfilment = %q, want 2: counts are not kept", got)
 	}
 }
