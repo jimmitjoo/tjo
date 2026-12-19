@@ -288,14 +288,14 @@ is nothing to set up in Klarna's portal: set `APP_URL` (https without
 `DEBUG=true`) and the token, at least 32 random characters
 (`openssl rand -hex 16`). Klarna sends them for orders it held in review,
 with the events `FRAUD_RISK_ACCEPTED`, `FRAUD_RISK_REJECTED` and
-`FRAUD_RISK_STOPPED`. The token travels in the URL's query string, and
-until the framework's issue #273 is fixed, tracing (`OTEL_ENABLED=true`)
-records each request's query as `http.query`: the token reaches your trace
-collector with every notification. Treat those spans as secret, or keep
-tracing off for now. The notifications carry no signature: the token admits
-them, and
-the shop acts on Klarna's order state, fetched from Klarna, never on the
-notification's body.
+`FRAUD_RISK_STOPPED`. The token travels in the URL's query string, so keep
+it out of anything that records URLs in full, such as a proxy's access log.
+Tracing (`OTEL_ENABLED=true`) records no part of a query; before this
+release it recorded the whole query as `http.query`, and the token reached
+the trace collector with every notification (#273). If such spans were
+exported, rotate `KLARNA_NOTIFICATION_TOKEN`. The notifications carry no
+signature: the token admits them, and the shop acts on Klarna's order state,
+fetched from Klarna, never on the notification's body.
 
 The pay page's policy for Klarna, from Klarna's
 [Content Security Policy guidance](https://docs.klarna.com/klarna-payments/integrate-with-klarna-payments/step-2-check-out/22-get-authorization/),

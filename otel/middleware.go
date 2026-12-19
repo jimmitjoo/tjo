@@ -112,11 +112,9 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 		semconv.HTTPURL(sanitizeURL(r)),
 		semconv.HTTPScheme(scheme(r)),
 		semconv.NetHostName(r.Host),
+		// The path only: http.target is the request target, query included,
+		// in the conventions, and a query carries secrets (see sanitizeURL).
 		semconv.HTTPTarget(r.URL.Path),
-	}
-
-	if r.URL.RawQuery != "" {
-		attrs = append(attrs, attribute.String("http.query", r.URL.RawQuery))
 	}
 
 	if userAgent := r.UserAgent(); userAgent != "" {
@@ -134,12 +132,29 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 	return attrs
 }
 
-// sanitizeURL returns a URL string safe for logging (no sensitive query params).
+// sanitizeURL returns the request URL without its query, for a span that is
+// exported to a collector, often a third party's. Secrets travel in query
+// strings: Klarna's notification token, password reset tokens, signatures on
+// download links. No part of the query is kept, not even its keys, because a
+// bare key (/confirm?<token>) is a value too. Spans used to carry the raw
+// query as http.query beside this sanitised URL (#273); nothing else in this
+// package may put r.URL.RawQuery or r.RequestURI on a span.
+//
+// The userinfo goes too. A server's r.URL is usually just a path, but a client
+// may send an absolute-form target (GET http://user:pass@host/ HTTP/1.1), and
+// net/http parses its password into r.URL.User. Without the "//"
+// (GET http:user:pass@host/ HTTP/1.1) it parses an opaque URL instead, and
+// the whole of it, password included, is r.URL.Opaque, which is dropped as
+// well. ForceQuery is cleared so an empty query does not leave a bare "?".
+//
+// There is no fragment to clear: http.ReadRequest never parses one, and a
+// "#" in a request target stays in the path.
 func sanitizeURL(r *http.Request) string {
 	u := *r.URL
-	// Clear potentially sensitive query parameters
+	u.User = nil
+	u.Opaque = ""
 	u.RawQuery = ""
-	u.Fragment = ""
+	u.ForceQuery = false
 	return u.String()
 }
 

@@ -256,6 +256,21 @@ major version is 0, breaking changes may land in a minor release.
 ### Security
 
 - **SaaS starter dashboard team routes (`#235`)**: `TeamDashboard` (`GET /team/{team}`) and `Settings` (`GET /team/{team}/settings`) in generated SaaS apps now require an authenticated session (`userID`) before slug lookup and enforce `Models.Teams.IsMember` (`403 Forbidden` for non-members), and `UpdateSettings` (`POST /team/{team}/settings`) enforces owner/admin role plus CSRF. Unauthenticated HTML redirects in both dashboard and billing handlers now target `/login` (matching `tjo make auth`) instead of `/auth/login` (which collided with `/auth/{provider}`). Existing apps generated from `v0.22.0` or earlier keep their own `handlers/dashboard/dashboard.go` and `handlers/billing/billing.go` (unmodified apps returned 500 on team dashboard/settings because `views/dashboard/team.html` and `settings.html` were absent, but adding those views exposes team data without a session). Patch existing SaaS apps by adding session `userID` and `Models.Teams.IsMember(ctx, team.ID, userID)` checks to `TeamDashboard` and `Settings`, adding `Models.Teams.CanManageBilling(ctx, team, userID)` to any settings mutation handler, and updating `/auth/login` redirects to `/login`.
+- **Tracing exported the query string of every request (#273)**: with
+  `OTEL_ENABLED=true`, the request span carried the raw query as `http.query`,
+  although `http.url` had it stripped on purpose. Every secret passed in a URL
+  went to the trace collector: Klarna's notification token
+  (`/webhooks/klarna?token=...`) with every notification, the token in a
+  password reset link, OAuth `code` and `state`, and the signature on a
+  download link. `http.url` also kept any userinfo in an absolute-form request
+  target (`http://user:password@host/`). Spans now carry no part of the query,
+  not even its keys (a bare key such as `/confirm?<token>` is a value too), and
+  no userinfo. If traces from an earlier version were exported to a third
+  party or are readable by people who should not hold these secrets, rotate
+  `KLARNA_NOTIFICATION_TOKEN` and any other long-lived secret your application
+  accepts in a URL, and delete the stored spans where the backend allows it.
+  Password reset tokens are short-lived and single-use; any still unused in
+  that window should be treated as exposed.
 
 ## [0.22.0] - 2026-12-18
 
