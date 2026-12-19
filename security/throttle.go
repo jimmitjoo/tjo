@@ -107,6 +107,13 @@ func (s *ipStatistics) isBlacklistedNow(now time.Time) bool {
 	return now.Before(s.blacklistedUntil)
 }
 
+// isBlocked reports whether a penalty or a blacklisting is in force: such an
+// address is never forgotten, by eviction or by the sweep, or forgetting it
+// would lift it. Caller must hold stats.mu.
+func (s *ipStatistics) isBlocked(now time.Time) bool {
+	return now.Before(s.penaltyUntil) || s.isBlacklistedNow(now)
+}
+
 // subnetStatistics tracks statistics for IP subnets
 type subnetStatistics struct {
 	tokens     float64
@@ -145,56 +152,51 @@ func (t *IPThrottler) Allow(r *http.Request) (bool, string) {
 		return true, "IP whitelisted"
 	}
 
-	// Get or create IP statistics
 	stats := t.getIPStats(clientIP)
+	if ok, why := t.refill(stats, time.Now()); !ok {
+		return false, why
+	}
+
+	// Asked without the address's lock: a new subnet takes t.mu, and the one
+	// order is t.mu before an address's lock, as GetStats and the sweeps take
+	// them. Holding the address's lock here deadlocked against those (#333).
+	if t.config.EnableSubnetLimiting && !t.allowSubnet(clientIP) {
+		return false, "Subnet rate limit exceeded"
+	}
 
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
-
-	now := time.Now()
-
-	// Check if IP is under penalty
-	if now.Before(stats.penaltyUntil) {
-		return false, "IP under penalty"
-	}
-
-	// Check if IP is temporarily blacklisted
-	if stats.isBlacklistedNow(now) {
-		return false, "IP temporarily blacklisted"
-	}
-
-	// Update token bucket
-	timePassed := now.Sub(stats.lastUpdate)
-	stats.lastUpdate = now
-
-	// Calculate current rate limit (may be reduced due to penalties)
-	currentLimit := t.getCurrentLimit(stats)
-
-	// Add tokens based on time passed
-	tokensToAdd := timePassed.Seconds() * (float64(currentLimit) / 60.0)
-	stats.tokens += tokensToAdd
-
-	// Cap at burst size
-	burstSize := float64(t.config.BurstSize)
-	if stats.tokens > burstSize {
-		stats.tokens = burstSize
-	}
-
-	// Check subnet limiting if enabled
-	if t.config.EnableSubnetLimiting {
-		if !t.allowSubnet(clientIP) {
-			return false, "Subnet rate limit exceeded"
-		}
-	}
-
-	// Check if request can be allowed
 	if stats.tokens >= 1.0 {
 		stats.tokens -= 1.0
 		stats.totalRequests++
 		return true, "Request allowed"
 	}
-
 	return false, "Rate limit exceeded"
+}
+
+// refill refuses an address that is blocked, and otherwise adds the tokens it
+// has earned since its last request.
+func (t *IPThrottler) refill(stats *ipStatistics, now time.Time) (bool, string) {
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+
+	if now.Before(stats.penaltyUntil) {
+		return false, "IP under penalty"
+	}
+	if stats.isBlacklistedNow(now) {
+		return false, "IP temporarily blacklisted"
+	}
+
+	timePassed := now.Sub(stats.lastUpdate)
+	stats.lastUpdate = now
+
+	// The rate may be reduced by penalties.
+	currentLimit := t.getCurrentLimit(stats)
+	stats.tokens += timePassed.Seconds() * (float64(currentLimit) / 60.0)
+	if burst := float64(t.config.BurstSize); stats.tokens > burst {
+		stats.tokens = burst
+	}
+	return true, ""
 }
 
 // RecordFailure records a failed request for an IP
@@ -205,6 +207,12 @@ func (t *IPThrottler) RecordFailure(r *http.Request, statusCode int) {
 
 	clientIP := t.getRealIP(r)
 	stats := t.getIPStats(clientIP)
+	if stats == t.overflow {
+		// Shared by every address the map had no room for: a failure counted
+		// here, or a penalty earned here, would hold all of them to one
+		// client's record.
+		return
+	}
 
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
@@ -376,9 +384,9 @@ func (t *IPThrottler) getIPStats(ip string) *ipStatistics {
 // evictOne removes a random entry that is under no penalty, and reports
 // whether it found one. Caller must hold t.mu for writing.
 //
-// It passes over an entry whose lock is held: Allow holds an address's lock
-// while allowSubnet takes t.mu, so waiting for it here, with t.mu held, is a
-// deadlock. An entry in use is not the one to let go anyway.
+// It passes over an entry whose lock is held rather than wait for it with
+// t.mu held for writing, which would stall every request: an entry in use is
+// not the one to let go anyway.
 func (t *IPThrottler) evictOne() bool {
 	now := time.Now()
 	tries := 0
@@ -389,7 +397,7 @@ func (t *IPThrottler) evictOne() bool {
 			}
 			continue
 		}
-		blocked := now.Before(stats.penaltyUntil) || stats.isBlacklistedNow(now)
+		blocked := stats.isBlocked(now)
 		stats.mu.Unlock()
 		if !blocked {
 			delete(t.ipStats, ip)
@@ -490,34 +498,35 @@ func (t *IPThrottler) cleanup() {
 		case <-ticker.C:
 		}
 
-		t.mu.Lock()
-		now := time.Now()
+		t.sweep(time.Now())
+	}
+}
 
-		// Clean up IP stats. An entry whose lock is held is in use, so not
-		// stale, and waiting for it with t.mu held deadlocks against Allow;
-		// see evictOne.
-		for ip, stats := range t.ipStats {
-			if !stats.mu.TryLock() {
-				continue
-			}
-			if now.Sub(stats.lastUpdate) > 30*time.Minute && !stats.isBlacklistedNow(now) {
-				delete(t.ipStats, ip)
-			}
-			stats.mu.Unlock()
+// sweep forgets addresses and subnets that have been quiet for 30 minutes.
+func (t *IPThrottler) sweep(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	// An entry whose lock is held is in use, so not stale; see evictOne.
+	for ip, stats := range t.ipStats {
+		if !stats.mu.TryLock() {
+			continue
 		}
-
-		// Clean up subnet stats
-		for subnet, stats := range t.subnetStats {
-			if !stats.mu.TryLock() {
-				continue
-			}
-			if now.Sub(stats.lastUpdate) > 30*time.Minute {
-				delete(t.subnetStats, subnet)
-			}
-			stats.mu.Unlock()
+		if now.Sub(stats.lastUpdate) > 30*time.Minute && !stats.isBlocked(now) {
+			delete(t.ipStats, ip)
 		}
+		stats.mu.Unlock()
+	}
 
-		t.mu.Unlock()
+	// Clean up subnet stats
+	for subnet, stats := range t.subnetStats {
+		if !stats.mu.TryLock() {
+			continue
+		}
+		if now.Sub(stats.lastUpdate) > 30*time.Minute {
+			delete(t.subnetStats, subnet)
+		}
+		stats.mu.Unlock()
 	}
 }
 
