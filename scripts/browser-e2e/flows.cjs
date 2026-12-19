@@ -56,6 +56,8 @@ function watch(page) {
   });
   page.on("pageerror", (err) => problems.push(`uncaught error on ${page.url()}: ${err.message}`));
   page.on("response", (res) => {
+    // The same favicon request, should a Chromium report its response too.
+    if (res.status() === 404 && browserFavicon(res.url())) return;
     if (res.status() >= 400) {
       problems.push(`${res.status()} ${res.request().resourceType()} ${res.url()}`);
     }
