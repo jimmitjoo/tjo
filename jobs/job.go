@@ -65,6 +65,11 @@ type Job struct {
 	// claims expire. It is what lets the queue tell the worker that holds a
 	// job from one that used to. Unexported: a handler has no business with it.
 	lease string
+
+	// leased is when the claim was made, by the wall clock: the claim's
+	// expiry started then, not when the job reached its worker, which one
+	// slow answer from the database can make most of a lease later.
+	leased time.Time
 }
 
 type JobHandler interface {

@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/statemachine"
 )
@@ -36,8 +36,6 @@ var edges = map[OrderState][]OrderState{
 	Fulfilled: {Refunded},
 }
 
-const ownName = "tjo_statemachine_test"
-
 func eachDB(t *testing.T, fn func(t *testing.T, db *sql.DB, d jobs.Dialect)) {
 	t.Run("sqlite", func(t *testing.T) {
 		db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "sm.db")+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
@@ -50,29 +48,13 @@ func eachDB(t *testing.T, fn func(t *testing.T, db *sql.DB, d jobs.Dialect)) {
 	})
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		t.Run("postgres", func(t *testing.T) {
-			admin := open(t, "pgx", dsn)
-			if _, err := admin.Exec("CREATE SCHEMA IF NOT EXISTS " + ownName); err != nil {
-				t.Fatal(err)
-			}
-			sep := "?"
-			if strings.Contains(dsn, "?") {
-				sep = "&"
-			}
-			setup(t, open(t, "pgx", dsn+sep+"search_path="+ownName), jobs.DialectPostgres, fn)
+			setup(t, open(t, "pgx", testdb.Postgres(t, dsn)), jobs.DialectPostgres, fn)
 		})
 	}
 	for _, env := range []string{"TJO_TEST_MYSQL_DSN", "TJO_TEST_MARIADB_DSN"} {
 		if dsn := os.Getenv(env); dsn != "" {
 			t.Run(env, func(t *testing.T) {
-				cfg, err := mysqldriver.ParseDSN(dsn)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := open(t, "mysql", dsn).Exec("CREATE DATABASE IF NOT EXISTS " + ownName); err != nil {
-					t.Fatal(err)
-				}
-				cfg.DBName = ownName
-				setup(t, open(t, "mysql", cfg.FormatDSN()), jobs.DialectMySQL, fn)
+				setup(t, open(t, "mysql", testdb.MySQL(t, dsn)), jobs.DialectMySQL, fn)
 			})
 		}
 	}

@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -27,6 +28,10 @@ type authDB struct {
 // PostgreSQL, MySQL and MariaDB. The stores' Migrate used to run on the
 // first two only, which is how three of them came to fail on MySQL, which
 // has no CREATE INDEX IF NOT EXISTS (#317).
+//
+// A server's run is in a database of its own, made by internal/testdb and
+// dropped when the run ends, so the tables are new and no other run on the
+// same server, or other package, can drop them meanwhile (#255).
 func eachAuthDatabase(t *testing.T, fn func(t *testing.T, d authDB)) {
 	t.Helper()
 	for _, c := range []struct {
@@ -41,9 +46,11 @@ func eachAuthDatabase(t *testing.T, fn func(t *testing.T, d authDB)) {
 		t.Run(c.name, func(t *testing.T) {
 			d := authDB{name: c.name, dialect: c.dialect, driver: c.driver}
 			if c.env != "" {
-				if d.dsn = os.Getenv(c.env); d.dsn == "" {
+				dsn := os.Getenv(c.env)
+				if dsn == "" {
 					t.Skip(c.env + " is not set")
 				}
+				d.dsn = testdb.Isolate(t, c.driver, dsn)
 			} else {
 				d.dsn = filepath.Join(t.TempDir(), "auth.db")
 			}
@@ -53,7 +60,8 @@ func eachAuthDatabase(t *testing.T, fn func(t *testing.T, d authDB)) {
 }
 
 // open returns a connection pool to the database, closed when t ends. On
-// SQLite each call is a database file of its own, and maxOpen, when above
+// a server every call is a pool on the run's one database; on SQLite each
+// call is a database file of its own, and maxOpen, when above
 // zero, limits its pool: one writer is what SQLite wants and what the reset
 // store's transaction in Consume relies on for exclusivity.
 func (d authDB) open(t *testing.T, maxOpen int) *sql.DB {
@@ -76,52 +84,35 @@ func (d authDB) open(t *testing.T, maxOpen int) *sql.DB {
 	return db
 }
 
-// fresh drops tables now and again when t ends, so a store's test starts
-// from nothing on a server database that outlives it. The drop is
-// registered after open's Close, so it runs before it.
-func fresh(t *testing.T, db *sql.DB, tables ...string) {
-	t.Helper()
-	drop := func() {
-		for _, table := range tables {
-			db.Exec("DROP TABLE IF EXISTS " + table)
-		}
-	}
-	drop()
-	t.Cleanup(drop)
-}
-
-// resetTokens is a migrated SQLResetStore on an empty table.
+// resetTokens is a migrated SQLResetStore.
 func (d authDB) resetTokens(t *testing.T) *SQLResetStore {
 	t.Helper()
 	db := d.open(t, 1)
 	s := NewSQLResetStore(db, d.dialect)
-	fresh(t, db, s.table)
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
-// identities is a migrated SQLIdentityStore on an empty table. Its SQLite
+// identities is a migrated SQLIdentityStore. Its SQLite
 // pool is not limited: LinkIdentity holds a transaction while the tests
 // query outside it.
 func (d authDB) identities(t *testing.T) *SQLIdentityStore {
 	t.Helper()
 	db := d.open(t, 0)
 	s := NewSQLIdentityStore(db, d.dialect)
-	fresh(t, db, s.table)
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
-// passkeys is a migrated SQLPasskeyStore on an empty table.
+// passkeys is a migrated SQLPasskeyStore.
 func (d authDB) passkeys(t *testing.T) *SQLPasskeyStore {
 	t.Helper()
 	db := d.open(t, 1)
 	s := NewSQLPasskeyStore(db, d.dialect)
-	fresh(t, db, s.table)
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +172,6 @@ func TestStoresMigrateOnEveryDatabase(t *testing.T) {
 		db := d.open(t, 0)
 		for _, s := range authStores(db, d.dialect, "") {
 			t.Run(s.name, func(t *testing.T) {
-				fresh(t, db, s.table)
 				if err := s.store.Migrate(ctx); err != nil {
 					t.Fatalf("first Migrate: %v", err)
 				}
@@ -239,9 +229,6 @@ func TestStoresMigrateConcurrently(t *testing.T) {
 		}
 		for round := 0; round < 3; round++ {
 			suffix := fmt.Sprintf("_c%d", round)
-			for _, s := range authStores(dbs[0], d.dialect, suffix) {
-				fresh(t, dbs[0], s.table)
-			}
 
 			var (
 				wg   sync.WaitGroup

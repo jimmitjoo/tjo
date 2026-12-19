@@ -8,6 +8,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 // The driver swap from pgx v4 to v5 (#37) shipped against zero integration
@@ -30,16 +31,7 @@ func postgresDB(t *testing.T) *sql.DB {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
 
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := db.Ping(); err != nil {
-		t.Fatalf("ping: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	return db
+	return testdb.Open(t, "pgx", dsn)
 }
 
 // pgx/v5/stdlib must keep registering under the same "pgx" name v4 used.

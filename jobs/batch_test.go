@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -18,22 +17,7 @@ func eachSQLQueueWithMariaDB(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
 
 	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
 		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Ping(); err != nil {
-				t.Fatalf("ping mariadb: %v", err)
-			}
-			t.Cleanup(func() {
-				_, _ = db.Exec("DROP TABLE IF EXISTS tjo_job_batches")
-				_, _ = db.Exec("DROP TABLE IF EXISTS tjo_jobs")
-				_ = db.Close()
-			})
-			_, _ = db.Exec("DROP TABLE IF EXISTS tjo_job_batches")
-			_, _ = db.Exec("DROP TABLE IF EXISTS tjo_jobs")
-
-			q := NewSQLQueue(db, "default", DialectMySQL)
+			q := NewSQLQueue(serverDB(t, "mysql", dsn), "default", DialectMySQL)
 			if err := q.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
 			}

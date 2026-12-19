@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/httpclient"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/webhook"
 )
@@ -750,19 +750,14 @@ func TestOutboundMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
-	scopedDSN := ownPostgres(t, dsn)
-	admin, err := sql.Open("pgx", scopedDSN)
+	dsn = testdb.Postgres(t, dsn)
+	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close()
 
 	ctx := context.Background()
-	_, _ = admin.Exec("DROP TABLE IF EXISTS tjo_webhook_deliveries")
-	_, _ = admin.Exec("DROP TABLE IF EXISTS tjo_webhook_endpoints")
-	defer admin.Exec("DROP TABLE IF EXISTS tjo_webhook_deliveries")
-	defer admin.Exec("DROP TABLE IF EXISTS tjo_webhook_endpoints")
-
 	jm := jobs.NewJobManager(jobs.DefaultManagerConfig())
 	outAdmin, err := webhook.NewOutbound(admin, jobs.DialectPostgres, jm)
 	if err != nil {
@@ -772,26 +767,11 @@ func TestOutboundMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _ = admin.Exec("DROP ROLE IF EXISTS tjo_wh_out_rows")
-	if _, err := admin.Exec("CREATE ROLE tjo_wh_out_rows LOGIN PASSWORD 'rows'"); err != nil {
+	role, roleDSN := testdb.PostgresRole(t, dsn)
+	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_webhook_endpoints, tjo_webhook_deliveries TO " + role); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Exec("DROP ROLE IF EXISTS tjo_wh_out_rows")
-	defer admin.Exec("REVOKE ALL ON SCHEMA " + ownName + " FROM tjo_wh_out_rows")
-	defer admin.Exec("REVOKE ALL ON tjo_webhook_endpoints, tjo_webhook_deliveries FROM tjo_wh_out_rows")
-	if _, err := admin.Exec("GRANT USAGE ON SCHEMA " + ownName + " TO tjo_wh_out_rows"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_webhook_endpoints, tjo_webhook_deliveries TO tjo_wh_out_rows"); err != nil {
-		t.Fatal(err)
-	}
-
-	u, err := url.Parse(scopedDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword("tjo_wh_out_rows", "rows")
-	rowsDB, err := sql.Open("pgx", u.String())
+	rowsDB, err := sql.Open("pgx", roleDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
