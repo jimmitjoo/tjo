@@ -162,7 +162,7 @@ major version is 0, breaking changes may land in a minor release.
   form offers a key input with the current row's label beside it. `HasMany`
   gains `Resource`, `OrderBy` and `Desc` (the rows are ordered before `Limit`
   cuts them, by default the related key, descending), and `Add`: an "Add
-  <singular>" button, for whoever may create the related resource and write
+  `<singular>`" button, for whoever may create the related resource and write
   its foreign key, opening its create form with the key filled in. Each row
   of a block over a registered resource links to its screen. A create or edit
   form takes `?return=<resource>/<id>` and goes back there after the save; the
@@ -171,6 +171,24 @@ major version is 0, breaking changes may land in a minor release.
   that the person may write. A relation naming a resource the panel does not
   have, an `OrderBy` that resource lacks, or `Add` without one is an error
   from `Panel.Err` and `Handler`.
+- **Shop starter customers (#172)**: a `customers` table, one row per email
+  address stored lower-cased and unique, and `orders.customer_id`, on all four
+  databases. The migration (`create_shop_zcustomers`, named to run after the
+  orders) links the orders placed before it, and goes down cleanly.
+  `PlaceOrder` finds or creates the customer in the order's transaction (a
+  lost insert race finds the winner's row, under a savepoint), so racing
+  checkouts with one address make one customer. In the panel:
+  - customers are for admin and support, with notes they write, the address
+    read only for everyone, and no access for the warehouse;
+  - an order's customer is labelled with the address for whoever may read
+    customers, and shows the id to the warehouse;
+  - a customer lists its orders, newest first;
+  - a product lists its variants, with Add for the admins;
+  - totals, VAT and prices are shown as money.
+
+  Existing shops copy the migration, `shop/customers.go`, the `PlaceOrder`
+  step, `policies/customers.go` and the backoffice changes from a new shop
+  (see docs/shop.md).
 - **`admin.Field.Format` (#172)**: `func(any) string` renders a stored value
   for reading in list cells, read-only form fields and has-many cells (money
   in minor units, say), never in an input, and is not called for NULL. Set it
