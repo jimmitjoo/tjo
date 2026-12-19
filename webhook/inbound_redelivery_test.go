@@ -479,6 +479,29 @@ func TestInboundRedeliveryOfProcessedOrPendingEventIsDuplicate(t *testing.T) {
 	})
 }
 
+// A worker that lost its lease finishes after another worker has processed
+// the event. Its failure must not turn the processed row back to failed:
+// with #337 the next redelivery would then run an event that was handled.
+// The other worker's success is written here by hand, while the first run
+// is still in its handler.
+func TestInboundLateFailureDoesNotUndoProcessed(t *testing.T) {
+	eachDB(t, func(t *testing.T, fx *dbFixture) {
+		rig := newRedeliveryRig(t, fx, false)
+		rig.start(t)
+
+		rig.mustSend(t, http.StatusAccepted)
+		receive(t, rig.started, "the run to start")
+		if _, err := fx.db.Exec(`UPDATE tjo_inbound_webhooks SET status = 'processed'`); err != nil {
+			t.Fatal(err)
+		}
+		rig.finish(t, errors.New("lease lost: context canceled"))
+
+		rig.wantStatus(t, webhook.InboundStatusProcessed)
+		rig.mustSend(t, http.StatusOK)
+		rig.wantJobs(t, 1)
+	})
+}
+
 // Every processing job, from a new delivery or a re-arm, carries the event's
 // unique key: that is what keeps a redelivery and an ops Retry from running
 // the event twice at once.

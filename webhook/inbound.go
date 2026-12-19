@@ -665,11 +665,14 @@ func (in *Inbound) processJob(ctx context.Context, job *jobs.Job, fn HandlerFunc
 		if job.Attempts >= job.MaxAttempts {
 			nextStatus = InboundStatusFailed
 		}
+		// Never over a processed row. A worker that lost its lease can end
+		// after another worker has handled the event, and a failed row is
+		// one the next redelivery runs again (#337).
 		if _, err := in.db.ExecContext(saveCtx, in.rebind(
 			`UPDATE tjo_inbound_webhooks
 			 SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
-			 WHERE id = ?`),
-			string(nextStatus), retErr.Error(), now, webhookID); err != nil {
+			 WHERE id = ? AND status <> ?`),
+			string(nextStatus), retErr.Error(), now, webhookID, string(InboundStatusProcessed)); err != nil {
 			in.logger.Error("webhook: could not record inbound event failure", "id", webhookID, "error", err)
 		}
 	}()
