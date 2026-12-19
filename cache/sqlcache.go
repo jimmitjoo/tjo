@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"path"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
 
 // Dialect selects the SQL syntax and placeholder style for SQLCache.
@@ -31,6 +34,8 @@ type SQLCache struct {
 
 	// now replaces time.Now in tests.
 	now func() time.Time
+	// pause replaces Lock's backoff between tries in tests.
+	pause func(context.Context) error
 
 	cleanupMu   sync.Mutex
 	cleanupStop context.CancelFunc
@@ -320,6 +325,9 @@ func (c *SQLCache) Flush(ctx context.Context) error {
 
 // Lock atomically acquires a token-fenced lock in tjo_cache_locks for ttl.
 // If another holder owns an unexpired lock on key, Lock returns ErrLockNotAcquired.
+// It returns another error only when the database could not answer: the
+// context ended, the error was not a transient one such as a deadlock, or
+// every one of a few quick tries failed.
 //
 // Expiry is evaluated against the application clock (time.Now().UTC()), matching
 // the SQL job queue. Keep lock TTLs well above expected clock skew when running
@@ -337,12 +345,8 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 	}
 
 	fullKey := c.Prefix + key
-	acquired, err := c.tryAcquireSQLLock(ctx, fullKey, token, ttl)
-	if err != nil {
+	if err := c.acquire(ctx, fullKey, token, ttl); err != nil {
 		return nil, err
-	}
-	if !acquired {
-		return nil, ErrLockNotAcquired
 	}
 
 	return &Lock{
@@ -393,44 +397,114 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 	}, nil
 }
 
-func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, fullKey, token string, ttl time.Duration) (bool, error) {
+// lockTries bounds Lock's tries. Lock sits on the request path (the
+// idempotency middleware), so a database that keeps failing must cost little
+// more than one try.
+const lockTries = 3
+
+// lockCleanupTimeout bounds the delete of a row Lock may have written before
+// it gave up.
+const lockCleanupTimeout = time.Second
+
+// acquire takes fullKey for token, or returns ErrLockNotAcquired when another
+// token holds a live row. A deadlock, lock wait timeout, serialization failure
+// or busy database is retried, as InnoDB raises them when callers race on one
+// key and a holder releases it (#417); any other error returns at once.
+//
+// When acquire returns an error after a write that may have applied, it
+// deletes the row if it holds our token, so the lock does not wait out its
+// TTL with nobody to release it.
+func (c *SQLCache) acquire(ctx context.Context, fullKey, token string, ttl time.Duration) error {
+	mayHaveWritten := false
+	for try := 1; ; try++ {
+		wrote, err := c.tryAcquireSQLLock(ctx, fullKey, token, ttl)
+		mayHaveWritten = mayHaveWritten || wrote
+		if err == nil || errors.Is(err, ErrLockNotAcquired) {
+			return err
+		}
+		if !sqlerr.Transient(err) || try == lockTries || c.backoff(ctx) != nil {
+			if mayHaveWritten {
+				c.deleteOwnLock(ctx, fullKey, token)
+			}
+			return err
+		}
+	}
+}
+
+// tryAcquireSQLLock writes the row for token, inserting it or taking over an
+// expired one in one statement, then reads it back: the lock is ours if and
+// only if the row holds our token and has not expired. The token is random,
+// so the row answers whatever the driver reported for the write, and a retry
+// after a lost answer finds our own token there. wrote reports whether the
+// write may have applied.
+func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, fullKey, token string, ttl time.Duration) (wrote bool, err error) {
 	now := c.clock()
-	expiresAt := now.Add(ttl)
-
-	var insertSQL string
-	switch c.dialect {
-	case DialectMySQL:
-		insertSQL = `INSERT IGNORE INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES (?, ?, ?)`
-	case DialectPostgres:
-		insertSQL = `INSERT INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES ($1, $2, $3) ON CONFLICT (lock_key) DO NOTHING`
-	default:
-		insertSQL = `INSERT OR IGNORE INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES (?, ?, ?)`
+	query, args := c.lockUpsert(fullKey, token, now, now.Add(ttl))
+	if _, err := c.db.ExecContext(ctx, query, args...); err != nil {
+		return sqlerr.Transient(err), err
 	}
 
-	res, err := c.db.ExecContext(ctx, insertSQL, fullKey, token, expiresAt)
-	if err != nil {
-		return false, err
+	var (
+		owner     string
+		expiresAt time.Time
+	)
+	err = c.db.QueryRowContext(ctx, c.rebind(
+		`SELECT owner, expires_at FROM tjo_cache_locks WHERE lock_key = ?`), fullKey).Scan(&owner, &expiresAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Released by its holder or swept since the write: not ours.
+		return true, ErrLockNotAcquired
+	case err != nil:
+		return true, err
+	case owner != token || !expiresAt.After(c.clock()):
+		return true, ErrLockNotAcquired
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if n == 1 {
-		return true, nil
-	}
+	return true, nil
+}
 
-	// Row already exists: take it over only if its expiry has passed.
-	res, err = c.db.ExecContext(ctx, c.rebind(
-		`UPDATE tjo_cache_locks SET owner = ?, expires_at = ? WHERE lock_key = ? AND expires_at <= ?`),
-		token, expiresAt, fullKey, now)
-	if err != nil {
-		return false, err
+// lockUpsert inserts the row, or takes it over when it has expired. MySQL
+// and MariaDB have no WHERE on ON DUPLICATE KEY UPDATE, so each column keeps
+// its value unless the old expires_at has passed. owner is assigned first:
+// the assignments run left to right, so both conditions read the old
+// expires_at. The values are passed again rather than through VALUES(), which
+// MySQL 8.0.20 deprecates and whose replacement MariaDB does not have.
+func (c *SQLCache) lockUpsert(fullKey, token string, now, expiresAt time.Time) (string, []any) {
+	if c.dialect == DialectMySQL {
+		return `INSERT INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES (?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				owner = IF(expires_at <= ?, ?, owner),
+				expires_at = IF(expires_at <= ?, ?, expires_at)`,
+			[]any{fullKey, token, expiresAt, now, token, now, expiresAt}
 	}
-	n, err = res.RowsAffected()
-	if err != nil {
-		return false, err
+	return c.rebind(`INSERT INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES (?, ?, ?)
+		ON CONFLICT (lock_key) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+		WHERE tjo_cache_locks.expires_at <= ?`),
+		[]any{fullKey, token, expiresAt, now}
+}
+
+// backoff waits 5 to 25 ms before the next try, jittered so that callers who
+// collided do not collide again in step, or returns early when ctx ends.
+func (c *SQLCache) backoff(ctx context.Context) error {
+	if c.pause != nil {
+		return c.pause(ctx)
 	}
-	return n == 1, nil
+	t := time.NewTimer(5*time.Millisecond + rand.N(20*time.Millisecond))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// deleteOwnLock is best effort: the caller's context may be what ended, and
+// if the delete fails too the row expires after its TTL.
+func (c *SQLCache) deleteOwnLock(ctx context.Context, fullKey, token string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockCleanupTimeout)
+	defer cancel()
+	_, _ = c.db.ExecContext(ctx, c.rebind(
+		`DELETE FROM tjo_cache_locks WHERE lock_key = ? AND owner = ?`), fullKey, token)
 }
 
 // Sweep deletes expired rows from tjo_cache and tjo_cache_locks.
