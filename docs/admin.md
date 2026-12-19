@@ -63,7 +63,8 @@ Anything more specific is a function:
 
 ```go
 Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
-    // q.Action is list/view/create/update/delete.
+    // q.Action is list/view/create/update/delete, or run:<name> for an
+    // action (see Row and bulk actions).
     // q.Record is the row, for a per-record rule; q.Model is the same row
     // as the resource's Model type.
     // q.Field is set when the question is about one column: see Field
@@ -71,9 +72,20 @@ Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
     if q.Record != nil && q.Record["organization_id"] != currentOrg(ctx) {
         return admin.ErrForbidden
     }
+    // An action is refused unless it is named here, or every action added
+    // to a resource later is granted to everyone this function lets in.
+    if strings.HasPrefix(string(q.Action), "run:") && q.Action != admin.RunAction("publish") {
+        return admin.ErrForbidden
+    }
     return nil
 }),
 ```
+
+A function that refuses what it forbids and allows the rest grants every
+`run:` action it does not mention, so it says which actions it grants and
+refuses the others, as above. `RoleAuthorizer` refuses an action its map
+does not name on its own, and so does a policy that returns false for an
+ability it does not know.
 
 An anonymous visitor gets 404 (`admin.ErrUnauthenticated`); a known account
 without the permission gets 403 (`admin.ErrForbidden`). Hiding the panel from
@@ -110,6 +122,9 @@ why there is one answer and not one check per screen.
 Authorizer: admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
     if q.Resource == "orders" && q.Field == "email" && !isSupport(ctx) {
         return admin.ErrForbidden // not shown, filtered, sorted, searched or written
+    }
+    if strings.HasPrefix(string(q.Action), "run:") {
+        return admin.ErrForbidden // no action is granted here
     }
     return nil
 }),
@@ -293,14 +308,46 @@ admin.Resource{
         Columns: []string{"id", "author", "created_at"},
     }},
 
+    RowActions: []admin.RowAction{{
+        Name: "feature", Label: "Feature", Bulk: true,
+        Run: func(ctx admin.Context, id string, _ map[string]any) error { return feature(ctx, id) },
+    }},
     BulkActions: []admin.BulkAction{{
         Name: "publish", Label: "Publish", Confirm: true,
         Run: func(ctx admin.Context, ids []string) error { return publish(ctx, ids) },
     }},
+
+    // A line of text under the record's title, for what its columns do not
+    // say. Asked on the record's screen only; "" shows nothing.
+    Status: func(ctx admin.Context, record map[string]any) string { return refundState(ctx, record) },
 }
 ```
 
-Every selected record is authorized individually before a bulk action runs.
+Every selected record is authorized individually before a bulk action runs:
+see [Row and bulk actions](#row-and-bulk-actions).
+
+**A record is its key as the database holds it.** A database finds a row
+under more than one spelling of its key (`02`, ` 2` and `+2` are 2 to an
+integer column, and MySQL reads `2abc` as 2), so once the panel has found the
+record it uses the record's own key: the edit screen and its history, an
+update's and a delete's audit entry, an action's `Run`, its entry and its
+redirect, and a bulk's ids, where two spellings of one record are one id. A
+key the database cannot read as one (`abc` for an integer key on
+PostgreSQL: invalid input or out of range) is a record that does not exist:
+404, with the database's error logged as a warning. Any other database error
+is the database failing, not a missing record: a plain 500, logged, without
+the database's words.
+
+**A form that cannot be read is refused whole**: more fields than Go parses,
+or a body over the server's limit (`http.MaxBytesReader`), is 400 or 413 on
+create, update, the bulk form and a page's POST, logged and without Go's
+words. Read as far as it got, it would have been saved with fields missing.
+
+**`Status` is not checked against column permissions.** It is the
+application's own text, and the panel shows what it returns: a `Status` that
+reads a column some people may not read shows that column to them. Ask the
+authorizer inside it (`ctx` is the request's), or build it from columns
+everyone who may view the record may read.
 
 ### Relations
 
@@ -425,6 +472,171 @@ column impossible), and it is also the easiest way to publish a column by
 accident. Prefer the `admin` tag for one change, and write all four booleans in
 an override.
 
+## Row and bulk actions
+
+An action is something staff do to a record that is not editing a column:
+mark an order sent, refund it, resend its receipt, publish a product. A
+`RowAction` is done to one record from its screen, and, with `Bulk`, to the
+rows selected on the list; a `BulkAction` is done to all the selected rows in
+one call.
+
+```go
+admin.Resource{
+    Model: shop.Order{}, Table: "orders", ReadOnly: true,
+    RowActions: []admin.RowAction{{
+        Name:  "refund",
+        Label: "Refund",
+        Danger: true, Confirm: true, Question: "Refund this order in full?",
+        // Whether it applies to this record now. Asked to draw the
+        // button, and again when it is posted.
+        When: func(ctx admin.Context, record map[string]any) bool {
+            return record["status"] == "paid"
+        },
+        Run: func(ctx admin.Context, id string, record map[string]any) error {
+            err := orders.Refund(ctx, id)
+            if errors.Is(err, orders.ErrAlreadyRefunded) {
+                return admin.Problem("This order has already been refunded")
+            }
+            return err
+        },
+    }},
+}
+```
+
+- **Name** is the URL segment and the permission: one to 28 (`MaxActionName`)
+  of `a-z`, `0-9` and `_`, unique among the resource's row and bulk actions,
+  and not `delete`. `run:` and the name is the audit trail's action, which is a
+  `VARCHAR(32)` on MySQL and MariaDB; a longer name would make every entry of
+  the action fail to be written, so it is an error from `Panel.Err` and
+  `Handler`, as are a duplicate and a missing `Run`.
+- **Label** is the button (the name, humanised, when empty). **Danger** draws
+  it as a destructive one. **Confirm** asks first, with **Question**, or the
+  catalogue's `admin.action_confirm` (`{label} this {resource}?`) on the
+  record's screen and `admin.bulk_action_confirm` (`{label} the selected
+  records?`) on the list. The question is a `data-confirm` attribute, so it
+  works under the production CSP.
+- **When** reports whether the action applies to the record now. Nil applies
+  to every record. It must not write anything.
+- **Run** does it. The panel has found the record, authorized it and asked
+  `When` before calling it.
+
+### Who may run an action
+
+The permission is `admin.RunAction(name)`, which is `"run:" + name`, asked
+about the record (with `Query.Record` and `Query.Model` set, as for an
+update). `DefaultPermissions` maps no action, `RoleAuthorizer` refuses (and
+logs, once) an action its map does not name, and a policy refuses an
+ability it does not know when it ends in `return false`, so with either an
+action added to a resource is refused to everyone until somebody writes
+down who may run it. An `AuthorizerFunc` grants what it does not refuse:
+refuse the `run:` actions it does not name (see
+[the example above](#it-will-not-serve-without-an-authorizer)).
+
+```go
+permissions := admin.DefaultPermissions()
+permissions[admin.RunAction("refund")] = auth.PermManageOrg
+```
+
+With `PolicyAuthorizer` the ability is the same string, `"run:refund"`, on
+the resource's policy. The record's screen shows the actions this person may
+run on this record whose `When` is true, and no others; the list's bar shows
+a bulk action when it may be run on at least one row of the page, and a
+checkbox on each row something in the bar may be done to.
+
+A `ReadOnly` resource still runs its actions, for whoever may run them: it
+is the usual shape for a table that changes only through the application's
+own code, like orders. Create, update and delete stay refused there.
+
+### What happens on the POST
+
+`POST {mount}/r/{resource}/{id}/run/{name}`, with the CSRF token like every
+other form the panel posts:
+
+1. An action, resource or record that does not exist is 404.
+2. `RunAction(name)` on the record, refused: 403 to a known account, 404 to
+   an anonymous one, and `Run` is not called.
+3. `When` false: 422 on the record's screen ("does not apply to this record
+   now"), and `Run` is not called. Asked on the POST, because a button that
+   was not drawn is a suggestion to the browser, not a rule.
+4. `Run`. Success is a 303 back to the record with `?ran=<name>`, which the
+   screen reports with the action's label (a `ran` that names no row action of
+   the resource is ignored: the URL is a link anybody can send). An error is
+   422 on the record's screen.
+
+**Only a `Problem`'s text is ever shown.** `admin.Problem("This order has
+already been refunded")` is shown as written. Any other error, wrapped or not,
+is shown as "{label} did not work. The reason is in the server's log." and
+logged with `slog` (the resource, the action, the record's key and the
+error): an error can carry a query, a provider's answer or another
+customer's data. No
+error text, a `Problem`'s included, goes into a URL. Someone who may run the
+action but not view the record gets the text alone, not the record's screen.
+
+### Bulk
+
+`POST {mount}/r/{resource}/bulk` with `action=<name>` and the selected `ids`,
+read from the body only (at most `MaxPerPage` different ids, refused with 404
+before any is looked up; each record once however often, and however it is
+spelt, it is posted):
+
+- **Every selected record is authorized before anything runs.** One refused
+  id, anywhere in the selection, is 403 and nothing runs; an id that does not
+  exist is 404. A bulk action that checked once, or ran until it met a
+  refusal, would be a way around per-record permissions.
+- A row action with `Bulk` then asks `When` of each record, **skips** those it
+  is false for, and runs the rest one by one. A `BulkAction` runs once, over
+  all of them; its error counts every row as failed.
+- The list is told the counts as integers, `?ran=<name>&ok=N&failed=N&skipped=N`,
+  and says them with `admin.bulk_ran`. Counts that are not integers between 0
+  and `MaxPerPage`, or a name the list does not offer, say nothing.
+- `delete` is the bulk delete, checked with `ActionDelete` and refused on a
+  `ReadOnly` resource.
+
+### In the audit trail
+
+One entry per record an action ran on: action `run:<name>`, changes
+`{"result": "ok"}` or `{"result": "failed"}`. Failures are recorded too, and
+no error's text is: the trail is shown on the record's screen, and the panel
+does not show error text. A skipped record has no entry, because nothing was
+done to it. The history shows the entry as `run:refund` with `result: ok`.
+
+### `BulkAction` is checked with `RunAction` (breaking)
+
+Before #172 a `BulkAction` was checked with `ActionUpdate` on each selected
+record, so whoever could edit a record could run every bulk action on it.
+It is now checked with `RunAction(Name)`, like a row action. Under
+`RoleAuthorizer`, and a policy that answers false to what it does not know,
+that is closed until granted: a deployment that grants nothing for it
+refuses it, with 403, the list no longer offers it, and `RoleAuthorizer`
+logs the unmapped action once.
+**An `AuthorizerFunc` is what you wrote**: one that refuses some actions and
+allows the rest (refuse `create`, `update` and `delete` to a viewer, say)
+now grants every bulk action to whoever it lets in, where `ActionUpdate`
+used to refuse them. It is audited as `run:<name>` with the result,
+where it used to be `update` with `{"bulk_action": "<name>"}` (old entries
+still show). Its name follows the row action rules above.
+
+To upgrade:
+
+1. Grant each bulk action to whoever ran it before: with `RoleAuthorizer`,
+   `permissions[admin.RunAction("publish")] = auth.PermWrite` (what
+   `ActionUpdate` maps to in `DefaultPermissions`); with a policy, allow
+   `"run:publish"` where it allowed `"update"`; with an `AuthorizerFunc`,
+   answer `q.Action == admin.RunAction("publish")`.
+2. In an `AuthorizerFunc` that allows what it does not refuse, refuse the
+   actions it does not grant, before its final `return nil`:
+
+   ```go
+   if strings.HasPrefix(string(q.Action), "run:") && q.Action != admin.RunAction("publish") {
+       return admin.ErrForbidden
+   }
+   ```
+3. Rename an action whose name is not 1 to 28 of `a-z`, `0-9` and `_`, or
+   the panel refuses to serve (`Panel.Err` says which).
+4. A `Confirm` bulk action asks the catalogue's `admin.bulk_action_confirm`
+   (#277), or its new `Question`, instead of fixed English; the text in the
+   English catalogue is unchanged.
+
 ## Uploads
 
 ```go
@@ -444,7 +656,9 @@ on your origin, and `.svg` is the same thing with a friendlier extension.
 On by default when a `DB` is configured. One row per write, with the columns
 that changed — never whole records, which would put copies of the hidden
 columns in a second table. The edit screen's history shows each entry's
-changes only for the columns the person may read on that record.
+changes only for the columns the person may read on that record. An action
+is one `run:<name>` entry per record with its result, and never an error's
+text (see [In the audit trail](#in-the-audit-trail)).
 
 ```go
 panel.Audit().Migrate(ctx)     // once

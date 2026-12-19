@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
+	"sync"
 
 	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/authz"
@@ -130,8 +132,12 @@ type Organization func(ctx Context) (orgID, accountID string, err error)
 //
 // required maps an action to the permission it needs. Actions missing from the
 // map are refused, so adding an action to this package cannot silently widen
-// what an existing deployment allows.
+// what an existing deployment allows. A RunAction missing from it is logged,
+// once per action, the first time a signed-in person is refused it: a row or
+// bulk action nobody may run is otherwise a button that silently is not
+// there.
 func RoleAuthorizer(store auth.OrganizationStore, perms auth.Permissions, who Organization, required map[Action]auth.Permission) Authorizer {
+	var unmapped sync.Map
 	return AuthorizerFunc(func(ctx Context, q Query) error {
 		// Who first, so an anonymous request is invisible rather than
 		// informative: an unmapped action would otherwise answer 403 and
@@ -143,6 +149,11 @@ func RoleAuthorizer(store auth.OrganizationStore, perms auth.Permissions, who Or
 
 		permission, ok := required[q.Action]
 		if !ok {
+			if strings.HasPrefix(string(q.Action), "run:") {
+				if _, logged := unmapped.LoadOrStore(q.Action, true); !logged {
+					slog.WarnContext(ctx, "admin: "+string(q.Action)+" is not in the permissions map, so it is refused to everyone until it is mapped to a permission")
+				}
+			}
 			return ErrForbidden
 		}
 

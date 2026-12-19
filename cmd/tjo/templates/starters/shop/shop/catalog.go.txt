@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,11 @@ import (
 
 // ErrNotFound is a product or variant that does not exist or is not for sale.
 var ErrNotFound = errors.New("shop: not found")
+
+// ErrReindex is a change to the catalogue that was made, after which the
+// search index could not be rebuilt: the storefront's search is behind the
+// products until it is (from the panel's Search index page).
+var ErrReindex = errors.New("shop: the products changed, but the search index could not be rebuilt")
 
 // SearchIndex is the search index products are kept in.
 const SearchIndex = "products"
@@ -237,4 +243,43 @@ func (s *Shop) Reindex(ctx context.Context) (int, error) {
 		}
 	}
 	return len(docs), nil
+}
+
+// SetPublished publishes or unpublishes the products with these ids, the
+// admin panel's bulk action, and then rebuilds the search index once for
+// all of them, not once a product: the storefront's search follows without
+// a trip to the Search index page. A failed rebuild is ErrReindex, with the
+// products changed.
+func (s *Shop) SetPublished(ctx context.Context, ids []int64, published bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := s.Table("products").WhereIn("id", anys(ids)).
+		Update(ctx, map[string]any{"published": published, "updated_at": s.now().UTC()}); err != nil {
+		return err
+	}
+	if _, err := s.Reindex(ctx); err != nil {
+		return fmt.Errorf("%w: %v", ErrReindex, err)
+	}
+	return nil
+}
+
+// DeactivateVariants takes the variants with these ids off sale, the admin
+// panel's bulk action: an inactive variant is in no cart's price and no
+// checkout. Its stock is kept.
+func (s *Shop) DeactivateVariants(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.Table("product_variants").WhereIn("id", anys(ids)).
+		Update(ctx, map[string]any{"active": false, "updated_at": s.now().UTC()})
+	return err
+}
+
+func anys(ids []int64) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
 }

@@ -14,9 +14,10 @@ import (
 // through the shop, which keeps stock and payments in step), so there is no
 // create, update or delete here.
 //
-// The run: abilities are the Order actions page's: the warehouse marks an
-// order sent, support cancels it and sends its receipt, and only an admin
-// refunds, which is money leaving.
+// The run: abilities are the order's actions in the panel: the warehouse
+// marks an order sent (one, or the selected ones on the list), support
+// cancels it and sends its receipt, and only an admin refunds, which is
+// money leaving. The admins do all four.
 func Orders(ctx context.Context, actor authz.Actor, ability string, _ *shop.Order) bool {
 	if !staff(actor) {
 		return false

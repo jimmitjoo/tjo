@@ -32,7 +32,6 @@ func Register(gate *authz.Gate) {
 	authz.PolicyFor(gate, "customers", Customers)
 	authz.PolicyFor(gate, "stock", Stock)
 	authz.PolicyFor(gate, "search", SearchIndex)
-	authz.PolicyFor(gate, "order-actions", OrderActions)
 }
 
 // staff is anybody with one of the panel's roles.
@@ -54,10 +53,4 @@ func Stock(_ context.Context, actor authz.Actor, ability string, _ authz.Resourc
 // which follows the products: the admins'.
 func SearchIndex(_ context.Context, actor authz.Actor, ability string, _ authz.Resource) bool {
 	return (reading(ability) || ability == "update") && actor.HasRole(shop.RoleAdmin)
-}
-
-// OrderActions is the page that moves orders along. Every role opens it;
-// which actions each may take there is Orders' run: abilities.
-func OrderActions(_ context.Context, actor authz.Actor, ability string, _ authz.Resource) bool {
-	return (reading(ability) || ability == "update") && staff(actor)
 }

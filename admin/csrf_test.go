@@ -21,7 +21,9 @@ func TestEveryPostFormCarriesTheCSRFToken(t *testing.T) {
 			DB: db, Driver: driver, Authorizer: AllowAll, Title: "Test Admin",
 			CSRFToken: func(*http.Request) string { return "tok-<123>" },
 		})
-		panel.Register(Resource{Model: Article{}, Table: "articles"}, Resource{Model: Author{}, Table: "authors"})
+		panel.Register(Resource{Model: Article{}, Table: "articles", RowActions: []RowAction{{
+			Name: "feature", Bulk: true, Run: func(Context, string, map[string]any) error { return nil },
+		}}}, Resource{Model: Author{}, Table: "authors"})
 		h := panel.Handler("/admin")
 
 		const field = `<input type="hidden" name="csrf_token" value="tok-&lt;123&gt;">`
@@ -33,6 +35,9 @@ func TestEveryPostFormCarriesTheCSRFToken(t *testing.T) {
 			forms := postForm.FindAllString(rec.Body.String(), -1)
 			if len(forms) == 0 {
 				t.Fatalf("%s rendered no POST form", path)
+			}
+			if path == "/r/articles/1" && !strings.Contains(rec.Body.String(), "/run/feature") {
+				t.Fatalf("%s renders no action form", path)
 			}
 			for _, f := range forms {
 				if !strings.Contains(f, field) {

@@ -52,7 +52,13 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 		DB: db, Driver: "sqlite", Authorizer: admin.AllowAll,
 		CSRFToken: func(r *http.Request) string { return CSRFToken(session, r) },
 	})
-	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets"})
+	// Row actions too: their forms and questions on the record's screen,
+	// and the bulk bar, are the markup #172 added.
+	noop := func(admin.Context, string, map[string]any) error { return nil }
+	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets", RowActions: []admin.RowAction{
+		{Name: "polish", Bulk: true, Confirm: true, Run: noop},
+		{Name: "scrap", Danger: true, Confirm: true, Question: `Scrap "it" <now>?`, Run: noop},
+	}})
 	mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
 
 	fetch := func(path string) *httptest.ResponseRecorder {
@@ -76,6 +82,12 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 			t.Fatalf("GET %s CSP = %q, want the production policy", path, csp)
 		}
 		body := rec.Body.String()
+		if path == "/admin/r/widgets/1" && (!strings.Contains(body, "/run/scrap") || !strings.Contains(body, `data-confirm="Scrap &#34;it&#34; &lt;now&gt;?"`)) {
+			t.Errorf("GET %s does not render the actions it is scanned for", path)
+		}
+		if path == "/admin/r/widgets" && !strings.Contains(body, `value="polish"`) {
+			t.Errorf("GET %s does not render the bulk action it is scanned for", path)
+		}
 		for _, v := range csphtml.Check(body) {
 			t.Errorf("GET %s violates the production CSP: %s", path, v)
 		}

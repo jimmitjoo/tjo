@@ -1,6 +1,22 @@
 package shop
 
+import "context"
+
 // SetRefundsJudged has fn run in ApplyIntent between judging a payment's
 // refunds and moving its order, so that a test can put another call in
 // that window (#297).
 func SetRefundsJudged(s *Shop, fn func()) { s.refundsJudged = fn }
+
+// ClaimRefundAttempt is claimRefundAttempt, for a test that claims with an
+// order read before another claim: what two clicks at once each read.
+func ClaimRefundAttempt(s *Shop, o *Order) (*Order, bool, error) {
+	return s.claimRefundAttempt(context.Background(), o)
+}
+
+// SetRefundClaiming has fn run in claimRefundAttempt before it claims an
+// attempt.
+func SetRefundClaiming(s *Shop, fn func()) { s.refundClaiming = fn }
+
+// SetRefundClaimed has fn run in claimRefundAttempt between claiming an
+// attempt and reading the order again.
+func SetRefundClaimed(s *Shop, fn func()) { s.refundClaimed = fn }

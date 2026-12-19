@@ -3,6 +3,7 @@ package admin
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // columns is one request's answer to which of a resource's columns may be
@@ -60,17 +61,35 @@ func (c columns) search(r *Resource) []Field {
 	return c.fields(r.SearchFields())
 }
 
-// auditMeta are the keys the panel itself writes into an entry's changes
-// that are not columns.
-var auditMeta = map[string]bool{"bulk_action": true, "bulk": true}
+// auditMeta reports whether key, with value, in an entry of action with n
+// changes, is one the panel itself writes there and not a column: an
+// action's result, a bulk delete's mark, and the name an update by a bulk
+// action recorded before bulk actions were entries of their own. Each only
+// on the entries that carry it, alone there and in the shape the panel
+// writes it ("ok" or "failed", true, a name), where a column's change is an
+// old and a new value: a column that happens to share its name is not shown
+// past its permission.
+func auditMeta(action Action, key string, value any, n int) bool {
+	switch {
+	case strings.HasPrefix(string(action), "run:"):
+		return key == "result" && (value == "ok" || value == "failed")
+	case action == ActionDelete:
+		return key == "bulk" && n == 1 && value == true
+	case action == ActionUpdate:
+		_, name := value.(string)
+		return key == "bulk_action" && n == 1 && name
+	}
+	return false
+}
 
 // readableHistory drops from each entry the columns the person may not read
 // on this record. The trail keeps every change; who is shown which is
 // decided when it is shown, the same way as for the record itself.
 func readableHistory(entries []Entry, cols columns) []Entry {
 	for i := range entries {
-		for column := range entries[i].Changes {
-			if !cols.read[column] && !auditMeta[column] {
+		n := len(entries[i].Changes)
+		for column, value := range entries[i].Changes {
+			if !cols.read[column] && !auditMeta(entries[i].Action, column, value, n) {
 				delete(entries[i].Changes, column)
 			}
 		}

@@ -115,3 +115,63 @@ func TestTheAdminPanelRendersWithoutAnyLocaleConfigured(t *testing.T) {
 		}
 	})
 }
+
+// A bulk action's confirmation is the catalogue's admin.bulk_action_confirm,
+// with the label, or the action's own Question (#277). It used to be fixed
+// English, the one sentence a translated panel could not translate. A row
+// action's is admin.action_confirm, and the screens after an action say
+// what happened in the catalogue's words too.
+func TestActionQuestionsAndResultsTranslate(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+
+		catalogue := i18n.NewWithFramework(language.English)
+		catalogue.SetString(language.Swedish, "admin.bulk_action_confirm", "{label} de markerade?")
+		catalogue.SetString(language.Swedish, "admin.action_confirm", "{label}: {resource}, säkert?")
+		catalogue.SetString(language.Swedish, "admin.action_ran", "{label} är gjort.")
+		catalogue.SetString(language.Swedish, "admin.bulk_ran", "{label}: {ok} klara, {failed} misslyckade, {skipped} hoppade över.")
+
+		noop := func(Context, []string) error { return nil }
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles", Singular: "artikel",
+			BulkActions: []BulkAction{
+				{Name: "publish", Label: "Publicera", Confirm: true, Run: noop},
+				{Name: "archive", Label: "Arkivera", Confirm: true, Question: "Arkivera dem, på riktigt?", Run: noop},
+				{Name: "touch", Label: "Rör", Question: "Not asked without Confirm", Run: noop},
+			},
+			RowActions: []RowAction{{Name: "feature", Label: "Lyft fram", Confirm: true, Bulk: true,
+				Run: func(Context, string, map[string]any) error { return nil }}},
+		})
+		h := catalogue.Middleware(panel.Handler("/admin"))
+		swedish := func(path string) string {
+			r := httptest.NewRequest("GET", path, nil)
+			r.Header.Set("Accept-Language", "sv")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			return rec.Body.String()
+		}
+
+		list := swedish("/r/articles")
+		for _, want := range []string{
+			`data-confirm="Publicera de markerade?"`,
+			`data-confirm="Arkivera dem, på riktigt?"`,
+			`data-confirm="Lyft fram de markerade?"`,
+		} {
+			if !strings.Contains(list, want) {
+				t.Errorf("the Swedish list does not contain %s", want)
+			}
+		}
+		if strings.Contains(list, `the selected records?"`) || strings.Contains(list, "Not asked") {
+			t.Error("the list asks in fixed English, or asks without Confirm")
+		}
+		if record := swedish("/r/articles/2"); !strings.Contains(record, `data-confirm="Lyft fram: artikel, säkert?"`) {
+			t.Error("the record's screen does not ask in Swedish")
+		}
+		if record := swedish("/r/articles/2?ran=feature"); !strings.Contains(record, "Lyft fram är gjort.") {
+			t.Error("the record's screen does not report the action in Swedish")
+		}
+		if list := swedish("/r/articles?ran=publish&ok=2&failed=1&skipped=0"); !strings.Contains(list, "Publicera: 2 klara, 1 misslyckade, 0 hoppade över.") {
+			t.Error("the list does not report the bulk action in Swedish")
+		}
+	})
+}

@@ -255,6 +255,10 @@ type Shop struct {
 	// ApplyIntent between judging a payment's refunds and moving its order:
 	// the window two calls raced in (#297).
 	refundsJudged func()
+	// refundClaiming and refundClaimed, set only by tests (export_test.go),
+	// run in claimRefundAttempt before its compare and set and between it
+	// and reading the order again: the windows other clicks claim in.
+	refundClaiming, refundClaimed func()
 }
 
 // New builds a Shop on db, whose DATABASE_TYPE is dbType. jm runs the image

@@ -8,13 +8,14 @@ import (
 	"github.com/jimmitjoo/tjo/authz"
 )
 
-// Products: every role reads the catalogue; only an admin creates, edits
-// and publishes. Nobody deletes.
+// Products: every role reads the catalogue; only an admin creates, edits,
+// and publishes and unpublishes (one by one on the form, or the selected
+// ones on the list: run:publish, run:unpublish). Nobody deletes.
 func Products(_ context.Context, actor authz.Actor, ability string, _ *shop.Product) bool {
 	switch {
 	case reading(ability):
 		return staff(actor)
-	case ability == "create" || ability == "update":
+	case ability == "create", ability == "update", ability == "run:publish", ability == "run:unpublish":
 		return actor.HasRole(shop.RoleAdmin)
 	default:
 		return false

@@ -58,6 +58,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -311,6 +312,7 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux.HandleFunc("GET /r/{resource}/{id}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}/{id}", p.handleUpdate)
 	mux.HandleFunc("POST /r/{resource}/{id}/delete", p.handleDelete)
+	mux.HandleFunc("POST /r/{resource}/{id}/run/{action}", p.handleRun)
 	mux.HandleFunc("GET /p/{page}", p.handlePage)
 	mux.HandleFunc("POST /p/{page}", p.handlePagePost)
 
@@ -416,6 +418,25 @@ func (p *Panel) deny(w http.ResponseWriter, err error) {
 		return
 	}
 	http.Error(w, "404 page not found", http.StatusNotFound)
+}
+
+// formError is a request body Go could not read as a form: more fields
+// than it parses, a body over the server's limit, a broken multipart.
+type formError struct{ err error }
+
+func (e *formError) Error() string { return "admin: the form could not be read: " + e.err.Error() }
+func (e *formError) Unwrap() error { return e.err }
+
+// badForm answers a form that could not be read with 400, or 413 for a
+// body over the server's limit (http.MaxBytesReader), and logs why: Go's
+// words are for the log, not the page.
+func (p *Panel) badForm(w http.ResponseWriter, ctx context.Context, err error) {
+	slog.WarnContext(ctx, "admin: a form that could not be read", "error", err)
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "400 bad request", http.StatusBadRequest)
 }
 
 // fail reports a server-side problem without leaking the query that caused it.
