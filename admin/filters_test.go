@@ -636,3 +636,162 @@ func TestAFilterTheDatabaseRefusesShowsNoDatabaseWords(t *testing.T) {
 		t.Logf("%s: %d", driver, out.Code)
 	})
 }
+
+// The ends of the calendar: a "to" of 9999-12-31 is the whole of that day,
+// and its next midnight is year 10000, which SQLite compares as text that
+// sorts before every real time and MySQL refuses. A bound past the
+// calendar is no bound. A "from" of 0001-01-01 east of UTC is year 0 in
+// UTC, which is no bound either. Year 0, five-digit years and days and
+// times that do not exist are dropped with the notice.
+func TestTheEndsOfTheCalendarAreEveryRow(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		fxFour(t, db, driver)
+		for _, loc := range []*time.Location{time.UTC, time.FixedZone("UTC+1", 3600), time.FixedZone("UTC-5", -5*3600)} {
+			h := fxPanel(db, driver, AllowAll, loc).Handler("/admin")
+			for _, q := range []string{
+				"f_placed_at.to=9999-12-31",
+				"f_placed_at.to=9999-12-31T23:59",
+				"f_placed_at.to=9999-12-31T23:59:59",
+				"f_placed_at.from=0001-01-01",
+				"f_placed_at.from=0001-01-01T00:00",
+				"f_placed_at.from=0001-01-01&f_placed_at.to=9999-12-31",
+				"f_placed_at=9999-12-31",
+			} {
+				out := get(t, h, "/r/fx_orders?"+q)
+				want := "1,2,3,4"
+				if q == "f_placed_at=9999-12-31" {
+					want = ""
+				}
+				body := out.Body.String()
+				if got := sortedIDs(body); out.Code != http.StatusOK || got != want || strings.Contains(body, "filter-ignored") {
+					t.Errorf("%s ?%s: %d rows %q, want %q", loc, q, out.Code, got, want)
+				}
+				if !strings.Contains(body, `class="chip"`) {
+					t.Errorf("%s ?%s: the filter is not shown as applied", loc, q)
+				}
+				rows := 4
+				if want == "" {
+					rows = 0
+				}
+				if ex := postExport(t, h, "fx_orders", q); ex.Code != http.StatusOK || len(readCSV(t, ex.Body.Bytes()))-1 != rows {
+					t.Errorf("%s export ?%s: %d, want %d rows", loc, q, ex.Code, rows)
+				}
+			}
+			for _, q := range []string{
+				"f_placed_at.to=0000-01-01", "f_placed_at.from=0000-12-31", "f_placed_at.to=0000-06-01T12:00",
+				"f_placed_at.to=99999-01-01", "f_placed_at.to=2026-02-30", "f_placed_at.to=2026-13-01",
+				"f_placed_at.to=2026-12-19T24:00", "f_placed_at.to=2026-12-19T23:59:60",
+			} {
+				body := get(t, h, "/r/fx_orders?"+q).Body.String()
+				if sortedIDs(body) != "1,2,3,4" || !strings.Contains(body, "filter-ignored") {
+					t.Errorf("%s ?%s: rows %s, notice %v", loc, q, sortedIDs(body), strings.Contains(body, "filter-ignored"))
+				}
+			}
+		}
+	})
+}
+
+// A contains filter or a search longer than MaxTextFilterLength is ignored
+// with the notice, not sent: SQLite refuses a LIKE pattern past 50 000
+// bytes with a 500, and no screen needs one. One at the limit is applied.
+func TestOverlongTextFiltersAndSearchesAreIgnored(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		fxFour(t, db, driver)
+		h := fxPanel(db, driver, AllowAll, nil).Handler("/admin")
+		atLimit := strings.Repeat("å", MaxTextFilterLength)
+		for q, want := range map[string]string{
+			"f_email=" + url.QueryEscape(strings.Repeat("a", 100000)):                "1,2,3,4",
+			"f_email=" + url.QueryEscape(strings.Repeat("å", MaxTextFilterLength+1)): "1,2,3,4",
+			"q=" + url.QueryEscape(strings.Repeat("%", 100000)):                      "1,2,3,4",
+			"q=" + url.QueryEscape(strings.Repeat("y", MaxTextFilterLength+1)):       "1,2,3,4",
+			"f_email=" + url.QueryEscape(atLimit):                                    "",
+			"q=" + url.QueryEscape(atLimit):                                          "",
+		} {
+			out := get(t, h, "/r/fx_orders?"+q)
+			body := out.Body.String()
+			ignored := want != ""
+			if out.Code != http.StatusOK || sortedIDs(body) != want || strings.Contains(body, "filter-ignored") != ignored {
+				t.Errorf("?%.40s...: %d, rows %q, notice %v", q, out.Code, sortedIDs(body), strings.Contains(body, "filter-ignored"))
+			}
+			if ignored && strings.Contains(body, strings.Repeat("a", 300)) {
+				t.Errorf("?%.40s...: the ignored value is drawn back", q)
+			}
+			if ex := postExport(t, h, "fx_orders", q); ex.Code != http.StatusOK {
+				t.Errorf("export ?%.40s...: %d", q, ex.Code)
+			}
+		}
+	})
+}
+
+// Each range input's type is its own value's: a date "from" beside a
+// date and time "to" stays a date input, which a browser shows, rather
+// than a datetime-local it cannot put a date in and sends empty.
+func TestEachRangeInputHasItsOwnValuesType(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
+	fxFour(t, db, "sqlite")
+	h := fxPanel(db, "sqlite", AllowAll, nil).Handler("/admin")
+	body := get(t, h, "/r/fx_orders?f_placed_at.from=2026-12-05&f_placed_at.to=2026-12-15T12:00:30").Body.String()
+	for _, want := range []string{
+		`<input id="f_placed_at.from" type="date" name="f_placed_at.from" value="2026-12-05">`,
+		`<input id="f_placed_at.to" type="datetime-local" step="1" name="f_placed_at.to" value="2026-12-15T12:00:30">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the form has no %s", want)
+		}
+	}
+	body = get(t, h, "/r/fx_orders?f_placed_at.to=2026-12-15T12:00").Body.String()
+	for _, want := range []string{
+		`<input id="f_placed_at.from" type="date" name="f_placed_at.from" value="">`,
+		`<input id="f_placed_at.to" type="datetime-local" name="f_placed_at.to" value="2026-12-15T12:00">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the form has no %s", want)
+		}
+	}
+}
+
+// Row-level View hides a row's content, and is not a boundary for counts:
+// documented in docs/admin.md (Field permissions), and pinned here so it
+// does not change unnoticed. A row this person may not View is in the
+// list's count and in the count an export is refused with, and a range
+// filter on a column they may read narrows that count, so its value can
+// be read off the count. A policy that needs more refuses ActionList, or
+// keeps such rows out of the resource's table.
+func TestRowsRefusedByViewAreCountedAsDocumented(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		fxFour(t, db, driver)
+		refuse := AuthorizerFunc(func(_ Context, q Query) error {
+			if q.Resource == "fx_orders" && q.Action == ActionView && q.Field == "" && q.Record != nil && display(q.Record["id"]) == "3" {
+				return ErrForbidden
+			}
+			return nil
+		})
+		h := fxPanel(db, driver, refuse, nil, func(r *Resource) { r.ExportLimit = 3 }).Handler("/admin")
+		body := get(t, h, "/r/fx_orders").Body.String()
+		if sortedIDs(body) != "1,2,4" || !strings.Contains(body, ">4 records<") {
+			t.Errorf("the list shows %s and counts %q; documented: 1,2,4 and 4 records", sortedIDs(body), listedCount(body))
+		}
+		narrow := get(t, h, "/r/fx_orders?f_total.from=9900&f_total.to=9900").Body.String()
+		if sortedIDs(narrow) != "" || !strings.Contains(narrow, ">1 record<") {
+			t.Errorf("a range on the refused row's total counts %q; documented: 1 record", listedCount(narrow))
+		}
+		ex := postExport(t, h, "fx_orders", "")
+		if ex.Code != http.StatusUnprocessableEntity || !strings.Contains(ex.Body.String(), "4 records match") {
+			t.Errorf("the export of 3 viewable rows of 4 = %d; documented: refused with the count of 4", ex.Code)
+		}
+	})
+}
+
+var countText = regexp.MustCompile(`>(\d+) records?<`)
+
+func listedCount(body string) string {
+	if m := countText.FindStringSubmatch(body); m != nil {
+		return m[1]
+	}
+	return "?"
+}

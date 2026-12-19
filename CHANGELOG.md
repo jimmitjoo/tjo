@@ -253,21 +253,23 @@ major version is 0, breaking changes may land in a minor release.
   relation (`?f_customer_id=7`), bool (`?f_published=1` or `0`, bound as a Go
   `bool`) and range of numbers and times (`?f_total.from=100&f_total.to=500`,
   both included; `?f_total=100` is both). Nil derives one filter per list
-  column. A date's `to` is the whole of that day in the new
-  `Config.Location` (UTC by default): it is bound as `<` the next midnight
-  there. Times are bound in UTC, on SQLite as `2006-01-02 15:04:05` text,
-  which compares right against what `CURRENT_TIMESTAMP` and the Go driver
-  (and so the panel's own form) write. A value a filter cannot read is
-  dropped and the list says which filter (`admin.filter_ignored`), never the
-  value. A filter on a column the person may not read, or a relation into a
-  resource they may not list, is neither drawn nor applied, with the same
-  rows, count and page as a filter on no column: no oracle. The list draws a
-  form per kind (checkboxes, a dropdown, yes and no, two inputs for a
-  range), shows the filters applied with a link to remove each and one to
-  clear them, and its pager, headings, form and export keep the search, the
-  sort and the filters, said canonically. Registering a filter that cannot
-  work is an error from `Panel.Err`. Tested on SQLite, PostgreSQL, MySQL and
-  MariaDB.
+  column. A date's `to` is the whole of that day in the new `Config.Location`
+  (UTC by default): it is bound as `<` the next midnight there. Times are
+  bound in UTC, on SQLite as `2006-01-02 15:04:05` text, which compares right
+  against what `CURRENT_TIMESTAMP` and the Go driver (and so the panel's own
+  form) write. The end of `9999-12-31`, and a `from` of `0001-01-01` east of
+  UTC, are no bound rather than year 10000 or year 0. A value a filter cannot
+  read is dropped and the list says which filter (`admin.filter_ignored`),
+  never the value; so is a contains filter or a search past
+  `MaxTextFilterLength` (200) characters. A filter on a column the person may
+  not read, or a relation into a resource they may not list, is neither drawn
+  nor applied, with the same rows, count and page as a filter on no column: no
+  oracle. The list draws a form per kind (checkboxes, a dropdown, yes and no,
+  two inputs for a range), shows the filters applied with a link to remove
+  each and one to clear them, and its pager, headings, form and export keep
+  the search, the sort and the filters, said canonically. Registering a filter
+  that cannot work is an error from `Panel.Err`. Tested on SQLite, PostgreSQL,
+  MySQL and MariaDB.
 - **Admin CSV export (#172)**: `POST /export/<resource>?<the list's
   query>` downloads every row the list's filters and search keep, from an
   Export CSV button shown to whoever may export. It needs `ActionList` and

@@ -139,6 +139,18 @@ known. Record-dependent column rules are never asked per row on a list.
 **A column is writable only where it is readable.** The form cannot offer a
 column it may not show.
 
+**Row-level `ActionView` hides a row's content; it is not a boundary for
+counts.** A row this person may not view is left out of the list's page and
+of the export, but it is counted: in the list's total, and in the count an
+export over its limit is refused with. Filters on the columns they may read
+narrow that count too, so the count says that such rows exist, and a few
+filtered lists say what is in their readable columns (`?f_total.from=9900
+&f_total.to=9900` counting one record says one such row has that total).
+Column permissions are the confidentiality boundary on a list; a row's
+`ActionView` is not one. A policy that needs rows kept secret refuses
+`ActionList` on the resource for that person, or keeps those rows out of
+the resource's table (a view, or a separate table).
+
 ### Writes are refused, not ignored
 
 A POST that carries a column this person may not write is answered with 403
@@ -264,6 +276,9 @@ Filters: []admin.Filter{
 | `FilterBool` | a boolean | `f_published=1` or `0` | true or false, bound as a Go `bool` |
 | `FilterRange` | a number, a decimal, a time | `f_total.from=100&f_total.to=500` | between them, both included |
 
+A contains filter, like the search, takes at most `MaxTextFilterLength`
+(200) characters; a longer one is ignored, with the notice.
+
 The key and file columns get none, unless `Filters` names the key with
 `FilterRange`. A filter that cannot work (a column the resource does not
 show, a column filtered twice, a kind that does not fit the column, a choice
@@ -282,18 +297,22 @@ column's filter. Its values:
 - a time, `2026-12-19T10:30` (what a `datetime-local` input sends), with or
   without seconds, with a space or a `T`, in `Config.Location`; or RFC 3339
   with its own offset. Its `to` is the whole of its minute, or its second. A
-  fraction of a second is refused.
+  fraction of a second is refused, and so is year 0.
+- the ends of the calendar are no bound: the end of `9999-12-31` (year
+  10000 in UTC), and a `from` of `0001-01-01` east of UTC (year 0 in UTC).
+  Every row is after the first and before the second; a database is never
+  sent either.
 
-Times are bound in UTC: a `time.Time` on PostgreSQL, MySQL and MariaDB, and
-on SQLite the text `2006-01-02 15:04:05`. SQLite keeps a time as text and
+Times are bound in UTC: a `time.Time` on PostgreSQL, MySQL and MariaDB, and on
+SQLite the text `2006-01-02 15:04:05`. SQLite keeps a time as text and
 compares text, and that bound sorts correctly against each way a time gets
 there: `CURRENT_TIMESTAMP` (`2006-01-02 15:04:05`) and the Go driver's
 `time.Time` (`2006-01-02 15:04:05.999999999 +0000 UTC`), which is how the
 panel's own form writes one. Both are UTC; **a time an application wrote to
-SQLite in another zone, or with a `T`, compares as its text** and is not
-found by a range. On PostgreSQL a `TIMESTAMP` (without time zone) column is
-compared as the wall-clock time it holds, which is UTC when the session's
-`TimeZone` is.
+SQLite in another zone, or with a `T`, compares as its text** and is not found
+by a range, and nor is one stored as Unix seconds. On PostgreSQL a `TIMESTAMP`
+(without time zone) column is compared as the wall-clock time it holds, which
+is UTC when the session's `TimeZone` is.
 
 **A value its filter cannot read is dropped, and the list says so**:
 `admin.filter_ignored` names the filter (never the value). That is `abc` or
@@ -314,8 +333,10 @@ too (as its labels do); without it the filter is not there.
 The list shows the filters it applies, each with a link to the list without
 it, and a link that clears them all. The pager, the column headings and the
 export form keep the search and the filters, and the filter form keeps the
-sort. The links say each filter canonically: `f_paid=yes` becomes `f_paid=1`,
-a key the way the database reads it, a range's bounds as numbers and dates.
+sort. A range's two inputs each have their own value's type: a date beside a
+date and time stays a date input. The links say each filter canonically:
+`f_paid=yes` becomes `f_paid=1`, a key the way the database reads it, a
+range's bounds as numbers and dates.
 
 ## CSV export
 

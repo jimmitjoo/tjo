@@ -14,11 +14,12 @@ type filterInput struct {
 	// Value is a contains, bool or relation filter's value now.
 	Value string
 
-	// From and To are a range's, Type its inputs' type (number, date or
-	// datetime-local) and Step a number's step.
-	From, To string
-	Type     string
-	Step     string
+	// From and To are a range's, with each input's type (number, date or
+	// datetime-local) and step: its own value's, since a date does not fit
+	// a datetime-local input, which a browser then shows and sends empty.
+	From, To         string
+	FromType, ToType string
+	FromStep, ToStep string
 
 	// Choices are a choice filter's checkboxes, and Options a relation's
 	// dropdown; a relation without Options is an input for the key.
@@ -47,6 +48,19 @@ func (l localised) filterLabel(r *Resource, f Filter) string {
 	}
 	field, _ := r.Field(f.Field)
 	return l.Label(r, field)
+}
+
+// timeInput is the input a time bound is drawn in: a date for a day, a
+// datetime-local for a minute, and one with a step of a second for a
+// second (or the browser refuses the value its own form would send).
+func timeInput(value string) (kind, step string) {
+	switch {
+	case !strings.Contains(value, "T"):
+		return "date", ""
+	case strings.Count(value, ":") == 2:
+		return "datetime-local", "1"
+	}
+	return "datetime-local", ""
 }
 
 func choiceLabel(c Choice) string {
@@ -90,14 +104,14 @@ func (l *listPage) filterScreen(p *Panel, ctx Context, r *Resource, cols columns
 		case FilterRange:
 			switch r.comparedKind(field) {
 			case KindTime:
-				in.Type = "date"
-				if strings.Contains(a.From+a.To, "T") {
-					in.Type = "datetime-local"
-				}
+				in.FromType, in.FromStep = timeInput(a.From)
+				in.ToType, in.ToStep = timeInput(a.To)
 			case KindDecimal:
-				in.Type, in.Step = "number", "any"
+				in.FromType, in.FromStep = "number", "any"
+				in.ToType, in.ToStep = "number", "any"
 			default:
-				in.Type, in.Step = "number", "1"
+				in.FromType, in.FromStep = "number", "1"
+				in.ToType, in.ToStep = "number", "1"
 			}
 		}
 		l.FilterInputs = append(l.FilterInputs, in)
@@ -117,8 +131,11 @@ func (l *listPage) filterScreen(p *Panel, ctx Context, r *Resource, cols columns
 		l.Chips = append(l.Chips, filterChip{Text: l.filterLabel(r, a.Filter) + ": " + l.chipValue(p, ctx, a), RemoveURL: remove})
 	}
 
-	if len(l.Params.Ignored) > 0 {
+	if len(l.Params.Ignored) > 0 || l.Params.SearchIgnored {
 		var labels []string
+		if l.Params.SearchIgnored {
+			labels = append(labels, l.T("admin.search"))
+		}
 		for _, f := range l.Params.Ignored {
 			labels = append(labels, l.filterLabel(r, f))
 		}

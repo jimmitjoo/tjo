@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // FilterKind is how a list filter matches its column.
@@ -59,6 +60,11 @@ type Filter struct {
 // the query, and a URL is not a way to send a database ten thousand of
 // them.
 const MaxFilterValues = 50
+
+// MaxTextFilterLength is the longest contains filter or search, in
+// characters. A longer one is ignored, with the notice: no screen needs
+// one, and SQLite refuses a LIKE pattern past 50 000 bytes.
+const MaxTextFilterLength = 200
 
 // filterKind is the kind a column gets when nobody chose one, or "" for
 // none: a belongs-to is a relation, a column with choices a choice, a
@@ -236,7 +242,7 @@ func (r *Resource) parseFilters(q url.Values, available []Filter, loc *time.Loca
 		switch flt.Kind {
 		case FilterContains:
 			if v, ok := firstValue(q[key]); ok {
-				if textParam(v) == "" {
+				if textParam(v) == "" || utf8.RuneCountInString(v) > MaxTextFilterLength {
 					dropped = true
 				} else {
 					a.Values = []string{v}
@@ -301,6 +307,11 @@ func (r *Resource) parseFilters(q url.Values, available []Filter, loc *time.Loca
 			if from != "" {
 				if lo, _, text, ok := rangeBound(r.comparedKind(f), from, loc); ok {
 					a.lo, a.From = lo, text
+					if beforeTheCalendar(lo) {
+						// 0001-01-01 east of UTC is year 0 in UTC, which
+						// MySQL refuses: and before it is no row.
+						a.lo = nil
+					}
 				} else {
 					dropped = true
 				}
@@ -311,6 +322,12 @@ func (r *Resource) parseFilters(q url.Values, available []Filter, loc *time.Loca
 					a.hi, a.hiOpen = last, false
 					if next != nil {
 						a.hi, a.hiOpen = next, true
+					}
+					if pastTheCalendar(a.hi) {
+						// The end of 9999-12-31 is year 10000, which
+						// SQLite compares as text before every time and
+						// MySQL refuses: and after it is no row.
+						a.hi = nil
 					}
 				} else {
 					dropped = true
@@ -387,6 +404,18 @@ var filterTimeLayouts = []struct {
 	{"2006-01-02T15:04:05", "second"},
 	{"2006-01-02 15:04:05", "second"},
 	{time.RFC3339, "second"},
+}
+
+// beforeTheCalendar and pastTheCalendar report a time bound outside the
+// years 1 to 9999 in UTC, which is how every database is sent one.
+func beforeTheCalendar(v any) bool {
+	t, ok := v.(time.Time)
+	return ok && t.UTC().Year() < 1
+}
+
+func pastTheCalendar(v any) bool {
+	t, ok := v.(time.Time)
+	return ok && t.UTC().Year() > 9999
 }
 
 // filterTime reads a time bound. A fraction of a second is refused, not

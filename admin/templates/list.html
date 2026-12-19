@@ -83,11 +83,11 @@
           {{else if eq .Kind "range"}}
           <div class="grow-1">
             <label for="{{.Name}}.from">{{.Label}}: {{$.T "admin.from"}}</label>
-            <input id="{{.Name}}.from" type="{{.Type}}"{{with .Step}} step="{{.}}"{{end}} name="{{.Name}}.from" value="{{.From}}">
+            <input id="{{.Name}}.from" type="{{.FromType}}"{{with .FromStep}} step="{{.}}"{{end}} name="{{.Name}}.from" value="{{.From}}">
           </div>
           <div class="grow-1">
             <label for="{{.Name}}.to">{{.Label}}: {{$.T "admin.to"}}</label>
-            <input id="{{.Name}}.to" type="{{.Type}}"{{with .Step}} step="{{.}}"{{end}} name="{{.Name}}.to" value="{{.To}}">
+            <input id="{{.Name}}.to" type="{{.ToType}}"{{with .ToStep}} step="{{.}}"{{end}} name="{{.Name}}.to" value="{{.To}}">
           </div>
           {{end}}
         {{end}}

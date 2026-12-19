@@ -37,6 +37,10 @@ type listParams struct {
 
 	// PerPageAsked: the URL chose PerPage, so the links keep it.
 	PerPageAsked bool
+
+	// SearchIgnored: the search was too long (MaxTextFilterLength) and is
+	// not applied.
+	SearchIgnored bool
 }
 
 // parseListParams decodes a list request's page, sort and search for a
@@ -52,6 +56,9 @@ func parseListParams(r *Resource, q url.Values, cols columns) listParams {
 		Page:    1,
 		PerPage: r.perPage(atoiOr(q.Get("per_page"), 0)),
 		Search:  strings.TrimSpace(textParam(q.Get("q"))),
+	}
+	if utf8.RuneCountInString(p.Search) > MaxTextFilterLength {
+		p.Search, p.SearchIgnored = "", true
 	}
 	p.PerPageAsked = p.PerPage != r.perPage(0)
 
