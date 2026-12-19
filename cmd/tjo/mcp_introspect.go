@@ -219,7 +219,7 @@ func describeConfig(root string) (string, error) {
 	}{
 		{"Application", []string{"APP_NAME", "APP_URL", "DEBUG", "PORT", "KEY", "RENDERER"}},
 		{"Database", []string{"DATABASE_TYPE", "DATABASE_HOST", "DATABASE_PORT", "DATABASE_USER", "DATABASE_PASS", "DATABASE_NAME"}},
-		{"Cache and session", []string{"CACHE", "SESSION_TYPE", "REDIS_HOST", "REDIS_PASSWORD", "COOKIE_SECURE", "COOKIE_DOMAIN"}},
+		{"Cache and session", []string{"CACHE", "SESSION_TYPE", "REDIS_HOST", "REDIS_PASSWORD", "COOKIE_PERSIST", "COOKIE_SECURE", "COOKIE_DOMAIN"}},
 		{"Security", []string{"CORS_ALLOWED_ORIGINS", "TRUSTED_PROXIES"}},
 		{"Mail", []string{"SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "MAIL_FROM_ADDRESS"}},
 		{"SMS", []string{"SMS_PROVIDER", "TWILIO_ACCOUNT_SID", "TWILIO_API_KEY", "VONAGE_API_KEY"}},
