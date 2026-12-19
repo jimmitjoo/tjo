@@ -663,15 +663,15 @@ func TestTheDashboardCardsOnEveryDatabase(t *testing.T) {
 	execSQL(t, s, "UPDATE orders SET currency = 'EUR' WHERE public_id = ?", "in-euro")
 	// Tomorrow, by a clock ahead of the shop's.
 	placeOrderAt(t, s, "tomorrow", "j@kund.example", 777, shop.OrderPaid, today.AddDate(0, 0, 1))
-	// Checkout leaves created_at to the column's default, which SQLite
-	// writes as the text the driver writes a time.Time as, in UTC: the
-	// cards compare with that too, at the edges of the day and of the 30.
-	const text = sqliteDefaultTime
+	// Checkout leaves created_at to the column's default, which on SQLite
+	// is the text the driver writes a time.Time as, in UTC, so a bound
+	// time.Time is what checkout leaves on every database: the cards compare
+	// with that, at the edges of the day and of the 30.
 	for pid, at := range map[string]time.Time{
 		"today-pending": today.Add(8 * time.Hour), "first-day": first, "before-it": first.Add(-time.Second),
 		"tomorrow": today.AddDate(0, 0, 1),
 	} {
-		execSQL(t, s, "UPDATE orders SET created_at = '"+at.UTC().Format(text)+"' WHERE public_id = ?", pid)
+		execSQL(t, s, "UPDATE orders SET created_at = ? WHERE public_id = ?", at.UTC(), pid)
 	}
 	for _, email := range []string{"a@kund.example", "b@kund.example"} {
 		if _, err := s.Table("customers").InsertGetID(context.Background(), map[string]any{"email": email}); err != nil {
@@ -750,7 +750,6 @@ func TestTheDashboardCardsKeepThePanelsTimeZone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const text = sqliteDefaultTime
 	for _, c := range []struct {
 		name  string
 		day   string    // the local day the clock is in
@@ -781,8 +780,8 @@ func TestTheDashboardCardsKeepThePanelsTimeZone(t *testing.T) {
 			var pids []string
 			for pid, at := range placed {
 				placeOrderAt(t, s, pid, pid+"@kund.example", totals[pid], shop.OrderPaid, at)
-				// As checkout leaves it on SQLite: the column default's text, in UTC.
-				execSQL(t, s, "UPDATE orders SET created_at = '"+at.UTC().Format(text)+"' WHERE public_id = ?", pid)
+				// As checkout leaves it: the column default, in UTC.
+				execSQL(t, s, "UPDATE orders SET created_at = ? WHERE public_id = ?", at.UTC(), pid)
 				pids = append(pids, pid)
 			}
 
@@ -823,18 +822,14 @@ func TestTheRevenueCardIsKeptForAMinute(t *testing.T) {
 	}
 }
 
-// sqliteDefaultTime is the text the SQLite migrations' created_at default
-// writes, the same text OpenDB has the driver write a time.Time as.
-const sqliteDefaultTime = "2006-01-02 15:04:05.999999999-07:00"
-
 // placedLocally stores the orders in Stockholm's time, with created_at as
-// checkout leaves it on SQLite: the column default's text, in UTC.
+// checkout leaves it: the column default, in UTC.
 func placedLocally(t *testing.T, s *shop.Shop, orders map[string]time.Time) []string {
 	t.Helper()
 	var pids []string
 	for pid, at := range orders {
 		placeOrderAt(t, s, pid, pid+"@kund.example", 100, shop.OrderPending, at)
-		execSQL(t, s, "UPDATE orders SET created_at = '"+at.UTC().Format(sqliteDefaultTime)+"' WHERE public_id = ?", pid)
+		execSQL(t, s, "UPDATE orders SET created_at = ? WHERE public_id = ?", at.UTC(), pid)
 		pids = append(pids, pid)
 	}
 	return pids
