@@ -163,14 +163,16 @@ major version is 0, breaking changes may land in a minor release.
   gains `Resource`, `OrderBy` and `Desc` (the rows are ordered before `Limit`
   cuts them, by default the related key, descending), and `Add`: an "Add
   `<singular>`" button, for whoever may create the related resource and write
-  its foreign key, opening its create form with the key filled in. Each row
-  of a block over a registered resource links to its screen. A create or edit
-  form takes `?return=<resource>/<id>` and goes back there after the save; the
-  panel builds that URL from a registered resource and an escaped id, so it
-  cannot leave the panel. A create form starts from the columns in its URL
-  that the person may write. A relation naming a resource the panel does not
-  have, an `OrderBy` that resource lacks, or `Add` without one is an error
-  from `Panel.Err` and `Handler`.
+  its foreign key, opening its create form with the key filled in. A block
+  over a registered resource is shown only to whoever may read its foreign
+  key, and each of its rows links to its screen. A create or edit form takes
+  `?return=<resource>/<id>` (at most 512 bytes) and goes back there after the
+  save or the delete; the panel builds that URL from a registered resource
+  and an escaped id, so it cannot leave the panel. A create form starts from
+  the columns in its URL that the person may write. A relation naming a
+  resource the panel does not have, an `OrderBy` that resource lacks or that
+  is named like a credential, or `Add` without a resource is an error from
+  `Panel.Err` and `Handler`.
 - **Shop starter customers (#172)**: a `customers` table, one row per email
   address with its ASCII letters lower-cased (and everything else exact, on
   all four databases), and `orders.customer_id`. The migration
