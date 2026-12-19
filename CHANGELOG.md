@@ -224,8 +224,8 @@ major version is 0, breaking changes may land in a minor release.
   are `data-confirm` attributes, so the screens stay clean under the
   production CSP. `Resource.Status` is a line of read-only text under the
   record's title, for what its columns do not say.
-- **Shop starter order actions in the panel (#172)**: an order's screen
-  offers Mark sent, Cancel, Refund and Send receipt where its status allows
+- **Shop starter order actions in the panel (#172)**: an order's screen offers
+  Mark sent, Cancel order, Refund and Send receipt where its status allows
   them, to the roles the policies allow them (warehouse: mark sent; support:
   cancel and send receipts; admin: all four), and the orders list marks the
   selected orders sent (the paid ones; the rest are skipped). The products
@@ -233,10 +233,15 @@ major version is 0, breaking changes may land in a minor release.
   the search index once for all of them (`shop.SetPublished`), and the
   variants list deactivates the selected variants (admins and the warehouse,
   `shop.DeactivateVariants`). What the shop refuses is said in its words,
-  never the provider's. **The Order actions page (`/admin/p/order-actions`)
-  is removed**, with its policy (`policies.OrderActions`): existing shops
-  that copy the new backoffice drop it too, and keep their bookmarks on the
-  orders list.
+  never the provider's. The order's screen says a refund pending at the
+  provider and, with receipts on, where the receipt is (`none`, `sending`,
+  `sent`, `unknown`). `shop.IssueRefund` is `RefundOrder` saying whether this
+  call made the refund, so of clicks at once one is told it is done and the
+  others that it is under way, and the history has one `ok` for one refund.
+  `shop.RecentOrders`, which only the old page used, is removed. **The Order
+  actions page (`/admin/p/order-actions`) is removed**, with its policy
+  (`policies.OrderActions`): existing shops that copy the new backoffice drop
+  it too, and keep their bookmarks on the orders list.
 
 ### Changed
 

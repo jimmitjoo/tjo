@@ -255,6 +255,13 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestTheOrderActionsPageIsGone",
 		"--- PASS: TestSetPublishedReindexesOnce",
 		"--- PASS: TestDeactivateVariantsTakesThemOffSale",
+		"--- PASS: TestAnOrderUnderAnotherSpellingOfItsKeyIsFiledUnderItsOwn",
+		"--- PASS: TestRefundsClickedTogetherAreOneRefundAndOneOk",
+		"--- PASS: TestIssueRefundSaysWhetherThisCallMadeIt",
+		"--- PASS: TestAnOrdersScreenSaysWhereItsRefundAndReceiptAre",
+		"--- PASS: TestAnOrdersScreenOffersWhatItsStatusAllows",
+		"--- PASS: TestTheShopsRefusalIsSaidInItsWords",
+		"--- PASS: TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -718,6 +725,13 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestARefundIsMadeOnceAndRefundsTheOrder",
 				"--- PASS: TestSetPublishedReindexesOnce",
 				"--- PASS: TestDeactivateVariantsTakesThemOffSale",
+				"--- PASS: TestAnOrderUnderAnotherSpellingOfItsKeyIsFiledUnderItsOwn",
+				"--- PASS: TestRefundsClickedTogetherAreOneRefundAndOneOk",
+				"--- PASS: TestIssueRefundSaysWhetherThisCallMadeIt",
+				"--- PASS: TestAnOrdersScreenSaysWhereItsRefundAndReceiptAre",
+				"--- PASS: TestAnOrdersScreenOffersWhatItsStatusAllows",
+				"--- PASS: TestTheShopsRefusalIsSaidInItsWords",
+				"--- PASS: TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst",
 				"--- PASS: TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached",
 				"--- PASS: TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe",
 				"--- PASS: TestStripeAFailedRefundLeavesTheOrderRefundable",

@@ -1,0 +1,381 @@
+package shop_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+
+	"${APP_NAME}/handlers/backoffice"
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/admin"
+	"github.com/jimmitjoo/tjo/payments"
+)
+
+// The backoffice panel over the shop, on every database the shop's own
+// tests run on: what an order's screen offers and says, and what its
+// actions write to the audit trail.
+
+type staffKey struct{}
+
+const (
+	staffAdmin     = 901
+	staffWarehouse = 902
+	staffSupport   = 903
+)
+
+type office struct {
+	h     http.Handler
+	panel *admin.Panel
+}
+
+// newOffice is the backoffice panel over s, with one admin, one warehouse
+// and one support user.
+func newOffice(t *testing.T, s *shop.Shop) *office {
+	t.Helper()
+	s.Config.AdminUserIDs = []int{staffAdmin}
+	s.Config.WarehouseUserIDs = []int{staffWarehouse}
+	s.Config.SupportUserIDs = []int{staffSupport}
+	panel, err := backoffice.New(s, backoffice.Options{
+		UserID:    func(ctx context.Context) int { id, _ := ctx.Value(staffKey{}).(int); return id },
+		CSRFToken: func(*http.Request) string { return "token" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := panel.Audit().Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return &office{h: backoffice.Handler(panel), panel: panel}
+}
+
+func (o *office) post(who int, path string) *httptest.ResponseRecorder {
+	return o.postForm(who, path, url.Values{})
+}
+
+func (o *office) postForm(who int, path string, form url.Values) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", path, strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r = r.WithContext(context.WithValue(r.Context(), staffKey{}, who))
+	rec := httptest.NewRecorder()
+	o.h.ServeHTTP(rec, r)
+	return rec
+}
+
+func (o *office) get(t *testing.T, who int, path string) string {
+	t.Helper()
+	r := httptest.NewRequest("GET", path, nil)
+	r = r.WithContext(context.WithValue(r.Context(), staffKey{}, who))
+	rec := httptest.NewRecorder()
+	o.h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d", path, rec.Code)
+	}
+	return rec.Body.String()
+}
+
+// results counts the order's audit entries for the action, by result.
+func (o *office) results(t *testing.T, id int64, action string) map[any]int {
+	t.Helper()
+	entries, err := o.panel.Audit().For(context.Background(), "orders", fmt.Sprint(id), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[any]int{}
+	for _, e := range entries {
+		if e.Action == admin.RunAction(action) {
+			out[e.Changes["result"]]++
+		}
+	}
+	return out
+}
+
+// actionForm is the order screen's form for the action, or "" when the
+// screen does not offer it.
+func actionForm(page string, id int64, action string) string {
+	start := strings.Index(page, fmt.Sprintf(`action="/admin/r/orders/%d/run/%s"`, id, action))
+	if start < 0 {
+		return ""
+	}
+	end := strings.Index(page[start:], "</form>")
+	if end < 0 {
+		return page[start:]
+	}
+	return page[start : start+end]
+}
+
+func execSQL(t *testing.T, s *shop.Shop, query string, args ...any) {
+	t.Helper()
+	if _, err := s.DB.ExecContext(context.Background(), rebindFor(s.DBType, query), args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Another spelling of an order's key is the same order: refunded once, and
+// filed under its own key, so its history says so.
+func TestAnOrderUnderAnotherSpellingOfItsKeyIsFiledUnderItsOwn(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := newOffice(t, c.s)
+	paid := c.paid(t)
+	res := o.post(staffAdmin, fmt.Sprintf("/admin/r/orders/0%d/run/refund", paid.ID))
+	if want := fmt.Sprintf("/admin/r/orders/%d?ran=refund", paid.ID); res.Code != http.StatusSeeOther || res.Header().Get("Location") != want {
+		t.Fatalf("refund of 0%d = %d to %q, want a 303 to %s", paid.ID, res.Code, res.Header().Get("Location"), want)
+	}
+	c.wantStatus(t, paid, shop.OrderRefunded)
+	if got := o.results(t, paid.ID, "refund"); got["ok"] != 1 {
+		t.Errorf("order %d's history has %v for run:refund, want one ok", paid.ID, got)
+	}
+}
+
+// Admins clicking Refund at once make one refund, and the panel says so
+// once: one 303 and one ok entry, and every other click is told the refund
+// is under way or no longer applies.
+func TestRefundsClickedTogetherAreOneRefundAndOneOk(t *testing.T) {
+	for round := range 3 {
+		c := newStripeCheckout(t)
+		o := newOffice(t, c.s)
+		paid := c.paid(t)
+		path := fmt.Sprintf("/admin/r/orders/%d/run/refund", paid.ID)
+
+		recs := make([]*httptest.ResponseRecorder, 6)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range recs {
+			wg.Add(1)
+			go func() { defer wg.Done(); <-start; recs[i] = o.post(staffAdmin, path) }()
+		}
+		close(start)
+		wg.Wait()
+
+		codes := map[int]int{}
+		for _, r := range recs {
+			codes[r.Code]++
+			if r.Code == http.StatusUnprocessableEntity {
+				body := r.Body.String()
+				if !strings.Contains(body, "A refund for this order is already under way, or done.") && !strings.Contains(body, "Refund does not apply to this record now.") {
+					t.Errorf("round %d: a second click is told:\n%s", round, body)
+				}
+			}
+		}
+		if codes[http.StatusSeeOther] != 1 || codes[http.StatusUnprocessableEntity] != 5 {
+			t.Errorf("round %d: codes %v, want one 303 and five 422", round, codes)
+		}
+		if n := len(c.st.madeRefunds()); n != 1 {
+			t.Errorf("round %d: Stripe made %d refunds", round, n)
+		}
+		if got := o.results(t, paid.ID, "refund"); got["ok"] != 1 {
+			t.Errorf("round %d: the history has %v for run:refund, want one ok", round, got)
+		}
+		c.wantStatus(t, paid, shop.OrderRefunded)
+	}
+}
+
+// IssueRefund says whether this call made the refund: of clicks at once,
+// one did; a click while it is pending, or after it is done, did not.
+func TestIssueRefundSaysWhetherThisCallMadeIt(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	o := c.paid(t)
+
+	made := make([]bool, 6)
+	errs := make([]error, 6)
+	var wg sync.WaitGroup
+	for i := range made {
+		wg.Add(1)
+		go func() { defer wg.Done(); made[i], errs[i] = c.s.IssueRefund(ctx, o.PublicID) }()
+	}
+	wg.Wait()
+	n := 0
+	for i := range made {
+		if errs[i] != nil {
+			t.Errorf("click %d: %v", i, errs[i])
+		}
+		if made[i] {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d clicks say they made the refund, want 1", n)
+	}
+	if again, err := c.s.IssueRefund(ctx, o.PublicID); err != nil || again {
+		t.Errorf("a click while the refund is pending: made %v, %v; want not made", again, err)
+	}
+	for _, rf := range c.st.settleRefunds("succeeded") {
+		c.deliver(t, "refund.updated", rf)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	if again, err := c.s.IssueRefund(ctx, o.PublicID); err != nil || again {
+		t.Errorf("a click on a refunded order: made %v, %v; want not made", again, err)
+	}
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("Stripe made %d refunds, want 1", n)
+	}
+
+	// Two clicks that read the order before either claimed: one claims.
+	other := c.paid(t)
+	read := c.get(t, other.PublicID)
+	if _, claimed, err := shop.ClaimRefundAttempt(c.s, read); err != nil || !claimed {
+		t.Errorf("the first claim: %v, %v; want it claimed", claimed, err)
+	}
+	if _, claimed, err := shop.ClaimRefundAttempt(c.s, read); err != nil || claimed {
+		t.Errorf("a claim from the same read: %v, %v; want it lost", claimed, err)
+	}
+
+	// The whole amount under way from the provider's dashboard: this call
+	// made nothing.
+	dashboard := c.paid(t)
+	if _, err := c.s.Payments.Refund(ctx, c.get(t, dashboard.PublicID).PaymentIntentID, payments.RefundRequest{IdempotencyKey: "dashboard"}); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := c.s.IssueRefund(ctx, dashboard.PublicID); err != nil || made {
+		t.Errorf("with the dashboard's refund under way: made %v, %v; want not made", made, err)
+	}
+}
+
+// An order's screen says what its columns do not: a refund pending at the
+// provider, and where its receipt is, "unknown" included, which is what
+// Send receipt's question asks about.
+func TestAnOrdersScreenSaysWhereItsRefundAndReceiptAre(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := newOffice(t, c.s)
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	paid := c.paid(t)
+	screen := fmt.Sprintf("/admin/r/orders/%d", paid.ID)
+	if page := o.get(t, staffAdmin, screen); strings.Contains(page, `class="status"`) {
+		t.Errorf("a paid order with no refund and receipts off has a status line:\n%s", page)
+	}
+	if err := c.s.RefundOrder(context.Background(), paid.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	if page := o.get(t, staffAdmin, screen); !strings.Contains(page, `<p class="status">Refund: pending at the provider.</p>`) {
+		t.Errorf("a pending refund is not on the order's screen:\n%s", page)
+	}
+
+	f := newReceipts(t)
+	o = newOffice(t, f.s)
+	order := f.paid(t)
+	screen = fmt.Sprintf("/admin/r/orders/%d", order.ID)
+	for _, state := range []struct {
+		claim         string
+		claimedAt     int64
+		sentAt        int64
+		says          string
+		offersReceipt bool
+	}{
+		{"", 0, 0, "Receipt: none.", true},
+		{"claim", f.clock.Now().UnixMilli(), 0, "Receipt: sending.", false},
+		{"claim", 1, 0, "Receipt: unknown. It may have gone out: ask the customer before sending it again.", true},
+		{"claim", 1, 1, "Receipt: sent.", false},
+	} {
+		execSQL(t, f.s, "UPDATE orders SET receipt_claim = ?, receipt_claimed_at = ?, receipt_sent_at = ? WHERE id = ?",
+			state.claim, state.claimedAt, state.sentAt, order.ID)
+		page := o.get(t, staffSupport, screen)
+		if !strings.Contains(page, `<p class="status">`+state.says+`</p>`) {
+			t.Errorf("the screen does not say %q:\n%s", state.says, page)
+		}
+		form := actionForm(page, order.ID, "receipt")
+		if (form != "") != state.offersReceipt {
+			t.Errorf("with %q Send receipt is offered %v, want %v", state.says, form != "", state.offersReceipt)
+		}
+		if form != "" && !strings.Contains(form, `data-confirm="Send the receipt?`) {
+			t.Errorf("Send receipt does not ask first: %s", form)
+		}
+	}
+}
+
+// What an order's screen offers is what its status allows, drawn as it is:
+// cancelling and refunding as dangers that ask first. Cancel is "Cancel
+// order", so it is not the form's way back.
+func TestAnOrdersScreenOffersWhatItsStatusAllows(t *testing.T) {
+	f := newCheckout(t)
+	f.cart = shop.Cart{f.mug: 1}
+	o := newOffice(t, f.s)
+	ctx := context.Background()
+
+	pending, err := f.s.StartPayment(ctx, f.place(t).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paid, err := f.s.StartPayment(ctx, f.place(t).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.webhook(t, paid, payments.StatusSucceeded, paid.TotalMinor); err != nil {
+		t.Fatal(err)
+	}
+
+	danger := regexp.MustCompile(`(?s)data-confirm="[^"]+">.*<button class="btn btn-danger" type="submit">`)
+	page := o.get(t, staffAdmin, fmt.Sprintf("/admin/r/orders/%d", pending.ID))
+	if form := actionForm(page, pending.ID, "cancel"); !danger.MatchString(form) || !strings.Contains(form, ">Cancel order</button>") {
+		t.Errorf("a pending order's Cancel order is not a danger that asks first: %q", form)
+	}
+	for _, action := range []string{"fulfil", "refund", "receipt"} {
+		if actionForm(page, pending.ID, action) != "" {
+			t.Errorf("a pending order offers %s", action)
+		}
+	}
+
+	page = o.get(t, staffAdmin, fmt.Sprintf("/admin/r/orders/%d", paid.ID))
+	if form := actionForm(page, paid.ID, "refund"); !danger.MatchString(form) {
+		t.Errorf("a paid order's Refund is not a danger that asks first: %q", form)
+	}
+	if actionForm(page, paid.ID, "fulfil") == "" {
+		t.Error("a paid order does not offer Mark sent")
+	}
+	for _, action := range []string{"cancel", "receipt"} {
+		if actionForm(page, paid.ID, action) != "" {
+			t.Errorf("a paid order in a shop without receipts offers %s", action)
+		}
+	}
+
+	// A paid order with no payment to refund is not offered a refund.
+	execSQL(t, f.s, "UPDATE orders SET payment_intent_id = ? WHERE id = ?", "", paid.ID)
+	if page := o.get(t, staffAdmin, fmt.Sprintf("/admin/r/orders/%d", paid.ID)); actionForm(page, paid.ID, "refund") != "" {
+		t.Error("an order without a payment is offered a refund")
+	}
+}
+
+// A refusal of the shop's is said in its words: a refund the shop cannot
+// make now, because its payments were switched off after the order was
+// paid, is the order's status not allowing it, not "did not work".
+func TestTheShopsRefusalIsSaidInItsWords(t *testing.T) {
+	f := newCheckout(t)
+	o := newOffice(t, f.s)
+	paid, err := f.s.StartPayment(context.Background(), f.place(t).PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.webhook(t, paid, payments.StatusSucceeded, paid.TotalMinor); err != nil {
+		t.Fatal(err)
+	}
+	f.s.Payments = nil
+	res := o.post(staffAdmin, fmt.Sprintf("/admin/r/orders/%d/run/refund", paid.ID))
+	if body := res.Body.String(); res.Code != http.StatusUnprocessableEntity || !strings.Contains(body, "The order&#39;s status does not allow that now.") {
+		t.Errorf("a refund the shop refuses = %d:\n%s", res.Code, body)
+	}
+}
+
+// Unpublishing products and deactivating variants ask first.
+func TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst(t *testing.T) {
+	s := newShop(t)
+	o := newOffice(t, s)
+	mug := addProduct(t, s, "mug", "standard", true)
+	addVariant(t, s, mug, "MUG-BLUE", 12500, 3, true)
+	asks := func(page, action string) bool {
+		return regexp.MustCompile(`value="` + action + `"\s+data-confirm="[^"]+"`).MatchString(page)
+	}
+	if page := o.get(t, staffAdmin, "/admin/r/products"); !asks(page, "unpublish") || asks(page, "publish") {
+		t.Errorf("on the products list unpublish asks %v and publish %v, want only unpublish to", asks(page, "unpublish"), asks(page, "publish"))
+	}
+	if page := o.get(t, staffAdmin, "/admin/r/variants"); !asks(page, "deactivate") {
+		t.Error("deactivating variants does not ask first")
+	}
+}

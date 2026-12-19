@@ -178,6 +178,7 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			Table:       "orders",
 			ReadOnly:    true,
 			RowActions:  orderActions(s),
+			Status:      orderStatus(s),
 			ListColumns: []string{"id", "public_id", "status", "email", "total_minor", "created_at"},
 			FieldOverrides: map[string]admin.Field{
 				"total_minor": {Label: "Total", Format: price},
@@ -424,7 +425,7 @@ func int64s(ids []string) ([]int64, error) {
 	for _, id := range ids {
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("backoffice: %q is not a product id", id)
+			return nil, fmt.Errorf("backoffice: the selected key %q is not a number", id)
 		}
 		out = append(out, n)
 	}
@@ -498,7 +499,7 @@ func orderActions(s *shop.Shop) []admin.RowAction {
 		{
 			// The payment is cancelled at the provider first, and the order
 			// kept while the provider still processes it.
-			Name: "cancel", Label: "Cancel", Danger: true, Confirm: true,
+			Name: "cancel", Label: "Cancel order", Danger: true, Confirm: true,
 			Question: "Cancel this order? Its payment is cancelled at the provider and its stock released.",
 			When: func(ctx admin.Context, record map[string]any) bool {
 				return is(order(ctx, record), shop.OrderPending)
@@ -508,7 +509,10 @@ func orderActions(s *shop.Shop) []admin.RowAction {
 		{
 			// In full, once: the order is refunded when the provider has
 			// made the refund, and one under way is not offered again. A
-			// refund the provider refused or failed can be tried again.
+			// refund the provider refused or failed can be tried again. Of
+			// clicks at once, the one that made the refund is told it is
+			// done, and the others that it is under way: one ok in the
+			// history for one refund.
 			Name: "refund", Label: "Refund", Danger: true, Confirm: true,
 			Question: "Refund this order in full?",
 			When: func(ctx admin.Context, record map[string]any) bool {
@@ -519,7 +523,13 @@ func orderActions(s *shop.Shop) []admin.RowAction {
 				state, err := s.RefundState(ctx, o)
 				return err == nil && state != shop.RefundPending
 			},
-			Run: run(s.RefundOrder),
+			Run: run(func(ctx context.Context, pid string) error {
+				made, err := s.IssueRefund(ctx, pid)
+				if err == nil && !made {
+					return admin.Problem("A refund for this order is already under way, or done.")
+				}
+				return err
+			}),
 		},
 		{
 			// A paid order's receipt is mailed by itself, once. This sends
@@ -547,6 +557,38 @@ func orderActions(s *shop.Shop) []admin.RowAction {
 				return admin.Problem("The receipt could not be sent. The reason is in the server's log.")
 			},
 		},
+	}
+}
+
+// orderStatus is the line an order's screen shows under its title, for
+// what its columns do not say: a refund pending at the provider, and where
+// a paid order's receipt is when receipts are on. "unknown" is a send that
+// may have gone out and was never confirmed, which Send receipt's question
+// asks about.
+func orderStatus(s *shop.Shop) func(ctx admin.Context, record map[string]any) string {
+	return func(ctx admin.Context, record map[string]any) string {
+		pid, _ := record["public_id"].(string)
+		o, err := s.OrderByPublicID(ctx, pid)
+		if err != nil {
+			return ""
+		}
+		var parts []string
+		if refund, err := s.RefundState(ctx, o); err == nil && refund == shop.RefundPending {
+			parts = append(parts, "Refund: pending at the provider.")
+		}
+		switch o.Status {
+		case shop.OrderPaid, shop.OrderFulfilled, shop.OrderRefunded:
+			if !s.ReceiptsEnabled() {
+				break
+			}
+			receipt := s.ReceiptStatus(o)
+			if receipt == shop.ReceiptUnknown {
+				parts = append(parts, "Receipt: unknown. It may have gone out: ask the customer before sending it again.")
+			} else {
+				parts = append(parts, "Receipt: "+string(receipt)+".")
+			}
+		}
+		return strings.Join(parts, " ")
 	}
 }
 

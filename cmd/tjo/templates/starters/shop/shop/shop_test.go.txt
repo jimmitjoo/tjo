@@ -595,12 +595,18 @@ type countingSearch struct {
 	search.Driver
 	mu      sync.Mutex
 	indexed int
+	// down makes every write to the index fail.
+	down bool
 }
 
 func (c *countingSearch) Index(ctx context.Context, index string, docs ...search.Document) error {
 	c.mu.Lock()
 	c.indexed++
+	down := c.down
 	c.mu.Unlock()
+	if down {
+		return errors.New("the search service is down")
+	}
 	return c.Driver.Index(ctx, index, docs...)
 }
 
@@ -642,6 +648,19 @@ func TestSetPublishedReindexesOnce(t *testing.T) {
 	}
 	if err := s.SetPublished(ctx, nil, true); err != nil || counting.indexed != 2 {
 		t.Errorf("publishing nothing: %v, index written %d times, want no write", err, counting.indexed)
+	}
+
+	// An index that cannot be rebuilt is ErrReindex, and the products
+	// changed all the same.
+	counting.mu.Lock()
+	counting.down = true
+	counting.mu.Unlock()
+	if err := s.SetPublished(ctx, []int64{draft}, true); !errors.Is(err, shop.ErrReindex) {
+		t.Errorf("publishing with the index down: %v, want ErrReindex", err)
+	}
+	var published bool
+	if err := s.DB.QueryRowContext(ctx, rebindFor(s.DBType, "SELECT published FROM products WHERE id = ?"), draft).Scan(&published); err != nil || !published {
+		t.Errorf("with the index down the product is published %v (%v), want it published", published, err)
 	}
 }
 

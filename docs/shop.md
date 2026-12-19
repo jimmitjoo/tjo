@@ -387,13 +387,13 @@ Oceania need that region's API URL.
 
 An order's screen in the panel (`/admin/r/orders/<id>`) has the actions its
 status allows, for the roles allowed them (see [The admin
-panel](#the-admin-panel)): **Mark sent** for a paid order, **Cancel** for a
+panel](#the-admin-panel)): **Mark sent** for a paid order, **Cancel order** for a
 pending one (as above), **Refund** for a paid, sent or reviewed one, and
 **Send receipt** for a paid one whose receipt has not gone out. The orders
 list marks the selected orders sent in bulk: the paid ones are sent, the rest
 skipped, and the list says how many of each. Each action is asked again when
 it is posted, against the order as it is then, and calls the shop's own
-`FulfilOrder`, `CancelOrder`, `RefundOrder` or `ResendReceipt`, so an action
+`FulfilOrder`, `CancelOrder`, `IssueRefund` or `ResendReceipt`, so an action
 the shop refuses changes nothing. The panel says why in the shop's words
 ("The provider is still processing the payment, so the order is kept"),
 never the provider's: any other error is "did not work", with the reason in
@@ -410,12 +410,19 @@ is still paid and can be refunded again; a refund that fails after it had
 succeeded moves a `refunded` order to `needs_review`, with the reason, and it
 can be refunded again from there: the next click claims a new attempt, with
 a new key, by a compare and set, so concurrent clicks still make one refund.
-Refunded stock is not put back: set it on the Stock page if the goods come
+`IssueRefund` is `RefundOrder` that also says whether this call made the
+refund: of clicks at once one did, and the panel tells the others "A refund
+for this order is already under way, or done." (422), so the history has one
+`ok` for one refund. Refunded stock is not put back: set it on the Stock page if the goods come
 back. Orders are otherwise read only in the panel: they change only through
 these actions.
 
-Send receipt is offered for a receipt that is `none` or `unknown` (see
-Receipts); for `unknown`, ask the customer first, since it may have arrived.
+Under its title the order's screen says what its columns do not: a refund
+pending at the provider ("Refund: pending at the provider."), and for a
+paid, sent or refunded order in a shop with receipts on, where its receipt is
+(`none`, `sending`, `sent` or `unknown`). Send receipt is offered for a
+receipt that is `none` or `unknown` (see Receipts); for `unknown`, ask the
+customer first, since it may have arrived.
 
 Every action is audited on the order, as `run:fulfil`, `run:cancel`,
 `run:refund` or `run:receipt` with whether it worked. The separate Order
@@ -545,7 +552,7 @@ to every role not named for it:
 | Resource | Action | Ability | Who |
 |---|---|---|---|
 | orders | Mark sent (also in bulk) | `run:fulfil` | admin, warehouse |
-| orders | Cancel | `run:cancel` | admin, support |
+| orders | Cancel order | `run:cancel` | admin, support |
 | orders | Refund | `run:refund` | admin |
 | orders | Send receipt | `run:receipt` | admin, support |
 | products | Publish, Unpublish (bulk) | `run:publish`, `run:unpublish` | admin |
