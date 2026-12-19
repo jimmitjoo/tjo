@@ -93,7 +93,7 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 		if path == "/admin/r/widgets" && !strings.Contains(body, `value="polish"`) {
 			t.Errorf("GET %s does not render the bulk action it is scanned for", path)
 		}
-		if path == filtered && (!strings.Contains(body, `class="chip"`) || !strings.Contains(body, "/export?") || !strings.Contains(body, `class="note filter-ignored"`)) {
+		if path == filtered && (!strings.Contains(body, `class="chip"`) || !strings.Contains(body, "/export/widgets?") || !strings.Contains(body, `class="note filter-ignored"`)) {
 			t.Errorf("GET %s does not render the filters and the export it is scanned for", path)
 		}
 		for _, v := range csphtml.Check(body) {

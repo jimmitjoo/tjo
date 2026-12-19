@@ -334,12 +334,15 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux.HandleFunc("GET /r/{resource}", p.handleList)
 	mux.HandleFunc("GET /r/{resource}/new", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}", p.handleCreate)
-	mux.HandleFunc("POST /r/{resource}/bulk", p.handleBulk)
-	mux.HandleFunc("POST /r/{resource}/export", p.handleExport)
 	mux.HandleFunc("GET /r/{resource}/{id}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}/{id}", p.handleUpdate)
 	mux.HandleFunc("POST /r/{resource}/{id}/delete", p.handleDelete)
 	mux.HandleFunc("POST /r/{resource}/{id}/run/{action}", p.handleRun)
+	// What acts on a list rather than a record is outside /r/{resource}/,
+	// where its name would be a record's key: a record keyed "bulk" or
+	// "export" is saved by POST /r/{resource}/{id} like any other.
+	mux.HandleFunc("POST /bulk/{resource}", p.handleBulk)
+	mux.HandleFunc("POST /export/{resource}", p.handleExport)
 	mux.HandleFunc("GET /p/{page}", p.handlePage)
 	mux.HandleFunc("POST /p/{page}", p.handlePagePost)
 

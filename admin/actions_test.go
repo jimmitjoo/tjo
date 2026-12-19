@@ -119,7 +119,7 @@ func TestAnUnknownActionIs404(t *testing.T) {
 			}
 		}
 		for _, name := range []string{"nope", "", "Feature"} {
-			if code := post(t, h, "/r/articles/bulk", url.Values{"action": {name}, "ids": {"2"}}).Code; code != http.StatusNotFound {
+			if code := post(t, h, "/bulk/articles", url.Values{"action": {name}, "ids": {"2"}}).Code; code != http.StatusNotFound {
 				t.Errorf("bulk %q = %d, want 404", name, code)
 			}
 		}
@@ -129,7 +129,7 @@ func TestAnUnknownActionIs404(t *testing.T) {
 		single.Register(Resource{Model: Article{}, Table: "articles", RowActions: []RowAction{{
 			Name: "one", Run: func(_ Context, id string, _ map[string]any) error { ran.add(id); return nil },
 		}}})
-		if code := post(t, single.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"one"}, "ids": {"2"}}).Code; code != http.StatusNotFound {
+		if code := post(t, single.Handler("/admin"), "/bulk/articles", url.Values{"action": {"one"}, "ids": {"2"}}).Code; code != http.StatusNotFound {
 			t.Errorf("bulk of a row action without Bulk = %d, want 404", code)
 		}
 		if len(featured.got())+len(published.got())+len(ran.got()) != 0 {
@@ -384,8 +384,8 @@ func TestNoErrorTextReachesARedirect(t *testing.T) {
 		}{
 			{panel.Handler("/admin"), "/r/articles/2/run/feature", nil},
 			{panel.Handler("/admin"), "/r/articles/3/run/feature", nil},
-			{panel.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"1", "2", "3"}}},
-			{failing.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1", "2"}}},
+			{panel.Handler("/admin"), "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"1", "2", "3"}}},
+			{failing.Handler("/admin"), "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1", "2"}}},
 		} {
 			res := post(t, c.h, c.path, c.form)
 			loc := res.Header().Get("Location")
@@ -433,11 +433,11 @@ func TestBulkAuthorizesEveryIDFirst(t *testing.T) {
 
 		for _, name := range []string{"feature", "publish"} {
 			for _, ids := range [][]string{{"2", "3"}, {"3", "2"}, {"1", "2", "3"}} {
-				if code := post(t, h, "/r/articles/bulk", url.Values{"action": {name}, "ids": ids}).Code; code != http.StatusForbidden {
+				if code := post(t, h, "/bulk/articles", url.Values{"action": {name}, "ids": ids}).Code; code != http.StatusForbidden {
 					t.Errorf("bulk %s %v with a refused id = %d, want 403", name, ids, code)
 				}
 			}
-			if code := post(t, h, "/r/articles/bulk", url.Values{"action": {name}, "ids": {"2", "999"}}).Code; code != http.StatusNotFound {
+			if code := post(t, h, "/bulk/articles", url.Values{"action": {name}, "ids": {"2", "999"}}).Code; code != http.StatusNotFound {
 				t.Errorf("bulk %s with an id that does not exist = %d, want 404", name, code)
 			}
 		}
@@ -451,7 +451,7 @@ func TestBulkAuthorizesEveryIDFirst(t *testing.T) {
 		}
 
 		// Allowed, they run.
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1", "2"}}).Code; code != http.StatusSeeOther {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1", "2"}}).Code; code != http.StatusSeeOther {
 			t.Errorf("an allowed bulk = %d", code)
 		}
 		if p := published.got(); len(p) != 2 {
@@ -475,7 +475,7 @@ func TestBulkCountsOkFailedAndSkipped(t *testing.T) {
 		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, fail)
 		h := panel.Handler("/admin")
 
-		res := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"1", "2", "3", "2"}})
+		res := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"1", "2", "3", "2"}})
 		if res.Code != http.StatusSeeOther {
 			t.Fatalf("bulk = %d\n%s", res.Code, res.Body.String())
 		}
@@ -509,7 +509,7 @@ func TestBulkCountsOkFailedAndSkipped(t *testing.T) {
 		}
 
 		// A BulkAction runs once for all of them.
-		res = post(t, h, "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1", "2"}})
+		res = post(t, h, "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1", "2"}})
 		u, _ = url.Parse(res.Header().Get("Location"))
 		if q := u.Query(); q.Get("ran") != "publish" || q.Get("ok") != "2" || q.Get("failed") != "0" || q.Get("skipped") != "0" {
 			t.Errorf("a BulkAction reports %v", q)
@@ -537,8 +537,8 @@ func TestActionsAreAuditedWithoutErrorText(t *testing.T) {
 
 		post(t, h, "/r/articles/2/run/feature", nil)
 		post(t, h, "/r/articles/3/run/feature", nil)
-		post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"1", "3"}})
-		post(t, h, "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1"}})
+		post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"1", "3"}})
+		post(t, h, "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1"}})
 
 		want := map[string][]string{"1": {"run:publish ok"}, "2": {"run:feature ok"}, "3": {"run:feature failed", "run:feature failed"}}
 		for id, expected := range want {
@@ -578,17 +578,17 @@ func TestAReadOnlyResourceRunsActionsButNeverDeletes(t *testing.T) {
 		if res := post(t, h, "/r/articles/2/run/feature", nil); res.Code != http.StatusSeeOther {
 			t.Errorf("a row action on a ReadOnly resource = %d, want 303", res.Code)
 		}
-		if res := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"3"}}); res.Code != http.StatusSeeOther {
+		if res := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"3"}}); res.Code != http.StatusSeeOther {
 			t.Errorf("a bulk row action on a ReadOnly resource = %d, want 303", res.Code)
 		}
-		if res := post(t, h, "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1"}}); res.Code != http.StatusSeeOther {
+		if res := post(t, h, "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1"}}); res.Code != http.StatusSeeOther {
 			t.Errorf("a BulkAction on a ReadOnly resource = %d, want 303", res.Code)
 		}
 		if f, p := featured.got(), published.got(); len(f) != 2 || len(p) != 1 {
 			t.Errorf("ran feature %v, publish %v", f, p)
 		}
 
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"delete"}, "ids": {"1"}}).Code; code != http.StatusNotFound {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"delete"}, "ids": {"1"}}).Code; code != http.StatusNotFound {
 			t.Errorf("a bulk delete on a ReadOnly resource = %d, want 404", code)
 		}
 		if code := post(t, h, "/r/articles/1/delete", nil).Code; code != http.StatusNotFound {
@@ -778,7 +778,7 @@ func TestABulkActionNeedsItsRunPermission(t *testing.T) {
 		})
 		panel, _, published := actionPanel(t, db, driver, editor, false, nil)
 		h := panel.Handler("/admin")
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1"}}).Code; code != http.StatusForbidden {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1"}}).Code; code != http.StatusForbidden {
 			t.Errorf("an editor without run:publish = %d, want 403", code)
 		}
 		if strings.Contains(get(t, h, "/r/articles").Body.String(), `value="publish"`) {
@@ -802,7 +802,7 @@ func TestABulkActionNeedsItsRunPermission(t *testing.T) {
 		if strings.Contains(get(t, h, "/r/articles").Body.String(), `value="publish"`) == false {
 			t.Error("a person with run:publish is not offered it")
 		}
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1"}}).Code; code != http.StatusSeeOther {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1"}}).Code; code != http.StatusSeeOther {
 			t.Errorf("run:publish without update = %d, want 303", code)
 		}
 		if got := published.got(); len(got) != 1 {
@@ -823,8 +823,8 @@ func TestCrossOriginActionsAreRefused(t *testing.T) {
 			form url.Values
 		}{
 			{"/r/articles/2/run/feature", url.Values{}},
-			{"/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"2"}}},
-			{"/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"2"}}},
+			{"/bulk/articles", url.Values{"action": {"feature"}, "ids": {"2"}}},
+			{"/bulk/articles", url.Values{"action": {"publish"}, "ids": {"2"}}},
 		} {
 			r := httptest.NewRequest("POST", c.path, strings.NewReader(c.form.Encode()))
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -878,7 +878,7 @@ func TestAnIDIsTheRecordsOwnKey(t *testing.T) {
 		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
 		h := panel.Handler("/admin")
 
-		res := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"2", "02", "+2", " 2"}})
+		res := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"2", "02", "+2", " 2"}})
 		if res.Code != http.StatusSeeOther || !strings.Contains(res.Header().Get("Location"), "ok=1&") {
 			t.Errorf("a bulk of one record under four spellings = %d %s, want ok=1", res.Code, res.Header().Get("Location"))
 		}
@@ -930,8 +930,8 @@ func TestAKeyTheDatabaseCannotReadIs404(t *testing.T) {
 		h := panel.Handler("/admin")
 		for _, res := range []*httptest.ResponseRecorder{
 			post(t, h, "/r/articles/abc/run/feature", nil),
-			post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"abc"}}),
-			post(t, h, "/r/articles/bulk", url.Values{"action": {"delete"}, "ids": {"abc"}}),
+			post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"abc"}}),
+			post(t, h, "/bulk/articles", url.Values{"action": {"delete"}, "ids": {"abc"}}),
 			get(t, h, "/r/articles/abc"),
 			post(t, h, "/r/articles/abc", url.Values{"title": {"x"}}),
 			post(t, h, "/r/articles/abc/delete", nil),
@@ -958,7 +958,7 @@ func TestAFailedBulkActionIsCountedAndAuditedAsFailed(t *testing.T) {
 		if err := panel.Audit().Migrate(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		res := post(t, panel.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1", "2"}})
+		res := post(t, panel.Handler("/admin"), "/bulk/articles", url.Values{"action": {"publish"}, "ids": {"1", "2"}})
 		if loc := res.Header().Get("Location"); !strings.Contains(loc, "failed=2") || !strings.Contains(loc, "ok=0") {
 			t.Errorf("a failed bulk action redirects to %q, want ok=0 and failed=2", loc)
 		}
@@ -978,10 +978,10 @@ func TestBulkReadsOnlyTheBody(t *testing.T) {
 		seed(t, db, driver)
 		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
 		h := panel.Handler("/admin")
-		if code := post(t, h, "/r/articles/bulk?action=feature", url.Values{"ids": {"2"}}).Code; code != http.StatusNotFound {
+		if code := post(t, h, "/bulk/articles?action=feature", url.Values{"ids": {"2"}}).Code; code != http.StatusNotFound {
 			t.Errorf("an action in the URL = %d, want 404", code)
 		}
-		post(t, h, "/r/articles/bulk?ids=3", url.Values{"action": {"feature"}, "ids": {"2"}})
+		post(t, h, "/bulk/articles?ids=3", url.Values{"action": {"feature"}, "ids": {"2"}})
 		if got := featured.got(); len(got) != 1 || got[0] != "2" {
 			t.Errorf("Run got %q, want only the body's 2", got)
 		}
@@ -1007,7 +1007,7 @@ func TestBulkRefusesMoreThanAPageBeforeAnyWork(t *testing.T) {
 		for i := 1; i <= MaxPerPage+1; i++ {
 			many = append(many, fmt.Sprint(i))
 		}
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": many}).Code; code != http.StatusNotFound {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": many}).Code; code != http.StatusNotFound {
 			t.Errorf("%d ids = %d, want 404", len(many), code)
 		}
 		asked.Range(func(k, _ any) bool {
@@ -1019,7 +1019,7 @@ func TestBulkRefusesMoreThanAPageBeforeAnyWork(t *testing.T) {
 		for i := range same {
 			same[i] = "2"
 		}
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": same}).Code; code != http.StatusSeeOther {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": same}).Code; code != http.StatusSeeOther {
 			t.Errorf("one id %d times = %d, want it run once", len(same), code)
 		}
 		if got := featured.got(); len(got) != 1 {
@@ -1198,7 +1198,7 @@ func TestABulkUsesTheStoredKeyNotThePostedSpelling(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
 		seed(t, db, driver)
 		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
-		res := post(t, panel.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"02", "+3"}})
+		res := post(t, panel.Handler("/admin"), "/bulk/articles", url.Values{"action": {"feature"}, "ids": {"02", "+3"}})
 		if loc := res.Header().Get("Location"); !strings.Contains(loc, "ok=2&") {
 			t.Errorf("a bulk of 02 and +3 redirects to %q, want ok=2", loc)
 		}
@@ -1225,13 +1225,13 @@ func TestBulkTakesExactlyAPage(t *testing.T) {
 		for i := 0; i <= MaxPerPage; i++ {
 			spellings = append(spellings, strings.Repeat("0", i)+"2")
 		}
-		if res := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": spellings[:MaxPerPage]}); res.Code != http.StatusSeeOther {
+		if res := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": spellings[:MaxPerPage]}); res.Code != http.StatusSeeOther {
 			t.Errorf("%d ids = %d, want them run", MaxPerPage, res.Code)
 		}
 		if got := featured.got(); len(got) != 1 || got[0] != "2" {
 			t.Errorf("Run got %q, want article 2 once", got)
 		}
-		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": spellings}).Code; code != http.StatusNotFound {
+		if code := post(t, h, "/bulk/articles", url.Values{"action": {"feature"}, "ids": spellings}).Code; code != http.StatusNotFound {
 			t.Errorf("%d ids = %d, want 404", MaxPerPage+1, code)
 		}
 		if got := featured.got(); len(got) != 1 {
@@ -1256,7 +1256,7 @@ func TestADatabaseFailureIsNotNotFound(t *testing.T) {
 			post(t, h, "/r/gone/1", url.Values{"title": {"x"}}),
 			post(t, h, "/r/gone/1/delete", nil),
 			post(t, h, "/r/gone/1/run/ping", nil),
-			post(t, h, "/r/gone/bulk", url.Values{"action": {"ping"}, "ids": {"1"}}),
+			post(t, h, "/bulk/gone", url.Values{"action": {"ping"}, "ids": {"1"}}),
 		} {
 			if res.Code != http.StatusInternalServerError || strings.TrimSpace(res.Body.String()) != "500 internal server error" {
 				t.Errorf("a failing database = %d %q, want a plain 500", res.Code, strings.TrimSpace(res.Body.String()))
@@ -1288,7 +1288,7 @@ func TestAFormThatCannotBeReadIsABadRequest(t *testing.T) {
 			h.ServeHTTP(rec, r)
 			return rec
 		}
-		for _, path := range []string{"/r/articles/bulk", "/r/articles", "/r/articles/2"} {
+		for _, path := range []string{"/bulk/articles", "/r/articles", "/r/articles/2"} {
 			res := send(h, path, many.String())
 			if res.Code != http.StatusBadRequest || strings.TrimSpace(res.Body.String()) != "400 bad request" {
 				t.Errorf("POST %s with too many parameters = %d %q, want a plain 400", path, res.Code, strings.TrimSpace(res.Body.String()))

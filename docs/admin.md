@@ -320,7 +320,8 @@ a key the way the database reads it, a range's bounds as numbers and dates.
 ## CSV export
 
 The list has an **Export CSV** button for whoever may export the resource. It
-posts the list's query (`POST /r/<resource>/export?<filters, search and sort>`)
+posts the list's query (`POST /export/<resource>?<filters, search and sort>`,
+outside `/r/<resource>/`, where `export` would be a record's key)
 and downloads the rows the list's filters and search keep, all of them rather
 than a page:
 
@@ -723,7 +724,8 @@ action but not view the record gets the text alone, not the record's screen.
 
 ### Bulk
 
-`POST {mount}/r/{resource}/bulk` with `action=<name>` and the selected `ids`,
+`POST {mount}/bulk/{resource}` (outside `/r/{resource}/`, where `bulk` would
+be a record's key) with `action=<name>` and the selected `ids`,
 read from the body only (at most `MaxPerPage` different ids, refused with 404
 before any is looked up; each record once however often, and however it is
 spelt, it is posted):

@@ -1263,11 +1263,11 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 			{fmt.Sprintf("/admin/r/products/%d/delete", f.mug), url.Values{}},
 			{fmt.Sprintf("/admin/r/variants/%d/delete", f.mugBlue), url.Values{}},
 			{fmt.Sprintf("/admin/r/orders/%d/delete", order), url.Values{}},
-			{"/admin/r/products/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mug, 10)}}},
-			{"/admin/r/variants/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}},
-			{"/admin/r/orders/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(order, 10)}}},
+			{"/admin/bulk/products", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mug, 10)}}},
+			{"/admin/bulk/variants", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}},
+			{"/admin/bulk/orders", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(order, 10)}}},
 			{fmt.Sprintf("/admin/r/customers/%d/delete", customer), url.Values{}},
-			{"/admin/r/customers/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(customer, 10)}}},
+			{"/admin/bulk/customers", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(customer, 10)}}},
 		} {
 			if res := app.Post(del.path, del.form); res.Code == http.StatusSeeOther {
 				t.Errorf("%s: POST %s = 303", who, del.path)
@@ -1329,11 +1329,11 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 		who, path, action string
 		id                int64
 	}{
-		{"support", "/admin/r/orders/bulk", "fulfil", second},
-		{"customer", "/admin/r/orders/bulk", "fulfil", second},
-		{"support", "/admin/r/products/bulk", "unpublish", f.mug},
-		{"warehouse", "/admin/r/products/bulk", "unpublish", f.mug},
-		{"support", "/admin/r/variants/bulk", "deactivate", f.mugBlue},
+		{"support", "/admin/bulk/orders", "fulfil", second},
+		{"customer", "/admin/bulk/orders", "fulfil", second},
+		{"support", "/admin/bulk/products", "unpublish", f.mug},
+		{"warehouse", "/admin/bulk/products", "unpublish", f.mug},
+		{"support", "/admin/bulk/variants", "deactivate", f.mugBlue},
 	} {
 		login(t, app, roles[c.who])
 		if res := app.Post(c.path, url.Values{"action": {c.action}, "ids": {strconv.FormatInt(c.id, 10)}}); res.Code != http.StatusForbidden {
@@ -1479,8 +1479,8 @@ func TestOnlyAnAdminExportsAndSeesTheButton(t *testing.T) {
 		login(t, app, who)
 		for _, resource := range []string{"products", "variants", "orders", "customers"} {
 			list := app.Get("/admin/r/" + resource).Body.String()
-			button := strings.Contains(list, `action="/admin/r/`+resource+`/export`)
-			res := app.Post("/admin/r/"+resource+"/export", nil)
+			button := strings.Contains(list, `action="/admin/export/`+resource)
+			res := app.Post("/admin/export/"+resource, nil)
 			if who == testAdminID {
 				if !button {
 					t.Errorf("admin: the %s list has no export button", resource)
@@ -1509,7 +1509,7 @@ func TestAnOrderExportNeutralisesEmailsAndKeepsMinorUnits(t *testing.T) {
 	fourOrders(t, a.Shop)
 	login(t, app, testAdminID)
 
-	res := app.Post("/admin/r/orders/export?f_created_at=2026-12-19", nil)
+	res := app.Post("/admin/export/orders?f_created_at=2026-12-19", nil)
 	if res.Code != http.StatusOK {
 		t.Fatalf("export = %d", res.Code)
 	}

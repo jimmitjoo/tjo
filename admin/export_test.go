@@ -24,7 +24,7 @@ import (
 // postExport posts the export form for query, from the panel's own origin.
 func postExport(t *testing.T, h http.Handler, resource, query string) *httptest.ResponseRecorder {
 	t.Helper()
-	target := "/r/" + resource + "/export"
+	target := "/export/" + resource
 	if query != "" {
 		target += "?" + query
 	}
@@ -101,19 +101,19 @@ func TestExportNeedsListAndExport(t *testing.T) {
 			t.Errorf("no such resource: %d", out.Code)
 		}
 
-		r := httptest.NewRequest("POST", "/r/fx_orders/export", nil)
+		r := httptest.NewRequest("POST", "/export/fx_orders", nil)
 		r.Header.Set("Sec-Fetch-Site", "cross-site")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "ada@") {
 			t.Errorf("cross-site: %d", rec.Code)
 		}
-		if out := get(t, h, "/r/fx_orders/export"); out.Code == http.StatusOK && strings.Contains(out.Body.String(), "ada@") {
+		if out := get(t, h, "/export/fx_orders"); out.Code == http.StatusOK && strings.Contains(out.Body.String(), "ada@") {
 			t.Error("GET exports")
 		}
 
 		body := get(t, h, "/r/fx_orders?f_status=paid").Body.String()
-		if !strings.Contains(body, `action="/admin/r/fx_orders/export?f_status=paid&amp;sort=id"`) {
+		if !strings.Contains(body, `action="/admin/export/fx_orders?f_status=paid&amp;sort=id"`) {
 			t.Error("the export button is not a form posting the list's query")
 		}
 	})
@@ -549,7 +549,7 @@ func TestACancelledExportStops(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := httptest.NewRequest("POST", "/r/fx_orders/export", nil).WithContext(ctx)
+	r := httptest.NewRequest("POST", "/export/fx_orders", nil).WithContext(ctx)
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := &cancelOnFlush{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 	p.Handler("/admin").ServeHTTP(w, r)

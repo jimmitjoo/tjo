@@ -128,7 +128,7 @@ func (l *listPage) filterScreen(p *Panel, ctx Context, r *Resource, cols columns
 	q := l.Params.values()
 	q.Del("page")
 	q.Del("per_page")
-	l.ExportURL = l.BaseURL + "/export"
+	l.ExportURL = p.url("export", r.slug())
 	if len(q) > 0 {
 		l.ExportURL += "?" + q.Encode()
 	}

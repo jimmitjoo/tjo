@@ -486,7 +486,7 @@ func TestFiltersCombineWithSearchSortAndPagingAndLinksKeepThem(t *testing.T) {
 			t.Error("the count is not of the filtered rows")
 		}
 
-		hrefs := regexp.MustCompile(`(?:href|action)="([^"]*/r/fx_orders[^"]*)"`)
+		hrefs := regexp.MustCompile(`(?:href|action)="([^"]*/(?:r|export)/fx_orders[^"]*)"`)
 		var pager, sorting, export, chips int
 		for _, m := range hrefs.FindAllStringSubmatch(page2, -1) {
 			link := strings.ReplaceAll(m[1], "&amp;", "&")
@@ -496,7 +496,7 @@ func TestFiltersCombineWithSearchSortAndPagingAndLinksKeepThem(t *testing.T) {
 			}
 			q := u.Query()
 			switch {
-			case strings.HasSuffix(u.Path, "/export"):
+			case strings.HasSuffix(u.Path, "/export/fx_orders"):
 				export++
 				if q.Get("f_status") != "paid" || q.Get("q") != "y.example" || q.Get("sort") != "total" || q.Has("page") {
 					t.Errorf("the export form posts %s", link)

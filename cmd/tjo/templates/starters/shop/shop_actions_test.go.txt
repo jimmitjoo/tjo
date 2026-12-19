@@ -232,11 +232,11 @@ func TestBulkMarkSentSendsThePaidAndSkipsTheRest(t *testing.T) {
 	}
 
 	as(testSupportID)
-	if res := send("/admin/r/orders/bulk", url.Values{"action": {"fulfil"}, "ids": ids}); res.StatusCode != http.StatusForbidden {
+	if res := send("/admin/bulk/orders", url.Values{"action": {"fulfil"}, "ids": ids}); res.StatusCode != http.StatusForbidden {
 		t.Errorf("support marking orders sent = %d, want 403", res.StatusCode)
 	}
 	as(testWarehouseID)
-	res := send("/admin/r/orders/bulk", url.Values{"action": {"fulfil"}, "ids": ids})
+	res := send("/admin/bulk/orders", url.Values{"action": {"fulfil"}, "ids": ids})
 	loc, _ := url.Parse(res.Header.Get("Location"))
 	if res.StatusCode != http.StatusSeeOther || loc.Path != "/admin/r/orders" {
 		t.Fatalf("bulk Mark sent = %d to %v", res.StatusCode, loc)
@@ -303,7 +303,7 @@ func TestProductBulkPublishReindexesOnce(t *testing.T) {
 
 	for _, staff := range []int{testSupportID, testWarehouseID} {
 		login(t, app, staff)
-		if res := app.Post("/admin/r/products/bulk", url.Values{"action": {"publish"}, "ids": ids}); res.Code != http.StatusForbidden {
+		if res := app.Post("/admin/bulk/products", url.Values{"action": {"publish"}, "ids": ids}); res.Code != http.StatusForbidden {
 			t.Errorf("user %d publishing = %d, want 403", staff, res.Code)
 		}
 	}
@@ -312,7 +312,7 @@ func TestProductBulkPublishReindexesOnce(t *testing.T) {
 	if list := app.Get("/admin/r/products").Body.String(); !strings.Contains(list, `value="publish"`) || !strings.Contains(list, `value="unpublish"`) {
 		t.Error("the products list offers no publish and unpublish")
 	}
-	res := app.Post("/admin/r/products/bulk", url.Values{"action": {"publish"}, "ids": ids})
+	res := app.Post("/admin/bulk/products", url.Values{"action": {"publish"}, "ids": ids})
 	loc, _ := url.Parse(res.Header().Get("Location"))
 	if res.Code != http.StatusSeeOther || loc.Query().Get("ok") != "3" {
 		t.Fatalf("publish = %d to %v", res.Code, loc)
@@ -329,7 +329,7 @@ func TestProductBulkPublishReindexesOnce(t *testing.T) {
 	}
 
 	before := counting.deleted
-	res = app.Post("/admin/r/products/bulk", url.Values{"action": {"unpublish"}, "ids": ids[:2]})
+	res = app.Post("/admin/bulk/products", url.Values{"action": {"unpublish"}, "ids": ids[:2]})
 	if res.Code != http.StatusSeeOther {
 		t.Fatalf("unpublish = %d", res.Code)
 	}
@@ -348,7 +348,7 @@ func TestProductBulkPublishReindexesOnce(t *testing.T) {
 	// An index that cannot be rebuilt does not undo the publish, and the
 	// panel says the products were published, which they were.
 	counting.fail = true
-	res = app.Post("/admin/r/products/bulk", url.Values{"action": {"publish"}, "ids": ids[:1]})
+	res = app.Post("/admin/bulk/products", url.Values{"action": {"publish"}, "ids": ids[:1]})
 	loc, _ = url.Parse(res.Header().Get("Location"))
 	if q := loc.Query(); res.Code != http.StatusSeeOther || q.Get("ok") != "1" || q.Get("failed") != "0" {
 		t.Errorf("publish with the index down = %d to %v, want it done", res.Code, loc)
@@ -372,11 +372,11 @@ func TestVariantBulkDeactivate(t *testing.T) {
 	ids := url.Values{"action": {"deactivate"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}
 
 	login(t, app, testSupportID)
-	if res := app.Post("/admin/r/variants/bulk", ids); res.Code != http.StatusForbidden {
+	if res := app.Post("/admin/bulk/variants", ids); res.Code != http.StatusForbidden {
 		t.Errorf("support deactivating = %d, want 403", res.Code)
 	}
 	login(t, app, testWarehouseID)
-	res := app.Post("/admin/r/variants/bulk", ids)
+	res := app.Post("/admin/bulk/variants", ids)
 	loc, _ := url.Parse(res.Header().Get("Location"))
 	if res.Code != http.StatusSeeOther || loc.Query().Get("ok") != "1" {
 		t.Fatalf("the warehouse deactivating = %d to %v", res.Code, loc)
@@ -385,7 +385,7 @@ func TestVariantBulkDeactivate(t *testing.T) {
 		t.Errorf("after deactivating blue: blue %v, sand %v", active(f.mugBlue), active(f.mugSand))
 	}
 	login(t, app, testAdminID)
-	if res := app.Post("/admin/r/variants/bulk", url.Values{"action": {"deactivate"}, "ids": {strconv.FormatInt(f.mugSand, 10)}}); res.Code != http.StatusSeeOther || active(f.mugSand) {
+	if res := app.Post("/admin/bulk/variants", url.Values{"action": {"deactivate"}, "ids": {strconv.FormatInt(f.mugSand, 10)}}); res.Code != http.StatusSeeOther || active(f.mugSand) {
 		t.Errorf("an admin deactivating = %d", res.Code)
 	}
 }

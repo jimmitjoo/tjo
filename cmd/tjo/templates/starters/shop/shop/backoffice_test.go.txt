@@ -579,7 +579,7 @@ func TestTheOrderFiltersAndExportOnEveryDatabase(t *testing.T) {
 		t.Errorf("warehouse: ?f_email=zed&f_status=paid lists %s, want one,four", got)
 	}
 
-	res := o.post(staffAdmin, "/admin/r/orders/export?f_created_at=2026-12-19")
+	res := o.post(staffAdmin, "/admin/export/orders?f_created_at=2026-12-19")
 	if res.Code != http.StatusOK {
 		t.Fatalf("admin: export = %d", res.Code)
 	}
@@ -593,7 +593,7 @@ func TestTheOrderFiltersAndExportOnEveryDatabase(t *testing.T) {
 		t.Errorf("the export is not the filtered orders in minor units:\n%s", body)
 	}
 	for _, who := range []int{staffSupport, staffWarehouse} {
-		if res := o.post(who, "/admin/r/orders/export"); res.Code != http.StatusForbidden {
+		if res := o.post(who, "/admin/export/orders"); res.Code != http.StatusForbidden {
 			t.Errorf("user %d: export = %d, want 403", who, res.Code)
 		}
 	}

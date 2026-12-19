@@ -82,7 +82,7 @@ type exportColumn struct {
 	label bool
 }
 
-// handleExport answers POST /r/{resource}/export?<the list's query> with
+// handleExport answers POST /export/{resource}?<the list's query> with
 // the list as CSV: the same filters and search, every row and not a page.
 //
 // It needs ActionList and ActionExport, which DefaultPermissions does not

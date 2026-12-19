@@ -141,7 +141,7 @@ func TestAdminActionsPassTjoCSRF(t *testing.T) {
 		return rec.Code
 	}
 
-	row, bulk := "/admin/r/widgets/1/run/polish", "/admin/r/widgets/bulk"
+	row, bulk := "/admin/r/widgets/1/run/polish", "/admin/bulk/widgets"
 	if code := send(row, url.Values{}, ""); code != http.StatusForbidden {
 		t.Errorf("row action without a token: %d, want 403", code)
 	}

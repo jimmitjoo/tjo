@@ -268,7 +268,7 @@ major version is 0, breaking changes may land in a minor release.
   sort and the filters, said canonically. Registering a filter that cannot
   work is an error from `Panel.Err`. Tested on SQLite, PostgreSQL, MySQL and
   MariaDB.
-- **Admin CSV export (#172)**: `POST /r/<resource>/export?<the list's
+- **Admin CSV export (#172)**: `POST /export/<resource>?<the list's
   query>` downloads every row the list's filters and search keep, from an
   Export CSV button shown to whoever may export. It needs `ActionList` and
   the new `ActionExport`, which `DefaultPermissions` does not map (so
@@ -299,6 +299,11 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Changed
 
+- **Breaking: the admin's bulk form posts to `POST {mount}/bulk/{resource}`
+  (#172)**, not `/r/{resource}/bulk`, where `bulk` is also a record's key: a
+  record keyed `bulk` could not be saved from its form. The panel's own form
+  moves with it; a script that posts bulk actions by hand changes its URL.
+  The export is `POST {mount}/export/{resource}` for the same reason.
 - **Admin list filters are the resource's filters (#172)**: `?f_<column>=`
   used to filter by any column the person could read, by equality for
   numbers, booleans, times and selects. It now takes the filters in
