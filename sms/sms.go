@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
 )
 
 // ErrNoProvider is returned when attempting to send SMS without a configured provider
@@ -74,16 +73,16 @@ func (v *Vonage) sendWithHTTPClient(to string, msg string, unicode bool) error {
 	data.Set("from", v.FromNumber)
 	data.Set("to", to)
 	data.Set("text", msg)
-	
+
 	if unicode {
 		data.Set("type", "unicode")
 	}
-	
+
 	req, err := http.NewRequest("POST", v.baseURL()+"/sms/json", strings.NewReader(data.Encode()))
 	if err != nil {
 		return err
 	}
-	
+
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	// defaultHTTPClient rather than http.DefaultClient: the latter has no
@@ -98,31 +97,85 @@ func (v *Vonage) sendWithHTTPClient(to string, msg string, unicode bool) error {
 		return err
 	}
 	defer resp.Body.Close()
-	
-	body, err := io.ReadAll(resp.Body)
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return err
 	}
-	
+
 	var response struct {
+		Title    string `json:"title"`
+		Detail   string `json:"detail"`
 		Messages []struct {
 			Status    string `json:"status"`
 			ErrorText string `json:"error-text"`
 		} `json:"messages"`
 	}
-	
-	if err := json.Unmarshal(body, &response); err != nil {
-		return err
-	}
-	
-	if len(response.Messages) > 0 && response.Messages[0].Status != "0" {
-		if response.Messages[0].ErrorText != "" {
-			return errors.New(response.Messages[0].ErrorText)
+
+	unmarshalErr := json.Unmarshal(body, &response)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if msg := vonageErrorDetail(response.Title, response.Detail, response.Messages, body, unmarshalErr); msg != "" {
+			return fmt.Errorf("vonage HTTP %d: %s", resp.StatusCode, msg)
 		}
-		return fmt.Errorf("SMS send failed with status: %s", response.Messages[0].Status)
+		return fmt.Errorf("vonage HTTP %d", resp.StatusCode)
 	}
-	
+
+	if unmarshalErr != nil {
+		return unmarshalErr
+	}
+
+	if len(response.Messages) == 0 {
+		if response.Title != "" {
+			return fmt.Errorf("vonage: %s", response.Title)
+		}
+		return errors.New("vonage: response contained no messages")
+	}
+
+	var failed []string
+	total := len(response.Messages)
+	for i, m := range response.Messages {
+		if m.Status == "0" {
+			continue
+		}
+		if m.ErrorText != "" {
+			failed = append(failed, fmt.Sprintf("part %d of %d (status %s): %s", i+1, total, m.Status, m.ErrorText))
+		} else {
+			failed = append(failed, fmt.Sprintf("part %d of %d (status %s)", i+1, total, m.Status))
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("vonage SMS send failed: %s", strings.Join(failed, "; "))
+	}
+
 	return nil
+}
+
+func vonageErrorDetail(title, detail string, messages []struct {
+	Status    string `json:"status"`
+	ErrorText string `json:"error-text"`
+}, body []byte, unmarshalErr error) string {
+	if unmarshalErr == nil {
+		for _, m := range messages {
+			if m.Status != "0" && m.ErrorText != "" {
+				return m.ErrorText
+			}
+		}
+		if title != "" && detail != "" && detail != title {
+			return title + ": " + detail
+		}
+		if title != "" {
+			return title
+		}
+		if detail != "" {
+			return detail
+		}
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" && trimmed != "{}" {
+		return trimmed
+	}
+	return ""
 }
 
 // Twilio provider implementation
