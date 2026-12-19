@@ -187,7 +187,11 @@ func TestPreflightForAnotherOriginReachesTheApplication(t *testing.T) {
 		return w
 	}
 
-	if got := preflight("https://partner.example").Header().Get("Access-Control-Allow-Origin"); got != "https://partner.example" {
+	// api.CORS answers "*" for a wildcard, not the request's origin: the
+	// origin came with Allow-Credentials, which let any site read
+	// credentialed answers (#348). "*" here is the API's answer; the root
+	// layer, which does not list partner.example, gives none.
+	if got := preflight("https://partner.example").Header().Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Errorf("an origin only the API allows: Access-Control-Allow-Origin = %q, the API's CORS did not answer", got)
 	}
 
