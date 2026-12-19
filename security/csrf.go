@@ -128,13 +128,6 @@ func issueCSRFCookie(config CSRFConfig) func(http.Handler) http.Handler {
 	}
 }
 
-// isAJAXRequest determines if request is an AJAX/API request
-func isAJAXRequest(r *http.Request) bool {
-	return r.Header.Get("X-Requested-With") == "XMLHttpRequest" ||
-		strings.Contains(r.Header.Get("Accept"), "application/json") ||
-		strings.HasPrefix(r.URL.Path, "/api/")
-}
-
 // logCSRFFailure logs CSRF protection failures for monitoring
 func logCSRFFailure(r *http.Request) {
 	DefaultSecurityLogger.LogCSRFFailure(r, "CSRF token validation failed")

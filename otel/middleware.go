@@ -1,5 +1,7 @@
 package otel
 
+//lint:file-ignore SA1019 semconv v1.24 attribute names are what dashboards match today; moving is a behavior change, #475
+
 import (
 	"fmt"
 	"net/http"

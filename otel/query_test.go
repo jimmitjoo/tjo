@@ -69,13 +69,13 @@ func TestSpansCarryNoQueryValues(t *testing.T) {
 				t.Errorf("span name %q carries %q", s.Name(), secret)
 			}
 			for _, a := range s.Attributes() {
-				if strings.Contains(a.Value.Emit(), secret) {
-					t.Errorf("span %q attribute %s = %q carries %q", s.Name(), a.Key, a.Value.Emit(), secret)
+				if strings.Contains(a.Value.String(), secret) {
+					t.Errorf("span %q attribute %s = %q carries %q", s.Name(), a.Key, a.Value.String(), secret)
 				}
 			}
 			for _, e := range s.Events() {
 				for _, a := range e.Attributes {
-					if strings.Contains(a.Value.Emit(), secret) {
+					if strings.Contains(a.Value.String(), secret) {
 						t.Errorf("span %q event %q attribute %s carries %q", s.Name(), e.Name, a.Key, secret)
 					}
 				}
@@ -83,9 +83,9 @@ func TestSpansCarryNoQueryValues(t *testing.T) {
 		}
 		for _, a := range s.Attributes() {
 			if a.Key == "http.query" {
-				t.Errorf("span %q still has http.query = %q", s.Name(), a.Value.Emit())
+				t.Errorf("span %q still has http.query = %q", s.Name(), a.Value.String())
 			}
-			if v := a.Value.Emit(); (a.Key == "http.url" || a.Key == "http.target") && strings.Contains(v, "?") {
+			if v := a.Value.String(); (a.Key == "http.url" || a.Key == "http.target") && strings.Contains(v, "?") {
 				t.Errorf("span %q attribute %s = %q has a query", s.Name(), a.Key, v)
 			}
 		}

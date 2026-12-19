@@ -111,7 +111,6 @@ func (s *ipStatistics) isBlacklistedNow(now time.Time) bool {
 type subnetStatistics struct {
 	tokens     float64
 	lastUpdate time.Time
-	ipCount    int
 	mu         sync.Mutex
 }
 
@@ -470,11 +469,6 @@ func (t *IPThrottler) isInCIDR(ip, cidr string) bool {
 
 	parsedIP := net.ParseIP(ip)
 	return parsedIP != nil && network.Contains(parsedIP)
-}
-
-// isValidIP checks if string is a valid IP address
-func (t *IPThrottler) isValidIP(ip string) bool {
-	return net.ParseIP(ip) != nil
 }
 
 // cleanup removes old statistics entries

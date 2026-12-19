@@ -122,14 +122,6 @@ func (q *SQLQueue) clock() time.Time {
 	return time.Now().UTC()
 }
 
-// ph renders placeholder n, one-based.
-func (q *SQLQueue) ph(n int) string {
-	if q.dialect == DialectPostgres {
-		return fmt.Sprintf("$%d", n)
-	}
-	return "?"
-}
-
 // rebind rewrites a query written with ? into the dialect's placeholders.
 func (q *SQLQueue) rebind(query string) string { return rebind(q.dialect, query) }
 

@@ -22,7 +22,8 @@ type Invoice struct {
 	DueAt     time.Time  `json:"due_at"`
 	SettledAt *time.Time `json:"settled_at,omitempty"`
 	Note      string     `json:"note,omitempty"`
-	internal  string
+	//lint:ignore U1000 unexported on purpose: the schema must leave it out
+	internal string
 }
 
 type NewInvoice struct {

@@ -471,21 +471,6 @@ func (s *source) float(key string, defaultVal float64) float64 {
 	return f
 }
 
-func (s *source) slice(key string) []string {
-	val := s.get(key)
-	if val == "" {
-		return nil
-	}
-	parts := strings.Split(val, ",")
-	result := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			result = append(result, trimmed)
-		}
-	}
-	return result
-}
-
 // DSN returns the database connection string for the configured database type
 func (c *DatabaseConfig) DSN(rootPath string) string {
 	switch strings.ToLower(c.Type) {

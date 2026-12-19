@@ -773,12 +773,11 @@ func TestBatchDispatchTxRespectsJobQueueAndRollback(t *testing.T) {
 // rather than reporting Deduplicated.
 func TestUniqueJobLongKeysAndDuplicatePK(t *testing.T) {
 	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
-		prefix := string(make([]byte, 200))
 		b := make([]byte, 200)
 		for i := range b {
 			b[i] = 'a'
 		}
-		prefix = string(b)
+		prefix := string(b)
 
 		j1 := NewJob("sync", "default", nil).WithUniqueKey(prefix + "-one")
 		j2 := NewJob("sync", "default", nil).WithUniqueKey(prefix + "-two")

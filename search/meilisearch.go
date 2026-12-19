@@ -144,12 +144,7 @@ func (m *Meilisearch) Index(ctx context.Context, index string, docs ...Document)
 			return err
 		}
 		doc := normalizeDocument(rawDoc)
-		payload[i] = meiliDoc{
-			ID:         doc.ID,
-			Title:      doc.Title,
-			Body:       doc.Body,
-			Attributes: doc.Attributes,
-		}
+		payload[i] = meiliDoc(doc)
 		for k := range doc.Attributes {
 			newKeys[k] = true
 		}

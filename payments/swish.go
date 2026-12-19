@@ -81,14 +81,6 @@ func (e *SwishError) ConfirmedNotCreated() bool {
 	return e.confirmedNotCreated
 }
 
-func isSwishRP09OrRF09(err error) bool {
-	var se *SwishError
-	if errors.As(err, &se) {
-		return strings.EqualFold(se.ErrorCode, "RP09") || strings.EqualFold(se.ErrorCode, "RF09")
-	}
-	return false
-}
-
 func isSwishNotFound(err error) bool {
 	var se *SwishError
 	return errors.As(err, &se) && se.HTTPStatus == http.StatusNotFound

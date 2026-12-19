@@ -49,7 +49,6 @@ type ManagerConfig struct {
 type JobPersistence struct {
 	db       *sql.DB
 	interval time.Duration
-	mutex    sync.RWMutex
 }
 
 func DefaultManagerConfig() *ManagerConfig {
