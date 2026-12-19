@@ -281,7 +281,7 @@ func registerTools(server *mcp.Server) {
 		if err := doAuth(); err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return textResult("Authentication system created with 2FA support. Routes added for /login, /register, /logout, /forgot-password, /reset-password, and /2fa/*"), nil, nil
+		return textResult("Authentication system created with 2FA support. Routes added for /login, /register, /logout, /forgot-password, /reset-password, /user/security (where users turn 2FA on and off), /user/2fa/* and /2fa/*"), nil, nil
 	})
 
 	// Tool 8: Create session table

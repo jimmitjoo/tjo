@@ -1,0 +1,136 @@
+package handlers
+
+// Written by tjo make auth. These walk two-factor authentication through the
+// router the way a person does: every redirect and every link the pages offer
+// is followed to a page that answers. Change them as the handlers change; they
+// are yours.
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"$APPURL$/data"
+
+	"github.com/jimmitjoo/tjo/auth"
+	"github.com/jimmitjoo/tjo/tjotest"
+)
+
+// twoFactorApp is authApp with the routes make auth adds for 2FA, signed in
+// as an active user without it.
+func twoFactorApp(t *testing.T) (*tjotest.App, *Handlers, *data.User) {
+	t.Helper()
+	app, h := authApp(t)
+	r := app.Router()
+	r.Get("/2fa/challenge", h.TwoFactorChallenge)
+	r.Post("/2fa/verify", h.TwoFactorVerify)
+	r.Get("/user/security", h.UserSecurity)
+	r.Get("/user/2fa/setup", h.TwoFactorSetup)
+	r.Post("/user/2fa/verify-setup", h.TwoFactorVerifySetup)
+	r.Get("/user/2fa/disable", h.TwoFactorDisable)
+	r.Post("/user/2fa/disable", h.TwoFactorDisablePost)
+
+	ctx := context.Background()
+	user, err := h.Models.Users.Create(ctx, data.User{FirstName: "Ada", LastName: "Lovelace", Email: "ada@example.com", Password: strongPassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Models.Users.Activate(ctx, *user); err != nil {
+		t.Fatal(err)
+	}
+	if res := app.Post("/login", url.Values{"email": {"ada@example.com"}, "password": {strongPassword}}); res.Header().Get("Location") != "/" {
+		t.Fatalf("POST /login went to %q", res.Header().Get("Location"))
+	}
+	return app, h, user
+}
+
+// wantRedirectToPage requests where a redirect points and wants a page there.
+func wantRedirectToPage(t *testing.T, app *tjotest.App, res *httptest.ResponseRecorder) string {
+	t.Helper()
+	if res.Code != http.StatusSeeOther {
+		t.Fatalf("got %d, want 303 See Other", res.Code)
+	}
+	return wantPage(t, app, res.Header().Get("Location"))
+}
+
+// wantPage requests path and wants 200.
+func wantPage(t *testing.T, app *tjotest.App, path string) string {
+	t.Helper()
+	res := app.Get(path)
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", path, res.Code)
+	}
+	return res.Body.String()
+}
+
+var linkPaths = regexp.MustCompile(`href="(/[^"]*)"`)
+
+// wantLinksAnswer requests every page the body links to within the app, except
+// the static files.
+func wantLinksAnswer(t *testing.T, app *tjotest.App, body string) {
+	t.Helper()
+	for _, m := range linkPaths.FindAllStringSubmatch(body, -1) {
+		if strings.HasPrefix(m[1], "/public/") || m[1] == "/logout" {
+			continue
+		}
+		wantPage(t, app, m[1])
+	}
+}
+
+func TestTurningTwoFactorOnAndOff(t *testing.T) {
+	app, h, user := twoFactorApp(t)
+
+	security := wantPage(t, app, "/user/security")
+	if !strings.Contains(security, `href="/user/2fa/setup"`) {
+		t.Fatalf("the security page does not offer to turn 2FA on:\n%s", security)
+	}
+
+	setup := wantPage(t, app, "/user/2fa/setup")
+	wantLinksAnswer(t, app, setup)
+	m := regexp.MustCompile(`select-all">([A-Z2-7]+)</code>`).FindStringSubmatch(setup)
+	if m == nil {
+		t.Fatalf("no secret on the setup page:\n%s", setup)
+	}
+	code, err := auth.TOTPCode(m[1], time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := app.Post("/user/2fa/verify-setup", url.Values{"code": {code}})
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "recovery codes") {
+		t.Fatalf("POST /user/2fa/verify-setup = %d:\n%s", res.Code, res.Body.String())
+	}
+	wantLinksAnswer(t, app, res.Body.String())
+
+	if on, err := h.Models.Users.Find(context.Background(), user.ID); err != nil || !on.TOTPEnabled {
+		t.Fatalf("2FA is not on after the setup (err %v)", err)
+	}
+
+	// Asked to set up again, the user is sent somewhere that answers.
+	wantRedirectToPage(t, app, app.Get("/user/2fa/setup"))
+
+	security = wantPage(t, app, "/user/security")
+	if !strings.Contains(security, `href="/user/2fa/disable"`) {
+		t.Fatalf("the security page does not offer to turn 2FA off:\n%s", security)
+	}
+	wantLinksAnswer(t, app, wantPage(t, app, "/user/2fa/disable"))
+
+	// The setup spent this time step, so the next one: it is inside the
+	// window VerifyTOTP accepts, and a code may not be used twice.
+	next, err := auth.TOTPCode(m[1], time.Now().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := wantRedirectToPage(t, app, app.Post("/user/2fa/disable", url.Values{"code": {next}}))
+	if !strings.Contains(after, "Two-factor authentication has been disabled.") {
+		t.Fatalf("the page after turning 2FA off does not say so:\n%s", after)
+	}
+
+	// Asked to disable again, the user is sent somewhere that answers.
+	wantRedirectToPage(t, app, app.Get("/user/2fa/disable"))
+}

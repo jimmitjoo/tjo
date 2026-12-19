@@ -1,0 +1,26 @@
+{{define "browserTitle"}}{{ t "security.title" }}{{end}}
+
+{{define "pageContent"}}
+    <div class="flex min-h-full flex-col justify-center py-12 sm:px-6 lg:px-8">
+        <div class="sm:mx-auto sm:w-full sm:max-w-md">
+            <h2 class="mt-6 text-center text-3xl font-bold tracking-tight text-gray-900">{{ t "security.title" }}</h2>
+        </div>
+
+        <div class="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
+            <div class="bg-white py-8 px-4 shadow sm:rounded-lg sm:px-10">
+                <h3 class="text-base font-semibold leading-6 text-gray-900">{{ t "security.twofactor" }}</h3>
+                {{if .Data.TOTPEnabled}}
+                    <p class="mt-2 text-sm text-gray-600">{{ t "security.twofactor_on" }}</p>
+                    <div class="mt-6">
+                        <a href="/user/2fa/disable" class="flex w-full justify-center rounded-md bg-red-600 py-2 px-3 text-sm font-semibold text-white shadow-sm hover:bg-red-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600">{{ t "security.twofactor_turn_off" }}</a>
+                    </div>
+                {{else}}
+                    <p class="mt-2 text-sm text-gray-600">{{ t "security.twofactor_off" }}</p>
+                    <div class="mt-6">
+                        <a href="/user/2fa/setup" class="flex w-full justify-center rounded-md bg-indigo-600 py-2 px-3 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{{ t "security.twofactor_turn_on" }}</a>
+                    </div>
+                {{end}}
+            </div>
+        </div>
+    </div>
+{{end}}
