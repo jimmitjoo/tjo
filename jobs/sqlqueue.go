@@ -172,6 +172,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			unique_key      TEXT,
 			unique_key_orig TEXT,
 			batch_id        TEXT,
+			wake_requested  BOOLEAN NOT NULL DEFAULT FALSE,
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
 		)`
@@ -196,6 +197,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			unique_key      VARCHAR(191) NULL,
 			unique_key_orig VARCHAR(191) NULL,
 			batch_id        VARCHAR(191) NULL,
+			wake_requested  BOOLEAN NOT NULL DEFAULT FALSE,
 			created_at   DATETIME(6) NOT NULL,
 			updated_at   DATETIME(6) NOT NULL
 		)`
@@ -216,17 +218,19 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			unique_key      TEXT,
 			unique_key_orig TEXT,
 			batch_id        TEXT,
+			wake_requested  INTEGER NOT NULL DEFAULT 0,
 			created_at   DATETIME NOT NULL,
 			updated_at   DATETIME NOT NULL
 		)`
 	}
 
-	var addUniqueCol, addUniqueOrigCol, addBatchCol, uniqueIdx, batchIdx string
+	var addUniqueCol, addUniqueOrigCol, addBatchCol, addWakeCol, uniqueIdx, batchIdx string
 	switch q.dialect {
 	case DialectMySQL:
 		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key VARCHAR(191) NULL`
 		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig VARCHAR(191) NULL`
 		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id VARCHAR(191) NULL`
+		addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested BOOLEAN NOT NULL DEFAULT FALSE`
 		// MySQL and MariaDB have no partial unique indexes; NULLs are distinct,
 		// so clearing unique_key on terminal status (and in sweep for rows left
 		// by older binaries during a rolling deploy) keeps uniqueness active
@@ -237,6 +241,10 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key TEXT`
 		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig TEXT`
 		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id TEXT`
+		addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested BOOLEAN NOT NULL DEFAULT FALSE`
+		if q.dialect != DialectPostgres {
+			addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0`
+		}
 		// Partial unique index on active statuses: even if an older binary during
 		// a rolling deploy marks a job completed or failed without clearing
 		// unique_key, the row drops out of the index immediately.
@@ -262,6 +270,8 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		schemaObject{name: "unique_key", columnOn: "tjo_jobs", ddl: addUniqueCol},
 		schemaObject{name: "unique_key_orig", columnOn: "tjo_jobs", ddl: addUniqueOrigCol},
 		schemaObject{name: "batch_id", columnOn: "tjo_jobs", ddl: addBatchCol},
+		// Set by Notify on a running workflow, read by Park (#349).
+		schemaObject{name: "wake_requested", columnOn: "tjo_jobs", ddl: addWakeCol},
 		schemaObject{name: claimIndex, indexOn: "tjo_jobs", ddl: index},
 		schemaObject{name: uniqueIndex, indexOn: "tjo_jobs", required: true, ddl: uniqueIdx},
 		schemaObject{name: batchIndex, indexOn: "tjo_jobs", ddl: batchIdx},
@@ -876,7 +886,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.T
 	}
 
 	if _, err := tx.ExecContext(ctx, q.rebind(
-		`UPDATE tjo_jobs SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
+		`UPDATE tjo_jobs SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, wake_requested = FALSE, updated_at = ?
 		 WHERE id = ?`), now, token, now, job.ID); err != nil {
 		return nil, err
 	}
@@ -911,7 +921,7 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time)
 	// hands, and an error there left it that way.
 	row := q.db.QueryRowContext(ctx,
 		`UPDATE tjo_jobs
-		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
+		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, wake_requested = FALSE, updated_at = ?
 		 WHERE id = (SELECT id `+nextJob+`)
 		 RETURNING id, type, payload, attempts, max_attempts, batch_id`, now, token, now, q.name, now)
 
@@ -1219,11 +1229,31 @@ func (q *SQLQueue) settleAbandonedBatchJob(ctx context.Context, jobID, batchID s
 // The attempt the claim counted is given back. Parking is waiting, not
 // failing, and a workflow that sleeps between steps would otherwise exhaust
 // max_attempts by doing exactly what it was written to do.
+//
+// A Notify that arrived while the job was running could not wake it, there
+// being nothing parked yet, so it set wake_requested instead. Park honours
+// that by making the job due now rather than at until: the event is already
+// stored, and the run that follows reads it. Without this the webhook that
+// lands between WaitForEvent's look and this Park, the usual moment for a
+// payment provider's answer, waited out the whole WaitPoll, 24 hours by
+// default (#349). scheduled_at is assigned before wake_requested is cleared,
+// because MySQL evaluates SET from left to right.
 func (q *SQLQueue) Park(ctx context.Context, job *Job, until time.Time) error {
+	now := q.clock()
 	return q.fenced(ctx, job,
-		`status = 'pending', scheduled_at = ?, locked_at = NULL, locked_by = NULL,
+		`status = 'pending', scheduled_at = CASE WHEN wake_requested THEN `+timeParam(q.dialect)+` ELSE `+timeParam(q.dialect)+` END, wake_requested = FALSE,
+		 locked_at = NULL, locked_by = NULL,
 		 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, updated_at = ?`,
-		until.UTC(), q.clock())
+		now, until.UTC(), now)
+}
+
+// timeParam is a time placeholder that keeps its type inside CASE, where
+// PostgreSQL otherwise takes an untyped parameter for text.
+func timeParam(d Dialect) string {
+	if d == DialectPostgres {
+		return "CAST(? AS TIMESTAMPTZ)"
+	}
+	return "?"
 }
 
 // Size reports how many jobs are waiting to run.
