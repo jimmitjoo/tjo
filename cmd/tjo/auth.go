@@ -159,6 +159,11 @@ func doAuth() error {
 			return err
 		}
 	}
+	if testFile := filepath.Join(rootPath, "handlers", "totp_test.go"); !fileExists(testFile) {
+		if err = copyFileFromTemplate("templates/tests/totp_test.go.txt", testFile); err != nil {
+			return err
+		}
+	}
 
 	err = copyFileFromTemplate("templates/views/login.html", rootPath+"/views/login.html")
 	if err != nil {
@@ -196,6 +201,11 @@ func doAuth() error {
 	}
 
 	err = copyFileFromTemplate("templates/views/2fa-disable.html", rootPath+"/views/2fa-disable.html")
+	if err != nil {
+		return err
+	}
+
+	err = copyFileFromTemplate("templates/views/user-security.html", rootPath+"/views/user-security.html")
 	if err != nil {
 		return err
 	}
@@ -297,7 +307,7 @@ func doAuth() error {
 	color.Yellow("  - social sign-in wired up; add a provider's credentials to .env to switch it on")
 	color.Yellow("")
 	color.Yellow("Don't forget to add user and token models in data/models.go, and to add appropriate middlewares to your routes.")
-	color.Yellow("To enable 2FA for a user, direct them to /user/2fa/setup")
+	color.Yellow("Users turn 2FA on and off at /user/security")
 
 	return nil
 }

@@ -596,7 +596,7 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 
 	for _, name := range []string{
 		"login.html", "register.html", "forgot.html", "reset-password.html",
-		"2fa-setup.html", "2fa-challenge.html", "2fa-disable.html", "2fa-recovery-codes.html",
+		"2fa-setup.html", "2fa-challenge.html", "2fa-disable.html", "2fa-recovery-codes.html", "user-security.html",
 	} {
 		addFromTemplates("templates/views/"+name, name)
 	}
@@ -635,6 +635,8 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		{"2fa-challenge", nil, "Two-Factor Authentication"},
 		{"2fa-disable", nil, "Disable Two-Factor Authentication"},
 		{"2fa-recovery-codes", struct{ Codes []string }{Codes: []string{"CODE-1", "CODE-2"}}, "CODE-1"},
+		{"user-security", struct{ TOTPEnabled bool }{TOTPEnabled: false}, `href="/user/2fa/setup"`},
+		{"user-security", struct{ TOTPEnabled bool }{TOTPEnabled: true}, `href="/user/2fa/disable"`},
 		{"posts/index", struct {
 			Posts    []*samplePost
 			Query    string

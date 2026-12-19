@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -16,10 +17,81 @@ import (
 // tests (including TestResettingPassword) through the router with real
 // migrations and views (#246).
 func TestMakeAuthGeneratedTestsRun(t *testing.T) {
+	appDir := scaffoldAuthAppForTest(t)
+	// totp-handlers.go imports github.com/pquerna/otp which is not in the root
+	// go.sum; remove it, and the tests of it, so this test compiles completely
+	// offline (GOPROXY=off). TestMakeAuthTwoFactorTestsRun runs those.
+	_ = os.Remove(filepath.Join(appDir, "handlers/totp-handlers.go"))
+	_ = os.Remove(filepath.Join(appDir, "handlers/totp_test.go"))
+
+	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+	// Run with -count=2 so multiple test apps in one process verify ResetTokens,
+	// Identities, and rememberStore do not cache a closed *sql.DB across apps (#262).
+	cmd := exec.Command("go", "test", "-race", "-count=2", "-v", "./handlers", "./middleware")
+	cmd.Dir = appDir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("generated auth handler tests failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: TestResettingPassword") {
+		t.Fatalf("TestResettingPassword did not run or pass:\n%s", out)
+	}
+}
+
+// TestMakeAuthTwoFactorTestsRun runs the generated 2FA tests, which follow
+// every redirect and link of turning 2FA on and off to a page that answers.
+// The handlers sent people to /user/settings, which no generated app has, so
+// both ended on a 404 (#254).
+//
+// The handlers need github.com/pquerna/otp, which the root module does not
+// require, so this one fetches it and is skipped under -short. The CI scaffold
+// job runs the same generated tests for every starter after make auth.
+func TestMakeAuthTwoFactorTestsRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("fetches github.com/pquerna/otp; the scaffold job covers it in CI")
+	}
+	appDir := scaffoldAuthAppForTest(t)
+
+	tpl, err := templateFS.ReadFile("templates/go.mod.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otp := regexp.MustCompile(`github\.com/pquerna/otp v\S+`).Find(tpl)
+	if otp == nil {
+		t.Fatal("templates/go.mod.txt does not require github.com/pquerna/otp")
+	}
+	gomod, err := os.ReadFile(filepath.Join(appDir, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gomod = append(gomod, "\nrequire "+string(otp)+"\n"...)
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), gomod, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("go", "test", "-race", "-count=1", "-v", "-run", "TestTurningTwoFactor|TestTheSecurityPage", "./handlers")
+	cmd.Dir = appDir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("generated 2FA tests failed: %v\n%s", err, out)
+	}
+	for _, name := range []string{"TestTurningTwoFactorOnAndOff", "TestTheSecurityPageNeedsASignedInUser"} {
+		if !strings.Contains(string(out), "--- PASS: "+name) {
+			t.Errorf("%s did not run or pass:\n%s", name, out)
+		}
+	}
+}
+
+// scaffoldAuthAppForTest writes the skeleton for SQLite into a temporary
+// directory, points it at this checkout of the framework, runs make auth on it
+// and returns the directory.
+func scaffoldAuthAppForTest(t *testing.T) string {
+	t.Helper()
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go toolchain")
 	}
-
 	framework, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -84,21 +156,5 @@ func TestMakeAuthGeneratedTestsRun(t *testing.T) {
 	if err := doAuth(); err != nil {
 		t.Fatalf("doAuth: %v", err)
 	}
-	// totp-handlers.go imports github.com/pquerna/otp which is not in the root
-	// go.sum; remove it so this test compiles completely offline (GOPROXY=off).
-	_ = os.Remove(filepath.Join(appDir, "handlers/totp-handlers.go"))
-
-	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
-	// Run with -count=2 so multiple test apps in one process verify ResetTokens,
-	// Identities, and rememberStore do not cache a closed *sql.DB across apps (#262).
-	cmd := exec.Command("go", "test", "-race", "-count=2", "-v", "./handlers", "./middleware")
-	cmd.Dir = appDir
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("generated auth handler tests failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "--- PASS: TestResettingPassword") {
-		t.Fatalf("TestResettingPassword did not run or pass:\n%s", out)
-	}
+	return appDir
 }
