@@ -1074,9 +1074,14 @@ func TestAMailOutageOfAnHourDoesNotLoseTheReceipt(t *testing.T) {
 	mu.Lock()
 	down = false
 	mu.Unlock()
-	f.clock.Travel(time.Hour)
+	// The clock keeps moving while the test waits. A try that took the job
+	// while the server was still down can record its failure after the
+	// server came back, scheduling its retry from the clock as it is then:
+	// one jump of an hour, followed by real time only, left that retry
+	// forever due in the future (#280).
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && f.s.ReceiptStatus(f.order(t, o.PublicID)) != shop.ReceiptSent {
+		f.clock.Travel(2 * time.Minute)
 		time.Sleep(100 * time.Millisecond)
 	}
 	mu.Lock()
