@@ -390,7 +390,8 @@ func TestEmbeddedStructsAreReadAsTheirFields(t *testing.T) {
 		}
 	}
 
-	// The outer field wins, as in Go.
+	// One column, two fields: the outer one is the column, and the
+	// shadowed one is filled too, since a policy can still read it.
 	r := &Resource{Model: embeddedShadowed{}, Table: "articles"}
 	if got := strings.Join(names(r), ","); got != "created_at,id,title" {
 		t.Errorf("shadowed fields = %s, want created_at,id,title", got)
@@ -399,8 +400,8 @@ func TestEmbeddedStructsAreReadAsTheirFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := got.(*embeddedShadowed); v.ID != 9 || v.EmbeddedBase.ID != 0 {
-		t.Errorf("shadowed: outer %d, inner %d", v.ID, v.EmbeddedBase.ID)
+	if v := got.(*embeddedShadowed); v.ID != 9 || v.EmbeddedBase.ID != 9 {
+		t.Errorf("shadowed: outer %d, inner %d, want both 9", v.ID, v.EmbeddedBase.ID)
 	}
 
 	// An embedded pointer the panel cannot allocate is an error, not a
@@ -436,6 +437,217 @@ func TestOddBytesInSearchAndFiltersAreDropped(t *testing.T) {
 		// Ordinary search still works next to them.
 		if n := rowsOf(get(t, h, "/r/articles?q=First").Body.String()); n != 1 {
 			t.Errorf("q=First found %d rows", n)
+		}
+	})
+}
+
+type embeddedDeep struct {
+	OwnerID int `db:"owner_id"`
+}
+
+type EmbeddedDeeper struct{ embeddedDeep }
+
+type EmbeddedOwner struct {
+	OwnerID int `db:"owner_id"`
+}
+
+type EmbeddedOtherOwner struct {
+	OwnerID int `db:"owner_id"`
+}
+
+// Go promotes EmbeddedOwner.OwnerID (depth 1) over the deeper one.
+type embeddedByDepth struct {
+	ID int `db:"id"`
+	EmbeddedDeeper
+	EmbeddedOwner
+}
+
+// Two at the same depth: Go promotes neither.
+type embeddedAmbiguous struct {
+	ID int `db:"id"`
+	EmbeddedOwner
+	EmbeddedOtherOwner
+}
+
+type EmbeddedSecrets struct {
+	SSN    string `db:"ssn"`
+	Notes  string `db:"notes" admin:"show"`
+	Locked string `db:"locked"`
+}
+
+type embeddedTagged struct {
+	ID              int `db:"id"`
+	EmbeddedSecrets `admin:"hidden,readonly"`
+}
+
+type embeddedExportedPointer struct {
+	ID int `db:"id"`
+	*EmbeddedOwner
+}
+
+// Every field a column maps to is filled, wherever Go puts it: the one Go
+// promotes, the deeper one it shadows and the two it will not choose
+// between. A policy reads any of them, and a zero one is an empty owner.
+func TestAnEmbeddedColumnFillsEveryFieldItMapsTo(t *testing.T) {
+	row := map[string]any{"id": int64(1), "owner_id": int64(42)}
+
+	got, err := (&Resource{Model: embeddedByDepth{}, Table: "x"}).typed(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := got.(*embeddedByDepth); m.OwnerID != 42 || m.EmbeddedDeeper.OwnerID != 42 {
+		t.Errorf("by depth: promoted %d, deeper %d, want both 42", m.OwnerID, m.EmbeddedDeeper.OwnerID)
+	}
+
+	got, err = (&Resource{Model: embeddedAmbiguous{}, Table: "x"}).typed(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := got.(*embeddedAmbiguous); m.EmbeddedOwner.OwnerID != 42 || m.EmbeddedOtherOwner.OwnerID != 42 {
+		t.Errorf("ambiguous: %d and %d, want both 42", m.EmbeddedOwner.OwnerID, m.EmbeddedOtherOwner.OwnerID)
+	}
+	if n := len((&Resource{Model: embeddedAmbiguous{}, Table: "x"}).Fields()); n != 2 {
+		t.Errorf("ambiguous: %d columns, want id and owner_id once", n)
+	}
+
+	got, err = (&Resource{Model: embeddedExportedPointer{}, Table: "x"}).typed(row)
+	if err != nil || got.(*embeddedExportedPointer).EmbeddedOwner == nil || got.(*embeddedExportedPointer).OwnerID != 42 {
+		t.Errorf("an exported embedded pointer: %v %+v", err, got)
+	}
+}
+
+// The admin tag on an embedded struct reaches its fields: hidden, readonly
+// and nosearch narrow every one of them, and a field's own "show" does not
+// undo the struct's "hidden".
+func TestAnEmbeddedStructsAdminTagReachesItsFields(t *testing.T) {
+	r := &Resource{Model: embeddedTagged{}, Table: "x"}
+	seen := 0
+	for _, f := range r.Fields() {
+		if f.Name == "id" {
+			continue
+		}
+		seen++
+		if !f.Hidden || !f.ReadOnly || f.Searchable {
+			t.Errorf("%s: hidden %v, readonly %v, searchable %v; want hidden, readonly, not searchable", f.Name, f.Hidden, f.ReadOnly, f.Searchable)
+		}
+	}
+	if seen != 3 {
+		t.Errorf("%d embedded columns, want 3", seen)
+	}
+
+	// A column two fields map to is narrowed by either one's tag.
+	for _, f := range (&Resource{Model: embeddedNarrowedTwice{}, Table: "x"}).Fields() {
+		if f.Name == "owner_id" && !f.Hidden {
+			t.Error("owner_id is hidden on the embedded field and shown on the outer one")
+		}
+	}
+}
+
+type EmbeddedHiddenOwner struct {
+	OwnerID int `db:"owner_id" admin:"hidden"`
+}
+
+type embeddedNarrowedTwice struct {
+	ID      int `db:"id"`
+	OwnerID int `db:"owner_id"`
+	EmbeddedHiddenOwner
+}
+
+type EmbeddedAddress struct {
+	Street string `db:"street"`
+}
+
+type embeddedAsColumns struct {
+	ID int `db:"id"`
+	sql.NullString
+	EmbeddedAddress `db:"address"`
+	EmbeddedOwner   `db:"-"`
+}
+
+// An embedded sql.Scanner, and an embedded struct with a db tag, are one
+// column each, read by their own Scan: their fields are not columns. One
+// tagged db:"-" is no column at all.
+func TestAnEmbeddedScannerOrTaggedStructIsOneColumn(t *testing.T) {
+	r := &Resource{Model: embeddedAsColumns{}, Table: "x"}
+	var names []string
+	for _, f := range r.Fields() {
+		names = append(names, f.Name)
+	}
+	if got := strings.Join(names, ","); got != "id,null_string,address" {
+		t.Errorf("columns = %s, want id,null_string,address", got)
+	}
+	got, err := r.typed(map[string]any{"id": int64(1), "null_string": "n", "address": nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := got.(*embeddedAsColumns); !m.Valid || m.String != "n" {
+		t.Errorf("the embedded scanner was not scanned: %+v", m.NullString)
+	}
+}
+
+// Filter values a column cannot be compared with are dropped on every
+// database (the list is the unfiltered one), and the ones it can are
+// compared, never a 500: Go's parsers accept more than PostgreSQL does
+// (1_0, 0x1p2, NaN), and a time is bound as a time, not as Go's text.
+func TestFilterValuesThatDoNotFitAreDropped(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		mustExec(t, db, `UPDATE articles SET published_at = created_at`)
+		h := testPanel(db, driver, AllowAll).Handler("/admin")
+		for _, q := range []string{
+			"f_views=abc", "f_views=1e3", "f_views=0x10", "f_views=99999999999999999999", "f_views=1_0",
+			"f_rating=NaN", "f_rating=Inf", "f_rating=-Inf", "f_rating=0x1p2", "f_rating=1_0", "f_rating=infinity",
+			"f_author_id=abc", "f_author_id=1.5", "f_published=maybe",
+			"f_published_at=2026-13-45", "f_created_at=yesterday",
+		} {
+			out := get(t, h, "/r/articles?"+q)
+			if out.Code != http.StatusOK {
+				t.Errorf("%s: %d", q, out.Code)
+				continue
+			}
+			if n := rowsOf(out.Body.String()); n != 3 {
+				t.Errorf("%s: %d rows, want the unfiltered 3", q, n)
+			}
+		}
+		for _, q := range []string{
+			"f_views=%2B10", "f_views=%2010%20", "f_rating=1e3", "f_rating=-.5", "f_published=no",
+			"f_published_at=2026-01-02", "f_published_at=2026-01-02T03:04:05.999999999",
+			"f_published_at=2026-01-02%2015:04:05.999999999%20-0700%20MST", "f_published_at=2026-01-02%2015:04",
+		} {
+			if out := get(t, h, "/r/articles?"+q); out.Code != http.StatusOK {
+				t.Errorf("%s: %d", q, out.Code)
+			}
+		}
+	})
+}
+
+// A key the database did not generate (a default, no auto-increment) is
+// audited as the key, or not at all: never the rowid, never 0.
+func TestTheAuditNeverRecordsAKeyTheRowDoesNotHave(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		type Code struct {
+			Num  int    `db:"num"`
+			Name string `db:"name"`
+		}
+		db.Exec(`DROP TABLE IF EXISTS codes`)
+		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS codes`) })
+		mustExec(t, db, `CREATE TABLE codes (num INT NOT NULL DEFAULT 7 PRIMARY KEY, name VARCHAR(20))`)
+		p := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		p.Register(Resource{Model: Code{}, Table: "codes", PrimaryKey: "num"})
+		if err := p.audit.Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if out := post(t, p.Handler("/admin"), "/r/codes", url.Values{"name": {"x"}}); out.Code != http.StatusSeeOther {
+			t.Fatalf("%d %s", out.Code, out.Body.String())
+		}
+		var id string
+		db.QueryRow(`SELECT record_id FROM tjo_admin_audit WHERE resource = 'codes'`).Scan(&id)
+		want := "7"
+		if driver == "mysql" || driver == "mariadb" {
+			want = "" // no RETURNING, and LastInsertId is 0 without AUTO_INCREMENT
+		}
+		if id != want {
+			t.Errorf("audit record_id %q, want %q for a row whose key is 7", id, want)
 		}
 	})
 }

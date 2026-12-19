@@ -114,6 +114,7 @@ type Config struct {
 type Panel struct {
 	db         *sql.DB
 	dialect    database.Dialect
+	sqlite     bool
 	authorizer Authorizer
 	title      string
 	actor      func(ctx Context) string
@@ -195,6 +196,7 @@ func New(cfg Config) *Panel {
 	return &Panel{
 		db:         cfg.DB,
 		dialect:    database.DialectFor(cfg.Driver),
+		sqlite:     strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
 		authorizer: authorizer,
 		title:      title,
 		actor:      cfg.Actor,

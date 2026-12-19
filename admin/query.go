@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -71,8 +72,10 @@ func parseListParams(r *Resource, q url.Values, cols columns) listParams {
 		if !found || len(values) == 0 {
 			continue
 		}
-		if f, ok := r.Field(column); ok && cols.read[f.Name] && r.filterFits(f, values[0]) {
-			p.Filters[f.Name] = values[0]
+		if f, ok := r.Field(column); ok && cols.read[f.Name] {
+			if _, fits := r.filterValue(f, values[0]); fits {
+				p.Filters[f.Name] = values[0]
+			}
 		}
 	}
 
@@ -90,12 +93,15 @@ func textParam(v string) string {
 	return v
 }
 
-// filterFits reports whether a filter value is one its column can be
-// compared with. "abc" for an integer is no match on SQLite and MySQL and an
-// error on PostgreSQL, so it is dropped on all four.
-func (r *Resource) filterFits(f Field, v string) bool {
+// filterValue is a filter value as its column is compared with, or false
+// for one it cannot be: "abc" for an integer is no match on SQLite and MySQL
+// and an error on PostgreSQL, so it is dropped on all four. Go's own
+// parsers are not the test, because they accept more than PostgreSQL does
+// (1_0, 0x1p2, NaN, Inf); a number is a plain decimal, and is bound as a
+// number, a time as a time.
+func (r *Resource) filterValue(f Field, v string) (any, bool) {
 	if textParam(v) == "" {
-		return false
+		return nil, false
 	}
 	kind := f.Kind
 	if kind == KindSelect {
@@ -103,19 +109,38 @@ func (r *Resource) filterFits(f Field, v string) bool {
 		// in.
 		kind = r.storedKind(f.Name)
 	}
+	trimmed := strings.TrimSpace(v)
 	switch kind {
 	case KindNumber:
-		_, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		return err == nil
+		n, err := strconv.ParseInt(trimmed, 10, 64)
+		return n, err == nil
 	case KindDecimal:
-		_, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		return err == nil
+		if !plainDecimal.MatchString(trimmed) {
+			return nil, false
+		}
+		x, err := strconv.ParseFloat(trimmed, 64)
+		return x, err == nil
+	case KindBool:
+		switch strings.ToLower(trimmed) {
+		case "1", "true", "yes", "on":
+			return true, true
+		case "0", "false", "no", "off":
+			return false, true
+		}
+		return nil, false
 	case KindTime:
-		_, err := cellTime(v)
-		return err == nil && strings.TrimSpace(v) != ""
+		if trimmed == "" {
+			return nil, false
+		}
+		at, err := cellTime(trimmed)
+		return at, err == nil
 	}
-	return true
+	return v, true
 }
+
+// plainDecimal is a number as every database reads one: digits, a point, an
+// exponent.
+var plainDecimal = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 
 // query builds the list query with the filters applied but no paging, so the
 // same conditions can be counted and fetched.
@@ -134,11 +159,15 @@ func (p *Panel) query(r *Resource, params listParams, cols columns) *database.Qu
 		switch field.Kind {
 		case KindText, KindLongText, KindEmail, KindURL:
 			qb = qb.WhereContainsAny([]string{column}, value)
-		case KindBool:
-			qb = qb.Where(column, "=", parseBool(value))
-		default:
-			qb = qb.Where(column, "=", value)
+			continue
 		}
+		bound, _ := r.filterValue(field, value)
+		if _, isTime := bound.(time.Time); isTime && p.sqlite {
+			// SQLite keeps a time as the text it was written as, and
+			// compares text: the value as typed, as before.
+			bound = value
+		}
+		qb = qb.Where(column, "=", bound)
 	}
 
 	if params.Search != "" {

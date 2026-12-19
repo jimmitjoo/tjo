@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -40,14 +39,16 @@ func (r *Resource) typed(row map[string]any) (any, error) {
 		if !ok {
 			return nil, fmt.Errorf("admin: the row of %q has no column %q for %s.%s", r.slug(), mf.column, t.Name(), mf.field.Name)
 		}
-		dst, err := fieldAt(out.Elem(), mf.index)
-		if err != nil {
-			return nil, fmt.Errorf("admin: %s.%s: %w", r.slug(), mf.column, err)
-		}
-		if assign(dst, cell) != nil {
-			// Not the error itself: it can quote the cell, and a cell is
-			// customer data on its way to a log.
-			return nil, &cellError{Resource: r.slug(), Column: mf.column, Cell: fmt.Sprintf("%T", cell), Field: mf.field.Type.String()}
+		for _, index := range mf.every {
+			dst, err := fieldAt(out.Elem(), index)
+			if err != nil {
+				return nil, fmt.Errorf("admin: %s.%s: %w", r.slug(), mf.column, err)
+			}
+			if assign(dst, cell) != nil {
+				// Not the error itself: it can quote the cell, and a cell
+				// is customer data on its way to a log.
+				return nil, &cellError{Resource: r.slug(), Column: mf.column, Cell: fmt.Sprintf("%T", cell), Field: dst.Type().String()}
+			}
 		}
 	}
 	return out.Interface(), nil
@@ -84,54 +85,122 @@ func fieldAt(v reflect.Value, index []int) (reflect.Value, error) {
 
 // modelField is one column of a model struct and where it is.
 type modelField struct {
+	// field is the one Go promotes: the shallowest, and the first of those.
 	field  reflect.StructField
 	index  []int // from the model, through any embedded structs
 	column string
+
+	// every is each field the column maps to, field's own index first: a
+	// field Go shadows is still a field a policy can read, so the typed
+	// record fills them all.
+	every [][]int
+
+	// narrowed is what the admin tags of the structs it is embedded in, or
+	// of any field it maps to, take away: hidden, readonly, nosearch.
+	narrowed narrowing
+}
+
+// narrowing is the admin tag flags that take something away from a column,
+// and are carried from an embedded struct's tag to each of its fields. The
+// others (label, choices, a widget) describe one field and are not.
+type narrowing struct{ hidden, readonly, nosearch bool }
+
+func narrowingOf(tag string) narrowing {
+	var n narrowing
+	for _, part := range strings.Split(tag, ",") {
+		switch strings.TrimSpace(part) {
+		case "hidden":
+			n.hidden = true
+		case "readonly":
+			n.readonly = true
+		case "nosearch":
+			n.nosearch = true
+		}
+	}
+	return n
+}
+
+func (n narrowing) or(o narrowing) narrowing {
+	return narrowing{n.hidden || o.hidden, n.readonly || o.readonly, n.nosearch || o.nosearch}
+}
+
+func (n narrowing) apply(f *Field) {
+	if n.hidden {
+		f.Hidden = true
+		f.Searchable = false
+	}
+	if n.readonly {
+		f.ReadOnly = true
+	}
+	if n.nosearch {
+		f.Searchable = false
+	}
 }
 
 var scannerType = reflect.TypeFor[sql.Scanner]()
 
 // modelFields lists a model's columns: its exported fields, and the fields
-// of the structs it embeds without a db tag, promoted as Go promotes them
-// (a field nearer the model wins over an embedded one with the same column).
-// The panel's columns and the typed record are both read from this, so a
-// column the panel shows is always a field a policy is given.
+// of the structs it embeds without a db tag, exported or not, as Go
+// promotes them. A column's Field is the field Go promotes (the shallowest,
+// the first of a tie), and every other field mapped to the same column is
+// filled with it in the typed record, so no field a policy can read is left
+// zero. The panel's columns and the typed record are both read from this.
 func modelFields(t reflect.Type) []modelField {
-	var out []modelField
-	emitted := map[string]bool{}
-
-	var walk func(t reflect.Type, index []int, reserved map[string]bool)
-	walk = func(t reflect.Type, index []int, reserved map[string]bool) {
-		level := map[string]bool{}
-		for i := range t.NumField() {
-			sf := t.Field(i)
-			if sf.IsExported() && embeddedStruct(sf) == nil {
-				level[columnName(sf)] = true
-			}
-		}
-		inner := maps.Clone(reserved)
-		maps.Copy(inner, level)
-
-		for i := range t.NumField() {
-			sf := t.Field(i)
-			at := append(slices.Clone(index), i)
-			if st := embeddedStruct(sf); st != nil {
-				walk(st, at, inner)
-				continue
-			}
-			if !sf.IsExported() {
-				continue
-			}
-			column := columnName(sf)
-			if column == "-" || reserved[column] || emitted[column] {
-				continue
-			}
-			emitted[column] = true
-			out = append(out, modelField{field: sf, index: at, column: column})
-		}
+	type level struct {
+		t        reflect.Type
+		index    []int
+		narrowed narrowing
+		path     []reflect.Type // the structs above, against a *T cycle
 	}
-	walk(t, nil, map[string]bool{})
-	return out
+
+	var out []*modelField
+	byColumn := map[string]*modelField{}
+	for current := []level{{t: t, path: []reflect.Type{t}}}; len(current) > 0; {
+		var next []level
+		for _, l := range current {
+			for i := range l.t.NumField() {
+				sf := l.t.Field(i)
+				at := append(slices.Clone(l.index), i)
+				if st := embeddedStruct(sf); st != nil {
+					if !slices.Contains(l.path, st) {
+						next = append(next, level{
+							t:        st,
+							index:    at,
+							narrowed: l.narrowed.or(narrowingOf(sf.Tag.Get("admin"))),
+							path:     append(slices.Clone(l.path), st),
+						})
+					}
+					continue
+				}
+				if !sf.IsExported() {
+					continue
+				}
+				column := columnName(sf)
+				if column == "-" {
+					continue
+				}
+				narrowed := l.narrowed.or(narrowingOf(sf.Tag.Get("admin")))
+				if mf, ok := byColumn[column]; ok {
+					mf.every = append(mf.every, at)
+					mf.narrowed = mf.narrowed.or(narrowed)
+					continue
+				}
+				mf := &modelField{field: sf, index: at, column: column, every: [][]int{at}, narrowed: l.narrowed}
+				// The promoted field's own tag is applied as a whole by
+				// reflectFields; only the others' narrowing is added.
+				byColumn[column] = mf
+				out = append(out, mf)
+			}
+		}
+		current = next
+	}
+
+	slices.SortFunc(out, func(a, b *modelField) int { return slices.Compare(a.index, b.index) })
+	fields := make([]modelField, len(out))
+	for i, mf := range out {
+		fields[i] = *mf
+	}
+	return fields
 }
 
 // embeddedStruct is the struct type an anonymous field embeds, when its

@@ -367,6 +367,9 @@ func (r *Resource) reflectFields() []Field {
 		}
 
 		applyTag(&field, sf.Tag.Get("admin"))
+		// What an embedding struct's tag, or another field on the same
+		// column, takes away is taken away whatever this field says.
+		mf.narrowed.apply(&field)
 
 		if override, ok := r.FieldOverrides[column]; ok {
 			field = merge(field, override)

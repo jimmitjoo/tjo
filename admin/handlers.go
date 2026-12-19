@@ -520,34 +520,39 @@ func (p *Panel) handlePagePost(w http.ResponseWriter, r *http.Request) {
 
 // insert writes a new record and returns its key, for the audit trail.
 //
-// The key comes back from the database: sql.Result.LastInsertId is not
-// implemented by the PostgreSQL drivers, and taking it from there audited
-// every create on PostgreSQL with an empty record id, which For never
-// finds. InsertGetKey asks with RETURNING there. It is used for an integer
-// key the database generates, whatever it is named; a key the form posted
-// is the key, and any other is inserted as it was, with LastInsertId where
-// the driver has one.
+// The key comes back from the database, as written: with RETURNING on
+// PostgreSQL and SQLite, which reads a key a sequence, a default or a
+// trigger gave the row, whatever its name or type. sql.Result.LastInsertId
+// is not that: pgx does not implement it (every create on PostgreSQL was
+// audited with an empty record id), SQLite returns the rowid, which is the
+// key only for an INTEGER PRIMARY KEY, and MySQL returns 0 for a table
+// without AUTO_INCREMENT. On MySQL and MariaDB it is used for an integer key
+// when it is not 0; otherwise the key is unknown and audited empty, never
+// as a value the row does not have.
 func (p *Panel) insert(ctx Context, resource *Resource, values map[string]any) (string, error) {
 	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(resource.Table)
+	key := resource.key()
+	_, modelled := resource.Field(key)
 
-	_, posted := values[resource.key()]
-	if key, ok := resource.Field(resource.key()); ok && key.Kind == KindNumber && !posted {
-		id, err := qb.InsertGetKey(ctx, key.Name, values)
-		if err != nil {
+	if modelled && (p.dialect == database.DialectDollar || p.sqlite) {
+		var written any
+		if err := qb.InsertReturning(ctx, key, &written, values); err != nil {
 			return "", err
 		}
-		return strconv.FormatInt(id, 10), nil
+		return display(written), nil
 	}
 
 	result, err := qb.Insert(ctx, values)
 	if err != nil {
 		return "", err
 	}
-	if v, ok := values[resource.key()]; ok {
+	if v, ok := values[key]; ok {
 		return display(v), nil
 	}
-	if inserted, err := result.LastInsertId(); err == nil && inserted > 0 {
-		return strconv.FormatInt(inserted, 10), nil
+	if f, ok := resource.Field(key); ok && f.Kind == KindNumber {
+		if inserted, err := result.LastInsertId(); err == nil && inserted > 0 {
+			return strconv.FormatInt(inserted, 10), nil
+		}
 	}
 	return "", nil
 }
