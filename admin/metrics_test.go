@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/internal/csphtml"
 	"golang.org/x/text/language"
@@ -138,7 +139,7 @@ func TestAMetricIsShownOnlyToWhoMayReadWhatItCounts(t *testing.T) {
 		"nolist": func(q Query) bool { return q.Resource == "articles" && q.Action == ActionList },
 	}),
 		Metric{Name: "listed", Label: "Listed", Resource: "articles", Value: counting(&listed, "3")},
-		Metric{Name: "viewed", Label: "Viewed", Resource: "articles", Fields: []string{"title", "views"}, Value: counting(&viewed, "99")},
+		Metric{Name: "viewed", Label: "Viewed", Resource: "articles", Fields: []string{"title", "views"}, Value: counting(&viewed, "views-99")},
 		Metric{Name: "revenue", Label: "Revenue", Resource: "articles", Action: "revenue", Value: counting(&revenue, "1 000 kr")},
 	)
 
@@ -160,7 +161,7 @@ func TestAMetricIsShownOnlyToWhoMayReadWhatItCounts(t *testing.T) {
 				t.Errorf("%s does not see %s", user, label)
 			}
 		}
-		if user == "clerk" && (strings.Contains(rec.Body.String(), "99") || strings.Contains(rec.Body.String(), "Viewed") || strings.Contains(rec.Body.String(), "1 000 kr")) {
+		if user == "clerk" && (strings.Contains(rec.Body.String(), "views-99") || strings.Contains(rec.Body.String(), "Viewed") || strings.Contains(rec.Body.String(), "1 000 kr")) {
 			t.Errorf("the clerk's dashboard has something of a card it may not see:\n%s", rec.Body.String())
 		}
 	}
@@ -467,7 +468,10 @@ func TestAMetricLinkStaysInsideThePanel(t *testing.T) {
 		"r/../../x", "r/articles/../x", "r/articles/1", "r/", "p/", "x/articles", `r\articles`,
 		"r/articles#top", "r/%2e%2e", "r/nope", "p/nope", "r/articles?f_nope=1", "r/articles?f_secret=1",
 		"r/articles?evil=1", "r/articles?sort=nope", "r/articles?f_published=maybe", "r/articles?f_views=x",
-		"r/articles?f_title=a#top", "r/articles?f_title=a b", "r/articles?f_title=a%zz", "r/articles?f_title.from=a", "r/articles\n", " r/articles",
+		"r/articles?f_title=a#top", "r/articles?f_title=a b", "r/articles?f_title=a%zz",
+		// A card's link is a filter: not a search, a direction or a page.
+		"r/articles?q=draft", "r/articles?sort=views&dir=desc", "r/articles?page=2", "r/articles?per_page=100",
+		"p/hello?x=1", "r/articles?f_title.from=a", "r/articles\n", " r/articles",
 	} {
 		panel := metricsPanel(t, AllowAll, Metric{Name: "n", Resource: "articles", Link: link, Value: constant("1")})
 		if panel.Err() == nil {
@@ -502,7 +506,7 @@ func TestAMetricLinkIsShownOnlyToWhoMayFollowIt(t *testing.T) {
 		Metric{Name: "page", Label: "Page", Resource: "articles", Link: "p/hello", Value: constant("2")},
 		Metric{Name: "published", Label: "Published", Resource: "articles", Link: "r/articles?f_published=1", Value: constant("3")},
 		Metric{Name: "all", Label: "All", Resource: "articles", Link: "r/articles", Value: constant("4")},
-		Metric{Name: "sorted", Label: "Sorted", Resource: "articles", Link: "r/articles?sort=views&dir=desc", Value: constant("5")},
+		Metric{Name: "sorted", Label: "Sorted", Resource: "articles", Link: "r/articles?sort=views", Value: constant("5")},
 	)
 	for user, linked := range map[string]map[string]bool{
 		"admin": {"Authors": true, "Page": true, "Published": true, "All": true, "Sorted": true},
@@ -582,6 +586,13 @@ func TestTheMetricCardsPassProductionCSP(t *testing.T) {
 			t.Errorf("panel.css has no %s rule", rule)
 		}
 	}
+	// A figure is one word: "12 345 678,00 kr" broken as "12 345 678,00 k"
+	// and "r" is a wrong amount at a glance. It is sized to its card.
+	value := css[strings.Index(css, ".metric-value {"):]
+	value = value[:strings.Index(value, "}")]
+	if strings.Contains(value, "anywhere") || !strings.Contains(value, "nowrap") || !strings.Contains(value, "clamp(") {
+		t.Errorf("the figure may break inside, or is not sized to its card: %s", value)
+	}
 }
 
 // A card's label and the unavailable notice translate.
@@ -632,5 +643,169 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out waiting")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A Value that leaves by runtime.Goexit (t.FailNow in a helper) is a
+// failed call like any other: the card is asked again on the next visit,
+// not "still running" for the life of the process.
+func TestAValueThatExitsItsGoroutineIsAskedAgain(t *testing.T) {
+	captureSlog(t)
+	var calls atomic.Int32
+	_, h := metricsHandler(t, AllowAll, Metric{Name: "g", Label: "G", Resource: "articles", Timeout: time.Second,
+		Value: func(context.Context) (string, error) {
+			if calls.Add(1) == 1 {
+				runtime.Goexit()
+			}
+			return "fine", nil
+		}})
+	if got := cards(get(t, h, "/").Body.String())["G"]; !strings.Contains(got, "Unavailable") {
+		t.Fatalf("first: %q", got)
+	}
+	if got := cards(get(t, h, "/").Body.String())["G"]; !strings.Contains(got, ">fine<") {
+		t.Errorf("after a Goexit: %q after %d calls, want it asked again", got, calls.Load())
+	}
+}
+
+type requestValueKey struct{}
+
+// A Value gets no request's values at all: not a value the application put
+// on the request, and not its authz actor. The call is shared and cached,
+// so whatever it read of the first request would be shown to everybody
+// after: organization B shown organization A's figure. A Value that looks
+// for an actor finds none and fails closed.
+func TestAValueSeesNothingOfTheRequests(t *testing.T) {
+	captureSlog(t)
+	var seen atomic.Value
+	panel := metricsPanel(t, AllowAll,
+		Metric{Name: "org", Label: "Org", Resource: "articles", CacheFor: time.Minute,
+			Value: func(ctx context.Context) (string, error) {
+				if v, ok := ctx.Value(requestValueKey{}).(string); ok {
+					seen.Store(v)
+				}
+				a, ok := authz.ActorFrom(ctx)
+				if !ok {
+					return "", errors.New("no actor")
+				}
+				return "orders-of-" + a.OrganizationID, nil
+			}},
+		Metric{Name: "global", Label: "Global", Resource: "articles", Value: constant("42")},
+	)
+	inner := panel.Handler("")
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		org := r.Header.Get("X-User")
+		ctx := authz.WithActor(r.Context(), authz.Actor{ID: "u-" + org, OrganizationID: org})
+		inner.ServeHTTP(w, r.WithContext(context.WithValue(ctx, requestValueKey{}, org)))
+	})
+	for _, org := range []string{"org-a", "org-b"} {
+		got := cards(getAs(t, h, org, "/").Body.String())
+		if strings.Contains(got["Org"], "orders-of-") || !strings.Contains(got["Org"], "Unavailable") {
+			t.Errorf("%s: the actor card is %q, want it unavailable", org, got["Org"])
+		}
+		if !strings.Contains(got["Global"], ">42<") {
+			t.Errorf("%s: %q", org, got["Global"])
+		}
+	}
+	if v := seen.Load(); v != nil {
+		t.Errorf("a Value read the request's value %q", v)
+	}
+}
+
+// The first request going away does not cancel the call the others
+// share: B, who joined A's call, gets its value after A has left.
+func TestTheFirstRequestLeavingDoesNotCancelTheSharedCall(t *testing.T) {
+	gate := make(chan struct{})
+	panel, h := metricsHandler(t, AllowAll, Metric{Name: "s", Label: "S", Resource: "articles", Timeout: 2 * time.Second,
+		Value: func(ctx context.Context) (string, error) {
+			select {
+			case <-gate:
+				return "shared", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}})
+	ctx, cancel := context.WithCancel(context.Background())
+	aDone := make(chan struct{})
+	go func() {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil).WithContext(ctx))
+		close(aDone)
+	}()
+	waitFor(t, func() bool { return metricGoroutines() >= 3 })
+	bOut := make(chan string, 1)
+	go func() { bOut <- cards(get(t, h, "/").Body.String())["S"] }()
+	waitFor(t, func() bool { return panel.metricJoined("s") == 1 })
+	cancel()
+	<-aDone
+	close(gate)
+	if got := <-bOut; !strings.Contains(got, ">shared<") {
+		t.Errorf("B, who joined A's call, got %q after A left", got)
+	}
+}
+
+// The cards are computed at once, not one after the other: three that
+// each take 300ms make a page of about 300ms.
+func TestTheCardsAreComputedConcurrently(t *testing.T) {
+	slow := func(context.Context) (string, error) { time.Sleep(300 * time.Millisecond); return "done", nil }
+	_, h := metricsHandler(t, AllowAll,
+		Metric{Name: "a", Label: "A", Resource: "articles", Value: slow},
+		Metric{Name: "b", Label: "B", Resource: "articles", Value: slow},
+		Metric{Name: "c", Label: "C", Resource: "articles", Value: slow},
+	)
+	start := time.Now()
+	body := get(t, h, "/").Body.String()
+	if took := time.Since(start); took > 750*time.Millisecond {
+		t.Errorf("three 300ms cards took %s: computed one after the other", took)
+	}
+	if n := strings.Count(body, ">done<"); n != 3 {
+		t.Errorf("%d cards done, want 3", n)
+	}
+}
+
+// Somebody whose only grant is a card's own Action gets the dashboard
+// with that card, though they may open no list or page.
+func TestACardsOwnActionIsEnoughForTheDashboard(t *testing.T) {
+	_, h := metricsHandler(t, byUser(map[string]func(Query) bool{
+		"cfo": func(q Query) bool { return q.Action != "revenue" },
+	}), Metric{Name: "revenue", Label: "Revenue", Resource: "articles", Action: "revenue", Value: constant("1 000 kr")})
+	rec := getAs(t, h, "cfo", "/")
+	if rec.Code != http.StatusOK || !strings.Contains(cards(rec.Body.String())["Revenue"], "1 000 kr") {
+		t.Errorf("GET / = %d, cards %v", rec.Code, cards(rec.Body.String()))
+	}
+}
+
+// Without a Timeout a Value has DefaultMetricTimeout, two seconds.
+func TestTheDefaultTimeoutIsTwoSeconds(t *testing.T) {
+	if DefaultMetricTimeout != 2*time.Second {
+		t.Fatalf("DefaultMetricTimeout = %s", DefaultMetricTimeout)
+	}
+	var left atomic.Int64
+	_, h := metricsHandler(t, AllowAll, Metric{Name: "n", Label: "N", Resource: "articles",
+		Value: func(ctx context.Context) (string, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				return "", errors.New("no deadline")
+			}
+			left.Store(int64(time.Until(deadline)))
+			return "1", nil
+		}})
+	get(t, h, "/")
+	if d := time.Duration(left.Load()); d < 1500*time.Millisecond || d > 2*time.Second {
+		t.Errorf("the Value had %s left, want about 2s", d)
+	}
+}
+
+// A call still running past its Timeout is logged once, not on every
+// visit that finds it so.
+func TestAStuckCallIsLoggedOnce(t *testing.T) {
+	logs := captureSlog(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	_, h := metricsHandler(t, AllowAll, Metric{Name: "hung", Label: "Hung", Resource: "articles", Timeout: 20 * time.Millisecond,
+		Value: func(context.Context) (string, error) { <-release; return "", nil }})
+	for range 5 {
+		get(t, h, "/")
+	}
+	if n := strings.Count(logs.String(), "previous call has not returned"); n != 1 {
+		t.Errorf("the stuck call is logged %d times, want once:\n%s", n, logs.String())
 	}
 }

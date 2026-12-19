@@ -918,11 +918,15 @@ it. Who sees the card is asked on every request, the cached ones too: the
 cache keeps values, not decisions. A figure that is different for each
 person ("my open tickets") belongs on a [custom page](#custom-pages).
 
-The `ctx` a `Value` gets is not the request's, for the same reason: the
-first request going away does not cancel the call the others wait on. It
-ends after `Timeout`. It carries the values of the request that started the
-call (a trace id, say), which for every other request is somebody else's:
-never read who is asking from it. Only successes are kept: a failure is asked again on
+The `ctx` a `Value` gets is not the request's, nor made from it: it ends
+after `Timeout` and carries no request values at all, no value a middleware
+put there and no `authz` actor (`authz.ActorFrom` finds none). Whatever a
+`Value` read of the first request would be shown to every request after it,
+organization B given organization A's figure; so it cannot, and one that
+looks for an actor fails, and its card is unavailable. The first request
+going away does not cancel the call the others wait on either. Per-person
+and per-organization figures belong on a [custom page](#custom-pages),
+which gets the request. Only successes are kept: a failure is asked again on
 the next visit. The cache is measured on the panel's clock.
 
 ### Slow and failing cards
@@ -938,19 +942,23 @@ affected.
 
 A `Value` that ignores its context cannot be stopped. The page does not wait
 for it past its `Timeout`, and it is not called again until it returns: its
-card is unavailable meanwhile (and logged as such), so a query that hangs is
-one goroutine, not one for every visit.
+card is unavailable meanwhile (logged once for that call), so a query that
+hangs is one goroutine, not one for every visit. A `Value` that ends its
+goroutine with `runtime.Goexit` (a test helper's `t.FailNow`) is a failed
+call like any other.
 
 ### Links
 
-`Link` is `"r/<resource>"`, with the list's query if it has one, or
-`"p/<page>"`. The panel builds the URL again under its mount from the
+`Link` is `"r/<resource>"`, with filters (`f_<column>=`) and a `sort` if
+it has them, or `"p/<page>"` with no query. The panel builds the URL again under its mount from the
 resource or page it names, so a card cannot lead out of the panel; anything
 else (`https://`, `//`, `/r/...`, a path below the resource, a fragment) is
 an error from `Err`. So is a list query the list would not honour: a
-parameter it does not read, a filter the resource does not have, a bound on
-a filter that is not a range, a value the filter drops (`f_status=nope`), a
-sort by a column it does not list. A card that says 4 and links to a list of
+filter the resource does not have, a bound on a filter that is not a range,
+a value the filter drops (`f_status=nope`), a sort by a column it does not
+list; and any other parameter: a card's link is the list filtered to what
+the card counts, not a search (`q` reaches different columns for different
+people), a direction or a page. A card that says 4 and links to a list of
 40 is worse than no link.
 
 The link is shown only to whoever may follow it: list the resource, use each

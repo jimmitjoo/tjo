@@ -67,11 +67,13 @@ type Metric struct {
 	Link string
 
 	// Value computes the figure, as it is shown: formatted by the
-	// application ("12", "1 234,00 kr"). ctx ends after Timeout, and is
-	// not the request's: requests share the call, and the first of them
-	// going away does not cancel it for the rest. It carries the values
-	// of the request that started the call (a trace id), which for every
-	// other request is somebody else's: never read who is asking from it.
+	// application ("12", "1 234,00 kr"). ctx ends after Timeout and
+	// carries nothing of any request: no value an application or a
+	// middleware put there, no authz actor. Requests share the call and
+	// its value is cached, so anything it read of the first request would
+	// be shown to all of them; the first going away does not cancel it
+	// for the rest either. A figure that depends on who is asking is a
+	// custom page's.
 	//
 	// An error, a panic or no answer within Timeout shows the card as
 	// unavailable, and is logged with slog.Error; the error's text is
@@ -101,6 +103,8 @@ type metricState struct {
 	cached  bool
 	flight  *metricFlight
 	running bool
+	// stuckLogged: the running call's being stuck has been logged.
+	stuckLogged bool
 
 	// joined counts the requests that shared a call another started, for
 	// the tests.
@@ -117,6 +121,10 @@ type metricFlight struct {
 
 // errMetricBusy is a card whose previous call has not returned.
 var errMetricBusy = errors.New("admin: the metric's previous call has not returned")
+
+// errMetricExited is a Value that ended its goroutine (runtime.Goexit)
+// instead of returning.
+var errMetricExited = errors.New("admin: the metric's Value exited its goroutine without returning")
 
 // AddMetric adds cards to the dashboard, in order. A card that cannot
 // work is reported by Err, as a resource is; one naming a resource or a
@@ -211,7 +219,11 @@ func splitMetricLink(link string) (kind, name string, query url.Values, err erro
 
 // metricListKeys are the list's own parameters a Link may carry, besides
 // its filters.
-var metricListKeys = map[string]bool{"q": true, "sort": true, "dir": true, "page": true, "per_page": true}
+//
+// Only its sort: a card's link is the list filtered to what the card
+// counts. A search (q) reaches columns per viewer, so whether the list
+// honours it is not one answer, and a direction or a page is not a filter.
+var metricListKeys = map[string]bool{"sort": true}
 
 // checkMetricsLocked reports a metric naming what the panel does not
 // have: a resource, a column it shows, a page, a filter.
@@ -443,13 +455,21 @@ func (p *Panel) metricValue(ctx context.Context, m *metricState) (string, error)
 	case f != nil:
 		m.joined.Add(1)
 	case m.running:
+		// Logged once a stuck call, not on every visit that finds it so.
+		logIt := !m.stuckLogged
+		m.stuckLogged = true
 		m.mu.Unlock()
-		slog.ErrorContext(ctx, "admin: a metric is unavailable: its previous call has not returned, so its Value ignores its context", "metric", m.Name, "timeout", m.Timeout)
+		if logIt {
+			slog.ErrorContext(ctx, "admin: a metric is unavailable: its previous call has not returned, so its Value ignores its context", "metric", m.Name, "timeout", m.Timeout)
+		}
 		return "", errMetricBusy
 	default:
 		f = &metricFlight{done: make(chan struct{})}
 		m.flight = f
 		m.running = true
+		m.stuckLogged = false
+		// The request's context is kept for the panel's own log lines
+		// only; the Value gets one of its own (runMetric).
 		go p.runMetric(context.WithoutCancel(ctx), m, f)
 	}
 	m.mu.Unlock()
@@ -464,9 +484,11 @@ func (p *Panel) metricValue(ctx context.Context, m *metricState) (string, error)
 
 // runMetric makes one call to the metric's Value, for every request that
 // waits on f: it ends when the Value returns or its Timeout is up,
-// whichever is first, and keeps a success for CacheFor.
-func (p *Panel) runMetric(base context.Context, m *metricState, f *metricFlight) {
-	ctx, cancel := context.WithTimeout(base, m.Timeout)
+// whichever is first, and keeps a success for CacheFor. logCtx is for the
+// panel's log lines: the Value's context is a new one, with none of the
+// request's values (see Metric.Value).
+func (p *Panel) runMetric(logCtx context.Context, m *metricState, f *metricFlight) {
+	ctx, cancel := context.WithTimeout(context.Background(), m.Timeout)
 	defer cancel()
 
 	type result struct {
@@ -477,13 +499,19 @@ func (p *Panel) runMetric(base context.Context, m *metricState, f *metricFlight)
 	// with nobody left to receive.
 	answer := make(chan result, 1)
 	go func() {
-		value, err := m.call(ctx)
-		// Not running before the answer is sent, so a request that comes
-		// after it may call again.
-		m.mu.Lock()
-		m.running = false
-		m.mu.Unlock()
-		answer <- result{value, err}
+		// Deferred, so a Value that leaves by runtime.Goexit (t.FailNow
+		// in a helper), which no recover sees, is a failed call too and
+		// does not leave the card running for good. Not running before
+		// the answer is sent, so a request that comes after it may call
+		// again.
+		r := result{err: errMetricExited}
+		defer func() {
+			m.mu.Lock()
+			m.running = false
+			m.mu.Unlock()
+			answer <- r
+		}()
+		r.value, r.err = m.call(ctx)
 	}()
 
 	var r result
@@ -493,7 +521,7 @@ func (p *Panel) runMetric(base context.Context, m *metricState, f *metricFlight)
 		r.err = fmt.Errorf("no answer within %s: %w", m.Timeout, ctx.Err())
 	}
 	if r.err != nil {
-		slog.ErrorContext(base, "admin: a metric could not be computed", "metric", m.Name, "error", r.err)
+		slog.ErrorContext(logCtx, "admin: a metric could not be computed", "metric", m.Name, "error", r.err)
 	}
 
 	m.mu.Lock()
