@@ -391,3 +391,54 @@ func TestPolicyForAPointerTypeGetsNilWithoutARecord(t *testing.T) {
 		t.Errorf("the policy was given %v, want nil and then the order", got)
 	}
 }
+
+// A policy written for the row as a map, which is what the admin panel
+// passed before it passed the typed record, is given Resource.Row when the
+// Record is a struct: it is not refused for every record.
+func TestPolicyForAMapIsGivenTheRow(t *testing.T) {
+	gate := authz.New()
+	var got []map[string]any
+	authz.PolicyFor(gate, "orders", func(_ context.Context, _ authz.Actor, _ string, row map[string]any) bool {
+		got = append(got, row)
+		return row == nil || row["public"] != true
+	})
+	ctx := authz.WithActor(context.Background(), authz.Actor{ID: "alice"})
+
+	private := authz.Resource{Name: "orders", Record: &testOrder{ID: "ord-1"}, Row: map[string]any{"id": "ord-1", "public": false}}
+	public := authz.Resource{Name: "orders", Record: &testOrder{ID: "ord-2", Public: true}, Row: map[string]any{"id": "ord-2", "public": true}}
+	if !gate.Allows(ctx, "delete", private) {
+		t.Error("the private order was refused: the map policy was not given the row")
+	}
+	if gate.Allows(ctx, "delete", public) {
+		t.Error("the public order was allowed")
+	}
+	if len(got) != 2 || got[0]["id"] != "ord-1" || got[1]["id"] != "ord-2" {
+		t.Errorf("the policy was given %v", got)
+	}
+
+	// A struct record without a row is still refused, not judged as nil.
+	got = nil
+	if gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: &testOrder{ID: "ord-3"}}) || len(got) != 0 {
+		t.Errorf("a record with no row was allowed or judged as %v", got)
+	}
+}
+
+// A policy registered for *T is given a record passed by value too, as a
+// pointer to a copy: T and *T are one policy either way round.
+func TestPolicyForAPointerTypeTakesARecordByValue(t *testing.T) {
+	gate := authz.New()
+	authz.PolicyFor(gate, "orders", func(_ context.Context, _ authz.Actor, _ string, o *testOrder) bool {
+		return o != nil && !o.Public
+	})
+	ctx := authz.WithActor(context.Background(), authz.Actor{ID: "alice"})
+
+	if !gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: testOrder{ID: "ord-1"}}) {
+		t.Error("a private order by value was refused")
+	}
+	if gate.Allows(ctx, "delete", authz.Resource{Name: "orders", Record: testOrder{ID: "ord-2", Public: true}}) {
+		t.Error("a public order by value was allowed")
+	}
+	if !gate.Allows(ctx, "delete", testOrder{ID: "ord-1"}) {
+		t.Error("a private order passed directly by value was refused")
+	}
+}

@@ -166,9 +166,19 @@ func (g *Gate) Define(ability string, rule Rule) {
 //   - a Resource with no Record is passed the zero T: the collection-level
 //     question. Register the policy for *T to be told this apart from a
 //     record, since the zero *T is nil;
+//   - a Resource whose Record is not a T, for a T of map[string]any, is
+//     passed its Row: a policy written for the row as the admin panel reads
+//     it keeps working;
 //   - a Resource whose Record is anything else is refused without calling
 //     fn. This used to pass the zero T, and a rule such as "not if it is
 //     published" then judged an empty record and allowed it.
+//
+// For T a pointer type, a record passed by value is passed as a pointer to
+// a copy. Prefer *T for a policy that has rules for single records: the
+// admin panel passes *Model, and only a pointer tells the collection-level
+// question (nil) from a record whose fields are zero. A policy for a value
+// T is given the zero T on a list, so a rule such as "not if it is
+// published" allows the column on every row of the list.
 //
 // Panics if gate or fn is nil.
 func PolicyFor[T any](gate *Gate, name string, fn func(ctx context.Context, actor Actor, ability string, subject T) bool) {
@@ -202,6 +212,14 @@ func PolicyFor[T any](gate *Gate, name string, fn func(ctx context.Context, acto
 				if res.Record != nil {
 					if val, ok := unwrapTyped[T](res.Record); ok {
 						return fn(ctx, actor, ability, val)
+					}
+					// A policy written for the row as a map (what the
+					// admin panel passed before it passed its model) is
+					// given the row.
+					if res.Row != nil {
+						if val, ok := unwrapTyped[T](res.Row); ok {
+							return fn(ctx, actor, ability, val)
+						}
 					}
 					// A record this policy cannot read is not a record
 					// without fields: judging the zero T would let every
@@ -469,6 +487,15 @@ func unwrapTyped[T any](subject any) (T, bool) {
 	}
 	if p, ok := subject.(*T); ok && p != nil {
 		return *p, true
+	}
+	// A policy for *T given a T: a pointer to a copy, so T and *T are one
+	// policy either way round.
+	if t := reflect.TypeFor[T](); t.Kind() == reflect.Pointer {
+		if v := reflect.ValueOf(subject); v.Type() == t.Elem() {
+			p := reflect.New(t.Elem())
+			p.Elem().Set(v)
+			return p.Interface().(T), true
+		}
 	}
 	return zero, false
 }
