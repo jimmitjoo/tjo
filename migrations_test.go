@@ -1,11 +1,14 @@
 package tjo
 
 import (
+	"database/sql"
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/jimmitjoo/tjo/config"
 )
@@ -135,8 +138,8 @@ func TestMigrateURL(t *testing.T) {
 		db   config.DatabaseConfig
 		want string
 	}{
-		{"sqlite, relative", config.DatabaseConfig{Type: "sqlite", Name: "app.db"}, "sqlite:///srv/app/data/app.db?_pragma=foreign_keys(1)"},
-		{"sqlite, absolute", config.DatabaseConfig{Type: "sqlite3", Name: "/var/lib/app.db"}, "sqlite:///var/lib/app.db?_pragma=foreign_keys(1)"},
+		{"sqlite, relative", config.DatabaseConfig{Type: "sqlite", Name: "app.db"}, "sqlite:///srv/app/data/app.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"},
+		{"sqlite, absolute", config.DatabaseConfig{Type: "sqlite3", Name: "/var/lib/app.db"}, "sqlite:///var/lib/app.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"},
 		{
 			"postgres",
 			config.DatabaseConfig{Type: "pgx", Host: "db", Port: 5432, User: "app", Password: "p@ss/word", Name: "shop", SSLMode: "disable"},
@@ -161,6 +164,116 @@ func TestMigrateURL(t *testing.T) {
 			t.Errorf("type %q: %q with no error", typ, got)
 		} else if typ != "" && !strings.Contains(err.Error(), typ) {
 			t.Errorf("the error does not name the type: %v", err)
+		}
+	}
+}
+
+// Regression (#340): Migrate on SQLite must wait for a busy write lock instead
+// of failing immediately with SQLITE_BUSY while the running application writes.
+func TestSQLiteMigrateWaitsForTheWriteLock(t *testing.T) {
+	migs := fstest.MapFS{
+		"1_mig.up.sql": {Data: []byte("CREATE TABLE busy_mig (x INT);")},
+	}
+	p := filepath.Join(t.TempDir(), "m.db")
+	app, err := (&Tjo{}).OpenDB("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if _, err := app.Exec("CREATE TABLE busy (x INT)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the SQLite write lock across an explicit channel handoff so Migrate
+	// enters while the lock is held and releases it shortly after.
+	conn, err := app.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "INSERT INTO busy VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-time.After(300 * time.Millisecond)
+		_, _ = conn.ExecContext(t.Context(), "COMMIT")
+		_ = conn.Close()
+	}()
+
+	g := &Tjo{
+		Migrations: migs,
+		RootPath:   t.TempDir(),
+		Config:     &config.Config{Database: config.DatabaseConfig{Type: "sqlite", Name: p}},
+	}
+	err = g.Migrate()
+	<-done
+	if err != nil {
+		var dirty bool
+		_ = app.QueryRow("SELECT dirty FROM schema_migrations").Scan(&dirty)
+		t.Fatalf("Migrate while the app held the write lock for 300ms: %v (dirty=%v)", err, dirty)
+	}
+}
+
+// Regression (#340): four concurrent Migrate calls against the same SQLite
+// database must apply each migration exactly once with zero errors and leave
+// schema_migrations clean (dirty=false).
+func TestConcurrentSQLiteMigrateAppliesEachMigrationOnce(t *testing.T) {
+	migs := fstest.MapFS{
+		"1_mig.up.sql":   {Data: []byte("CREATE TABLE conc_mig (x INT);\nINSERT INTO conc_mig (x) VALUES (1);")},
+		"1_mig.down.sql": {Data: []byte("DROP TABLE conc_mig;")},
+	}
+
+	for round := 0; round < 5; round++ {
+		p := filepath.Join(t.TempDir(), "m.db")
+		dbCfg := config.DatabaseConfig{Type: "sqlite", Name: p}
+
+		start := make(chan struct{})
+		var (
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			errs []error
+		)
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				g := &Tjo{
+					Migrations: migs,
+					RootPath:   t.TempDir(),
+					Config:     &config.Config{Database: dbCfg},
+				}
+				if err := g.Migrate(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		db, err := sql.Open("sqlite", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows int
+		_ = db.QueryRow("SELECT COUNT(*) FROM conc_mig").Scan(&rows)
+		var dirty bool
+		_ = db.QueryRow("SELECT dirty FROM schema_migrations").Scan(&dirty)
+		_ = db.Close()
+
+		if len(errs) > 0 || rows != 1 || dirty {
+			var first error
+			if len(errs) > 0 {
+				first = errs[0]
+			}
+			t.Fatalf("round %d: %d of 4 concurrent Migrate calls failed (first: %v); rows=%d; dirty=%v",
+				round, len(errs), first, rows, dirty)
 		}
 	}
 }

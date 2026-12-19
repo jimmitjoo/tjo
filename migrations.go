@@ -89,6 +89,18 @@ func (g *Tjo) Migrate() error {
 		return source.Close()
 	}
 
+	// Serialize concurrent SQLite migrations across processes and goroutines:
+	// golang-migrate's sqlite driver only guards a single instance with an
+	// atomic.Bool (#340).
+	if dbType := strings.ToLower(g.Config.Database.Type); dbType == "sqlite" || dbType == "sqlite3" {
+		unlock, err := lockSQLiteMigrate(g.Config.Database.DSN(g.RootPath))
+		if err != nil {
+			source.Close()
+			return err
+		}
+		defer unlock()
+	}
+
 	m, err := migrate.NewWithSourceInstance("iofs", source, dsn)
 	if err != nil {
 		source.Close()
@@ -109,7 +121,7 @@ func migrateURL(c config.DatabaseConfig, rootPath string) (string, error) {
 	switch strings.ToLower(c.Type) {
 	case "sqlite", "sqlite3":
 		// sqlite, not sqlite3: that migrate driver is the cgo one.
-		return "sqlite://" + withForeignKeys(c.DSN(rootPath)), nil
+		return "sqlite://" + withForeignKeys(withBusyTimeout(c.DSN(rootPath))), nil
 
 	case "mysql", "mariadb":
 		return "mysql://" + c.DSN(rootPath), nil
