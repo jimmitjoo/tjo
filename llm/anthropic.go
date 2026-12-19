@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -110,12 +111,17 @@ func (a *anthropicChat) Stream(ctx context.Context, req Request, fn func(Delta) 
 
 	out := &Response{}
 	emitted := 0
+	stopped := false
 
 	for stream.Next() {
 		event := stream.Current()
 		if err := message.Accumulate(event); err != nil {
 			done(out, err)
 			return out, fmt.Errorf("llm: anthropic stream: %w", err)
+		}
+
+		if event.Type == "message_stop" {
+			stopped = true
 		}
 
 		if delta := event.AsContentBlockDelta(); delta.Type == "content_block_delta" {
@@ -151,6 +157,11 @@ func (a *anthropicChat) Stream(ctx context.Context, req Request, fn func(Delta) 
 	if err := stream.Err(); err != nil {
 		done(out, err)
 		return out, fmt.Errorf("llm: anthropic stream: %w", err)
+	}
+	if !stopped {
+		err := errors.New("llm: anthropic stream ended before message_stop")
+		done(out, err)
+		return out, err
 	}
 
 	out.StopReason = string(message.StopReason)
@@ -231,16 +242,10 @@ func (a *anthropicChat) params(req Request) (anthropic.MessageNewParams, error) 
 			return anthropic.MessageNewParams{}, fmt.Errorf("llm: tool %q schema: %w", tool.Name, err)
 		}
 
-		input := anthropic.ToolInputSchemaParam{Properties: schema["properties"]}
-		if required, ok := schema["required"].([]any); ok {
-			for _, r := range required {
-				if name, ok := r.(string); ok {
-					input.Required = append(input.Required, name)
-				}
-			}
+		definition := anthropic.ToolParam{
+			Name:        tool.Name,
+			InputSchema: anthropicInputSchema(schema),
 		}
-
-		definition := anthropic.ToolParam{Name: tool.Name, InputSchema: input}
 		if tool.Description != "" {
 			definition.Description = param.NewOpt(tool.Description)
 		}
@@ -260,23 +265,20 @@ func (a *anthropicChat) params(req Request) (anthropic.MessageNewParams, error) 
 			return anthropic.MessageNewParams{}, fmt.Errorf("llm: response schema: %w", err)
 		}
 
-		input := anthropic.ToolInputSchemaParam{Properties: schema["properties"]}
-		if required, ok := schema["required"].([]any); ok {
-			for _, r := range required {
-				if name, ok := r.(string); ok {
-					input.Required = append(input.Required, name)
-				}
-			}
-		}
-
 		name := req.Schema.Name
 		if name == "" {
 			name = "respond"
 		}
 
-		definition := anthropic.ToolParam{Name: name, InputSchema: input}
+		definition := anthropic.ToolParam{
+			Name:        name,
+			InputSchema: anthropicInputSchema(schema),
+		}
 		if req.Schema.Description != "" {
 			definition.Description = param.NewOpt(req.Schema.Description)
+		}
+		if req.Schema.Strict {
+			definition.Strict = param.NewOpt(true)
 		}
 
 		params.Tools = append(params.Tools, anthropic.ToolUnionParam{OfTool: &definition})
@@ -286,6 +288,31 @@ func (a *anthropicChat) params(req Request) (anthropic.MessageNewParams, error) 
 	}
 
 	return params, nil
+}
+
+// anthropicInputSchema converts a decoded JSON Schema object into the SDK's
+// ToolInputSchemaParam, preserving top-level keywords beyond properties,
+// required and type (such as $defs, additionalProperties and description) in
+// ExtraFields.
+func anthropicInputSchema(schema map[string]any) anthropic.ToolInputSchemaParam {
+	input := anthropic.ToolInputSchemaParam{Properties: schema["properties"]}
+	if required, ok := schema["required"].([]any); ok {
+		for _, r := range required {
+			if name, ok := r.(string); ok {
+				input.Required = append(input.Required, name)
+			}
+		}
+	}
+	for k, v := range schema {
+		if k == "properties" || k == "required" || k == "type" {
+			continue
+		}
+		if input.ExtraFields == nil {
+			input.ExtraFields = make(map[string]any)
+		}
+		input.ExtraFields[k] = v
+	}
+	return input
 }
 
 // structuredText lifts a forced tool call back into Response.Text, so a caller
