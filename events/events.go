@@ -147,7 +147,7 @@ func dispatch(ctx context.Context, d *Dispatcher, e any, t reflect.Type, enqueue
 			return errors.Join(append(errs, fmt.Errorf("events: encoding %s: %w", t, err))...)
 		}
 		for _, jobType := range queued {
-			if err := enqueue(jobs.NewJob(jobType, "default", map[string]interface{}{"event": string(raw)})); err != nil {
+			if err := enqueue(jobs.NewJob(jobType, "", map[string]interface{}{"event": string(raw)})); err != nil {
 				errs = append(errs, fmt.Errorf("events: enqueue %s: %w", jobType, err))
 			}
 		}
