@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -815,6 +816,8 @@ func TestUniqueJobLongKeysAndDuplicatePK(t *testing.T) {
 		pkDup.ID = j1.ID
 		if err := q.Push(pkDup); err == nil {
 			t.Fatalf("duplicate primary key reported nil (Deduplicated=%v), want error", pkDup.Deduplicated)
+		} else if q.dialect == DialectMySQL && !strings.Contains(err.Error(), "duplicate job id") {
+			t.Fatalf("duplicate primary key: err = %v, want duplicate job id", err)
 		}
 
 		// The same against a job that has no unique key, whose
@@ -827,6 +830,8 @@ func TestUniqueJobLongKeysAndDuplicatePK(t *testing.T) {
 		pkDupPlain.ID = plain.ID
 		if err := q.Push(pkDupPlain); err == nil {
 			t.Fatalf("duplicate primary key of a keyless job reported nil (Deduplicated=%v), want error", pkDupPlain.Deduplicated)
+		} else if q.dialect == DialectMySQL && !strings.Contains(err.Error(), "duplicate job id") {
+			t.Fatalf("duplicate primary key of a keyless job: err = %v, want duplicate job id", err)
 		}
 	})
 }
