@@ -136,45 +136,110 @@ func TestAnOrderUnderAnotherSpellingOfItsKeyIsFiledUnderItsOwn(t *testing.T) {
 
 // Admins clicking Refund at once make one refund, and the panel says so
 // once: one 303 and one ok entry, and every other click is told the refund
-// is under way or no longer applies.
+// is under way or no longer applies. Also after one or two clicks claimed
+// an attempt and stopped before asking for the refund.
 func TestRefundsClickedTogetherAreOneRefundAndOneOk(t *testing.T) {
-	for round := range 3 {
-		c := newStripeCheckout(t)
-		o := newOffice(t, c.s)
-		paid := c.paid(t)
-		path := fmt.Sprintf("/admin/r/orders/%d/run/refund", paid.ID)
-
-		recs := make([]*httptest.ResponseRecorder, 6)
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		for i := range recs {
-			wg.Add(1)
-			go func() { defer wg.Done(); <-start; recs[i] = o.post(staffAdmin, path) }()
-		}
-		close(start)
-		wg.Wait()
-
-		codes := map[int]int{}
-		for _, r := range recs {
-			codes[r.Code]++
-			if r.Code == http.StatusUnprocessableEntity {
-				body := r.Body.String()
-				if !strings.Contains(body, "A refund for this order is already under way, or done.") && !strings.Contains(body, "Refund does not apply to this record now.") {
-					t.Errorf("round %d: a second click is told:\n%s", round, body)
+	for _, abandoned := range []int{0, 1, 2} {
+		for round := range 3 {
+			c := newStripeCheckout(t)
+			o := newOffice(t, c.s)
+			paid := c.paid(t)
+			for range abandoned {
+				if _, _, err := shop.ClaimRefundAttempt(c.s, c.get(t, paid.PublicID)); err != nil {
+					t.Fatal(err)
 				}
 			}
+			path := fmt.Sprintf("/admin/r/orders/%d/run/refund", paid.ID)
+
+			recs := make([]*httptest.ResponseRecorder, 12)
+			together(len(recs), func(i int) { recs[i] = o.post(staffAdmin, path) })
+
+			codes := map[int]int{}
+			for _, r := range recs {
+				codes[r.Code]++
+				if r.Code == http.StatusUnprocessableEntity {
+					body := r.Body.String()
+					if !strings.Contains(body, "A refund for this order is already under way, or done.") && !strings.Contains(body, "Refund does not apply to this record now.") {
+						t.Errorf("abandoned %d round %d: a second click is told:\n%s", abandoned, round, body)
+					}
+				}
+			}
+			if codes[http.StatusSeeOther] != 1 || codes[http.StatusUnprocessableEntity] != len(recs)-1 {
+				t.Errorf("abandoned %d round %d: codes %v, want one 303 and the rest 422", abandoned, round, codes)
+			}
+			if n := len(c.st.madeRefunds()); n != 1 {
+				t.Errorf("abandoned %d round %d: Stripe made %d refunds", abandoned, round, n)
+			}
+			if got := o.results(t, paid.ID, "refund"); got["ok"] != 1 {
+				t.Errorf("abandoned %d round %d: the history has %v for run:refund, want one ok", abandoned, round, got)
+			}
+			c.wantStatus(t, paid, shop.OrderRefunded)
 		}
-		if codes[http.StatusSeeOther] != 1 || codes[http.StatusUnprocessableEntity] != 5 {
-			t.Errorf("round %d: codes %v, want one 303 and five 422", round, codes)
-		}
-		if n := len(c.st.madeRefunds()); n != 1 {
-			t.Errorf("round %d: Stripe made %d refunds", round, n)
-		}
-		if got := o.results(t, paid.ID, "refund"); got["ok"] != 1 {
-			t.Errorf("round %d: the history has %v for run:refund, want one ok", round, got)
-		}
-		c.wantStatus(t, paid, shop.OrderRefunded)
 	}
+}
+
+// IssueRefund called at once, fresh and after abandoned claims: one call
+// made the one refund, and only that one says so.
+func TestIssueRefundCalledTogetherSaysMadeOnce(t *testing.T) {
+	for _, abandoned := range []int{0, 1, 2} {
+		for round := range 5 {
+			c := newStripeCheckout(t)
+			paid := c.paid(t)
+			for range abandoned {
+				if _, _, err := shop.ClaimRefundAttempt(c.s, c.get(t, paid.PublicID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var mu sync.Mutex
+			made := 0
+			together(16, func(int) {
+				m, err := c.s.IssueRefund(context.Background(), paid.PublicID)
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					t.Errorf("abandoned %d round %d: %v", abandoned, round, err)
+				}
+				if m {
+					made++
+				}
+			})
+			if n := len(c.st.madeRefunds()); n != 1 || made != 1 {
+				t.Errorf("abandoned %d round %d: Stripe made %d refunds and %d calls say they made one, want 1 and 1", abandoned, round, n, made)
+			}
+		}
+	}
+}
+
+// A refund attempt whose state cannot be read is an error, and nothing is
+// claimed or asked of the provider on a guess.
+func TestAnAttemptThatCannotBeReadIsAnError(t *testing.T) {
+	c := newStripeCheckout(t)
+	paid := c.paid(t)
+	if _, _, err := shop.ClaimRefundAttempt(c.s, c.get(t, paid.PublicID)); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, c.s, "ALTER TABLE tjo_payment_refunds RENAME TO tjo_payment_refunds_gone")
+	if _, err := c.s.IssueRefund(context.Background(), paid.PublicID); err == nil {
+		t.Error("IssueRefund with the refunds unreadable reported no error")
+	}
+	if got := c.get(t, paid.PublicID).RefundAttempt; got != 1 {
+		t.Errorf("the refund attempt is %d, want it left at 1", got)
+	}
+	if n := len(c.st.madeRefunds()); n != 0 {
+		t.Errorf("Stripe made %d refunds", n)
+	}
+}
+
+// together runs fn n times at once.
+func together(n int, fn func(i int)) {
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; fn(i) }()
+	}
+	close(start)
+	wg.Wait()
 }
 
 // A click that claimed a refund attempt and stopped before asking for the
@@ -262,6 +327,62 @@ func TestIssueRefundSaysWhetherThisCallMadeIt(t *testing.T) {
 	if made, err := c.s.IssueRefund(ctx, dashboard.PublicID); err != nil || made {
 		t.Errorf("with the dashboard's refund under way: made %v, %v; want not made", made, err)
 	}
+}
+
+// A click that claimed attempt 1, overtaken before it reads the order
+// again by a click that claims attempt 2 and makes the refund under it: the
+// first asks with the key it claimed, so the refund is one, and only the
+// click that made it says so.
+func TestAClickOvertakenAfterItsClaimDidNotMakeTheRefund(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	overtaken := c.paid(t)
+	var second bool
+	shop.SetRefundClaimed(c.s, func() {
+		shop.SetRefundClaimed(c.s, nil)
+		var err error
+		if second, err = c.s.IssueRefund(ctx, overtaken.PublicID); err != nil {
+			t.Errorf("the overtaking click: %v", err)
+		}
+	})
+	first, err := c.s.IssueRefund(ctx, overtaken.PublicID)
+	if err != nil || first || !second {
+		t.Errorf("the overtaken click made %v (%v), the overtaking one %v; want only the overtaking one", first, err, second)
+	}
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("Stripe made %d refunds, want 1", n)
+	}
+	if got := c.get(t, overtaken.PublicID).RefundAttempt; got != 2 {
+		t.Errorf("the refund attempt is %d, want 2", got)
+	}
+}
+
+// A click that lost its claim to one that then stopped before asking for
+// the refund asks the provider nothing: the refund is the next click's,
+// which says it made it.
+func TestAClickThatLostTheClaimAsksNothing(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	shop.SetRefundClaiming(c.s, func() {
+		shop.SetRefundClaiming(c.s, nil)
+		if _, claimed, err := shop.ClaimRefundAttempt(c.s, c.get(t, o.PublicID)); err != nil || !claimed {
+			t.Errorf("the abandoned claim: %v, %v", claimed, err)
+		}
+	})
+	if made, err := c.s.IssueRefund(ctx, o.PublicID); err != nil || made {
+		t.Errorf("the click that lost the claim: made %v, %v; want not made", made, err)
+	}
+	if n := len(c.st.madeRefunds()); n != 0 {
+		t.Errorf("the click that lost the claim had Stripe make %d refunds", n)
+	}
+	if made, err := c.s.IssueRefund(ctx, o.PublicID); err != nil || !made {
+		t.Errorf("the next click: made %v, %v; want made", made, err)
+	}
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("Stripe made %d refunds, want 1", n)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
 }
 
 // An order's screen says what its columns do not: a refund pending at the

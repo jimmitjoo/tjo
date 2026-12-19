@@ -12,3 +12,11 @@ func SetRefundsJudged(s *Shop, fn func()) { s.refundsJudged = fn }
 func ClaimRefundAttempt(s *Shop, o *Order) (*Order, bool, error) {
 	return s.claimRefundAttempt(context.Background(), o)
 }
+
+// SetRefundClaiming has fn run in claimRefundAttempt before it claims an
+// attempt.
+func SetRefundClaiming(s *Shop, fn func()) { s.refundClaiming = fn }
+
+// SetRefundClaimed has fn run in claimRefundAttempt between claiming an
+// attempt and reading the order again.
+func SetRefundClaimed(s *Shop, fn func()) { s.refundClaimed = fn }

@@ -993,6 +993,9 @@ func (s *Shop) attemptRefunded(ctx context.Context, o *Order) (bool, error) {
 // click did first, and returns the order with the attempt to use, and
 // whether this call moved it.
 func (s *Shop) claimRefundAttempt(ctx context.Context, o *Order) (*Order, bool, error) {
+	if s.refundClaiming != nil {
+		s.refundClaiming()
+	}
 	res, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET refund_attempt = refund_attempt + 1, updated_at = ?
 		WHERE public_id = ? AND refund_attempt = ?`), s.now().UTC(), o.PublicID, o.RefundAttempt)
 	if err != nil {
@@ -1001,6 +1004,9 @@ func (s *Shop) claimRefundAttempt(ctx context.Context, o *Order) (*Order, bool, 
 	n, err := res.RowsAffected()
 	if err != nil {
 		return o, false, err
+	}
+	if s.refundClaimed != nil {
+		s.refundClaimed()
 	}
 	o, err = s.OrderByPublicID(ctx, o.PublicID)
 	return o, n == 1, err
