@@ -107,7 +107,7 @@ func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
 
 	t.Run("health checker", func(t *testing.T) {
 		if kind == testdb.KindMySQL {
-			t.Skip("SELECT version() answers on MySQL too, so the checker reports PostgreSQL (issue to file)")
+			t.Skip("SELECT version() answers on MySQL too, so the checker reports PostgreSQL (#472)")
 		}
 		hc := NewHealthChecker(db, 5*time.Second)
 
@@ -125,7 +125,7 @@ func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
 
 	t.Run("seeder", func(t *testing.T) {
 		if kind == testdb.KindPostgres {
-			t.Skip("BulkInsert writes ? placeholders, which PostgreSQL refuses (issue to file)")
+			t.Skip("BulkInsert writes ? placeholders, which PostgreSQL refuses (#473)")
 		}
 		_, err := db.Exec(`
 			CREATE TABLE test_products (
