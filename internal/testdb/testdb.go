@@ -1,8 +1,8 @@
 // Package testdb gives each test a database of its own, with a random name,
 // on the shared servers the TJO_TEST_*_DSN variables name: CREATE DATABASE
 // tjo_test_<random> on PostgreSQL, MySQL and MariaDB alike, dropped when the
-// test ends. (SQLite tests need nothing from here: a file in t.TempDir() is
-// already theirs alone.)
+// test ends, and on SQLite a file in t.TempDir(). ForEach runs a test on each
+// of them.
 //
 // The packages used to create and drop fixed names on those servers:
 // tjo_jobs in the default database, a schema called tjo_payments_test, a role
@@ -21,12 +21,103 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
 )
+
+// Kind is the SQL a database speaks. MariaDB is KindMySQL: to the code under
+// test it is MySQL. A package maps it to its own Dialect; testdb cannot name
+// those, since the packages' own tests import it.
+type Kind int
+
+const (
+	KindSQLite Kind = iota
+	KindPostgres
+	KindMySQL
+)
+
+// Engine is one database a test runs on.
+type Engine struct {
+	Name      string // the subtest's name: "sqlite", "postgres", "mysql-foundrows", ...
+	Kind      Kind
+	Driver    string // for sql.Open: "sqlite", "pgx" or "mysql"
+	FoundRows bool   // clientFoundRows=true: MySQL counts matched rows, not changed ones
+	dsn       string // the server's; Open and DSN isolate it
+}
+
+// engines is every engine ForEach runs, with the variable naming its server.
+// MySQL and MariaDB each run twice, with and without clientFoundRows, the
+// setting behind #225 and #439: a decision taken from a row count holds in
+// one mode and not in the other.
+var engines = []struct {
+	Engine
+	env string
+}{
+	{Engine{Name: "sqlite", Kind: KindSQLite, Driver: "sqlite"}, ""},
+	{Engine{Name: "postgres", Kind: KindPostgres, Driver: "pgx"}, "TJO_TEST_POSTGRES_DSN"},
+	{Engine{Name: "mysql", Kind: KindMySQL, Driver: "mysql"}, "TJO_TEST_MYSQL_DSN"},
+	{Engine{Name: "mysql-foundrows", Kind: KindMySQL, Driver: "mysql", FoundRows: true}, "TJO_TEST_MYSQL_DSN"},
+	{Engine{Name: "mariadb", Kind: KindMySQL, Driver: "mysql"}, "TJO_TEST_MARIADB_DSN"},
+	{Engine{Name: "mariadb-foundrows", Kind: KindMySQL, Driver: "mysql", FoundRows: true}, "TJO_TEST_MARIADB_DSN"},
+}
+
+// ForEach runs fn as a subtest on each engine: SQLite always, and each server
+// only when its TJO_TEST_*_DSN is set.
+func ForEach(t *testing.T, fn func(t *testing.T, e Engine)) {
+	t.Helper()
+	for _, c := range engines {
+		t.Run(c.Name, func(t *testing.T) {
+			e := c.Engine
+			if c.env != "" {
+				if e.dsn = os.Getenv(c.env); e.dsn == "" {
+					t.Skip(c.env + " is not set")
+				}
+			}
+			if e.Kind == KindMySQL {
+				e.dsn = withFoundRows(t, e.dsn, e.FoundRows)
+			}
+			fn(t, e)
+		})
+	}
+}
+
+// Open is a database of the test's own on e, closed and dropped when t ends.
+// Every call is a new database: a test that needs a handle and its DSN calls
+// DSN once and opens that, never both Open and DSN.
+func (e Engine) Open(t testing.TB) *sql.DB {
+	t.Helper()
+	db := Open(t, e.Driver, e.dsn)
+	if err := db.Ping(); err != nil {
+		t.Fatalf("testdb: ping %s: %v", e.Name, err)
+	}
+	return db
+}
+
+// DSN is a new database of the test's own on e, as Open makes it, for a test
+// that opens it more than once. It is dropped when t ends; a handle opened on
+// it must be closed before then, so register its Close after calling DSN.
+func (e Engine) DSN(t testing.TB) string {
+	t.Helper()
+	return Isolate(t, e.Driver, e.dsn)
+}
+
+// withFoundRows sets clientFoundRows in a MySQL DSN to on, whatever the
+// variable said, so that each engine is the mode its name says.
+func withFoundRows(t testing.TB, dsn string, on bool) string {
+	t.Helper()
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("testdb: parse mysql DSN: %v", err)
+	}
+	cfg.ClientFoundRows = on
+	return cfg.FormatDSN()
+}
 
 // run tells this process's names from another's on the same server; seq tells
 // one call's from the next within it.
@@ -82,10 +173,15 @@ func MySQL(t testing.TB, dsn string) string {
 }
 
 // Isolate is Postgres or MySQL by driver ("pgx" or "mysql"), for a test that
-// opens the DSN itself or more than once.
+// opens the DSN itself or more than once. For "sqlite" it is a new file in
+// t.TempDir(), whatever dsn is, in WAL mode and with the busy timeout an
+// application's SQLite has (OpenDB's withBusyTimeout), so that two handles
+// on it wait for each other's writes instead of failing with SQLITE_BUSY.
 func Isolate(t testing.TB, driver, dsn string) string {
 	t.Helper()
 	switch driver {
+	case "sqlite":
+		return "file:" + filepath.Join(t.TempDir(), "test.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	case "pgx":
 		return Postgres(t, dsn)
 	case "mysql":
