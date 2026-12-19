@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,22 +32,18 @@ var ErrOutcomeUnknown = errors.New("sms: the provider's answer was lost, the mes
 // do sends req with client, and marks a failure after the request was
 // written as ErrOutcomeUnknown.
 func do(client HTTPClient, req *http.Request) (*http.Response, error) {
-	var mu sync.Mutex
-	wrote := false
+	// WroteRequest runs on the transport's write goroutine.
+	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 		if info.Err == nil {
-			mu.Lock()
-			wrote = true
-			mu.Unlock()
+			wrote.Store(true)
 		}
 	}}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	resp, err := client.Do(req)
 	if err != nil {
-		mu.Lock()
-		defer mu.Unlock()
-		if wrote {
-			return nil, fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
+		if wrote.Load() {
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 		}
 		return nil, err
 	}
@@ -144,7 +140,7 @@ func (v *Vonage) sendWithHTTPClient(to string, msg string, unicode bool) error {
 	if err != nil {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			// Vonage says per message in the body whether it sent it.
-			return fmt.Errorf("vonage: %w: reading the answer: %v", ErrOutcomeUnknown, err)
+			return fmt.Errorf("vonage: %w: reading the answer: %w", ErrOutcomeUnknown, err)
 		}
 		return err
 	}
@@ -168,7 +164,9 @@ func (v *Vonage) sendWithHTTPClient(to string, msg string, unicode bool) error {
 	}
 
 	if unmarshalErr != nil {
-		return unmarshalErr
+		// A 2xx Vonage could not say per message what it sent. Not the body
+		// in the error: it holds the recipient's number.
+		return fmt.Errorf("vonage: %w: unreadable answer: %w", ErrOutcomeUnknown, unmarshalErr)
 	}
 
 	if len(response.Messages) == 0 {

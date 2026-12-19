@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -145,5 +147,33 @@ func TestVonageTruncatedAnswerHasAnUnknownOutcome(t *testing.T) {
 	v := &Vonage{APIKey: "k", APISecret: "s", FromNumber: "Shop", apiBase: srv.URL}
 	if err := v.Send("+46700000000", "hi", false); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Errorf("err = %v, want ErrOutcomeUnknown", err)
+	}
+}
+
+// A 2xx whose JSON cannot be read is unknown too, and the error does not
+// carry the raw body, which holds the recipient's number.
+func TestVonageUnreadableAnswerHasAnUnknownOutcome(t *testing.T) {
+	srv := httptest.NewServer(answers(http.StatusOK, `{"message-count":"1","messages":[{"to":"46700000000","status":"0"`))
+	defer srv.Close()
+	v := &Vonage{APIKey: "k", APISecret: "s", FromNumber: "Shop", apiBase: srv.URL}
+	err := v.Send("+46700000000", "hi", false)
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Errorf("err = %v, want ErrOutcomeUnknown", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "46700000000") {
+		t.Errorf("the error carries the recipient's number: %v", err)
+	}
+}
+
+// The cause stays in the chain under ErrOutcomeUnknown.
+func TestAnUnknownOutcomeKeepsItsCause(t *testing.T) {
+	var got atomic.Int32
+	srv := httptest.NewServer(dropsAfterReading(&got))
+	defer srv.Close()
+	tw := &Twilio{AccountSid: "AC1", APIKey: "k", APISecret: "s", FromNumber: "+46700000001", apiBase: srv.URL}
+	err := tw.Send("+46700000000", "hi", false)
+	var ue *url.Error
+	if !errors.Is(err, ErrOutcomeUnknown) || !errors.As(err, &ue) {
+		t.Errorf("err = %v, want ErrOutcomeUnknown with the client's *url.Error kept under it", err)
 	}
 }
