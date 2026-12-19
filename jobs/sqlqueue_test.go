@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -59,10 +60,22 @@ func postgresQueue(t *testing.T) *SQLQueue {
 // parseTime and loc=UTC are what the framework's own DSN sets.
 func mysqlQueue(t *testing.T) *SQLQueue {
 	t.Helper()
+	return mysqlQueueOn(t, "TJO_TEST_MYSQL_DSN", false)
+}
 
-	dsn := os.Getenv("TJO_TEST_MYSQL_DSN")
+// mysqlQueueOn opens a queue on the MySQL or MariaDB server env names. With
+// foundRows the DSN gets clientFoundRows=true, under which MySQL counts a row
+// an upsert found but did not change as affected: a decision taken from a row
+// count holds in one mode and not the other (#439, AGENTS.md item 2).
+func mysqlQueueOn(t *testing.T, env string, foundRows bool) *SQLQueue {
+	t.Helper()
+
+	dsn := os.Getenv(env)
 	if dsn == "" {
-		t.Skip("TJO_TEST_MYSQL_DSN is not set")
+		t.Skip(env + " is not set")
+	}
+	if foundRows {
+		dsn = withFoundRows(dsn)
 	}
 
 	q := NewSQLQueue(serverDB(t, "mysql", dsn), "default", DialectMySQL)
@@ -70,6 +83,14 @@ func mysqlQueue(t *testing.T) *SQLQueue {
 		t.Fatal(err)
 	}
 	return q
+}
+
+// withFoundRows adds clientFoundRows=true to a go-sql-driver DSN.
+func withFoundRows(dsn string) string {
+	if strings.Contains(dsn, "?") {
+		return dsn + "&clientFoundRows=true"
+	}
+	return dsn + "?clientFoundRows=true"
 }
 
 // serverDB opens a database of the test's own on the server dsn names, and
@@ -118,6 +139,7 @@ func eachSQLQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
 	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteQueue(t)) })
 	t.Run("postgres", func(t *testing.T) { fn(t, postgresQueue(t)) })
 	t.Run("mysql", func(t *testing.T) { fn(t, mysqlQueue(t)) })
+	t.Run("mysql-foundrows", func(t *testing.T) { fn(t, mysqlQueueOn(t, "TJO_TEST_MYSQL_DSN", true)) })
 }
 
 // TestPushTxRollbackDoesNotEnqueue is the whole reason this queue exists.

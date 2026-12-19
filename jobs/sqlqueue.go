@@ -528,27 +528,44 @@ func (q *SQLQueue) pushExec(ctx context.Context, execer sqlQueryExecer, job *Job
 	if err != nil {
 		return err
 	}
-	if job.UniqueKey != "" {
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			if q.dialect == DialectMySQL {
-				// ON DUPLICATE KEY UPDATE id = id reports 0 rows for both a
-				// unique_key conflict and a primary-key id conflict. Check PK
-				// on this rare path so a duplicate ID surfaces as an error.
-				var exists int
-				err := execer.QueryRowContext(ctx, `SELECT 1 FROM tjo_jobs WHERE id = ?`, job.ID).Scan(&exists)
-				if err == nil {
-					return fmt.Errorf("jobs: duplicate job id %q", job.ID)
-				}
-				if !errors.Is(err, sql.ErrNoRows) {
-					return err
-				}
-			}
-			job.Deduplicated = true
-		}
+	if job.UniqueKey == "" {
+		return nil
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if q.dialect == DialectMySQL {
+		return q.settleMySQLUnique(ctx, execer, job, n)
+	}
+	job.Deduplicated = n == 0
+	return nil
+}
+
+// settleMySQLUnique decides what ON DUPLICATE KEY UPDATE id = id did.
+//
+// Its row count answers that only in part. 0 is "not inserted" in every mode,
+// but 1 is "inserted" only by default: with clientFoundRows=true MySQL counts
+// the duplicate it found as affected too, and a push the unique key turned
+// away reported Deduplicated=false (#439). And a conflict on the primary key
+// is absorbed like one on the unique key, where it should be an error. So the
+// row decides: ours, carrying our key, is an insert; none is a deduplication;
+// another job's under our id is a duplicate id.
+func (q *SQLQueue) settleMySQLUnique(ctx context.Context, execer sqlQueryExecer, job *Job, n int64) error {
+	var (
+		queue string
+		key   sql.NullString
+	)
+	err := execer.QueryRowContext(ctx,
+		`SELECT queue, unique_key_orig FROM tjo_jobs WHERE id = ?`, job.ID).Scan(&queue, &key)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		job.Deduplicated = true
+		return nil
+	case err != nil:
+		return err
+	case n == 0, queue != q.name, key.String != normalizeUniqueKey(job.UniqueKey):
+		return fmt.Errorf("jobs: duplicate job id %q", job.ID)
 	}
 	return nil
 }
