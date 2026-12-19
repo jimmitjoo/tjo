@@ -28,20 +28,19 @@ tjo run
 Changing generated code means changing the template in `cmd/tjo/templates/`,
 not the file it produced.
 
-## Testing is per module, not `./...`
+## One module, plain `./...`
 
-This is a Go workspace. `email`, `otel`, `sms` and `websocket` are separate
-modules, and from the repository root `go build ./...`, `go vet ./...`,
-`go test ./...`, `go mod tidy` and `govulncheck ./...` all cover the root
-module **only** and silently skip the other four.
+Since v0.15.0 the entire repository is one Go module (`github.com/jimmitjoo/tjo`).
+Opt-in packages (`email`, `llm`, `otel`, `sms`, `websocket`) are linked into an
+application only when imported, while root commands cover every package:
 
 ```bash
-make test   # all five modules
-make vuln   # govulncheck, all five modules
+go build ./... && go vet ./... && go test -short -race ./...
+make vuln
 ```
 
-That blind spot shipped six defects and 71 reachable vulnerabilities behind a
-green build. It is the single most common way to be wrong about this codebase.
+Always pass `-race` when testing and keep `deps_test.go` green so opt-in
+packages and vendor SDKs never leak into the core closure.
 
 ## Never write authentication by hand
 
@@ -77,7 +76,7 @@ panel := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: rules,
     CSRFToken: func(r *http.Request) string { return tjo.CSRFToken(app.HTTP.Session, r) }})
 panel.Register(admin.Resource{Model: User{}, Table: "users"})
 panel.AddPage(ops.Page(ops.Config{Recorder: recorder, Queues: queues}))
-mux.Handle("/admin/", http.StripPrefix("/admin", panel.Handler("/admin")))
+mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
 ```
 
 There is no permissive authorizer default. A panel without one answers 404 to

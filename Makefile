@@ -92,6 +92,7 @@ release:
 	@grep -qF '## [$(v)]' CHANGELOG.md || { echo "CHANGELOG.md has no '## [$(v)]' heading; the release PR names the version first."; exit 1; }
 	@grep -qF 'Version: v$(v).' llms.txt || { echo "llms.txt does not say 'Version: v$(v).'; the release PR updates it."; exit 1; }
 	@grep -qF 'Version v$(v).' llms-full.txt || { echo "llms-full.txt does not say 'Version v$(v).'; the release PR updates it."; exit 1; }
+	@minor=$$(printf '%s' '$(v)' | cut -d. -f1-2); grep -qF "v$${minor}.x" SECURITY.md || { echo "SECURITY.md does not say 'v$${minor}.x'; the release PR updates it."; exit 1; }
 	@echo "Creating release v$(v)..."
 	@echo ""
 	@echo "Updating version references..."

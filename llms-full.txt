@@ -22,13 +22,13 @@ emit 181 references to a struct that no longer existed.
 
 ## Testing this repository
 
-It is a workspace. From the root, `go test ./...` covers the root module only
-and silently skips `email`, `otel`, `sms` and `websocket`. That blind spot
-shipped six defects and 71 reachable vulnerabilities behind a green build.
+Since v0.15.0 the repository is a single Go module (`email`, `llm`, `otel`,
+`sms` and `websocket` are opt-in packages of `github.com/jimmitjoo/tjo`, linked
+only when imported). The plain root commands cover everything:
 
 ```bash
-make test   # all five modules
-make vuln   # govulncheck, all five modules
+go build ./... && go vet ./... && go test -short -race ./...
+make vuln
 ```
 
 ## auth
@@ -73,7 +73,7 @@ panel := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: rules,
     // Without this, tjo's CSRF middleware refuses every admin write.
     CSRFToken: func(r *http.Request) string { return tjo.CSRFToken(app.HTTP.Session, r) }})
 panel.Register(admin.Resource{Model: User{}, Table: "users"})
-mux.Handle("/admin/", http.StripPrefix("/admin", panel.Handler("/admin")))
+mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
 ```
 
 Field types, labels and which columns are searchable come from the struct.

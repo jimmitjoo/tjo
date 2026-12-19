@@ -11,17 +11,17 @@ tjo make auth                       # users, tokens, login, 2FA, remember-me, vi
 tjo make session                    # session table migration
 tjo make mail <name>
 tjo make middleware <Name>
-tjo migrate up|down|reset|to <n>
-tjo run                             # build and run with live reload
-tjo deploy                          # see docs/deploy
+tjo migrate up|down|reset [n|all]
+tjo run                             # build and run (add -w / --watch for live reload)
+tjo deploy                          # build and deploy the application binary
 tjo mcp                             # Model Context Protocol server over stdio
 tjo version
 ```
 
 ## Notes that matter
 
-- `tjo new` clones the skeleton tag matching the CLI's own version. A dev build
-  clones the default branch.
+- `tjo new` extracts the project skeleton embedded directly in the CLI binary
+  via `go:embed` (no git clone or network access required to scaffold).
 - `tjo make auth` writes the migration, the models, the middleware, the
   handlers, the views **and the routes**. If it cannot find its insertion point
   in `routes.go` it fails loudly rather than reporting success -- it used to
