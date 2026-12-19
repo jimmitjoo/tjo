@@ -252,6 +252,15 @@ type Resource struct {
 	// person may not read is neither drawn nor applied.
 	Filters []Filter
 
+	// ExportColumns are the columns of the list's CSV export, in order,
+	// of those the person may read. Empty is every column the panel shows.
+	ExportColumns []string
+
+	// ExportLimit is how many rows an export may have. More is refused
+	// with the count, never cut short. Zero is DefaultExportLimit; at most
+	// MaxExportLimit.
+	ExportLimit int
+
 	fields []Field
 }
 
@@ -673,6 +682,9 @@ func (r *Resource) validate() error {
 		return err
 	}
 	if err := r.validateFilters(); err != nil {
+		return err
+	}
+	if err := r.validateExport(); err != nil {
 		return err
 	}
 

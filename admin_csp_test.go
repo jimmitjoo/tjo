@@ -75,7 +75,7 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 	types := map[string]string{".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
 
 	// The list with a filter set too: its form, the filter applied and its
-	// remove link, and the notice of one ignored.
+	// remove link, the notice of one ignored, and the export form.
 	filtered := "/admin/r/widgets?f_name=sp&f_id.from=abc"
 	for _, path := range []string{"/admin/", "/admin/r/widgets", "/admin/r/widgets/new", "/admin/r/widgets/1", filtered} {
 		rec := fetch(path)
@@ -93,8 +93,8 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 		if path == "/admin/r/widgets" && !strings.Contains(body, `value="polish"`) {
 			t.Errorf("GET %s does not render the bulk action it is scanned for", path)
 		}
-		if path == filtered && (!strings.Contains(body, `class="chip"`) || !strings.Contains(body, `class="note filter-ignored"`)) {
-			t.Errorf("GET %s does not render the filters it is scanned for", path)
+		if path == filtered && (!strings.Contains(body, `class="chip"`) || !strings.Contains(body, "/export?") || !strings.Contains(body, `class="note filter-ignored"`)) {
+			t.Errorf("GET %s does not render the filters and the export it is scanned for", path)
 		}
 		for _, v := range csphtml.Check(body) {
 			t.Errorf("GET %s violates the production CSP: %s", path, v)

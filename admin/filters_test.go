@@ -463,9 +463,9 @@ func TestAFilterOnARefusedColumnIsNoOracle(t *testing.T) {
 }
 
 // Filters combine with the search, the sort and the pages, and every link
-// the list draws keeps them: the pager, the column headings, the filter
-// form (the sort, as hidden inputs) and each active filter's remove link,
-// which keeps the others.
+// the list draws keeps them: the pager, the column headings, the export
+// form, the filter form (the sort, as hidden inputs) and each active
+// filter's remove link, which keeps the others.
 func TestFiltersCombineWithSearchSortAndPagingAndLinksKeepThem(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
 		fxFour(t, db, driver)
@@ -487,7 +487,7 @@ func TestFiltersCombineWithSearchSortAndPagingAndLinksKeepThem(t *testing.T) {
 		}
 
 		hrefs := regexp.MustCompile(`(?:href|action)="([^"]*/r/fx_orders[^"]*)"`)
-		var pager, sorting, chips int
+		var pager, sorting, export, chips int
 		for _, m := range hrefs.FindAllStringSubmatch(page2, -1) {
 			link := strings.ReplaceAll(m[1], "&amp;", "&")
 			u, err := url.Parse(link)
@@ -496,6 +496,11 @@ func TestFiltersCombineWithSearchSortAndPagingAndLinksKeepThem(t *testing.T) {
 			}
 			q := u.Query()
 			switch {
+			case strings.HasSuffix(u.Path, "/export"):
+				export++
+				if q.Get("f_status") != "paid" || q.Get("q") != "y.example" || q.Get("sort") != "total" || q.Has("page") {
+					t.Errorf("the export form posts %s", link)
+				}
 			case q.Has("page") && q.Get("sort") == "total":
 				pager++
 				if q.Get("f_status") != "paid" || q.Get("q") != "y.example" || q.Get("per_page") != "1" {
@@ -513,8 +518,8 @@ func TestFiltersCombineWithSearchSortAndPagingAndLinksKeepThem(t *testing.T) {
 				}
 			}
 		}
-		if pager == 0 || sorting == 0 || chips != 1 {
-			t.Errorf("links: %d pager, %d sort, %d remove", pager, sorting, chips)
+		if pager == 0 || sorting == 0 || export != 1 || chips != 1 {
+			t.Errorf("links: %d pager, %d sort, %d export, %d remove", pager, sorting, export, chips)
 		}
 		if !strings.Contains(page2, `<input type="hidden" name="sort" value="total">`) || !strings.Contains(page2, `<input type="hidden" name="dir" value="asc">`) {
 			t.Error("the filter form does not keep the sort")
@@ -585,8 +590,8 @@ func TestFiltersThatCannotWorkAreRefusedAtRegistration(t *testing.T) {
 	}
 }
 
-// The filter form of every kind, the filters applied and the notice, as
-// rendered: nothing the production CSP blocks.
+// The filter form of every kind, the filters applied, the notice and the
+// export form, as rendered: nothing the production CSP blocks.
 func TestTheFilteredListPassesTheProductionCSP(t *testing.T) {
 	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
 	if err != nil {

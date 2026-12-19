@@ -5,6 +5,10 @@
   <h2>{{.Plural .Resource}}</h2>
   <span class="count">{{.N "admin.records" .Total "count" .Total}}</span>
   <span class="spacer"></span>
+  {{if .CanExport}}<form method="POST" action="{{.ExportURL}}" class="inline">
+{{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
+    <button class="btn" type="submit">{{.T "admin.export"}}</button>
+  </form>{{end}}
   {{if .CanWrite}}<a class="btn btn-primary" href="{{.BaseURL}}/new">{{.T "admin.new"}}</a>{{end}}
 </div>
 

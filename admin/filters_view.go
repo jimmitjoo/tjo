@@ -58,7 +58,7 @@ func choiceLabel(c Choice) string {
 
 // filterScreen fills in what the list draws of its filters: the form, the
 // active filters with their remove links, the notice of what was ignored,
-// and the sort the form keeps.
+// and the export form, which posts the same query.
 func (l *listPage) filterScreen(p *Panel, ctx Context, r *Resource, cols columns) {
 	active := map[string]activeFilter{}
 	for _, a := range l.Params.Filters {
@@ -125,6 +125,13 @@ func (l *listPage) filterScreen(p *Panel, ctx Context, r *Resource, cols columns
 		l.FilterNotice = l.T("admin.filter_ignored", "filters", strings.Join(labels, ", "))
 	}
 
+	q := l.Params.values()
+	q.Del("page")
+	q.Del("per_page")
+	l.ExportURL = l.BaseURL + "/export"
+	if len(q) > 0 {
+		l.ExportURL += "?" + q.Encode()
+	}
 	if l.Params.Desc {
 		l.SortDir = "desc"
 	} else {

@@ -104,6 +104,7 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		Total:     total,
 		Pages:     pageCount(total, params.PerPage),
 		CanWrite:  !resource.ReadOnly && p.allow(ctx, Query{Action: ActionCreate, Resource: resource.slug()}) == nil,
+		CanExport: p.allow(ctx, Query{Action: ActionExport, Resource: resource.slug()}) == nil,
 		BaseURL:   p.url("r", resource.slug()),
 	}
 	page.filterScreen(p, ctx, resource, cols)

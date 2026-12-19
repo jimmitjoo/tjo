@@ -112,9 +112,10 @@ type Config struct {
 	CSRFToken func(*http.Request) string
 
 	// Location is the time zone a person filters dates in: a date filter
-	// ?f_created_at.to=2026-12-19 is up to the end of that day here. Nil is
-	// UTC. The list's cells are not converted: they are shown as the
-	// database returns them.
+	// ?f_created_at.to=2026-12-19 is up to the end of that day here, and an
+	// export is named after the day it is here. Nil is UTC. The list's
+	// cells and an export's times are not converted: they are shown as the
+	// database returns them, and exported in UTC.
 	Location *time.Location
 }
 
@@ -149,6 +150,13 @@ type Panel struct {
 
 	// location is Config.Location, never nil.
 	location *time.Location
+
+	// exports holds a token per export running: at most
+	// MaxConcurrentExports at once.
+	exports chan struct{}
+
+	// now is the clock an export's file name is dated by.
+	now func() time.Time
 }
 
 // Page is a custom screen: the half of an admin panel that is not CRUD.
@@ -211,6 +219,8 @@ func New(cfg Config) *Panel {
 
 	return &Panel{
 		location:   location,
+		exports:    make(chan struct{}, MaxConcurrentExports),
+		now:        time.Now,
 		db:         cfg.DB,
 		dialect:    database.DialectFor(cfg.Driver),
 		sqlite:     strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
@@ -325,6 +335,7 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux.HandleFunc("GET /r/{resource}/new", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}", p.handleCreate)
 	mux.HandleFunc("POST /r/{resource}/bulk", p.handleBulk)
+	mux.HandleFunc("POST /r/{resource}/export", p.handleExport)
 	mux.HandleFunc("GET /r/{resource}/{id}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}/{id}", p.handleUpdate)
 	mux.HandleFunc("POST /r/{resource}/{id}/delete", p.handleDelete)

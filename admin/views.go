@@ -230,6 +230,11 @@ type listPage struct {
 	FilterNotice string
 	SortDir      string
 
+	// CanExport shows the export form, which posts the list's query to
+	// ExportURL.
+	CanExport bool
+	ExportURL string
+
 	// Selectable: some row has a checkbox, so the bulk bar is shown, with
 	// delete when CanDelete and the actions in Bulk.
 	Selectable bool
