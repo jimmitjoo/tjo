@@ -181,12 +181,9 @@ func (p *Panel) handleForm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		record, err = p.find(ctx, resource, id)
-		if err != nil {
-			p.fail(w, err)
-			return
-		}
-		if record == nil {
+		var found bool
+		record, id, found = p.lookup(ctx, resource, id)
+		if !found {
 			p.deny(w, nil)
 			return
 		}
@@ -278,14 +275,8 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := r.PathValue("id")
-
-	existing, err := p.find(ctx, resource, id)
-	if err != nil {
-		p.fail(w, err)
-		return
-	}
-	if existing == nil {
+	existing, id, found := p.lookup(ctx, resource, r.PathValue("id"))
+	if !found {
 		p.deny(w, nil)
 		return
 	}
@@ -340,14 +331,8 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := r.PathValue("id")
-
-	existing, err := p.find(ctx, resource, id)
-	if err != nil {
-		p.fail(w, err)
-		return
-	}
-	if existing == nil {
+	existing, id, found := p.lookup(ctx, resource, r.PathValue("id"))
+	if !found {
 		p.deny(w, nil)
 		return
 	}

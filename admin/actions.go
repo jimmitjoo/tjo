@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 
 	"github.com/jimmitjoo/tjo/database"
@@ -240,13 +239,8 @@ func (p *Panel) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := r.PathValue("id")
-	record, err := p.find(ctx, resource, id)
-	if err != nil {
-		p.fail(w, err)
-		return
-	}
-	if record == nil {
+	record, id, found := p.lookup(ctx, resource, r.PathValue("id"))
+	if !found {
 		p.deny(w, nil)
 		return
 	}
@@ -264,7 +258,7 @@ func (p *Panel) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = action.Run(ctx, id, record)
+	err := action.Run(ctx, id, record)
 	p.record(ctx, RunAction(action.Name), resource, id, actionResult(err))
 	if err != nil {
 		logActionError(ctx, resource, action.Name, id, err)
@@ -319,24 +313,27 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The body only, as for every other form the panel reads.
+	// The body only, as for every other form the panel reads. The form can
+	// only offer a page's worth, so more than that is not a person clicking
+	// checkboxes, and is refused before anything is looked up.
 	name := r.PostForm.Get("action")
-	var ids []string
+	var posted []string
+	seen := map[string]bool{}
 	for _, id := range r.PostForm["ids"] {
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		posted = append(posted, id)
+		if len(posted) > MaxPerPage {
+			p.deny(w, nil)
+			return
 		}
 	}
 
 	list := p.url("r", resource.slug())
-	if len(ids) == 0 {
+	if len(posted) == 0 {
 		http.Redirect(w, r, list, http.StatusSeeOther)
-		return
-	}
-	if len(ids) > MaxPerPage {
-		// The form can only offer a page's worth, so more than that is not a
-		// person clicking checkboxes.
-		p.deny(w, nil)
 		return
 	}
 
@@ -365,21 +362,28 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	records := make([]map[string]any, 0, len(ids))
-	for _, id := range ids {
-		existing, err := p.find(ctx, resource, id)
-		if err != nil {
-			p.fail(w, err)
-			return
-		}
-		if existing == nil {
+	// From here on each record is its key as the database holds it, once
+	// however it was spelt: "2" and "02" are one record, run once.
+	var (
+		ids     = make([]string, 0, len(posted))
+		records = make([]map[string]any, 0, len(posted))
+		keys    = map[string]bool{}
+	)
+	for _, id := range posted {
+		existing, key, found := p.lookup(ctx, resource, id)
+		if !found {
 			p.deny(w, nil)
 			return
 		}
+		if keys[key] {
+			continue
+		}
+		keys[key] = true
 		if err := p.allow(ctx, Query{Action: permission, Resource: resource.slug(), Record: existing}); err != nil {
 			p.deny(w, err)
 			return
 		}
+		ids = append(ids, key)
 		records = append(records, existing)
 	}
 

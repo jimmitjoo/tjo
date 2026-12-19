@@ -61,20 +61,23 @@ func (c columns) search(r *Resource) []Field {
 	return c.fields(r.SearchFields())
 }
 
-// auditMeta reports whether key, in an entry of action with n changes, is
-// one the panel itself writes there and not a column: an action's result,
-// a bulk delete's mark, and the name an update by a bulk action recorded
-// before bulk actions were entries of their own. Each only on the entries
-// that carry it, and alone there, so a column that happens to share its
-// name is not shown past its permission on any other entry.
-func auditMeta(action Action, key string, n int) bool {
+// auditMeta reports whether key, with value, in an entry of action with n
+// changes, is one the panel itself writes there and not a column: an
+// action's result, a bulk delete's mark, and the name an update by a bulk
+// action recorded before bulk actions were entries of their own. Each only
+// on the entries that carry it, alone there and in the shape the panel
+// writes it ("ok" or "failed", true, a name), where a column's change is an
+// old and a new value: a column that happens to share its name is not shown
+// past its permission.
+func auditMeta(action Action, key string, value any, n int) bool {
 	switch {
 	case strings.HasPrefix(string(action), "run:"):
-		return key == "result"
+		return key == "result" && (value == "ok" || value == "failed")
 	case action == ActionDelete:
-		return key == "bulk" && n == 1
+		return key == "bulk" && n == 1 && value == true
 	case action == ActionUpdate:
-		return key == "bulk_action" && n == 1
+		_, name := value.(string)
+		return key == "bulk_action" && n == 1 && name
 	}
 	return false
 }
@@ -85,8 +88,8 @@ func auditMeta(action Action, key string, n int) bool {
 func readableHistory(entries []Entry, cols columns) []Entry {
 	for i := range entries {
 		n := len(entries[i].Changes)
-		for column := range entries[i].Changes {
-			if !cols.read[column] && !auditMeta(entries[i].Action, column, n) {
+		for column, value := range entries[i].Changes {
+			if !cols.read[column] && !auditMeta(entries[i].Action, column, value, n) {
 				delete(entries[i].Changes, column)
 			}
 		}

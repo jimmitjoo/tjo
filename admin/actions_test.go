@@ -848,8 +848,10 @@ func TestTheHistoryKeepsOnlyItsOwnKeys(t *testing.T) {
 		{Action: ActionUpdate, Changes: map[string]any{"bulk_action": []any{"a", "b"}, "title": []any{"a", "b"}}},
 		{Action: ActionDelete, Changes: map[string]any{"bulk": true}},
 		{Action: ActionDelete, Changes: map[string]any{"bulk": "x", "title": "y"}},
+		{Action: RunAction("refund"), Changes: map[string]any{"result": "ok", "note": "ok"}},
+		{Action: ActionUpdate, Changes: map[string]any{"bulk_action": "publish", "title": []any{"a", "b"}}},
 	}, cols)
-	want := []string{"result", "title", "bulk_action", "title", "bulk", "title"}
+	want := []string{"result", "title", "bulk_action", "title", "bulk", "title", "result", "title"}
 	for i, e := range entries {
 		var keys []string
 		for k := range e.Changes {
@@ -857,6 +859,217 @@ func TestTheHistoryKeepsOnlyItsOwnKeys(t *testing.T) {
 		}
 		if len(keys) != 1 || keys[0] != want[i] {
 			t.Errorf("entry %d (%s) keeps %v, want [%s]", i, e.Action, keys, want[i])
+		}
+	}
+}
+
+// Another spelling of a key the database reads as the same one ("02", " 2",
+// "+2") is the same record: a bulk runs it once, and every entry the panel
+// writes for it, from an action, an update or a delete, is filed under the
+// record's own key, where its history looks.
+func TestAnIDIsTheRecordsOwnKey(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		h := panel.Handler("/admin")
+
+		res := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"2", "02", "+2", " 2"}})
+		if res.Code != http.StatusSeeOther || !strings.Contains(res.Header().Get("Location"), "ok=1&") {
+			t.Errorf("a bulk of one record under four spellings = %d %s, want ok=1", res.Code, res.Header().Get("Location"))
+		}
+		if got := featured.got(); len(got) != 1 || got[0] != "2" {
+			t.Fatalf("Run got %q, want [2] once", got)
+		}
+
+		res = post(t, h, "/r/articles/02/run/feature", nil)
+		if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/admin/r/articles/2?ran=feature" {
+			t.Errorf("/r/articles/02/run/feature = %d %q, want a 303 to the record's own key", res.Code, res.Header().Get("Location"))
+		}
+		if got := featured.got(); len(got) != 2 || got[1] != "2" {
+			t.Errorf("Run got %q, want the second run for id 2", got)
+		}
+		if n := len(runEntries(t, panel, "2")); n != 2 {
+			t.Errorf("article 2's history has %d run entries, want 2", n)
+		}
+		if n := len(runEntries(t, panel, "02")); n != 0 {
+			t.Errorf("%d run entries are filed under 02", n)
+		}
+
+		if code := post(t, h, "/r/articles/03", url.Values{"title": {"Renamed"}}).Code; code != http.StatusSeeOther {
+			t.Fatalf("update of 03 = %d", code)
+		}
+		if code := post(t, h, "/r/articles/+3/delete", nil).Code; code != http.StatusSeeOther {
+			t.Fatalf("delete of +3 = %d", code)
+		}
+		entries, err := panel.Audit().For(context.Background(), "articles", "3", 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var actions []Action
+		for _, e := range entries {
+			actions = append(actions, e.Action)
+		}
+		if len(actions) != 2 {
+			t.Errorf("article 3's history has %v, want its update and its delete", actions)
+		}
+	})
+}
+
+// A key the database cannot read as one (a word for an integer key, on
+// PostgreSQL) is a record that does not exist: 404, and none of the
+// database's words.
+func TestAKeyTheDatabaseCannotReadIs404(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		h := panel.Handler("/admin")
+		for _, res := range []*httptest.ResponseRecorder{
+			post(t, h, "/r/articles/abc/run/feature", nil),
+			post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"abc"}}),
+			post(t, h, "/r/articles/bulk", url.Values{"action": {"delete"}, "ids": {"abc"}}),
+			get(t, h, "/r/articles/abc"),
+			post(t, h, "/r/articles/abc", url.Values{"title": {"x"}}),
+			post(t, h, "/r/articles/abc/delete", nil),
+		} {
+			if res.Code != http.StatusNotFound || strings.TrimSpace(res.Body.String()) != "404 page not found" {
+				t.Errorf("an unreadable key = %d %q, want a plain 404", res.Code, strings.TrimSpace(res.Body.String()))
+			}
+		}
+		if got := featured.got(); len(got) != 0 {
+			t.Errorf("Run got %q", got)
+		}
+	})
+}
+
+// A BulkAction that fails counts every row as failed, and audits each one
+// as failed.
+func TestAFailedBulkActionIsCountedAndAuditedAsFailed(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles",
+			BulkActions: []BulkAction{{Name: "publish", Run: func(Context, []string) error { return errors.New("index down") }}}},
+			Resource{Model: Author{}, Table: "authors"})
+		if err := panel.Audit().Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		res := post(t, panel.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"publish"}, "ids": {"1", "2"}})
+		if loc := res.Header().Get("Location"); !strings.Contains(loc, "failed=2") || !strings.Contains(loc, "ok=0") {
+			t.Errorf("a failed bulk action redirects to %q, want ok=0 and failed=2", loc)
+		}
+		for _, id := range []string{"1", "2"} {
+			entries := runEntries(t, panel, id)
+			if len(entries) != 1 || entries[0].Changes["result"] != "failed" {
+				t.Errorf("article %s's run entries = %v, want one failed", id, entries)
+			}
+		}
+	})
+}
+
+// The bulk form is read from the body: an action or ids in the URL are not
+// the form, whoever's link it is.
+func TestBulkReadsOnlyTheBody(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		h := panel.Handler("/admin")
+		if code := post(t, h, "/r/articles/bulk?action=feature", url.Values{"ids": {"2"}}).Code; code != http.StatusNotFound {
+			t.Errorf("an action in the URL = %d, want 404", code)
+		}
+		post(t, h, "/r/articles/bulk?ids=3", url.Values{"action": {"feature"}, "ids": {"2"}})
+		if got := featured.got(); len(got) != 1 || got[0] != "2" {
+			t.Errorf("Run got %q, want only the body's 2", got)
+		}
+	})
+}
+
+// More than a page of distinct ids is refused before any of them is looked
+// up or authorized; the same id posted more often than that is one id.
+func TestBulkRefusesMoreThanAPageBeforeAnyWork(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		var asked sync.Map
+		counting := AuthorizerFunc(func(_ Context, q Query) error {
+			if q.Record != nil {
+				asked.Store(display(q.Record["id"]), true)
+			}
+			return nil
+		})
+		panel, featured, _ := actionPanel(t, db, driver, counting, false, nil)
+		h := panel.Handler("/admin")
+
+		many := make([]string, 0, MaxPerPage+1)
+		for i := 1; i <= MaxPerPage+1; i++ {
+			many = append(many, fmt.Sprint(i))
+		}
+		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": many}).Code; code != http.StatusNotFound {
+			t.Errorf("%d ids = %d, want 404", len(many), code)
+		}
+		asked.Range(func(k, _ any) bool {
+			t.Errorf("record %v was authorized for a bulk of too many ids", k)
+			return true
+		})
+
+		same := make([]string, MaxPerPage+1)
+		for i := range same {
+			same[i] = "2"
+		}
+		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": same}).Code; code != http.StatusSeeOther {
+			t.Errorf("one id %d times = %d, want it run once", len(same), code)
+		}
+		if got := featured.got(); len(got) != 1 {
+			t.Errorf("Run got %q, want one run", got)
+		}
+	})
+}
+
+// The bulk bar draws a Danger row action as one.
+func TestTheBulkBarDrawsDanger(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		if driver != "sqlite" {
+			t.Skip("the markup is the same on every database")
+		}
+		seed(t, db, driver)
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles",
+			RowActions: []RowAction{{Name: "scrap", Label: "Scrap", Danger: true, Bulk: true,
+				Run: func(Context, string, map[string]any) error { return nil }}}},
+			Resource{Model: Author{}, Table: "authors"})
+		body := get(t, panel.Handler("/admin"), "/r/articles").Body.String()
+		if !strings.Contains(body, `btn-danger" type="submit" name="action" value="scrap"`) {
+			t.Errorf("the bulk bar's Scrap is not drawn as a danger:\n%s", body)
+		}
+	})
+}
+
+// ?ran= is for the record it ran on: the create screen says nothing.
+func TestTheCreateScreenReportsNoRun(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		if driver != "sqlite" {
+			t.Skip("no database question")
+		}
+		seed(t, db, driver)
+		panel, _, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		if body := get(t, panel.Handler("/admin"), "/r/articles/new?ran=feature").Body.String(); strings.Contains(body, "Feature: done.") {
+			t.Error("the create screen reports a run")
+		}
+	})
+}
+
+// A history key is the panel's own only in the shape the panel writes it:
+// a column of that name, refused to the reader, is still refused.
+func TestTheHistoryKeepsOnlyItsOwnShapes(t *testing.T) {
+	cols := columns{read: map[string]bool{"title": true}}
+	entries := readableHistory([]Entry{
+		{Action: ActionUpdate, Changes: map[string]any{"bulk_action": []any{"secret-old", "secret-new"}}},
+		{Action: ActionDelete, Changes: map[string]any{"bulk": []any{"secret-old", nil}}},
+		{Action: ActionDelete, Changes: map[string]any{"bulk": false}},
+		{Action: RunAction("x"), Changes: map[string]any{"result": []any{"secret-old", "secret-new"}}},
+		{Action: RunAction("x"), Changes: map[string]any{"result": "secret"}},
+	}, cols)
+	for i, e := range entries {
+		if len(e.Changes) != 0 {
+			t.Errorf("entry %d (%s) shows a refused column: %s", i, e.Action, e.Summary())
 		}
 	}
 }

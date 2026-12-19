@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -222,6 +223,35 @@ func (p *Panel) find(ctx context.Context, r *Resource, id string) (map[string]an
 		return nil, err
 	}
 	return rows[0], nil
+}
+
+// lookup finds the record id names, with its key as the database holds it.
+//
+// A database finds a record under more than one spelling of its key ("02",
+// " 2" and "+2" are 2 to an integer column, and MySQL reads "2abc" as 2), so
+// what the panel does to the record afterwards uses key, never id: the audit
+// trail files the entry where the record's history looks, a redirect goes to
+// the record's own URL, and a bulk that selected one record twice runs it
+// once.
+//
+// ok is false for no such record, and for an id the database could not
+// read as a key at all ("abc" for an integer key on PostgreSQL), which is a
+// record that does not exist too: the database's error is logged and never
+// shown.
+func (p *Panel) lookup(ctx context.Context, r *Resource, id string) (record map[string]any, key string, ok bool) {
+	record, err := p.find(ctx, r, id)
+	if err != nil {
+		slog.WarnContext(ctx, "admin: a record could not be read, answered as not found", "resource", r.slug(), "error", err)
+		return nil, "", false
+	}
+	if record == nil {
+		return nil, "", false
+	}
+	key = id
+	if v, present := record[r.key()]; present && v != nil {
+		key = display(v)
+	}
+	return record, key, true
 }
 
 // scanRows turns a result set into maps, which is what a panel that does not

@@ -308,6 +308,16 @@ admin.Resource{
 Every selected record is authorized individually before a bulk action runs:
 see [Row and bulk actions](#row-and-bulk-actions).
 
+**A record is its key as the database holds it.** A database finds a row
+under more than one spelling of its key (`02`, ` 2` and `+2` are 2 to an
+integer column, and MySQL reads `2abc` as 2), so once the panel has found the
+record it uses the record's own key: the edit screen and its history, an
+update's and a delete's audit entry, an action's `Run`, its entry and its
+redirect, and a bulk's ids, where two spellings of one record are one id. A
+key the database cannot read as one (`abc` for an integer key on
+PostgreSQL) is a record that does not exist: 404, with the database's error
+logged and not shown.
+
 ### Relations
 
 A **belongs-to** column (`belongsTo=table.key:label`, or `Field.Relation`)
@@ -522,15 +532,18 @@ other form the panel posts:
 **Only a `Problem`'s text is ever shown.** `admin.Problem("This order has
 already been refunded")` is shown as written. Any other error, wrapped or not,
 is shown as "{label} did not work. The reason is in the server's log." and
-logged with `slog` (the resource, the action, the id and the error): an
-error can carry a query, a provider's answer or another customer's data. No
+logged with `slog` (the resource, the action, the record's key and the
+error): an error can carry a query, a provider's answer or another
+customer's data. No
 error text, a `Problem`'s included, goes into a URL. Someone who may run the
 action but not view the record gets the text alone, not the record's screen.
 
 ### Bulk
 
-`POST {mount}/r/{resource}/bulk` with `action=<name>` and the selected `ids`
-(at most `MaxPerPage`, each once however often it is posted):
+`POST {mount}/r/{resource}/bulk` with `action=<name>` and the selected `ids`,
+read from the body only (at most `MaxPerPage` different ids, refused with 404
+before any is looked up; each record once however often, and however it is
+spelt, it is posted):
 
 - **Every selected record is authorized before anything runs.** One refused
   id, anywhere in the selection, is 403 and nothing runs; an id that does not

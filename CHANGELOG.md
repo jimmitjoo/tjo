@@ -326,6 +326,15 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Admin: a record is its key as the database holds it (#172)**: a
+  database finds a row under other spellings of its key (`02`, ` 2`, `+2`,
+  and `2abc` on MySQL), and the panel used the URL's spelling after finding
+  it, so an update, a delete or an action through `/r/articles/02` was
+  audited under `02`, missing from the record's history, and a bulk that
+  posted one record under four spellings ran it four times. Everything after
+  the lookup now uses the record's own key. A key the database cannot read as
+  one (`abc` for an integer key on PostgreSQL) is 404 instead of a 500 with
+  the database's error text.
 - **SMTP mail is sent from `MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME` (#272)**:
   the email module filled a message's empty `From` and `FromName` from the
   defaults only on the API drivers (mailgun, sparkpost, sendgrid). Over SMTP,
