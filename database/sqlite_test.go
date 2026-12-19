@@ -3,50 +3,45 @@ package database
 import (
 	"context"
 	"database/sql"
-	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "modernc.org/sqlite"
 )
 
-func TestSQLiteIntegration(t *testing.T) {
-	// A file of this run's own: a fixed /tmp/test_tjo.db was shared by every
-	// run on the machine, and two at once counted each other's seeded rows.
-	tmpFile := filepath.Join(t.TempDir(), "test_tjo.db")
+// healthNames is the DatabaseType the health checker reports for each kind.
+var healthNames = map[testdb.Kind]string{
+	testdb.KindSQLite:   "SQLite",
+	testdb.KindPostgres: "PostgreSQL",
+	testdb.KindMySQL:    "MySQL",
+}
 
-	t.Run("SQLite connection", func(t *testing.T) {
-		db, err := sql.Open("sqlite", tmpFile)
-		require.NoError(t, err)
-		defer db.Close()
-
-		err = db.Ping()
-		require.NoError(t, err)
+// The query builder, the health checker and the seeder on every engine, each
+// in a database of the test's own: a fixed /tmp/test_tjo.db was shared by
+// every run on the machine, and two at once counted each other's seeded rows
+// (#283).
+func TestIntegrationOnEveryDatabase(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		integrationOn(t, e.Kind, e.Open(t))
 	})
+}
 
-	t.Run("SQLite with query builder", func(t *testing.T) {
-		db, err := sql.Open("sqlite", tmpFile)
-		require.NoError(t, err)
-		defer db.Close()
-
-		// Create a test table and clear any existing data
-		_, err = db.Exec(`DROP TABLE IF EXISTS users`)
-		require.NoError(t, err)
-
-		_, err = db.Exec(`
+func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
+	t.Run("query builder", func(t *testing.T) {
+		_, err := db.Exec(`
 			CREATE TABLE users (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				id ` + autoID(kind) + `,
 				name TEXT NOT NULL,
 				email TEXT NOT NULL,
 				age INTEGER,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 			)
 		`)
 		require.NoError(t, err)
 
-		qb := NewQueryBuilder(db)
+		qb := NewQueryBuilder(db).WithDialect(qbDialect(kind))
 
 		// Test insert, through InsertGetID: the PostgreSQL drivers do not
 		// implement LastInsertId.
@@ -110,11 +105,10 @@ func TestSQLiteIntegration(t *testing.T) {
 		assert.Equal(t, int64(1), rowsAffected)
 	})
 
-	t.Run("SQLite with health checker", func(t *testing.T) {
-		db, err := sql.Open("sqlite", tmpFile)
-		require.NoError(t, err)
-		defer db.Close()
-
+	t.Run("health checker", func(t *testing.T) {
+		if kind == testdb.KindMySQL {
+			t.Skip("SELECT version() answers on MySQL too, so the checker reports PostgreSQL (issue to file)")
+		}
 		hc := NewHealthChecker(db, 5*time.Second)
 
 		ctx := context.Background()
@@ -122,26 +116,24 @@ func TestSQLiteIntegration(t *testing.T) {
 
 		assert.Equal(t, "healthy", status.Status)
 		assert.Empty(t, status.Errors)
-		assert.Equal(t, "SQLite", status.DatabaseType)
+		assert.Equal(t, healthNames[kind], status.DatabaseType)
 		assert.NotEmpty(t, status.Version)
 		assert.Equal(t, "passed", status.Checks["ping"])
 		assert.Equal(t, "passed", status.Checks["query_execution"])
 		assert.Equal(t, "passed", status.Checks["database_info"])
 	})
 
-	t.Run("SQLite with seeder", func(t *testing.T) {
-		db, err := sql.Open("sqlite", tmpFile)
-		require.NoError(t, err)
-		defer db.Close()
-
-		// Create a test table
-		_, err = db.Exec(`
-			CREATE TABLE IF NOT EXISTS test_products (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
+	t.Run("seeder", func(t *testing.T) {
+		if kind == testdb.KindPostgres {
+			t.Skip("BulkInsert writes ? placeholders, which PostgreSQL refuses (issue to file)")
+		}
+		_, err := db.Exec(`
+			CREATE TABLE test_products (
+				id ` + autoID(kind) + `,
 				name TEXT NOT NULL,
 				price DECIMAL(10,2),
 				category TEXT,
-				in_stock BOOLEAN DEFAULT 1
+				in_stock BOOLEAN DEFAULT TRUE
 			)
 		`)
 		require.NoError(t, err)
@@ -188,83 +180,85 @@ func TestSQLiteIntegration(t *testing.T) {
 		assert.Equal(t, 8, count) // 3 manual + 5 generated
 	})
 
-	t.Run("SQLite in-memory database", func(t *testing.T) {
-		db, err := sql.Open("sqlite", ":memory:")
-		require.NoError(t, err)
-		defer db.Close()
+}
 
-		// Create test table
-		_, err = db.Exec(`
-			CREATE TABLE memory_test (
-				id INTEGER PRIMARY KEY,
-				data TEXT
-			)
-		`)
-		require.NoError(t, err)
+func TestSQLiteInMemory(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer db.Close()
 
-		qb := NewQueryBuilder(db)
+	// Create test table
+	_, err = db.Exec(`
+		CREATE TABLE memory_test (
+			id INTEGER PRIMARY KEY,
+			data TEXT
+		)
+	`)
+	require.NoError(t, err)
 
-		// Test insert and select
-		_, err = qb.Table("memory_test").
-			Insert(context.Background(), map[string]interface{}{
-				"data": "test data",
-			})
-		require.NoError(t, err)
+	qb := NewQueryBuilder(db)
 
-		rows, err := qb.Table("memory_test").Get(context.Background())
-		require.NoError(t, err)
-		defer rows.Close()
+	// Test insert and select
+	_, err = qb.Table("memory_test").
+		Insert(context.Background(), map[string]interface{}{
+			"data": "test data",
+		})
+	require.NoError(t, err)
 
-		var results []map[string]interface{}
-		columns, err := rows.Columns()
-		require.NoError(t, err)
+	rows, err := qb.Table("memory_test").Get(context.Background())
+	require.NoError(t, err)
+	defer rows.Close()
 
-		for rows.Next() {
-			result := make(map[string]interface{})
-			values := make([]interface{}, len(columns))
-			pointers := make([]interface{}, len(columns))
-			for i := range values {
-				pointers[i] = &values[i]
-			}
+	var results []map[string]interface{}
+	columns, err := rows.Columns()
+	require.NoError(t, err)
 
-			err = rows.Scan(pointers...)
-			require.NoError(t, err)
-
-			for i, col := range columns {
-				result[col] = values[i]
-			}
-			results = append(results, result)
+	for rows.Next() {
+		result := make(map[string]interface{})
+		values := make([]interface{}, len(columns))
+		pointers := make([]interface{}, len(columns))
+		for i := range values {
+			pointers[i] = &values[i]
 		}
 
-		assert.Len(t, results, 1)
-		dataValue := results[0]["data"]
-		var data string
-		if b, ok := dataValue.([]byte); ok {
-			data = string(b)
-		} else if s, ok := dataValue.(string); ok {
-			data = s
+		err = rows.Scan(pointers...)
+		require.NoError(t, err)
+
+		for i, col := range columns {
+			result[col] = values[i]
 		}
-		assert.Equal(t, "test data", data)
+		results = append(results, result)
+	}
 
-		// Test health check on in-memory DB
-		hc := NewHealthChecker(db, 5*time.Second)
-		ctx := context.Background()
-		status := hc.Check(ctx)
+	assert.Len(t, results, 1)
+	dataValue := results[0]["data"]
+	var data string
+	if b, ok := dataValue.([]byte); ok {
+		data = string(b)
+	} else if s, ok := dataValue.(string); ok {
+		data = s
+	}
+	assert.Equal(t, "test data", data)
 
-		assert.Equal(t, "healthy", status.Status)
-		assert.Equal(t, "SQLite", status.DatabaseType)
+	// Test health check on in-memory DB
+	hc := NewHealthChecker(db, 5*time.Second)
+	ctx := context.Background()
+	status := hc.Check(ctx)
+
+	assert.Equal(t, "healthy", status.Status)
+	assert.Equal(t, "SQLite", status.DatabaseType)
+}
+
+// modernc.org/sqlite defaults to a 0ms busy timeout, so concurrent writers
+// across pooled connections immediately fail with SQLITE_BUSY unless WAL and
+// a busy timeout pragma are configured, as testdb configures them.
+func TestConnectionPoolingOnEveryDatabase(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		poolingOn(t, e.Kind, e.Open(t))
 	})
 }
 
-func TestSQLiteConnectionPooling(t *testing.T) {
-	tmpFile := t.TempDir() + "/pool.db"
-
-	// modernc.org/sqlite defaults to a 0ms busy timeout, so concurrent writers
-	// across pooled connections immediately fail with SQLITE_BUSY unless WAL
-	// and a busy timeout pragma are configured.
-	db, err := sql.Open("sqlite", tmpFile+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
-	require.NoError(t, err)
-	defer db.Close()
+func poolingOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
 
 	// Configure connection pool
 	db.SetMaxOpenConns(10)
@@ -280,14 +274,14 @@ func TestSQLiteConnectionPooling(t *testing.T) {
 		assert.LessOrEqual(t, stats.UtilizationPercent, 100.0)
 	})
 
-	t.Run("concurrent SQLite operations", func(t *testing.T) {
+	t.Run("concurrent operations", func(t *testing.T) {
 		// Create test table
 		_, err := db.Exec(`
-			CREATE TABLE IF NOT EXISTS concurrent_test (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
+			CREATE TABLE concurrent_test (
+				id ` + autoID(kind) + `,
 				thread_id INTEGER,
 				data TEXT,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 			)
 		`)
 		require.NoError(t, err)
@@ -296,7 +290,7 @@ func TestSQLiteConnectionPooling(t *testing.T) {
 		done := make(chan bool, 5)
 		for i := 0; i < 5; i++ {
 			go func(threadID int) {
-				qb := NewQueryBuilder(db)
+				qb := NewQueryBuilder(db).WithDialect(qbDialect(kind))
 				_, err := qb.Table("concurrent_test").
 					Insert(context.Background(), map[string]interface{}{
 						"thread_id": threadID,

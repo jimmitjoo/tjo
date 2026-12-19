@@ -4,65 +4,58 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/internal/testdb"
-	_ "modernc.org/sqlite"
 )
 
-// containsDatabases runs fn on SQLite and, when their DSNs are set, on
-// PostgreSQL, MySQL and MariaDB, with a table of four names in it.
+// qbDialect is the placeholder dialect for the engine's database.
+func qbDialect(k testdb.Kind) Dialect {
+	if k == testdb.KindPostgres {
+		return DialectDollar
+	}
+	return DialectQuestion
+}
+
+// autoID is an auto-numbered primary key in the engine's spelling.
+func autoID(k testdb.Kind) string {
+	switch k {
+	case testdb.KindPostgres:
+		return "SERIAL PRIMARY KEY"
+	case testdb.KindMySQL:
+		return "INT AUTO_INCREMENT PRIMARY KEY"
+	}
+	return "INTEGER PRIMARY KEY AUTOINCREMENT"
+}
+
+// containsDatabases runs fn on every engine testdb.ForEach gives, with a
+// table of four names in it.
 func containsDatabases(t *testing.T, fn func(t *testing.T, db *sql.DB, dialect Dialect)) {
 	t.Helper()
-	cases := []struct{ name, env, driver string }{
-		{"sqlite", "", "sqlite"},
-		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx"},
-		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql"},
-		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			var db *sql.DB
-			if c.env == "" {
-				var err error
-				if db, err = sql.Open(c.driver, filepath.Join(t.TempDir(), "contains.db")); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { db.Close() })
-			} else {
-				dsn := os.Getenv(c.env)
-				if dsn == "" {
-					t.Skip(c.env + " is not set")
-				}
-				db = testdb.Open(t, c.driver, dsn)
-			}
-			if _, err := db.Exec(`CREATE TABLE tjo_qb_contains (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, note VARCHAR(100) NOT NULL, kept INT NOT NULL)`); err != nil {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db := e.Open(t)
+		if _, err := db.Exec(`CREATE TABLE tjo_qb_contains (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, note VARCHAR(100) NOT NULL, kept INT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		dialect := qbDialect(e.Kind)
+		for _, r := range []struct {
+			id         int
+			name, note string
+			kept       int
+		}{
+			{1, "Ada Lovelace", "first programmer", 1},
+			{2, "Grace Hopper", "100% compiler", 1},
+			{3, "Alan Turing", "under_score", 0},
+			{4, "Edsger Dijkstra", "shortest! path", 1},
+		} {
+			if _, err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_contains").Insert(context.Background(),
+				map[string]any{"id": r.id, "name": r.name, "note": r.note, "kept": r.kept}); err != nil {
 				t.Fatal(err)
 			}
-			dialect := DialectFor(c.name)
-			for _, r := range []struct {
-				id         int
-				name, note string
-				kept       int
-			}{
-				{1, "Ada Lovelace", "first programmer", 1},
-				{2, "Grace Hopper", "100% compiler", 1},
-				{3, "Alan Turing", "under_score", 0},
-				{4, "Edsger Dijkstra", "shortest! path", 1},
-			} {
-				if _, err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_contains").Insert(context.Background(),
-					map[string]any{"id": r.id, "name": r.name, "note": r.note, "kept": r.kept}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			fn(t, db, dialect)
-		})
-	}
+		}
+		fn(t, db, dialect)
+	})
 }
 
 func containsIDs(t *testing.T, qb *QueryBuilder) []int {
