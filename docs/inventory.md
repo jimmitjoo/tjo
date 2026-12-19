@@ -156,7 +156,7 @@ A payment webhook then does all of it in one transaction:
 tx, _ := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 defer tx.Rollback()
 if err := orders.Transition(ctx, tx, orderID, Pending, Paid); err != nil {
-	return err // statemachine.ErrIllegal, statemachine.ErrStale, or a guard's error
+	return err // statemachine.ErrIllegal, statemachine.ErrStale, statemachine.ErrConflict, or a guard's error
 }
 if err := store.CommitTx(ctx, tx, orderID); err != nil {
 	return err
@@ -169,8 +169,16 @@ return tx.Commit()
 - **Concurrent transitions:** the write is
   `UPDATE orders SET state = to WHERE id = ? AND state = from`, so two
   deliveries of the same webhook cannot both move the order. The second
-  gets `statemachine.ErrStale`, which a webhook handler can treat as already
-  done.
+  gets `statemachine.ErrStale` (which a webhook handler can treat as already
+  done), or `statemachine.ErrConflict` (wrapping the driver error) when the
+  transaction read before writing and the database aborted the write
+  (MariaDB 11 `Error 1020` under `REPEATABLE READ`, SQLite `SQLITE_BUSY` on
+  a deferred transaction, or a deadlock/serialization failure). On
+  `ErrConflict`, roll the transaction back, re-read the row, and retry
+  (unlike `ErrStale`, another column or row may have caused the conflict).
+  For transactions that read before calling `Transition`, use
+  `sql.LevelReadCommitted` on MySQL/MariaDB and `_txlock=immediate` on
+  SQLite.
 - **History:** each transition is recorded in `tjo_state_history`
   (entity, ID, from, to, Unix milliseconds) in the same transaction.
 - **Self-transitions** (`Paid: {Paid}`) are refused when the machine is
