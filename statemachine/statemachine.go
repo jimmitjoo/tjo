@@ -97,8 +97,15 @@ func New[S ~string](cfg Config, edges map[S][]S) *Machine[S] {
 	return m
 }
 
-// SetClock sets the clock the history is stamped with.
-func (m *Machine[S]) SetClock(now func() time.Time) { m.now = now }
+// SetClock sets the clock the history is stamped with. Nil is time.Now, as
+// an application's Clock is outside tests, so SetClock(app.Clock) is safe in
+// production (#316).
+func (m *Machine[S]) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	m.now = now
+}
 
 // Guard adds a check that must pass for from -> to.
 func (m *Machine[S]) Guard(from, to S, fn Func[S]) {

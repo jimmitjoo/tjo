@@ -476,6 +476,16 @@ major version is 0, breaking changes may land in a minor release.
   answer and its `Retry-After`; `Retryable()` is true for 429 and 5xx. The
   API key is never in the error. Mailgun and SparkPost already returned an
   error and behave as before.
+- **`SetClock(app.Clock)` no longer panics in production, and a panic in an
+  inventory transaction rolls it back (#316)**: `docs/inventory.md` wires the
+  store with `store.SetClock(app.Clock)`, and an application's `Clock` is nil
+  outside tjotest. `inventory.Store` and `statemachine.Machine` stored the nil
+  and panicked at the first reservation, sweep or transition, so the
+  documented wiring passed every test and failed in production. Nil now means
+  `time.Now` in both. The inventory store's transactions also roll back when
+  the work panics: before, the HTTP recoverer caught the panic and the
+  connection and its row locks stayed held, for a background sweep until the
+  process ended.
 - **The saas starter can create a team (#307)**: the dashboard linked to
   `/teams/new`, which no route served, so a new saas app had no way to create
   a team and every team, settings and billing page was out of reach. A
