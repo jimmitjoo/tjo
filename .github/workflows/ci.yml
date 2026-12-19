@@ -389,7 +389,8 @@ jobs:
       - name: Authenticated SaaS user reaches /teams/new
         if: matrix.template == 'saas'
         working-directory: ${{ runner.temp }}/demo
-        run: "$GITHUB_WORKSPACE/.github/scripts/saas-auth-smoke.sh"
+        run: |
+          "$GITHUB_WORKSPACE/.github/scripts/saas-auth-smoke.sh"
 
       # The generated register handler once stored its errors under a session
       # key nothing read, so a failed sign-up came back blank (#147). This
