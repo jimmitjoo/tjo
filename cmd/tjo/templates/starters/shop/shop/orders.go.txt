@@ -919,7 +919,20 @@ func (s *Shop) IssueRefund(ctx context.Context, pid string) (made bool, err erro
 	if s.Payments == nil || o.PaymentIntentID == "" {
 		return false, ErrOrderState
 	}
-	if o.RefundAttempt == 0 {
+	// Claim an attempt when there is none, and when the current one has no
+	// refund under its key: a click that claimed it stopped before asking
+	// for the refund (its request cancelled, the database gone, a restart),
+	// and the click that makes the refund now is the one that made it.
+	// Concurrent clicks still compare and set, so one of them claims.
+	claim := o.RefundAttempt == 0
+	if !claim {
+		asked, err := s.attemptRefunded(ctx, o)
+		if err != nil {
+			return false, err
+		}
+		claim = !asked
+	}
+	if claim {
 		if o, made, err = s.claimRefundAttempt(ctx, o); err != nil {
 			return false, err
 		}
@@ -961,7 +974,8 @@ func (s *Shop) refund(ctx context.Context, o *Order) (*payments.Refund, error) {
 }
 
 // attemptRefunded reports whether a refund was asked for with o's current
-// refund attempt's key.
+// refund attempt's key: the Manager stores the refund before it asks the
+// provider, so a refund under way is found too.
 func (s *Shop) attemptRefunded(ctx context.Context, o *Order) (bool, error) {
 	refunds, err := s.Payments.ListRefunds(ctx, o.PaymentIntentID)
 	if err != nil {

@@ -177,6 +177,30 @@ func TestRefundsClickedTogetherAreOneRefundAndOneOk(t *testing.T) {
 	}
 }
 
+// A click that claimed a refund attempt and stopped before asking for the
+// refund (its request cancelled, the database gone, a restart) leaves the
+// attempt with no refund under its key: the next click makes the refund,
+// and is told so, and the history says ok.
+func TestTheClickAfterAnAbandonedClaimMakesTheRefund(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := newOffice(t, c.s)
+	paid := c.paid(t)
+	if _, claimed, err := shop.ClaimRefundAttempt(c.s, c.get(t, paid.PublicID)); err != nil || !claimed {
+		t.Fatalf("the abandoned claim: %v, %v", claimed, err)
+	}
+	res := o.post(staffAdmin, fmt.Sprintf("/admin/r/orders/%d/run/refund", paid.ID))
+	if res.Code != http.StatusSeeOther {
+		t.Errorf("the next click = %d, want a 303:\n%s", res.Code, res.Body.String())
+	}
+	if n := len(c.st.madeRefunds()); n != 1 {
+		t.Errorf("Stripe made %d refunds, want 1", n)
+	}
+	if got := o.results(t, paid.ID, "refund"); got["ok"] != 1 || got["failed"] != 0 {
+		t.Errorf("the history has %v for run:refund, want one ok", got)
+	}
+	c.wantStatus(t, paid, shop.OrderRefunded)
+}
+
 // IssueRefund says whether this call made the refund: of clicks at once,
 // one did; a click while it is pending, or after it is done, did not.
 func TestIssueRefundSaysWhetherThisCallMadeIt(t *testing.T) {
