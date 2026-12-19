@@ -6,6 +6,7 @@ import (
 	"log"
 	"reflect"
 	"strings"
+	"time"
 )
 
 // validateTableName checks if the table name is a valid SQL identifier
@@ -299,9 +300,9 @@ func (fake *Faker) Boolean() func(int) interface{} {
 	}
 }
 
-// Now returns current timestamp
-func (fake *Faker) Now() interface{} {
-	return "NOW()"
+// Now returns the current UTC timestamp.
+func (fake *Faker) Now() time.Time {
+	return time.Now().UTC()
 }
 
 // Example seeder implementation

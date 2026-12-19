@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DB is what both *sql.DB and *sql.Tx implement, so a QueryBuilder runs the
@@ -1055,11 +1056,11 @@ func (qb *QueryBuilder) RawExec(ctx context.Context, query string, params ...int
 // SOFT DELETE METHODS
 // ============================================================================
 
-// SoftDelete sets deleted_at to current timestamp instead of deleting the row.
-// This is useful for preserving data while marking it as deleted.
+// SoftDelete sets deleted_at to the current UTC timestamp instead of deleting
+// the row. This is useful for preserving data while marking it as deleted.
 func (qb *QueryBuilder) SoftDelete(ctx context.Context) (sql.Result, error) {
 	return qb.Update(ctx, map[string]interface{}{
-		"deleted_at": "NOW()",
+		"deleted_at": time.Now().UTC(),
 	})
 }
 

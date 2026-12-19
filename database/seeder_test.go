@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -304,6 +305,16 @@ func TestFaker(t *testing.T) {
 		assert.True(t, val1)  // index 0 (even)
 		assert.False(t, val2) // index 1 (odd)
 		assert.True(t, val3)  // index 2 (even)
+	})
+
+	t.Run("now generator", func(t *testing.T) {
+		before := time.Now().UTC().Add(-time.Minute)
+		got := faker.Now()
+		after := time.Now().UTC().Add(time.Minute)
+
+		assert.Equal(t, time.UTC, got.Location())
+		assert.False(t, got.Before(before))
+		assert.False(t, got.After(after))
 	})
 }
 
