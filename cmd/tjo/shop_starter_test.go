@@ -269,14 +269,6 @@ func scaffoldStarterForTest(t *testing.T, template, dbType string) (work, appDir
 	if err != nil {
 		t.Fatal(err)
 	}
-	goDirective := "go 1.26.0"
-	for _, line := range strings.Split(string(rootGoMod), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "go ") {
-			goDirective = strings.TrimSpace(line)
-			break
-		}
-	}
-
 	work = t.TempDir()
 	appDir = filepath.Join(work, "demo")
 	if err := extractSkeleton(appDir); err != nil {
@@ -295,13 +287,12 @@ func scaffoldStarterForTest(t *testing.T, template, dbType string) (work, appDir
 		t.Fatal(err)
 	}
 
-	gomod := "module demo\n\n" + goDirective + "\n\n" +
-		"require (\n" +
-		"\tgithub.com/go-chi/chi/v5 v5.3.1\n" +
-		"\tgithub.com/jimmitjoo/tjo v0.0.0\n" +
-		"\tgithub.com/joho/godotenv v1.5.1\n" +
-		")\n\n" +
-		"replace github.com/jimmitjoo/tjo => " + framework + "\n"
+	// Reuse the framework's whole require block, as TestMakeAuthGeneratedTestsRun
+	// does, so every transitive requirement (the email module's goquery and
+	// its old x/net among them) matches CI's module cache under GOPROXY=off.
+	gomod := strings.Replace(string(rootGoMod), "module github.com/jimmitjoo/tjo", "module demo", 1) +
+		"\nrequire github.com/jimmitjoo/tjo v0.0.0\n" +
+		"\nreplace github.com/jimmitjoo/tjo => " + framework + "\n"
 	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte(gomod), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -458,6 +449,12 @@ func isolatedTestDB(t *testing.T, dialect, dsn string) string {
 // the project's root package use tjotest, which is SQLite only, so they
 // skip there; the domain code they call is what these runs cover.
 func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
+	// Every shop test makes and migrates its own database, which takes MySQL
+	// minutes: CI runs this in its own step, without -short, so the -short
+	// run of the whole module stays inside its timeout.
+	if testing.Short() {
+		t.Skip("slow on MySQL; CI runs it in its own step")
+	}
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go toolchain")
 	}
