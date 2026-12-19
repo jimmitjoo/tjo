@@ -139,8 +139,9 @@ major version is 0, breaking changes may land in a minor release.
   submit button, which also stops a bulk action's label being interpolated
   into a JavaScript string; inline styles are classes. Custom pages can use
   both. The profiler index links the panel's stylesheet instead of a
-  `<style>` block, and the shop starter's backoffice CSP drops
-  `'unsafe-inline'`. Existing shop apps can remove it from
+  `<style>` block, and `/p/pprof` without its trailing slash now redirects
+  to the profiler under the panel's mount rather than to the stripped path
+  outside it. The shop starter's backoffice CSP drops `'unsafe-inline'`. Existing shop apps can remove it from
   `handlers/backoffice/backoffice.go` once they upgrade.
 - **Payments: a Klarna session that is not `incomplete` is never "nothing
   placed"**: `KlarnaDriver.FetchIntentState` read any session status other

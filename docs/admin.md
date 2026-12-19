@@ -213,8 +213,10 @@ uses none of them, so it needs no CSP exception. Its stylesheet and script are
 embedded and served by the panel itself, at `{mount}/_static/panel.css` and
 `{mount}/_static/panel.js`:
 
-- Behind the panel's authorizer, as the dashboard is: an anonymous visitor
-  gets 404, so the files do not give away where the panel is.
+- Behind the panel's authorizer: an anonymous visitor gets 404, so the files
+  do not give away where the panel is. Any known account gets them, even one
+  that may open a single edit screen and no list, because every screen links
+  them.
 - `X-Content-Type-Options: nosniff`, and cached privately. The screens link
   them with a hash of the file in the URL, which is cached for a year; any
   other URL is revalidated.
@@ -231,7 +233,8 @@ screen:
 ```
 
 On a button the question is that button's; on a form it is asked whatever
-submits it, including the Enter key.
+submits it, including the Enter key. The script is loaded without `defer`,
+so the questions are in place before anything on the page can be clicked.
 
 ## The ops dashboard
 
