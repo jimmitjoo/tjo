@@ -424,8 +424,18 @@ major version is 0, breaking changes may land in a minor release.
   cleanly through every app's router, and the browser kept the first rows as
   the whole file. It now passes `http.ErrAbortHandler` on without logging it
   as a panic, as chi's `Recoverer` does, and a panic after the response has
-  begun is logged and breaks the connection off instead of writing a 500
-  into it. `api.ErrorHandler` passes `http.ErrAbortHandler` on too.
+  begun (a status, a byte, a flush or a hijack) is logged with its stack and
+  breaks the connection off instead of writing a 500 into it.
+  `api.ErrorHandler` passes `http.ErrAbortHandler` on too.
+- **`g.routes()` no longer installs chi's `middleware.Recoverer` (#172)**: it
+  sat inside `logging.RecoveryMiddleware`, caught every panic first, wrote a
+  500 and returned, so a late panic in a download or an event stream still
+  ended cleanly on HTTP/1.1 and HTTP/2. `logging.RecoveryMiddleware` is now
+  the only recoverer, installed with or without a logger (the default one
+  then). A panic is logged as JSON with its `stack` field, where chi's
+  printed a coloured stack to stderr in development; nothing else changes.
+  An app that mounts its own routes on `g.HTTP.Router` and wants chi's
+  output adds `middleware.Recoverer` there itself.
 - **Admin: a form refused with 422 went out without its headers (#172)**: the
   status was written before the panel's `X-Frame-Options`, `Referrer-Policy`
   and `Content-Type`, which were then dropped. A list query the database

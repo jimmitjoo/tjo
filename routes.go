@@ -56,17 +56,23 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 	mux.Use(g.tracingMiddleware)
 
 	// Add structured logging middleware if available
+	var logger *logging.Logger
 	if g.Logging != nil && g.Logging.Logger != nil {
-		mux.Use(logging.StructuredLoggingMiddleware(g.Logging.Logger))
-		mux.Use(logging.RecoveryMiddleware(g.Logging.Logger))
-
-		// Add metrics middleware if metrics are available
-		if g.Logging.App != nil {
-			mux.Use(logging.MetricsMiddleware(g.Logging.App, g.Logging.Logger))
-		}
+		logger = g.Logging.Logger
+		mux.Use(logging.StructuredLoggingMiddleware(logger))
 	}
 
-	mux.Use(middleware.Recoverer)
+	// The one recoverer. chi's middleware.Recoverer used to sit inside it
+	// and answered every panic, a late one too, with a 500 and a clean end:
+	// a download or a stream cut short reached the client as complete.
+	// RecoveryMiddleware breaks those off instead, and logs the stack chi's
+	// printed. With no logger it logs to the default one.
+	mux.Use(logging.RecoveryMiddleware(logger))
+
+	// Add metrics middleware if metrics are available
+	if g.Logging != nil && g.Logging.Logger != nil && g.Logging.App != nil {
+		mux.Use(logging.MetricsMiddleware(g.Logging.App, g.Logging.Logger))
+	}
 
 	// Outside session and CSRF, so a rejected request carries the headers
 	// too.

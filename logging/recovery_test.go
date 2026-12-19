@@ -3,6 +3,7 @@ package logging
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -111,4 +112,73 @@ func fetch(url string) ([]byte, error) {
 	}
 	defer res.Body.Close()
 	return io.ReadAll(res.Body)
+}
+
+// A stream that flushed before it wrote anything has begun too: its late
+// panic breaks the connection off rather than writing a 500 into it. And
+// a handler that only flushed, then panicked, has begun as well.
+func TestRecoveryMiddlewareCountsAFlushAsBegun(t *testing.T) {
+	for name, handler := range map[string]http.HandlerFunc{
+		"flush, write, panic": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			io.WriteString(w, "data: one\n\n")
+			w.(http.Flusher).Flush()
+			panic("stream bug")
+		},
+		"flush, panic": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			panic("stream bug")
+		},
+	} {
+		srv := httptest.NewServer(RecoveryMiddleware(New(Config{Writer: io.Discard}))(handler))
+		body, err := fetch(srv.URL)
+		srv.Close()
+		if err == nil || strings.Contains(string(body), "Internal Server Error") {
+			t.Errorf("%s: ended cleanly (%v) with %q", name, err, body)
+		}
+	}
+}
+
+// The writer the middleware hands on still does what the server's could:
+// hijack, full duplex, read from, and an informational 1xx is not the
+// response beginning.
+func TestRecoveryMiddlewareWriterKeepsHijackAndDuplex(t *testing.T) {
+	mw := RecoveryMiddleware(New(Config{Writer: io.Discard}))
+	mux := http.NewServeMux()
+	mux.Handle("/hijack", mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer c.Close()
+		buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhijacked")
+		buf.Flush()
+	})))
+	mux.Handle("/duplex", mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, readsFrom := w.(io.ReaderFrom)
+		io.WriteString(w, fmt.Sprintf("duplex=%v readfrom=%v", http.NewResponseController(w).EnableFullDuplex(), readsFrom))
+	})))
+	mux.Handle("/early-hints", mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		panic("after a 103")
+	})))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	if body, err := fetch(srv.URL + "/hijack"); err != nil || string(body) != "hijacked" {
+		t.Errorf("hijack: %q %v", body, err)
+	}
+	if body, _ := fetch(srv.URL + "/duplex"); string(body) != "duplex=<nil> readfrom=true" {
+		t.Errorf("duplex: %q", body)
+	}
+	res, err := http.Get(srv.URL + "/early-hints")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Errorf("a panic after a 103 = %d, want 500", res.StatusCode)
+	}
 }
