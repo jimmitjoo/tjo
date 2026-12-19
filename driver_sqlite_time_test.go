@@ -128,8 +128,8 @@ func TestWithTimeFormatKeepsTheDSNsOwnSetting(t *testing.T) {
 	}
 }
 
-// A row the application writes in its own zone, then a row the column default
-// writes a moment later: Recent puts the later one first. The default is the
+// A row the application writes in its own zone a second ago, then a row the
+// column default writes now: Recent puts the later one first. The default is the
 // one the SQLite migration templates use.
 func TestOpenDBSQLiteRecentOrdersAppAndDefaultTimes(t *testing.T) {
 	stockholm, err := time.LoadLocation("Europe/Stockholm")
@@ -146,11 +146,11 @@ func TestOpenDBSQLiteRecentOrdersAppAndDefaultTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	// A second before the default's "now", in the application's zone.
 	if _, err := database.NewQueryBuilder(db).Table("posts").
-		Insert(ctx, map[string]any{"name": "app", "created_at": time.Now().In(stockholm)}); err != nil {
+		Insert(ctx, map[string]any{"name": "app", "created_at": time.Now().Add(-time.Second).In(stockholm)}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Millisecond) // the default has millisecond precision
 	if _, err := db.Exec(`INSERT INTO posts (name) VALUES ('default')`); err != nil {
 		t.Fatal(err)
 	}
