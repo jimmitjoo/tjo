@@ -677,6 +677,12 @@ func TestMiddlewareGeneration(t *testing.T) {
 		contentStr := string(content)
 		assert.Contains(t, contentStr, "Access-Control-Allow-Origin")
 		assert.Contains(t, contentStr, "CORSConfig")
+
+		// Issue #327: Access-Control-Max-Age must be the seconds count as a
+		// number. string(rune(int)) makes one Unicode code point instead, so
+		// 86400 would have been sent as U+15180.
+		assert.NotContains(t, contentStr, "string(rune(")
+		assert.Contains(t, contentStr, "strconv.Itoa(config.MaxAge)")
 	})
 
 	t.Run("fails with empty name", func(t *testing.T) {
