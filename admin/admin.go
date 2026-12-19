@@ -157,6 +157,10 @@ type Panel struct {
 
 	// now is the clock an export's file name is dated by.
 	now func() time.Time
+
+	// exportWriteTimeout is how long an export waits for the browser to
+	// take a page: ExportWriteTimeout.
+	exportWriteTimeout time.Duration
 }
 
 // Page is a custom screen: the half of an admin panel that is not CRUD.
@@ -218,20 +222,22 @@ func New(cfg Config) *Panel {
 	}
 
 	return &Panel{
-		location:   location,
-		exports:    make(chan struct{}, MaxConcurrentExports),
-		now:        time.Now,
-		db:         cfg.DB,
-		dialect:    database.DialectFor(cfg.Driver),
-		sqlite:     strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
-		authorizer: authorizer,
-		title:      title,
-		actor:      cfg.Actor,
-		audit:      audit,
-		uploads:    cfg.Uploads,
-		csrfToken:  cfg.CSRFToken,
-		byName:     map[string]*Resource{},
-		byPath:     map[string]*Page{},
+		location: location,
+		exports:  make(chan struct{}, MaxConcurrentExports),
+		now:      time.Now,
+
+		exportWriteTimeout: ExportWriteTimeout,
+		db:                 cfg.DB,
+		dialect:            database.DialectFor(cfg.Driver),
+		sqlite:             strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
+		authorizer:         authorizer,
+		title:              title,
+		actor:              cfg.Actor,
+		audit:              audit,
+		uploads:            cfg.Uploads,
+		csrfToken:          cfg.CSRFToken,
+		byName:             map[string]*Resource{},
+		byPath:             map[string]*Page{},
 	}
 }
 

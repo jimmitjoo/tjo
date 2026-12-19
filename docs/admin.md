@@ -379,20 +379,31 @@ as the system's code page), and is sent as `text/csv; charset=utf-8`,
 **Limits.** More rows than `ExportLimit` (default `DefaultExportLimit`,
 10 000; at most `MaxExportLimit`, 100 000) is a 422 that says how many match:
 the file is never cut short. They are counted before the `ActionView` check,
-as the list counts them, so the count is the list's. A panel runs at most
+as the list counts them, so the count is the list's (see Field permissions:
+it counts rows the person may not view). A panel runs at most
 `MaxConcurrentExports` (2) exports at once; a third is a 429 with
-`Retry-After`.
+`Retry-After`. Both are a page of the panel with the reason and a link back
+to the list as it was. Each page of the file has `ExportWriteTimeout` (2
+minutes) to reach the browser: a download that is paused longer than that
+is ended, and its slot is free for the next export.
 
 **How it is read.** 500 rows at a time by the key, `WHERE <filters> AND key >
 <last> ORDER BY key LIMIT 500`, with the connection handed back between
 pages. So the file is in key order, whatever the list was sorted by: an
 offset, or a sort on a column that is not unique, repeats and skips rows when
-the table changes between pages, and the key does neither. Each page is
-written and flushed before the next is read; a browser that goes away stops
-the export at the next page. A database that fails after the file has begun
-breaks the connection off (`http.ErrAbortHandler`), so the browser reports a
-failed download rather than keeping one that looks whole; the error is
-logged, never sent.
+the table changes between pages, and the key does neither. A time key on
+SQLite is the exception: the driver reads its text as a time and binds it
+back in its own format, which compares as other text than the row holds, so
+such a table is read by its `rowid` instead, and the file is in rowid order.
+Each page is written and flushed before the next is read; a browser that
+goes away stops the export at the next page. A database that fails after the
+file has begun breaks the connection off (`http.ErrAbortHandler`), so the
+browser reports a failed download rather than keeping one that looks whole;
+the error is logged, never sent. So does a page that does not get past the
+last one, or more rows read than were counted by over a page: whatever a
+driver does to a key, the export never repeats a page until the memory runs
+out. The application's router passes the abort on (`logging.RecoveryMiddleware`
+does, as chi's `Recoverer` does).
 
 **In the audit trail** every export is an entry: action `export`, the
 resource, no record, and `{"query": ..., "rows": ..., "columns": [...]}`

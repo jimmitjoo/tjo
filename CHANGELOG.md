@@ -285,9 +285,16 @@ major version is 0, breaking changes may land in a minor release.
   headings, `attachment; filename="<resource>-<yyyymmdd>.csv"`, `no-store`
   and `nosniff`. More rows than `Resource.ExportLimit` (default 10 000, at
   most 100 000) is a 422 with the count, never a file cut short. It reads 500
-  rows at a time by key, so the file is in key order, stops when the browser
-  goes away, breaks the connection off if the database fails midway, and a
-  panel runs two at once (a third is 429).
+  rows at a time by key, so the file is in key order (rowid order for a time
+  key on SQLite, whose driver binds a time back as other text than the row
+  holds), stops when the browser goes away, and breaks the connection off if
+  the database fails midway or a page does not get past the last one. A
+  panel runs two at once (a third is 429), and a download paused past
+  `ExportWriteTimeout` (2 minutes) a page is ended, freeing its slot. The 422
+  and the 429 are panel pages with a link back to the list. Row-level
+  `ActionView` hides rows and is not a boundary for counts: the list's total
+  and the 422's count include rows the person may not view (see docs/admin.md,
+  Field permissions).
 - **Shop starter filters and exports (#172)**: orders filter by status,
   the day they were placed, total in minor units, customer and email;
   products by published and VAT category; variants by their list's columns;
@@ -417,6 +424,11 @@ major version is 0, breaking changes may land in a minor release.
   as a panic, as chi's `Recoverer` does, and a panic after the response has
   begun is logged and breaks the connection off instead of writing a 500
   into it. `api.ErrorHandler` passes `http.ErrAbortHandler` on too.
+- **Admin: a form refused with 422 went out without its headers (#172)**: the
+  status was written before the panel's `X-Frame-Options`, `Referrer-Policy`
+  and `Content-Type`, which were then dropped. A list query the database
+  refuses (an integer past an `INT` on PostgreSQL) is a plain 500, no
+  longer the driver's error on the page.
 - **Admin: a record is its key as the database holds it (#172)**: a
   database finds a row under other spellings of its key (`02`, ` 2`, `+2`,
   and `2abc` on MySQL), and the panel used the URL's spelling after finding

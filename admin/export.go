@@ -3,7 +3,9 @@ package admin
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -28,6 +30,11 @@ const (
 
 	// exportPageSize is how many rows an export reads at a time.
 	exportPageSize = 500
+
+	// ExportWriteTimeout is how long an export waits for the browser to
+	// take each page. A download the browser has paused holds an export
+	// slot; past this its write fails and the slot is free again.
+	ExportWriteTimeout = 2 * time.Minute
 )
 
 func (r *Resource) exportLimit() int64 {
@@ -123,18 +130,17 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	t := localised{p: i18n.From(ctx)}
+	cols := p.columnsFor(ctx, resource, "", nil)
+	params := p.listParams(ctx, resource, r.URL.Query(), cols)
 
 	select {
 	case p.exports <- struct{}{}:
 		defer func() { <-p.exports }()
 	default:
 		w.Header().Set("Retry-After", "10")
-		http.Error(w, t.T("admin.export_busy"), http.StatusTooManyRequests)
+		p.refuseExport(w, r, ctx, resource, params, http.StatusTooManyRequests, t.T("admin.export_busy"))
 		return
 	}
-
-	cols := p.columnsFor(ctx, resource, "", nil)
-	params := p.listParams(ctx, resource, r.URL.Query(), cols)
 
 	total, err := p.query(resource, params, cols).Count(ctx)
 	if err != nil {
@@ -142,7 +148,7 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if limit := resource.exportLimit(); total > limit {
-		http.Error(w, t.T("admin.export_too_many", "count", total, "limit", limit), http.StatusUnprocessableEntity)
+		p.refuseExport(w, r, ctx, resource, params, http.StatusUnprocessableEntity, t.T("admin.export_too_many", "count", total, "limit", limit))
 		return
 	}
 
@@ -196,18 +202,33 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 	out := csv.NewWriter(w)
 	_ = out.Write(heading)
 
-	flusher := http.NewResponseController(w)
-	key := resource.key()
-	var last any
+	control := http.NewResponseController(w)
+	page := p.exportKeyset(resource)
+	// More rows read than were counted, by more than a page of rows
+	// written meanwhile, is a page that does not advance: broken off,
+	// never a file that repeats until the memory runs out.
+	readCap := total + exportPageSize
+	var (
+		last any
+		read int64
+	)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		qb := p.query(resource, params, cols)
-		if last != nil {
-			qb = qb.Where(key, ">", last)
+		// A browser that stops reading (a paused download) would hold
+		// its export slot as long as its connection stays open.
+		if err := control.SetWriteDeadline(time.Now().Add(p.exportWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return
 		}
-		result, err := qb.OrderBy(key, "ASC").Limit(exportPageSize).Get(ctx)
+		qb := p.query(resource, params, cols)
+		if page.selectAs != "" {
+			qb = qb.Select("*", page.selectAs)
+		}
+		if last != nil {
+			qb = qb.Where(page.column, ">", last)
+		}
+		result, err := qb.OrderBy(page.column, "ASC").Limit(exportPageSize).Get(ctx)
 		var rows []map[string]any
 		if err == nil {
 			rows, err = scanRows(result)
@@ -220,7 +241,25 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 		if len(rows) == 0 {
 			break
 		}
-		last = rows[len(rows)-1][key]
+		next := rows[len(rows)-1][page.value]
+		read += int64(len(rows))
+		switch {
+		case next == nil:
+			p.abortExport(ctx, resource, errors.New("a row has no key"))
+			return
+		case last != nil && sameKey(next, last):
+			p.abortExport(ctx, resource, fmt.Errorf("the page after key %v ends on the same key: the database does not compare the key as it was read", display(last)))
+			return
+		case read > readCap:
+			p.abortExport(ctx, resource, fmt.Errorf("read %d rows of %d counted: the pages do not advance", read, total))
+			return
+		}
+		last = next
+		if page.selectAs != "" {
+			for _, row := range rows {
+				delete(row, page.value)
+			}
+		}
 
 		visible := rows[:0:0]
 		for _, row := range rows {
@@ -262,16 +301,69 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Flush()
 		if out.Error() != nil {
-			// The browser went away.
+			// The browser went away, or did not take the page in time.
 			return
 		}
-		_ = flusher.Flush()
+		_ = control.Flush()
 
-		if len(rows) < exportPageSize || last == nil {
+		if len(rows) < exportPageSize {
 			break
 		}
 	}
 	out.Flush()
+}
+
+// exportKeyset is the column an export pages by, and the name its value
+// comes back under.
+type exportKeyset struct {
+	column, value string
+	// selectAs is the extra select that reads it, when it is not a column
+	// of the row.
+	selectAs string
+}
+
+// exportKeyset is the key, except for a time key on SQLite. The driver
+// reads a DATETIME column's text as a time and binds it back in its own
+// format, which compares as other text than the row holds (an RFC 3339
+// "2026-12-19T10:00:00Z" is after "2026-12-19 10:00:00 +0000 UTC"), so
+// "key > last" would find the same page again. Such a table is paged by
+// its rowid, which comes back exactly as stored; the file is then in
+// rowid order. A table WITHOUT ROWID fails on the first page, and the
+// export is broken off.
+func (p *Panel) exportKeyset(r *Resource) exportKeyset {
+	key := r.key()
+	if f, ok := r.Field(key); ok && p.sqlite && r.comparedKind(f) == KindTime {
+		return exportKeyset{column: "rowid", value: exportRowID, selectAs: "rowid AS " + exportRowID}
+	}
+	return exportKeyset{column: key, value: key}
+}
+
+// exportRowID is the name a SQLite rowid is read under.
+const exportRowID = "tjo_export_rowid"
+
+// sameKey reports whether two keys an export read are the same value.
+func sameKey(a, b any) bool {
+	if at, ok := a.(time.Time); ok {
+		bt, ok := b.(time.Time)
+		return ok && at.Equal(bt)
+	}
+	return display(a) == display(b)
+}
+
+// refuseExport answers an export that is not made with a page of the
+// panel: why, and a link back to the list as it was, since the button
+// posted a form and the browser shows whatever comes back.
+func (p *Panel) refuseExport(w http.ResponseWriter, r *http.Request, ctx Context, resource *Resource, params listParams, status int, reason string) {
+	navigation := p.navFor(ctx)
+	back := p.url("r", resource.slug())
+	q := params.values()
+	q.Del("page")
+	if len(q) > 0 {
+		back += "?" + q.Encode()
+	}
+	body := `<div class="note" role="alert">` + template.HTMLEscapeString(reason) + `</div>` +
+		`<p><a href="` + template.HTMLEscapeString(back) + `">` + template.HTMLEscapeString(navigation.T("admin.back")) + `</a></p>`
+	p.renderStatus(w, r, status, customPage{localised: navigation.localised, Nav: navigation, Title: navigation.T("admin.export"), Body: Content(body)})
 }
 
 // abortExport ends an export the database failed in the middle of. The

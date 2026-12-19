@@ -328,12 +328,20 @@ func (customPage) templateName() string    { return "page.html" }
 type page interface{ templateName() string }
 
 func (p *Panel) render(w http.ResponseWriter, r *http.Request, data page) {
+	p.renderStatus(w, r, http.StatusOK, data)
+}
+
+// renderStatus is render with a status other than 200. The headers are set
+// before it is written: after WriteHeader they would be dropped, and the
+// page would go out without its framing and referrer rules.
+func (p *Panel) renderStatus(w http.ResponseWriter, r *http.Request, status int, data page) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 	// An admin panel has no business being framed or indexed.
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	w.WriteHeader(status)
 
 	if err := templates.ExecuteTemplate(w, data.templateName(), data); err != nil {
 		// The response has already begun, so this cannot become a 500. Saying
@@ -540,8 +548,7 @@ func (p *Panel) renderFormWithProblems(w http.ResponseWriter, r *http.Request, c
 	}
 	page.withReturn(p.returnTo(r))
 
-	w.WriteHeader(http.StatusUnprocessableEntity)
-	p.render(w, r, page)
+	p.renderStatus(w, r, http.StatusUnprocessableEntity, page)
 }
 
 // pageNumbers returns the pagination window: the first, the last, and a few
