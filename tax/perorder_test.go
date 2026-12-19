@@ -94,6 +94,9 @@ func TestPerOrderSharesAreLargestRemainder(t *testing.T) {
 			}
 			sums[l.Rate] = s
 		}
+		if a, c, ok := outOfOrder(lines, b, opt); !ok {
+			t.Fatalf("line %d got an öre over its exact VAT ahead of line %d, which rounding took as much or more from and comes first (%+v, %+v)", a, c, lines, opt)
+		}
 		for _, g := range b.Rates {
 			want := onceOver(t, sums[g.Rate], g.Rate, opt)
 			if g.VAT.Amount != want {
@@ -117,4 +120,32 @@ func onceOver(t *testing.T, base money.Money, rate tax.Rate, opt tax.Options) in
 		t.Fatal(err)
 	}
 	return v.Amount
+}
+
+// outOfOrder checks that the öre went to the right lines: within a rate, a
+// line rounded up never has a smaller remainder than one rounded down, nor an
+// equal one and a later place. It returns the first pair that breaks this.
+func outOfOrder(lines []tax.Line, b tax.Breakdown, opt tax.Options) (up, down int, ok bool) {
+	type share struct {
+		rem *big.Rat
+		up  bool
+	}
+	shares := make([]share, len(lines))
+	for i, l := range lines {
+		exact := exactVAT(l.Price.Amount*l.Quantity, l.Rate, opt.Inclusive)
+		floor := new(big.Int).Div(exact.Num(), exact.Denom()) // Euclidean: rounds down
+		rem := new(big.Rat).Sub(exact, new(big.Rat).SetInt(floor))
+		shares[i] = share{rem: rem, up: b.Lines[i].VAT.Amount > floor.Int64()}
+	}
+	for a := range lines {
+		for c := range lines {
+			if lines[a].Rate != lines[c].Rate || !shares[a].up || shares[c].up {
+				continue
+			}
+			if cmp := shares[a].rem.Cmp(shares[c].rem); cmp < 0 || (cmp == 0 && a > c) {
+				return a, c, false
+			}
+		}
+	}
+	return 0, 0, true
 }
