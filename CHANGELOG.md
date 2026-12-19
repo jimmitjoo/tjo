@@ -495,9 +495,18 @@ major version is 0, breaking changes may land in a minor release.
   links to turning it on or off, and every one of those redirects and links
   goes there, with its message shown. It also writes `handlers/totp_test.go`,
   which turns 2FA on and off through the router and follows each redirect
-  and link to a page that answers. An app that already ran `make auth` adds
-  the route and the view by hand, or points its own redirects somewhere it
-  has.
+  and link to a page that answers. Running `make auth` again does not
+  upgrade an app that already has it: it stops at the first file it finds
+  there. Such an app copies `UserSecurity` from
+  `cmd/tjo/templates/handlers/totp-handlers.go.txt` into
+  `handlers/totp-handlers.go` and `cmd/tjo/templates/views/user-security.html`
+  to `views/user-security.html`, adds
+  `a.App.HTTP.Router.Get("/user/security", a.Handlers.UserSecurity)` to
+  `routes.go`, and changes `/user/settings` to `/user/security` in
+  `handlers/totp-handlers.go` (three redirects) and in `views/2fa-setup.html`,
+  `views/2fa-disable.html` and `views/2fa-recovery-codes.html` (one link
+  each). The `security.*` strings ship with the framework. Or it routes
+  `/user/settings` to a page of its own.
 - **`logging.RecoveryMiddleware` broke off nothing (#172)**: it recovered a
   handler's `panic(http.ErrAbortHandler)` and wrote a 500 into a body that
   had begun, so an admin export the database failed in the middle of ended
