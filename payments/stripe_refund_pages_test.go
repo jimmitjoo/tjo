@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jimmitjoo/tjo/payments"
@@ -459,4 +460,173 @@ func TestStripeEndlessRefundListFailsClosed(t *testing.T) {
 			t.Errorf("list calls = %d, want a bounded walk", calls)
 		}
 	})
+}
+
+// listFault makes one page of the refund walk answer with an HTTP error, as
+// Stripe does during an outage or under rate limiting.
+type listFault struct {
+	p     *stripeRefundPager
+	page  atomic.Int32 // the 1-based call that fails; 0 = none
+	code  int
+	retry string
+	calls atomic.Int32
+}
+
+func (f *listFault) serve(w http.ResponseWriter, r *http.Request) {
+	n := f.calls.Add(1)
+	if page := f.page.Load(); page != 0 && n == page {
+		if f.retry != "" {
+			w.Header().Set("Retry-After", f.retry)
+		}
+		bkWriteJSON(w, f.code, map[string]any{"error": map[string]any{"type": "api_error", "message": "stub fault"}})
+		return
+	}
+	f.p.serveList(w, r)
+}
+
+func isPermanent(err error) bool {
+	var pe interface{ Permanent() bool }
+	return errors.As(err, &pe) && pe.Permanent()
+}
+
+// A 500 or a 429 on page 2 of the walk is transient end to end: Reconcile
+// fails without a permanent error, the total-only webhook fails so Stripe
+// redelivers it, and both complete once the list answers. A permanent error
+// here would make the webhook fall back to the local total for good.
+func TestStripeRefundListOutageIsTransientOnEachPath(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		code  int
+		retry string
+	}{{"500", 500, ""}, {"429", 429, "2"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			forAllEngines(t, func(t *testing.T, eng testEngine) {
+				p := &stripeRefundPager{}
+				f := &listFault{p: p, code: tc.code, retry: tc.retry}
+				e := newPagerEnv(t, eng, p, func(e *bookkeepingEnv) {
+					e.onList = f.serve
+					e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+						bkWriteJSON(w, 200, bkRefundObj("re_ours", 250, "succeeded", e.piID))
+					}
+				})
+				ctx := context.Background()
+				p.set(dashboardRefunds(e.piID, 150, 5)...)
+				f.page.Store(2)
+				if _, err := e.mgr.Reconcile(ctx, e.intent.ID); err == nil || isPermanent(err) {
+					t.Fatalf("Reconcile with page 2 failing: err = %v (permanent %v), want a non-permanent error", err, isPermanent(err))
+				}
+				if got := e.refunded(); got != 0 {
+					t.Errorf("after the failed Reconcile: RefundedAmount = %d, want 0", got)
+				}
+				f.page.Store(0)
+				if _, err := e.mgr.Reconcile(ctx, e.intent.ID); err != nil {
+					t.Fatal(err)
+				}
+				if got := e.refunded(); got != 750 {
+					t.Errorf("after recovery: RefundedAmount = %d, want 750", got)
+				}
+
+				// Our refund fails, then a dashboard refund and a total-only
+				// charge.refunded that is resolved through the walk.
+				if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(250), IdempotencyKey: "k1"}); err != nil {
+					t.Fatal(err)
+				}
+				ours := e.refundObj("re_ours", 250, "failed", "k1")
+				p.set(append(dashboardRefunds(e.piID, 150, 5), ours)...)
+				e.mustHook("refund.failed", ours)
+				p.set(append(append([]map[string]any{pagerRefund("re_late", 100, "succeeded", e.piID)}, dashboardRefunds(e.piID, 150, 5)...), ours)...)
+				f.calls.Store(0)
+				f.page.Store(2)
+				hook := map[string]any{"payment_intent": e.piID, "amount_refunded": 850, "currency": "sek"}
+				if err := e.hook("charge.refunded", hook); err == nil {
+					t.Errorf("webhook with page 2 failing: no error, want one so it is redelivered")
+				}
+				f.page.Store(0)
+				if err := e.hook("charge.refunded", hook); err != nil {
+					t.Fatalf("redelivery: %v", err)
+				}
+				if got := e.refunded(); got != 850 {
+					t.Errorf("after redelivery: RefundedAmount = %d, want 850", got)
+				}
+			})
+		})
+	}
+}
+
+// The refund retry with the list down fails closed: no second POST and no
+// release. Once the list answers, it adopts the refund Stripe made.
+func TestStripeRefundRetryFailsClosedOnListOutage(t *testing.T) {
+	forAllEngines(t, func(t *testing.T, eng testEngine) {
+		p := &stripeRefundPager{}
+		f := &listFault{p: p, code: 503}
+		e := newPagerEnv(t, eng, p, func(e *bookkeepingEnv) {
+			e.onList = f.serve
+			e.onRefund = func(w http.ResponseWriter, r *http.Request, n int32) {
+				if n == 1 {
+					bkWriteJSON(w, 504, map[string]any{"error": map[string]any{"message": "timeout"}})
+					return
+				}
+				bkWriteJSON(w, 400, map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "charge_already_refunded", "message": "already refunded"}})
+			}
+		})
+		ctx := context.Background()
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(500), IdempotencyKey: "k-e"}); err == nil {
+			t.Fatal("want ambiguous error")
+		}
+		p.set(append(dashboardRefunds(e.piID, 10, 50), e.refundObj("re_ours", 500, "succeeded", "k-e"))...)
+		f.page.Store(1)
+		if _, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(500), IdempotencyKey: "k-e"}); err == nil {
+			t.Error("retry with the list down: no error")
+		}
+		if n := e.posts.Load(); n != 1 {
+			t.Errorf("refund POSTs = %d, want 1 (no retry POST while the list is down)", n)
+		}
+		if got := e.refunded(); got != 500 {
+			t.Errorf("RefundedAmount = %d, want 500 (the reservation is held)", got)
+		}
+		f.page.Store(0)
+		r, err := e.mgr.Refund(ctx, e.intent.ID, payments.RefundRequest{Amount: bkAmt(500), IdempotencyKey: "k-e"})
+		if err != nil || r.ProviderRefundID != "re_ours" || r.Status != payments.RefundStatusSucceeded {
+			t.Fatalf("after recovery: %v %+v, want succeeded re_ours", err, r)
+		}
+		if got := e.refunded(); got != 1000 {
+			t.Errorf("RefundedAmount = %d, want 1000", got)
+		}
+		if n := e.posts.Load(); n != 1 {
+			t.Errorf("refund POSTs = %d, want 1", n)
+		}
+	})
+}
+
+// A final page (has_more false) can still be wrong: a repeated refund or one
+// without an id. Only the per-refund checks catch these; the page cap and the
+// has_more checks never come into play.
+func TestStripeFetchIntentRejectsABadFinalPage(t *testing.T) {
+	cases := map[string]func(all []map[string]any) []map[string]any{
+		"refund repeated from page 1": func(all []map[string]any) []map[string]any {
+			return append([]map[string]any{all[99]}, all[100:]...)
+		},
+		"refund without an id in the middle": func(all []map[string]any) []map[string]any {
+			page := append([]map[string]any(nil), all[100:110]...)
+			page = append(page, pagerRefund("", 1, "succeeded", "pi_final"))
+			return append(page, all[110:]...)
+		},
+	}
+	for name, lastPage := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := &stripeRefundPager{piID: "pi_final"}
+			all := dashboardRefunds(p.piID, 120, 1)
+			p.set(all...)
+			d := newPagerStripe(t, p, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("starting_after") == "" {
+					p.serveList(w, r)
+					return
+				}
+				bkWriteJSON(w, 200, map[string]any{"object": "list", "data": lastPage(all), "has_more": false})
+			})
+			if out, err := d.FetchIntent(context.Background(), p.piID); err == nil {
+				t.Errorf("a bad final page passed as %d refunds, want an error", len(out.Refunds))
+			}
+		})
+	}
 }
