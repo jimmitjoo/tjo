@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -351,5 +352,40 @@ func TestWithPagination(t *testing.T) {
 
 	if resp.Meta.TotalPages != 6 {
 		t.Errorf("WithPagination() TotalPages = %v, want 6", resp.Meta.TotalPages)
+	}
+}
+
+// An error with details could not be written as XML: encoding/xml cannot
+// marshal the map in ErrorInfo.Details, so XML returned an error and the
+// client got a status line and a cut-off body (staticcheck SA1026, #333).
+func TestXMLErrorWithDetails(t *testing.T) {
+	withError := func(r *Response) {
+		r.Error = &ErrorInfo{
+			Code:    "VALIDATION_ERROR",
+			Message: "Validation failed",
+			Details: map[string]interface{}{
+				"validation_errors": []ValidationError{{Field: "email", Message: "is required"}},
+				"attempt":           2,
+			},
+		}
+	}
+	w := httptest.NewRecorder()
+	if err := XML(w, http.StatusBadRequest, nil, withError); err != nil {
+		t.Fatalf("XML() error = %v", err)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"<code>VALIDATION_ERROR</code>",
+		`<detail name="attempt">2</detail>`,
+		`<detail name="validation_errors">`,
+		"email",
+		"is required",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("XML body lacks %q:\n%s", want, body)
+		}
+	}
+	if strings.Index(body, `name="attempt"`) > strings.Index(body, `name="validation_errors"`) {
+		t.Errorf("details are not in key order:\n%s", body)
 	}
 }
