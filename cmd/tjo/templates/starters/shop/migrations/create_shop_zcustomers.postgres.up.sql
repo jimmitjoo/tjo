@@ -8,8 +8,15 @@
 -- walks their files, which is by name, and this one alters orders, so it
 -- must run after the migration that creates it.
 --
--- Orders placed before this migration are linked by their address,
--- lower-cased by the database.
+-- Orders placed before this migration are linked by their address with
+-- its ASCII letters lower-cased, as PlaceOrder does it: TRANSLATE, not
+-- LOWER, which also folds É to é and the Kelvin sign to k, and would link
+-- old orders that new ones are not. Run again, the backfill adds and
+-- changes nothing.
+--
+-- Migrate with checkout stopped (see docs/shop.md): this holds a lock on
+-- orders until it commits, and an order placed by a binary from before
+-- the migration is linked to no customer.
 CREATE TABLE IF NOT EXISTS customers (
     id SERIAL PRIMARY KEY,
     email character varying(255) NOT NULL UNIQUE,
@@ -22,6 +29,9 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_id INT REFERENCES customers
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 
 INSERT INTO customers (email, created_at, updated_at)
-    SELECT LOWER(email), MIN(created_at), MIN(created_at) FROM orders GROUP BY LOWER(email);
+    SELECT TRANSLATE(email, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), MIN(created_at), MIN(created_at)
+    FROM orders GROUP BY 1
+    ON CONFLICT (email) DO NOTHING;
 UPDATE orders SET customer_id = customers.id FROM customers
-    WHERE customers.email = LOWER(orders.email) AND orders.customer_id IS NULL;
+    WHERE customers.email = TRANSLATE(orders.email, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+    AND orders.customer_id IS NULL;

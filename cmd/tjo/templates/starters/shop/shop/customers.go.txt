@@ -9,9 +9,13 @@ import (
 )
 
 // Customer is a row of customers: one per email address an order was
-// placed with, stored lower-cased, so an address typed in another letter
-// case is the same customer. Its orders point at it with customer_id, and
-// keep the address as it was typed. Notes are the staff's.
+// placed with, its ASCII letters stored lower-cased, so an address typed in
+// another letter case is the same customer. Its orders point at it with
+// customer_id, and keep the address as it was typed. Notes are the staff's.
+//
+// A customer is a convenience for staff, not an identity: anybody can place
+// an order with any address. Never decide who may see or do something by
+// customer_id.
 //
 // In the admin panel the address is read only (it is what links the
 // orders) and support and admins read the customers, while the warehouse
@@ -37,7 +41,7 @@ type Customer struct {
 // on. Not INSERT IGNORE, which on MySQL turns other errors into warnings
 // too, nor an upsert, which the four databases spell four ways.
 func (s *Shop) customerFor(ctx context.Context, tx *sql.Tx, email string) (int64, error) {
-	email = strings.ToLower(email)
+	email = foldASCII(email)
 	find := func() (int64, error) {
 		var id int64
 		err := tx.QueryRowContext(ctx, s.q("SELECT id FROM customers WHERE email = ?"), email).Scan(&id)
@@ -62,6 +66,25 @@ func (s *Shop) customerFor(ctx context.Context, tx *sql.Tx, email string) (int64
 		return 0, err
 	}
 	return find()
+}
+
+// foldASCII lower-cases the ASCII letters of an address and leaves every
+// other byte as it is. Not strings.ToLower, which also folds É to é, the
+// Kelvin sign to k and a dotted İ to i: the migration's backfill folds the
+// same way on every database (TRANSLATE on PostgreSQL, a REPLACE per letter
+// on MySQL and MariaDB, LOWER on SQLite, which is ASCII only), and the
+// address column compares bytes, so a customer is the same customer
+// whichever database the shop runs on. The domain is case-insensitive
+// anyway, and a local part outside ASCII is rare enough to be taken as
+// typed.
+func foldASCII(email string) string {
+	b := []byte(email)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 // uniqueViolation reports a duplicate key, as each database's driver words

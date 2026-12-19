@@ -104,12 +104,13 @@ order.
 ### Customers
 
 Every order is linked to a customer (`orders.customer_id`): one row of
-`customers` per email address, stored lower-cased and unique, so
-`Kim@Example.com` and `kim@example.com` are one customer. The order keeps the
-address as it was typed. `PlaceOrder` finds or creates the customer in the
+`customers` per email address, with its ASCII letters lower-cased and unique,
+so `Kim@Example.com` and `kim@example.com` are one customer. The order keeps
+the address as it was typed. `PlaceOrder` finds or creates the customer in the
 order's transaction:
 
-1. It looks the customer up by the lower-cased address.
+1. It looks the customer up by the address with its ASCII letters
+   lower-cased.
 2. If there is none, it inserts one.
 3. If that insert fails on the unique address, because a checkout with the
    same address committed meanwhile, it looks again and finds that row.
@@ -118,13 +119,37 @@ The insert runs under a savepoint, since a failed statement aborts the whole
 transaction on PostgreSQL. Racing checkouts with one address make one
 customer on all four databases.
 
-The migration (`create_shop_zcustomers`) links the orders placed before it,
-one customer per `LOWER(email)`. Two things differ by database:
+**Only ASCII letters are folded, on all four databases.** Everything else in
+an address is compared exactly: `É` and `é`, `ß` and `ss`, the Kelvin sign
+(U+212A) and `K`, or `İ` and `I` make two customers. That is the same on every
+database because nothing is left to it: `PlaceOrder` folds in Go, the
+migration folds the old orders the same way (`TRANSLATE` on PostgreSQL, a
+`REPLACE` per letter on MySQL and MariaDB, `LOWER` on SQLite, which is ASCII
+only there), and `customers.email` compares bytes (on MySQL and MariaDB it is
+`utf8mb4_bin`, not the accent- and case-blind collation of the shop's other
+text). A database's own `LOWER` folds more on some databases than others, and
+an old order would then belong to another customer than a new one with the
+same address.
 
-- SQLite's `LOWER` folds ASCII letters only, so an old address with an
-  upper-case letter outside ASCII gets a customer of its own there.
-- MySQL's and MariaDB's collation ignores accents as well as case, so `é` and
-  `e` in an address are one customer there.
+**A customer is not an identity.** Anybody can check out with any address, so
+a customer row is a convenience for staff: what one address has ordered.
+Never decide who may see or do something by `customer_id` (an account page
+that shows "your orders" by it would show them to whoever typed the address).
+A customer's account, if the shop gets one, is a login of its own.
+
+The migration (`create_shop_zcustomers`) links the orders placed before it.
+Its backfill can be run again: it adds and changes nothing the second time.
+
+**Migrate a shop that takes orders with checkout stopped**, and start the new
+binary after the migration:
+
+- On MySQL and MariaDB, adding the foreign key to `orders` copies the table,
+  which blocks writes to it for as long as that takes.
+- On PostgreSQL the migration holds its lock on `orders` until it commits,
+  through the backfill, so checkouts wait for it.
+- A binary from before the migration does not set `customer_id`: an order it
+  places meanwhile is linked to no customer. (Running the backfill's two
+  statements again links it.)
 
 The `z` in the name is its place in line. `tjo new` numbers a starter's
 migrations in the order of their file names, and this one alters `orders`,

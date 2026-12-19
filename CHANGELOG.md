@@ -172,9 +172,16 @@ major version is 0, breaking changes may land in a minor release.
   have, an `OrderBy` that resource lacks, or `Add` without one is an error
   from `Panel.Err` and `Handler`.
 - **Shop starter customers (#172)**: a `customers` table, one row per email
-  address stored lower-cased and unique, and `orders.customer_id`, on all four
-  databases. The migration (`create_shop_zcustomers`, named to run after the
-  orders) links the orders placed before it, and goes down cleanly.
+  address with its ASCII letters lower-cased (and everything else exact, on
+  all four databases), and `orders.customer_id`. The migration
+  (`create_shop_zcustomers`, named to run after the orders) links the orders
+  placed before it, and its backfill can be run again. Its down file drops
+  the column and the table (tested on all four databases by running the
+  files), but `tjo migrate down` runs it only once up and down share a
+  version, as #260 numbers them: today `tjo new` gives each file a version of
+  its own, so a starter's migrations do not roll back (tracked in #257).
+  Migrate a shop that takes orders with checkout stopped (docs/shop.md says
+  why). A customer is a convenience for staff, not an identity.
   `PlaceOrder` finds or creates the customer in the order's transaction (a
   lost insert race finds the winner's row, under a savepoint), so racing
   checkouts with one address make one customer. In the panel:

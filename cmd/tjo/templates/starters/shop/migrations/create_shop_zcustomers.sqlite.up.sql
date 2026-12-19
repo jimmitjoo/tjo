@@ -8,10 +8,13 @@
 -- walks their files, which is by name, and this one alters orders, so it
 -- must run after the migration that creates it.
 --
--- Orders placed before this migration are linked by their address,
--- lower-cased by the database. SQLite's LOWER folds ASCII letters only, so
--- an old order whose address has an upper-case letter outside ASCII gets a
--- customer of its own.
+-- Orders placed before this migration are linked by their address with
+-- its ASCII letters lower-cased, as PlaceOrder does it. SQLite's LOWER
+-- folds ASCII letters only (without the ICU extension, which the starter
+-- does not load). Run again, the backfill adds and changes nothing.
+--
+-- Migrate with checkout stopped (see docs/shop.md): an order placed by a
+-- binary from before the migration is linked to no customer.
 CREATE TABLE IF NOT EXISTS customers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     email TEXT NOT NULL UNIQUE,
@@ -24,6 +27,7 @@ ALTER TABLE orders ADD COLUMN customer_id INTEGER REFERENCES customers(id);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 
 INSERT INTO customers (email, created_at, updated_at)
-    SELECT LOWER(email), MIN(created_at), MIN(created_at) FROM orders GROUP BY LOWER(email);
+    SELECT LOWER(email), MIN(created_at), MIN(created_at) FROM orders GROUP BY LOWER(email)
+    ON CONFLICT (email) DO NOTHING;
 UPDATE orders SET customer_id = (SELECT customers.id FROM customers WHERE customers.email = LOWER(orders.email))
     WHERE customer_id IS NULL;

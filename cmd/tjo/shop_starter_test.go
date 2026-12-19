@@ -236,6 +236,7 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestSupportEditsACustomersNotesButNotItsEmail",
 		"--- PASS: TestAnAdminAddsAVariantFromItsProduct",
 		"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
+		"--- PASS: TestPlaceOrderFoldsOnlyASCIILetters",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -425,7 +426,21 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 			// In a database of its own, so down drops nothing anybody else
 			// made: on PostgreSQL it cascades to their foreign keys.
 			up(migrations[:2]...)
-			for i, email := range []string{"Kim@Example.com", "kim@example.com", "ada@example.com"} {
+			// Folded in ASCII only, as PlaceOrder folds: Kim and kim are one
+			// customer, and É and é, ß and ss, or the Kelvin sign and K are
+			// two, on every database.
+			emails := []string{"Kim@Example.com", "kim@example.com", "ada@example.com",
+				"\u00c9VA@example.com", "\u00e9va@example.com", "stra\u00dfe@example.de", "strasse@example.de", "\u212Aim@example.com"}
+			foldASCII := func(s string) string {
+				b := []byte(s)
+				for i, c := range b {
+					if 'A' <= c && c <= 'Z' {
+						b[i] = c + 'a' - 'A'
+					}
+				}
+				return string(b)
+			}
+			for i, email := range emails {
 				if _, err := db.Exec("INSERT INTO orders (public_id, checkout_key, email, currency, total_minor, vat_minor, expires_at) VALUES ("+
 					ph(1)+", "+ph(2)+", "+ph(3)+", 'SEK', 100, 20, 0)", "pid-"+string(rune('a'+i)), "ck-"+string(rune('a'+i)), email); err != nil {
 					t.Fatalf("insert order: %v", err)
@@ -433,22 +448,50 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 			}
 			linked := func() {
 				t.Helper()
-				if n := count("SELECT COUNT(*) FROM customers"); n != 2 {
-					t.Errorf("%d customers for two addresses, want 2", n)
-				}
-				if n := count("SELECT COUNT(*) FROM customers WHERE email = 'kim@example.com'"); n != 1 {
-					t.Errorf("kim's address is stored %d times lower-cased, want once", n)
-				}
-				if n := count("SELECT COUNT(DISTINCT customer_id) FROM orders WHERE LOWER(email) = 'kim@example.com'"); n != 1 {
-					t.Errorf("kim's two orders are linked to %d customers, want 1", n)
+				if n := count("SELECT COUNT(*) FROM customers"); n != len(emails)-1 {
+					t.Errorf("%d customers for %d addresses, want %d", n, len(emails)-1, len(emails)-1)
 				}
 				if n := count("SELECT COUNT(*) FROM orders WHERE customer_id IS NULL"); n != 0 {
 					t.Errorf("%d orders are linked to no customer", n)
+				}
+				rows, err := db.Query("SELECT orders.email, customers.email FROM orders JOIN customers ON customers.id = orders.customer_id")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var order, customer string
+					if err := rows.Scan(&order, &customer); err != nil {
+						t.Fatal(err)
+					}
+					if customer != foldASCII(order) {
+						t.Errorf("the order from %q is linked to the customer %q, want %q", order, customer, foldASCII(order))
+					}
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The backfill run again finds every address there and every
+			// order linked: it adds and changes nothing.
+			backfill := func() {
+				t.Helper()
+				for _, stmt := range strings.Split(read(migrations[2], "up"), ";") {
+					if stmt = strings.TrimSpace(stmt); strings.Contains(stmt, "INSERT INTO customers") || strings.Contains(stmt, "UPDATE orders") {
+						run(stmt)
+					}
 				}
 			}
 
 			up(migrations[2])
 			linked()
+			backfill()
+			linked()
+			if tc.dialect == "postgres" {
+				// The whole migration, again: every statement of it is.
+				up(migrations[2])
+				linked()
+			}
 			down(migrations[2])
 			if _, err := db.Exec("SELECT customer_id FROM orders"); err == nil {
 				t.Error("orders.customer_id survived the customers migration's down")
@@ -645,6 +688,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
 				"--- PASS: TestPlaceOrderPricesFromTheDatabaseAndHoldsStock",
 				"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
+				"--- PASS: TestPlaceOrderFoldsOnlyASCIILetters",
 				"--- PASS: TestAnUnclearCreateNeverMakesASecondPayment",
 				"--- PASS: TestASuccessDeliveredTwicePaysOnce",
 				"--- PASS: TestALateSuccessRevivesACancelledOrderOrSendsItToReview",

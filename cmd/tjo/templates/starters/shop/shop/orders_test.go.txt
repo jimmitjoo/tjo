@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -434,6 +435,66 @@ func TestPlaceOrderLinksOneCustomerPerEmail(t *testing.T) {
 	}
 	if customerOf(late) != lateID || customers("late@example.com") != 1 {
 		t.Error("the checkout that lost the insert is not linked to the customer that won it")
+	}
+}
+
+// An address is folded in ASCII only, on every database, so the customer
+// an order is linked to does not depend on which one the shop runs on: Kim
+// and kim are one customer, but É and é, ß and ss, the Kelvin sign and K,
+// and a dotted İ and I are not. A customer row is a convenience for staff,
+// not an identity (see docs/shop.md).
+func TestPlaceOrderFoldsOnlyASCIILetters(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	jar := addVariant(t, f.s, addProduct(t, f.s, "fold", "standard", true), "FOLD-1", 1000, 100, true)
+	n := 0
+	customer := func(email string) int64 {
+		t.Helper()
+		n++
+		o, err := f.s.PlaceOrder(ctx, shop.Cart{jar: 1}, email, fmt.Sprintf("fold-%d", n))
+		if err != nil {
+			t.Fatalf("%q: %v", email, err)
+		}
+		if o.CustomerID == nil {
+			t.Fatalf("%q: the order is linked to no customer", email)
+		}
+		return *o.CustomerID
+	}
+	stored := func(id int64) string {
+		t.Helper()
+		var email string
+		query := "SELECT email FROM customers WHERE id = ?"
+		if dbFamily(f.s.DBType) == "postgres" {
+			query = strings.ReplaceAll(query, "?", "$1")
+		}
+		if err := f.s.DB.QueryRow(query, id).Scan(&email); err != nil {
+			t.Fatal(err)
+		}
+		return email
+	}
+
+	if a, b := customer("EVA@Example.com"), customer("eva@example.com"); a != b {
+		t.Error("ASCII letters in another case are two customers")
+	}
+	for _, pair := range [][2]string{
+		{"kim@example.com", "\u212Aim@example.com"}, // the Kelvin sign
+		{"ida@example.com", "\u0130DA@example.com"}, // a dotted capital I
+		{"strasse@example.de", "stra\u00dfe@example.de"},
+		{"jose@example.com", "Jos\u00e9@example.com"},
+		{"\u00e9va@example.com", "\u00c9VA@example.com"},
+	} {
+		a, b := customer(pair[0]), customer(pair[1])
+		if a == b {
+			t.Errorf("%q and %q are one customer, want two", pair[0], pair[1])
+		}
+		if got, want := stored(b), strings.Map(func(r rune) rune {
+			if 'A' <= r && r <= 'Z' {
+				return r + 'a' - 'A'
+			}
+			return r
+		}, pair[1]); got != want {
+			t.Errorf("%q is stored as %q, want %q (ASCII lower-cased, the rest as typed)", pair[1], got, want)
+		}
 	}
 }
 
