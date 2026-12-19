@@ -748,6 +748,12 @@ func (l listPage) queryString(overrides map[string]string) string {
 
 // staleBulkForm reports a POST to a record that is the bulk form's: ids or
 // an action, and none of the resource's own fields.
+//
+// A resource with a field of its own named ids or action is not caught: its
+// form and the bulk form look alike, and a stale bulk form there updates
+// the record keyed "bulk" as before the bulk form moved. Telling them apart
+// would need a marker in the bulk form, which a page from before the move
+// does not have.
 func staleBulkForm(r *http.Request, resource *Resource) bool {
 	if !r.PostForm.Has("ids") && !r.PostForm.Has("action") {
 		return false

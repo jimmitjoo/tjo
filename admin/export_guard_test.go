@@ -310,6 +310,66 @@ func TestAStalledDownloadGivesUpItsSlot(t *testing.T) {
 	}
 }
 
+// slowWriter is a browser that reads, slowly: each flush takes delay, and a
+// write past the deadline the handler last set fails, as a connection's
+// does.
+type slowWriter struct {
+	header   http.Header
+	delay    time.Duration
+	deadline time.Time
+	flushes  int
+}
+
+func (w *slowWriter) Header() http.Header { return w.header }
+func (w *slowWriter) WriteHeader(int)     {}
+func (w *slowWriter) Flush()              { w.flushes++; time.Sleep(w.delay) }
+
+func (w *slowWriter) SetWriteDeadline(t time.Time) error {
+	w.deadline = t
+	return nil
+}
+
+func (w *slowWriter) Write(b []byte) (int, error) {
+	if !w.deadline.IsZero() && time.Now().After(w.deadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return len(b), nil
+}
+
+// The write deadline is for a page, not for the file: an export that takes
+// longer than ExportWriteTimeout in all, to a browser that keeps reading,
+// is whole.
+func TestTheWriteDeadlineIsSetForEveryPage(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
+	fxTable(t, db, "sqlite")
+	const pages = 4
+	for i := 1; i <= pages*exportPageSize; i++ {
+		mustExec(t, db, `INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, i, "c@x.example")
+	}
+	p := fxPanel(db, "sqlite", AllowAll, nil, func(r *Resource) { r.ExportColumns = []string{"id"} })
+	p.exportWriteTimeout = 400 * time.Millisecond
+	w := &slowWriter{header: http.Header{}, delay: 150 * time.Millisecond}
+	aborted := false
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				aborted = errors.Is(asError(v), http.ErrAbortHandler)
+			}
+		}()
+		r := httptest.NewRequest("POST", "/export/fx_orders", nil)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		p.Handler("/admin").ServeHTTP(w, r)
+	}()
+	if aborted || w.flushes < pages {
+		t.Errorf("an export longer than the deadline in all: aborted %v after %d pages", aborted, w.flushes)
+	}
+}
+
 // A write deadline the connection refuses to set (other than not
 // supporting deadlines at all) is a file that could hang: the export is
 // broken off rather than run without one.
@@ -546,4 +606,54 @@ func TestARefusalsReasonIsEscaped(t *testing.T) {
 	if strings.Contains(body, "<img") || !strings.Contains(body, "&lt;img src=x onerror=alert(1)&gt; 4 &amp; 3") {
 		t.Errorf("the reason is not escaped:\n%s", body)
 	}
+}
+
+type UUIDKeyed struct {
+	ID string `db:"id"`
+	N  int    `db:"n"`
+}
+
+// A key in each database's own uuid type exports over several pages.
+// PostgreSQL has no max(uuid), so the bound is not read with MAX there.
+func TestAUUIDKeyedResourceExportsOnEveryDatabase(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		typ := map[string]string{"sqlite": "TEXT", "postgres": "UUID DEFAULT gen_random_uuid()", "mysql": "CHAR(36) DEFAULT (UUID())", "mariadb": "UUID DEFAULT UUID()"}[driver]
+		db.Exec(`DROP TABLE IF EXISTS uuid_keyed`)
+		mustExec(t, db, `CREATE TABLE uuid_keyed (id `+typ+` PRIMARY KEY, n INT)`)
+		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS uuid_keyed`) })
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 2*exportPageSize + 7 {
+			if driver == "sqlite" {
+				_, err = tx.Exec(`INSERT INTO uuid_keyed (id, n) VALUES (lower(hex(randomblob(16))), ?)`, i)
+			} else {
+				_, err = tx.Exec(`INSERT INTO uuid_keyed (n) VALUES (`+ph(driver, 1)+`)`, i)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		p := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		p.Register(Resource{Model: UUIDKeyed{}, Table: "uuid_keyed", PrimaryKey: "id"})
+		if err := p.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rec, aborted := boundedExport(t, p.Handler("/admin"), "uuid_keyed")
+		if aborted || rec.Code != http.StatusOK {
+			t.Fatalf("aborted %v, %d: %.200s", aborted, rec.Code, rec.Body.String())
+		}
+		rows := readCSV(t, rec.Body.Bytes())[1:]
+		seen := map[string]bool{}
+		for _, row := range rows {
+			seen[row[0]] = true
+		}
+		if len(rows) != 2*exportPageSize+7 || len(seen) != len(rows) {
+			t.Errorf("%d rows, %d keys, want %d", len(rows), len(seen), 2*exportPageSize+7)
+		}
+	})
 }

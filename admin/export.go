@@ -334,8 +334,19 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 
 // exportBound is the largest key (or rowid) of the rows the export is of,
 // nil when there are none.
+//
+// On SQLite it is MAX(key): a DATETIME text key read as its own column
+// comes back as a time and binds back as other text than the row holds,
+// while MAX's result is the text itself. Elsewhere it is the last key in
+// key order, since PostgreSQL has no max() for a uuid or a bytea.
 func (p *Panel) exportBound(ctx Context, r *Resource, params listParams, cols columns, page exportKeyset) (any, error) {
-	result, err := p.query(r, params, cols).Select("MAX(" + page.column + ") AS " + exportMax).Get(ctx)
+	qb := p.query(r, params, cols)
+	if p.sqlite {
+		qb = qb.Select("MAX(" + page.column + ") AS " + exportMax)
+	} else {
+		qb = qb.Select(page.column+" AS "+exportMax).OrderBy(page.column, "DESC").Limit(1)
+	}
+	result, err := qb.Get(ctx)
 	if err != nil {
 		return nil, err
 	}

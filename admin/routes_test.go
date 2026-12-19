@@ -86,3 +86,52 @@ func TestAStaleBulkFormDoesNotBlankTheRecordKeyedBulk(t *testing.T) {
 		t.Errorf("the record's own form = %d", out.Code)
 	}
 }
+
+type Toggles struct {
+	K        string `db:"k"`
+	Featured bool   `db:"featured"`
+	OnSale   bool   `db:"on_sale"`
+}
+
+type Actioned struct {
+	K      string `db:"k"`
+	Action string `db:"action"`
+}
+
+// The stale bulk form is told by its ids or action with none of the
+// record's fields, nothing more: a record's own form still saves when every
+// box on it is unticked (the browser then sends none of its fields), or
+// when the resource has a field of its own named action.
+func TestARecordsOwnFormIsNotAStaleBulkForm(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE toggles (k TEXT PRIMARY KEY, featured INTEGER, on_sale INTEGER)`)
+	mustExec(t, db, `INSERT INTO toggles VALUES ('bulk', 1, 1)`)
+	mustExec(t, db, `CREATE TABLE actioned (k TEXT PRIMARY KEY, action TEXT)`)
+	mustExec(t, db, `INSERT INTO actioned VALUES ('bulk', 'ship')`)
+	p := New(Config{DB: db, Driver: "sqlite", Authorizer: AllowAll})
+	p.Register(Resource{Model: Toggles{}, Table: "toggles", PrimaryKey: "k"})
+	p.Register(Resource{Model: Actioned{}, Table: "actioned", PrimaryKey: "k"})
+	h := p.Handler("/admin")
+
+	if out := post(t, h, "/r/toggles/bulk", url.Values{}); out.Code != http.StatusSeeOther {
+		t.Errorf("every box unticked = %d", out.Code)
+	}
+	var featured, onSale int
+	db.QueryRow(`SELECT featured, on_sale FROM toggles WHERE k = 'bulk'`).Scan(&featured, &onSale)
+	if featured != 0 || onSale != 0 {
+		t.Errorf("unticking every box saved featured=%d on_sale=%d", featured, onSale)
+	}
+
+	if out := post(t, h, "/r/actioned/bulk", url.Values{"action": {"refund"}}); out.Code != http.StatusSeeOther {
+		t.Errorf("a field named action = %d", out.Code)
+	}
+	var action string
+	db.QueryRow(`SELECT action FROM actioned WHERE k = 'bulk'`).Scan(&action)
+	if action != "refund" {
+		t.Errorf("action = %q", action)
+	}
+}
