@@ -27,7 +27,16 @@ total.Format("sv-SE")                      // "748,13 kr"
 - **Precision.** `Parse("1.005", "SEK")` is an error: three decimals in a
   currency with two would have to be rounded, and that is the caller's
   decision. Yen have no decimals, Kuwaiti dinar three.
-- **Unknown currencies** are refused by `Parse`, JSON and `Scan`.
+- **Ambiguous three-decimal inputs.** `Parse` accepts either `.` or `,` as the
+  decimal point and does not take a locale, so for a three-decimal currency
+  like `KWD`, an input whose only separator is followed by three digits
+  (`"1,000"`, `"1.000"`, `"12,500"`) could be either thousands grouping or
+  three decimal places. `Parse` rejects it with `money.ErrAmbiguous`. Write
+  the amount without grouping (`"1000"`, `"1000.5"`) or call
+  `money.ParseLocale(s, code, locale)`, which accepts only that locale's
+  decimal separator and optional thousands grouping (`"1,000"` is 1000 KWD in
+  `en-US` and 1 KWD in `de-DE`).
+- **Unknown currencies** are refused by `Parse`, `ParseLocale`, JSON and `Scan`.
 
 The zero value `money.Money{}` takes the other operand's currency, so a sum
 can start empty:

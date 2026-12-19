@@ -37,6 +37,142 @@ func TestParseIsExact(t *testing.T) {
 	}
 }
 
+func TestParseThreeDecimalCurrencyRejectsAmbiguous(t *testing.T) {
+	for _, in := range []string{"1,000", "1.000", "12,500", "-1,000", "-1.000", "1.255", "0.500", "0,500"} {
+		if _, err := money.Parse(in, "SEK"); err == nil {
+			t.Fatalf("SEK %q accepted; expected precision error", in)
+		}
+		m, err := money.Parse(in, "KWD")
+		if err == nil {
+			t.Errorf("Parse(%q, KWD) = %s (%d fils); want ambiguous error", in, m, m.Amount)
+			continue
+		}
+		if !errors.Is(err, money.ErrAmbiguous) {
+			t.Errorf("Parse(%q, KWD) err = %v; want ErrAmbiguous", in, err)
+		}
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "ambiguous") {
+			t.Errorf("Parse(%q, KWD) err = %q; want error mentioning ambiguous", in, err)
+		}
+		if !strings.Contains(msg, "grouping") || !strings.Contains(msg, "locale") {
+			t.Errorf("Parse(%q, KWD) err = %q; want guidance about grouping and locale", in, err)
+		}
+	}
+
+	// Unambiguous three-decimal inputs still parse.
+	for in, want := range map[string]int64{
+		"1000":    1_000_000,
+		"1000.5":  1_000_500,
+		"1000.50": 1_000_500,
+		"1000,5":  1_000_500,
+		"1.5":     1_500,
+		"1.25":    1_250,
+		"-1.5":    -1_500,
+		"0":       0,
+		"0.5":     500,
+		"0.05":    50,
+	} {
+		m, err := money.Parse(in, "KWD")
+		if err != nil || m.Amount != want {
+			t.Errorf("Parse(%q, KWD) = %v, %v; want %d", in, m, err, want)
+		}
+	}
+
+	// Malformed inputs fail as invalid amounts, not as ambiguous.
+	for _, bad := range []string{"1.23a", "abc.123", "1.2.3", "1,234.500", "1.0000", "", "-"} {
+		_, err := money.Parse(bad, "KWD")
+		if err == nil {
+			t.Errorf("Parse(%q, KWD) accepted", bad)
+			continue
+		}
+		if errors.Is(err, money.ErrAmbiguous) || strings.Contains(strings.ToLower(err.Error()), "ambiguous") {
+			t.Errorf("Parse(%q, KWD) err = %q; malformed input should not be reported as ambiguous", bad, err)
+		}
+	}
+}
+
+func TestParseLocale(t *testing.T) {
+	valid := []struct {
+		in, code, locale string
+		want             int64
+	}{
+		{"1,000", "KWD", "en-US", 1_000_000},
+		{"1.000", "KWD", "en-US", 1_000},
+		{"1,234.567", "KWD", "en-US", 1_234_567},
+		{"-1,234.567", "KWD", "en-US", -1_234_567},
+		{"\u22121,234.567", "KWD", "en-US", -1_234_567},
+		{"0.500", "KWD", "en-US", 500},
+		{"1000.5", "KWD", "en-US", 1_000_500},
+		{"1,000", "JPY", "en-US", 1_000},
+		{"1,234,567.89", "USD", "en-US", 123_456_789},
+
+		{"1.000", "KWD", "de-DE", 1_000_000},
+		{"1,000", "KWD", "de-DE", 1_000},
+		{"1.234,567", "KWD", "de-DE", 1_234_567},
+		{"1.000", "JPY", "de-DE", 1_000},
+		{"0,500", "KWD", "de-DE", 500},
+
+		{"1 000,500", "KWD", "sv-SE", 1_000_500},
+		{"1\u00a0000,500", "KWD", "sv-SE", 1_000_500},
+		{"1,255", "KWD", "sv-SE", 1_255},
+		{"1000,5", "SEK", "sv-SE", 100_050},
+
+		{"1\u202f234,500", "KWD", "fr-FR", 1_234_500},
+		{"1 234,500", "KWD", "fr-FR", 1_234_500},
+
+		// Unknown and empty locales fall back to English, matching Format.
+		{"1,000.500", "KWD", "", 1_000_500},
+		{"1,000.500", "KWD", "zz-ZZ", 1_000_500},
+
+		// Exact int64 boundary.
+		{"-92233720368547758.08", "SEK", "en-US", math.MinInt64},
+	}
+	for _, tc := range valid {
+		m, err := money.ParseLocale(tc.in, tc.code, tc.locale)
+		if err != nil || m.Amount != tc.want || m.Currency != tc.code {
+			t.Errorf("ParseLocale(%q, %q, %q) = %v, %v; want %d %s", tc.in, tc.code, tc.locale, m, err, tc.want, tc.code)
+		}
+	}
+
+	invalid := []struct {
+		in, code, locale string
+	}{
+		{"199,50", "SEK", "en-US"},     // comma is grouping, not decimal, in en-US
+		{"0,500", "KWD", "en-US"},      // leading zero in grouped integer
+		{"1234,000", "KWD", "en-US"},   // four digits before first group separator
+		{"1,23", "KWD", "en-US"},       // short group
+		{"1,2345.00", "USD", "en-US"},  // four-digit group
+		{"1,,000", "KWD", "en-US"},     // empty group
+		{",000", "KWD", "en-US"},       // missing leading group
+		{"1.000", "JPY", "en-US"},      // decimal in zero-decimal currency
+		{"1.234,50", "EUR", "en-US"},   // German separators under en-US
+		{"1,234.5678", "KWD", "en-US"}, // too many decimals
+		{"199.50", "EUR", "de-DE"},     // dot is grouping, not decimal, in de-DE
+		{"0.500", "KWD", "de-DE"},      // leading zero in grouped integer
+		{"1,000", "JPY", "de-DE"},      // decimal in zero-decimal currency
+		{"1,234.50", "EUR", "de-DE"},   // English separators under de-DE
+		{"1.000", "KWD", "sv-SE"},      // dot is neither decimal nor group in sv-SE
+		{"1 00", "KWD", "sv-SE"},       // short space group
+		{"1,000.50", "KWD", "sv-SE"},   // dot in fractional part
+		{"", "KWD", "en-US"},
+		{"-", "KWD", "en-US"},
+		{".5", "KWD", "en-US"},
+		{"1.", "KWD", "en-US"},
+	}
+	for _, tc := range invalid {
+		if m, err := money.ParseLocale(tc.in, tc.code, tc.locale); err == nil {
+			t.Errorf("ParseLocale(%q, %q, %q) = %v; want error", tc.in, tc.code, tc.locale, m)
+		}
+	}
+
+	if _, err := money.ParseLocale("1,000", "XXX", "en-US"); !errors.Is(err, money.ErrUnknownCurrency) {
+		t.Errorf("unknown currency err = %v; want ErrUnknownCurrency", err)
+	}
+	if _, err := money.ParseLocale("99999999999999999999", "SEK", "en-US"); !errors.Is(err, money.ErrOverflow) {
+		t.Errorf("overflow err = %v; want ErrOverflow", err)
+	}
+}
+
 func TestArithmeticRefusesMixedCurrencies(t *testing.T) {
 	var cart money.Money // a sum may start from the zero value
 	cart, err := cart.Add(sek(100))
