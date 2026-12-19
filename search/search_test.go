@@ -8,61 +8,23 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/events"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/search"
 	_ "modernc.org/sqlite"
 )
 
-const ownSchema = "tjo_search_test"
-
 type driverFixture struct {
 	driver search.Driver
 	index  string
-}
-
-func ownPostgres(t *testing.T, dsn string) string {
-	t.Helper()
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	if _, err := admin.Exec("CREATE SCHEMA IF NOT EXISTS " + ownSchema); err != nil {
-		t.Fatal(err)
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	return dsn + sep + "search_path=" + ownSchema
-}
-
-func ownMySQL(t *testing.T, dsn string) string {
-	t.Helper()
-	cfg, err := mysqldriver.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := sql.Open("mysql", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	if _, err := admin.Exec("CREATE DATABASE IF NOT EXISTS " + ownSchema); err != nil {
-		t.Fatal(err)
-	}
-	cfg.DBName = ownSchema
-	return cfg.FormatDSN()
 }
 
 func openSQLFixture(t *testing.T, db *sql.DB, dialect jobs.Dialect) driverFixture {
@@ -106,7 +68,7 @@ func eachDriver(t *testing.T, fn func(t *testing.T, fx driverFixture)) {
 
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		t.Run("postgres", func(t *testing.T) {
-			db, err := sql.Open("pgx", ownPostgres(t, dsn))
+			db, err := sql.Open("pgx", testdb.Postgres(t, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +79,7 @@ func eachDriver(t *testing.T, fn func(t *testing.T, fx driverFixture)) {
 
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
 		t.Run("mysql", func(t *testing.T) {
-			db, err := sql.Open("mysql", ownMySQL(t, dsn))
+			db, err := sql.Open("mysql", testdb.MySQL(t, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -128,7 +90,7 @@ func eachDriver(t *testing.T, fn func(t *testing.T, fx driverFixture)) {
 
 	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
 		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", ownMySQL(t, dsn))
+			db, err := sql.Open("mysql", testdb.MySQL(t, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -698,19 +660,14 @@ func TestSQLMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
-	scopedDSN := ownPostgres(t, dsn)
-	admin, err := sql.Open("pgx", scopedDSN)
+	dsn = testdb.Postgres(t, dsn)
+	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close()
 
 	ctx := context.Background()
-	_, _ = admin.Exec("DROP TABLE IF EXISTS tjo_search_facets")
-	_, _ = admin.Exec("DROP TABLE IF EXISTS tjo_search_documents")
-	defer admin.Exec("DROP TABLE IF EXISTS tjo_search_facets")
-	defer admin.Exec("DROP TABLE IF EXISTS tjo_search_documents")
-
 	adminDrv, err := search.NewSQL(admin, jobs.DialectPostgres)
 	if err != nil {
 		t.Fatal(err)
@@ -719,26 +676,11 @@ func TestSQLMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _ = admin.Exec("DROP ROLE IF EXISTS tjo_search_rows")
-	if _, err := admin.Exec("CREATE ROLE tjo_search_rows LOGIN PASSWORD 'rows'"); err != nil {
+	role, roleDSN := testdb.PostgresRole(t, dsn)
+	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_search_documents, tjo_search_facets TO " + role); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Exec("DROP ROLE IF EXISTS tjo_search_rows")
-	defer admin.Exec("REVOKE ALL ON SCHEMA " + ownSchema + " FROM tjo_search_rows")
-	defer admin.Exec("REVOKE ALL ON tjo_search_documents, tjo_search_facets FROM tjo_search_rows")
-	if _, err := admin.Exec("GRANT USAGE ON SCHEMA " + ownSchema + " TO tjo_search_rows"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_search_documents, tjo_search_facets TO tjo_search_rows"); err != nil {
-		t.Fatal(err)
-	}
-
-	u, err := url.Parse(scopedDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword("tjo_search_rows", "rows")
-	rowsDB, err := sql.Open("pgx", u.String())
+	rowsDB, err := sql.Open("pgx", roleDSN)
 	if err != nil {
 		t.Fatal(err)
 	}

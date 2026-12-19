@@ -11,6 +11,7 @@ import (
 	"github.com/gomodule/redigo/redis"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/pubsub"
 )
 
@@ -71,6 +72,10 @@ func TestPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
+	// Two instances on one database of the test's own: a NOTIFY reaches
+	// every listener in its database, so on the server's default one a
+	// fixed "orders" heard another run's messages (#255).
+	dsn = testdb.Postgres(t, dsn)
 	open := func() *sql.DB {
 		db, err := sql.Open("pgx", dsn)
 		if err != nil {
@@ -87,8 +92,7 @@ func TestPostgresRefusesAPayloadOverTheNotifyLimit(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
-	db, _ := sql.Open("pgx", dsn)
-	defer db.Close()
+	db := testdb.Open(t, "pgx", dsn)
 	big := make([]byte, 9000)
 	if err := pubsub.NewPostgres(db).Publish(context.Background(), "orders", big); err == nil {
 		t.Fatal("a payload over NOTIFY's 8000 bytes was accepted")

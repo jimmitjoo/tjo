@@ -3,7 +3,6 @@ package notify_test
 import (
 	"context"
 	"database/sql"
-	"net/url"
 	"os"
 	"testing"
 
@@ -12,6 +11,7 @@ import (
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/config"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/notify"
 )
 
@@ -27,13 +27,7 @@ func TestDatabaseChannelOnPostgresAndMySQL(t *testing.T) {
 			if dsn == "" {
 				t.Skipf("%s is not set", tc.env)
 			}
-			db, err := sql.Open(tc.driver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			db.Exec("DROP TABLE IF EXISTS tjo_notifications")
-			defer db.Exec("DROP TABLE IF EXISTS tjo_notifications")
+			db := testdb.Open(t, tc.driver, dsn)
 
 			app := &tjo.Tjo{Data: &tjo.DataService{}, Config: &config.Config{}}
 			app.Data.DB.Pool = db
@@ -70,14 +64,13 @@ func TestMigrateWithARowsOnlyRoleOnPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
+	dsn = testdb.Postgres(t, dsn)
 	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close()
 	ctx := context.Background()
-	admin.Exec("DROP TABLE IF EXISTS tjo_notifications")
-	defer admin.Exec("DROP TABLE IF EXISTS tjo_notifications")
 
 	app := &tjo.Tjo{Data: &tjo.DataService{}, Config: &config.Config{}}
 	app.Data.DB.Pool, app.Config.Database.Type = admin, "postgres"
@@ -85,23 +78,12 @@ func TestMigrateWithARowsOnlyRoleOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	admin.Exec("DROP ROLE IF EXISTS tjo_rows_only")
-	if _, err := admin.Exec("CREATE ROLE tjo_rows_only LOGIN PASSWORD 'rows'"); err != nil {
+	// The role may read and write rows but not create anything.
+	role, roleDSN := testdb.PostgresRole(t, dsn)
+	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE ON tjo_notifications TO " + role); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Exec("DROP ROLE IF EXISTS tjo_rows_only")
-	defer admin.Exec("REVOKE ALL ON tjo_notifications FROM tjo_rows_only")
-	admin.Exec("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE ON tjo_notifications TO tjo_rows_only"); err != nil {
-		t.Fatal(err)
-	}
-
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword("tjo_rows_only", "rows")
-	rowsOnly, err := sql.Open("pgx", u.String())
+	rowsOnly, err := sql.Open("pgx", roleDSN)
 	if err != nil {
 		t.Fatal(err)
 	}

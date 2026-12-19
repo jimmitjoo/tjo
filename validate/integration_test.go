@@ -2,7 +2,6 @@ package validate
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"testing"
@@ -10,6 +9,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 // unique and exists against the databases CI runs, where the placeholder
@@ -24,11 +24,7 @@ func TestUniqueAndExistsOnPostgresAndMySQL(t *testing.T) {
 			if dsn == "" {
 				t.Skipf("%s is not set", tc.env)
 			}
-			db, err := sql.Open(tc.driver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
+			db := testdb.Open(t, tc.driver, dsn)
 
 			table := fmt.Sprintf("validate_users_%d", time.Now().UnixNano())
 			if _, err := db.Exec("CREATE TABLE " + table + " (id INTEGER PRIMARY KEY, email VARCHAR(255))"); err != nil {

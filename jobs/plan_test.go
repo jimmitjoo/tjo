@@ -301,11 +301,7 @@ func BenchmarkDrain2000(b *testing.B) {
 	})
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		b.Run("postgres", func(b *testing.B) {
-			db, err := sql.Open("pgx", dsn)
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer db.Close()
+			db := serverDB(b, "pgx", dsn)
 			q := NewSQLQueue(db, "bench_drain", DialectPostgres)
 			if err := q.Migrate(context.Background()); err != nil {
 				b.Fatal(err)
@@ -316,11 +312,7 @@ func BenchmarkDrain2000(b *testing.B) {
 	}
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
 		b.Run("mysql", func(b *testing.B) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer db.Close()
+			db := serverDB(b, "mysql", dsn)
 			q := NewSQLQueue(db, "bench_drain", DialectMySQL)
 			if err := q.Migrate(context.Background()); err != nil {
 				b.Fatal(err)

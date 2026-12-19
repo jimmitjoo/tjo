@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -229,18 +230,9 @@ func TestSQLStoreIntegration(t *testing.T) {
 				t.Skipf("%s is not set", tc.envVar)
 			}
 
-			db, err := sql.Open(tc.driver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-
+			db := testdb.Open(t, tc.driver, dsn)
 			if _, err := db.Exec(tc.ddl); err != nil {
 				t.Fatalf("create sessions table: %v", err)
-			}
-			t.Cleanup(func() { _, _ = db.Exec("DROP TABLE IF EXISTS sessions") })
-			if _, err := db.Exec("DELETE FROM sessions"); err != nil {
-				t.Fatalf("clean sessions table: %v", err)
 			}
 
 			s := &Session{

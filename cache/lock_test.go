@@ -14,6 +14,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -43,63 +44,39 @@ func eachSQLCache(t *testing.T, fn func(t *testing.T, c *SQLCache)) {
 
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		t.Run("postgres", func(t *testing.T) {
-			db, err := sql.Open("pgx", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
+			db := testdb.Open(t, "pgx", dsn)
 
 			prefix := fmt.Sprintf("pg_%d:", time.Now().UnixNano())
 			c := NewSQLCache(db, DialectPostgres, prefix)
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() {
-				_ = c.Flush(context.Background())
-				_, _ = db.Exec(`DELETE FROM tjo_cache_locks WHERE lock_key LIKE $1`, prefix+"%")
-			})
 			fn(t, c)
 		})
 	}
 
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
 		t.Run("mysql", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
+			db := testdb.Open(t, "mysql", dsn)
 
 			prefix := fmt.Sprintf("my_%d:", time.Now().UnixNano())
 			c := NewSQLCache(db, DialectMySQL, prefix)
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() {
-				_ = c.Flush(context.Background())
-				_, _ = db.Exec(`DELETE FROM tjo_cache_locks WHERE lock_key LIKE ?`, prefix+"%")
-			})
 			fn(t, c)
 		})
 	}
 
 	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
 		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
+			db := testdb.Open(t, "mysql", dsn)
 
 			prefix := fmt.Sprintf("maria_%d:", time.Now().UnixNano())
 			c := NewSQLCache(db, DialectMySQL, prefix)
 			if err := c.Migrate(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() {
-				_ = c.Flush(context.Background())
-				_, _ = db.Exec(`DELETE FROM tjo_cache_locks WHERE lock_key LIKE ?`, prefix+"%")
-			})
 			fn(t, c)
 		})
 	}

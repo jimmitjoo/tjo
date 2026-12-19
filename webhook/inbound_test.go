@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,8 +20,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/jimmitjoo/tjo/webhook"
@@ -80,7 +79,7 @@ func eachDB(t *testing.T, fn func(t *testing.T, fx *dbFixture)) {
 
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		t.Run("postgres", func(t *testing.T) {
-			db, err := sql.Open("pgx", ownPostgres(t, dsn))
+			db, err := sql.Open("pgx", testdb.Postgres(t, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +89,7 @@ func eachDB(t *testing.T, fn func(t *testing.T, fx *dbFixture)) {
 
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
 		t.Run("mysql", func(t *testing.T) {
-			db, err := sql.Open("mysql", ownMySQL(t, dsn))
+			db, err := sql.Open("mysql", testdb.MySQL(t, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,54 +99,13 @@ func eachDB(t *testing.T, fn func(t *testing.T, fx *dbFixture)) {
 
 	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
 		t.Run("mariadb", func(t *testing.T) {
-			db, err := sql.Open("mysql", ownMySQL(t, dsn))
+			db, err := sql.Open("mysql", testdb.MySQL(t, dsn))
 			if err != nil {
 				t.Fatal(err)
 			}
 			run(t, db, jobs.DialectMySQL)
 		})
 	}
-}
-
-// These tests create and drop tjo_jobs, and so do the jobs package's. Go runs
-// packages in parallel against the same CI databases, so each one dropped the
-// other's table mid-test ("tjo_jobs doesn't exist"). This package works in a
-// schema (Postgres) or database (MySQL, MariaDB) of its own.
-const ownName = "tjo_webhook_test"
-
-func ownPostgres(t *testing.T, dsn string) string {
-	t.Helper()
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	if _, err := admin.Exec("CREATE SCHEMA IF NOT EXISTS " + ownName); err != nil {
-		t.Fatal(err)
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	return dsn + sep + "search_path=" + ownName
-}
-
-func ownMySQL(t *testing.T, dsn string) string {
-	t.Helper()
-	cfg, err := mysqldriver.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := sql.Open("mysql", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	if _, err := admin.Exec("CREATE DATABASE IF NOT EXISTS " + ownName); err != nil {
-		t.Fatal(err)
-	}
-	cfg.DBName = ownName
-	return cfg.FormatDSN()
 }
 
 func waitUntil(t *testing.T, desc string, cond func() bool) {
@@ -695,7 +653,7 @@ func TestInboundMySQLDedupWithClientFoundRows(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_MYSQL_DSN is not set")
 	}
-	dsn = ownMySQL(t, dsn)
+	dsn = testdb.MySQL(t, dsn)
 	if strings.Contains(dsn, "?") {
 		dsn += "&clientFoundRows=true"
 	} else {
@@ -757,6 +715,7 @@ func TestInboundMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
 	}
+	dsn = testdb.Postgres(t, dsn)
 	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -764,9 +723,6 @@ func TestInboundMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 	defer admin.Close()
 
 	ctx := context.Background()
-	_, _ = admin.Exec("DROP TABLE IF EXISTS tjo_inbound_webhooks")
-	defer admin.Exec("DROP TABLE IF EXISTS tjo_inbound_webhooks")
-
 	jm := jobs.NewJobManager(jobs.DefaultManagerConfig())
 	inAdmin, err := webhook.NewInbound(admin, jobs.DialectPostgres, jm)
 	if err != nil {
@@ -776,23 +732,12 @@ func TestInboundMigrateWithRowsOnlyRoleOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _ = admin.Exec("DROP ROLE IF EXISTS tjo_wh_rows_only")
-	if _, err := admin.Exec("CREATE ROLE tjo_wh_rows_only LOGIN PASSWORD 'rows'"); err != nil {
+	// The role may read and write rows but not create anything.
+	role, roleDSN := testdb.PostgresRole(t, dsn)
+	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE ON tjo_inbound_webhooks TO " + role); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Exec("DROP ROLE IF EXISTS tjo_wh_rows_only")
-	defer admin.Exec("REVOKE ALL ON tjo_inbound_webhooks FROM tjo_wh_rows_only")
-	_, _ = admin.Exec("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-	if _, err := admin.Exec("GRANT SELECT, INSERT, UPDATE ON tjo_inbound_webhooks TO tjo_wh_rows_only"); err != nil {
-		t.Fatal(err)
-	}
-
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword("tjo_wh_rows_only", "rows")
-	rowsDB, err := sql.Open("pgx", u.String())
+	rowsDB, err := sql.Open("pgx", roleDSN)
 	if err != nil {
 		t.Fatal(err)
 	}

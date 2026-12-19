@@ -3,13 +3,12 @@ package jobs
 import (
 	"context"
 	"database/sql"
-	"net/url"
-	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 var schemaTables = []string{"tjo_jobs", "tjo_job_batches", "tjo_workflow_steps", "tjo_workflow_events"}
@@ -88,39 +87,32 @@ func asRowsOnlyRole(t *testing.T, q *SQLQueue) *sql.DB {
 	t.Helper()
 
 	var (
-		driver, dsn string
-		setup       []string
+		driver, dsn, role string
+		setup             []string
 	)
+	// Roles and users belong to the server, so the name is the run's own:
+	// a fixed tjo_rows_only was dropped by one run while another was logged
+	// in as it (#255).
 	switch q.dialect {
 	case DialectPostgres:
-		u, err := url.Parse(os.Getenv("TJO_TEST_POSTGRES_DSN"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		u.User = url.UserPassword("tjo_rows_only", "rows")
-		driver, dsn = "pgx", u.String()
+		driver = "pgx"
+		role, dsn = testdb.PostgresRole(t, dsnOf(t, q.db))
 		setup = []string{
-			`DROP ROLE IF EXISTS tjo_rows_only`,
-			`CREATE ROLE tjo_rows_only LOGIN PASSWORD 'rows'`,
-			`GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_jobs, tjo_job_batches, tjo_workflow_steps, tjo_workflow_events TO tjo_rows_only`,
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON tjo_jobs, tjo_job_batches, tjo_workflow_steps, tjo_workflow_events TO ` + role,
 		}
-		t.Cleanup(func() {
-			q.db.Exec(`DROP OWNED BY tjo_rows_only`)
-			q.db.Exec(`DROP ROLE IF EXISTS tjo_rows_only`)
-		})
 	case DialectMySQL:
-		cfg, err := mysql.ParseDSN(os.Getenv("TJO_TEST_MYSQL_DSN"))
+		role = testdb.Name("tjo_rows")
+		cfg, err := mysql.ParseDSN(dsnOf(t, q.db))
 		if err != nil {
 			t.Fatal(err)
 		}
 		setup = []string{
-			`DROP USER IF EXISTS 'tjo_rows_only'@'%'`,
-			`CREATE USER 'tjo_rows_only'@'%' IDENTIFIED BY 'rows'`,
-			"GRANT SELECT, INSERT, UPDATE, DELETE ON `" + cfg.DBName + "`.* TO 'tjo_rows_only'@'%'",
+			`CREATE USER '` + role + `'@'%' IDENTIFIED BY 'rows'`,
+			"GRANT SELECT, INSERT, UPDATE, DELETE ON `" + cfg.DBName + "`.* TO '" + role + "'@'%'",
 		}
-		cfg.User, cfg.Passwd = "tjo_rows_only", "rows"
+		cfg.User, cfg.Passwd = role, "rows"
 		driver, dsn = "mysql", cfg.FormatDSN()
-		t.Cleanup(func() { q.db.Exec(`DROP USER IF EXISTS 'tjo_rows_only'@'%'`) })
+		t.Cleanup(func() { q.db.Exec(`DROP USER IF EXISTS '` + role + `'@'%'`) })
 	default:
 		t.Skip("SQLite has no roles")
 	}
