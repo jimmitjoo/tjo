@@ -159,10 +159,12 @@ _, err = out.DispatchTx(ctx, tx, tenantID, "order.paid", map[string]any{"order_i
   disabled only after failing continuously without a `2xx` response for
   `WithDisableAfter` (default `24h`), never by a brief blip or worker shutdown.
 - Events dispatched to a disabled endpoint (and the delivery that triggered
-  auto-disable) are recorded as `held` and never pruned by `PruneDeliveries`.
-  Calling `EnableEndpoint` re-enables the endpoint and atomically requeues the
-  held backlog in chronological order. Use `Redeliver(ctx, deliveryID)` to
-  replay an individual failed delivery.
+  auto-disable) are recorded as `held`. `PruneDeliveries(ctx, olderThan)` keeps
+  `held` deliveries for at least `max(olderThan, 30 days)` before abandoning
+  them so permanently disabled endpoints do not grow the table without bound.
+  Calling `EnableEndpoint` re-enables the endpoint and atomically requeues any
+  remaining held backlog in chronological order. Use `Redeliver(ctx, deliveryID)`
+  to replay an individual failed delivery.
 
 ### Ops visibility and SSRF defenses
 
@@ -179,6 +181,8 @@ _, err = out.DispatchTx(ctx, tx, tenantID, "order.paid", map[string]any{"order_i
   local development or tests, and `WithOutboundHTTPClient` with
   `httpclient.NewFake()` in unit tests (custom non-`*http.Transport`
   `RoundTripper`s bypass the dial-time IP check and are intended for tests).
-- Schedule `out.PruneDeliveries(ctx, 30*24*time.Hour)` to remove old
-  `delivered` and `disabled` log rows while keeping `pending` and `failed`
-  deliveries for investigation.
+- Schedule `out.PruneDeliveries(ctx, 30*24*time.Hour)` to remove `delivered`
+  and `failed` rows older than `olderThan` and `held` rows older than
+  `max(olderThan, 30 days)`. `pending` deliveries are never pruned. Choose
+  `olderThan` long enough for your team to investigate `failed` deliveries
+  before they are pruned.

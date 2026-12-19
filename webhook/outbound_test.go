@@ -263,7 +263,8 @@ func TestOutboundTimeBasedDisableAndBacklogReplay(t *testing.T) {
 		if err := out.Redeliver(ctx, blipIDs[0]); !errors.Is(err, webhook.ErrEndpointDisabled) {
 			t.Fatalf("Redeliver while disabled = %v, want ErrEndpointDisabled", err)
 		}
-		// PruneDeliveries must NEVER delete held deliveries, even if old.
+		// PruneDeliveries keeps held deliveries for at least 30 days even when
+		// olderThan is shorter (here 48h < 30d).
 		advance(48 * time.Hour)
 		if _, err := out.PruneDeliveries(ctx, 24*time.Hour); err != nil {
 			t.Fatal(err)
@@ -719,29 +720,106 @@ func TestOutboundSSRFValidationFilteringDispatchTxAndPrune(t *testing.T) {
 			t.Fatalf("rolled-back DispatchTx left deliveries: %+v, err=%v", recent, err)
 		}
 
-		// 3. PruneDeliveries deletes old terminal deliveries only (never pending).
-		ds, err := out.Dispatch(ctx, "sub-1", "order.paid", map[string]string{"id": "old"})
-		if err != nil || len(ds) != 1 {
-			t.Fatalf("Dispatch = (%v, %v)", ds, err)
+		// 3. PruneDeliveries retention across every status (pending, delivered,
+		// failed, held). Keep docs/webhooks.md in step with these assertions (#321).
+		dispatchOne := func(tag string) string {
+			t.Helper()
+			ds, err := out.Dispatch(ctx, "sub-1", "order.paid", map[string]string{"id": tag})
+			if err != nil || len(ds) != 1 {
+				t.Fatalf("Dispatch(%s) = (%v, %v)", tag, ds, err)
+			}
+			return ds[0].ID
 		}
-		// Still pending: PruneDeliveries must leave it alone even 48h later.
+		setStatus := func(id string, st webhook.DeliveryStatus) {
+			t.Helper()
+			if _, err := fx.db.Exec(
+				"UPDATE tjo_webhook_deliveries SET status = '" + string(st) + "' WHERE id = '" + id + "'"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertExists := func(id string, want bool, label string) {
+			t.Helper()
+			_, err := out.FindDelivery(ctx, id)
+			exists := err == nil
+			if exists != want {
+				t.Fatalf("%s (%s): exists=%v (err=%v), want %v", label, id, exists, err, want)
+			}
+		}
+
+		pendingID := dispatchOne("pending")
+		deliveredID := dispatchOne("delivered")
+		failedOldID := dispatchOne("failed-old")
+		heldID := dispatchOne("held")
+		setStatus(deliveredID, webhook.DeliveryStatusDelivered)
+		setStatus(failedOldID, webhook.DeliveryStatusFailed)
+		setStatus(heldID, webhook.DeliveryStatusHeld)
+
+		// Advance 48h and insert a fresh failed delivery (0h old).
 		clockMu.Lock()
 		now = now.Add(48 * time.Hour)
 		clockMu.Unlock()
-		if pruned, err := out.PruneDeliveries(ctx, 24*time.Hour); err != nil || pruned != 0 {
-			t.Fatalf("PruneDeliveries on pending = (%d, %v), want (0, nil)", pruned, err)
-		}
+		failedFreshID := dispatchOne("failed-fresh")
+		setStatus(failedFreshID, webhook.DeliveryStatusFailed)
 
-		// Mark delivered manually, then prune removes it.
-		if _, err := fx.db.Exec(
-			"UPDATE tjo_webhook_deliveries SET status = 'delivered' WHERE id = '" + ds[0].ID + "'"); err != nil {
-			t.Fatal(err)
-		}
+		// With olderThan=24h:
+		// - delivered (48h) and failed-old (48h) are pruned
+		// - failed-fresh (0h), pending (48h), and held (48h < 30d floor) are kept.
 		pruned, err := out.PruneDeliveries(ctx, 24*time.Hour)
-		if err != nil || pruned != 1 {
-			t.Fatalf("PruneDeliveries = (%d, %v), want (1, nil)", pruned, err)
+		if err != nil || pruned != 2 {
+			t.Fatalf("PruneDeliveries(24h) at +48h = (%d, %v), want (2, nil)", pruned, err)
 		}
+		assertExists(deliveredID, false, "delivered older than cutoff")
+		assertExists(failedOldID, false, "failed older than cutoff")
+		assertExists(failedFreshID, true, "failed younger than cutoff")
+		assertExists(pendingID, true, "pending at +48h")
+		assertExists(heldID, true, "held younger than 30d")
+
+		// Advance past the 30-day held retention floor (total +31 days):
+		// - failed-fresh (29d > 24h) and held (31d > 30d) are pruned
+		// - pending (31d) is still never pruned.
+		clockMu.Lock()
+		now = now.Add(29 * 24 * time.Hour)
+		clockMu.Unlock()
+		pruned, err = out.PruneDeliveries(ctx, 24*time.Hour)
+		if err != nil || pruned != 2 {
+			t.Fatalf("PruneDeliveries(24h) at +31d = (%d, %v), want (2, nil)", pruned, err)
+		}
+		assertExists(failedFreshID, false, "failed older than cutoff at +31d")
+		assertExists(heldID, false, "held older than 30d")
+		assertExists(pendingID, true, "pending at +31d")
 	})
+}
+
+// Regression (#321): docs/webhooks.md must describe PruneDeliveries' actual
+// retention contract (deletes delivered and failed older than olderThan, and
+// held older than max(olderThan, 30 days); keeps only pending; no "disabled"
+// delivery status).
+func TestWebhookDocsMatchPruneDeliveriesRetention(t *testing.T) {
+	body, err := os.ReadFile("../docs/webhooks.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+
+	for _, bad := range []string{
+		"never pruned by `PruneDeliveries`",
+		"`delivered` and `disabled`",
+		"keeping `pending` and `failed`",
+	} {
+		if strings.Contains(text, bad) {
+			t.Errorf("docs/webhooks.md still contains inaccurate PruneDeliveries promise %q", bad)
+		}
+	}
+	for _, want := range []string{
+		"max(olderThan, 30 days)",
+		"`delivered`",
+		"`failed`",
+		"`pending`",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("docs/webhooks.md missing PruneDeliveries detail %q", want)
+		}
+	}
 }
 
 // Migrate must succeed for a rows-only Postgres role once the tables exist.
