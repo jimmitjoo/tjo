@@ -240,6 +240,9 @@ func (s *Shop) ConfirmPayment(ctx context.Context, pid, token string) (*Order, e
 			return o, err
 		}
 		if o.PaymentToken == token {
+			if !first && s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)) {
+				return o, fmt.Errorf("%w: Klarna authorization for the order is already being placed", ErrPaymentInFlight)
+			}
 			return s.afterPlacing(ctx, pid, s.placeOrder(ctx, o, token, first))
 		}
 		// Another token is kept. It may still be under way: this one waits.
@@ -434,6 +437,9 @@ func (s *Shop) klarnaSession(ctx context.Context, o *Order) bool {
 func (s *Shop) resumePlacement(ctx context.Context, o *Order) error {
 	if o.PaymentToken == "" || o.PaymentIntentID == "" || s.Payments == nil {
 		return nil
+	}
+	if s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)) {
+		return fmt.Errorf("%w: Klarna authorization for the order is still being placed", ErrPaymentInFlight)
 	}
 	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
 	if err != nil || in.Provider != "klarna" || in.ProviderReference != "" || in.Status != payments.StatusRequiresAction {
