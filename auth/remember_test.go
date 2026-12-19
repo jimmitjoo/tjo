@@ -14,128 +14,138 @@ import (
 // this replaces stored it verbatim, so reading the table was a working login
 // for every user who had ticked the box.
 func TestTheStoredFormIsNotTheCookieValue(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	token, err := Remember(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+		token, err := Remember(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	var stored []byte
-	err = store.db.QueryRow(`SELECT hash FROM tjo_reset_tokens WHERE user_id = ? AND purpose = ?`,
-		"user-1", string(PurposeRemember)).Scan(&stored)
-	if err != nil {
-		t.Fatal(err)
-	}
+		var stored []byte
+		err = store.db.QueryRow(store.rebind(`SELECT hash FROM tjo_reset_tokens WHERE user_id = ? AND purpose = ?`),
+			"user-1", string(PurposeRemember)).Scan(&stored)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	if string(stored) == token {
-		t.Fatal("the database holds the cookie's value verbatim")
-	}
-	if strings.Contains(string(stored), token) {
-		t.Fatal("the plaintext token is recoverable from the stored form")
-	}
+		if string(stored) == token {
+			t.Fatal("the database holds the cookie's value verbatim")
+		}
+		if strings.Contains(string(stored), token) {
+			t.Fatal("the plaintext token is recoverable from the stored form")
+		}
+	})
 }
 
 // A remember token is spent when it is used and replaced with a new one, so a
 // copied cookie stops working as soon as either browser presents it.
 func TestRecallRotatesTheToken(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	first, err := Remember(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+		first, err := Remember(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	user, second, err := Recall(ctx, store, first, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if user != "user-1" {
-		t.Fatalf("recalled %q, want user-1", user)
-	}
-	if second == first {
-		t.Fatal("the token was not rotated")
-	}
+		user, second, err := Recall(ctx, store, first, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if user != "user-1" {
+			t.Fatalf("recalled %q, want user-1", user)
+		}
+		if second == first {
+			t.Fatal("the token was not rotated")
+		}
 
-	// The spent one is worthless, including to whoever copied it.
-	if _, _, err := Recall(ctx, store, first, time.Hour); !errors.Is(err, ErrInvalidReset) {
-		t.Fatalf("a spent remember token was accepted again: %v", err)
-	}
+		// The spent one is worthless, including to whoever copied it.
+		if _, _, err := Recall(ctx, store, first, time.Hour); !errors.Is(err, ErrInvalidReset) {
+			t.Fatalf("a spent remember token was accepted again: %v", err)
+		}
 
-	// The replacement works, once.
-	if _, _, err := Recall(ctx, store, second, time.Hour); err != nil {
-		t.Fatal(err)
-	}
+		// The replacement works, once.
+		if _, _, err := Recall(ctx, store, second, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestForgetInvalidatesEveryTokenOfAnAccount(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	laptop, err := Remember(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	phone, err := Remember(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := Remember(ctx, store, "user-2", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := Forget(ctx, store, "user-1"); err != nil {
-		t.Fatal(err)
-	}
-
-	for name, token := range map[string]string{"laptop": laptop, "phone": phone} {
-		if _, _, err := Recall(ctx, store, token, time.Hour); !errors.Is(err, ErrInvalidReset) {
-			t.Errorf("%s still logs in after Forget", name)
+		laptop, err := Remember(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		phone, err := Remember(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := Remember(ctx, store, "user-2", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	if _, _, err := Recall(ctx, store, other, time.Hour); err != nil {
-		t.Errorf("Forget invalidated another account's token: %v", err)
-	}
+		if err := Forget(ctx, store, "user-1"); err != nil {
+			t.Fatal(err)
+		}
+
+		for name, token := range map[string]string{"laptop": laptop, "phone": phone} {
+			if _, _, err := Recall(ctx, store, token, time.Hour); !errors.Is(err, ErrInvalidReset) {
+				t.Errorf("%s still logs in after Forget", name)
+			}
+		}
+
+		if _, _, err := Recall(ctx, store, other, time.Hour); err != nil {
+			t.Errorf("Forget invalidated another account's token: %v", err)
+		}
+	})
 }
 
 func TestAnExpiredRememberTokenDoesNotLogAnyoneIn(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	// Minted directly, because Remember treats a non-positive ttl as "use the
-	// default" rather than as "expire immediately".
-	expired, err := NewResetToken("user-1", PurposeRemember, -time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Save(ctx, expired); err != nil {
-		t.Fatal(err)
-	}
-	token := expired.PlainText
+		// Minted directly, because Remember treats a non-positive ttl as "use the
+		// default" rather than as "expire immediately".
+		expired, err := NewResetToken("user-1", PurposeRemember, -time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(ctx, expired); err != nil {
+			t.Fatal(err)
+		}
+		token := expired.PlainText
 
-	if _, _, err := Recall(ctx, store, token, time.Hour); !errors.Is(err, ErrInvalidReset) {
-		t.Fatalf("an expired token was accepted: %v", err)
-	}
+		if _, _, err := Recall(ctx, store, token, time.Hour); !errors.Is(err, ErrInvalidReset) {
+			t.Fatalf("an expired token was accepted: %v", err)
+		}
+	})
 }
 
 // A remember token must not be redeemable anywhere else. Sharing a table with
 // the password-reset flow is only safe because the purposes are separate.
 func TestARememberTokenIsNotAPasswordResetToken(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	token, err := Remember(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+		token, err := Remember(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := Redeem(ctx, store, token, PurposePasswordReset); !errors.Is(err, ErrInvalidReset) {
-		t.Fatalf("a remember token was redeemed as a password reset: %v", err)
-	}
+		if _, err := Redeem(ctx, store, token, PurposePasswordReset); !errors.Is(err, ErrInvalidReset) {
+			t.Fatalf("a remember token was redeemed as a password reset: %v", err)
+		}
+	})
 }
 
 func TestRememberCookieIsNotReadableByScripts(t *testing.T) {
