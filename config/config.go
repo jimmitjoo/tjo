@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -198,6 +199,11 @@ func LoadFrom(lookup func(key string) (string, bool)) (*Config, error) {
 	// teach; COOKIE_PERSISTS is what this used to read and what existing .env
 	// files hold, so it stays a fallback (issue #338).
 	cfg.Cookie.Persist = s.boolWithLegacy("COOKIE_PERSIST", "COOKIE_PERSISTS", true)
+	// A one-time nudge for the existing .env files that still hold the old
+	// spelling (issue #338): it works, but the docs teach COOKIE_PERSIST.
+	if s.get("COOKIE_PERSIST") == "" && s.get("COOKIE_PERSISTS") != "" {
+		log.Printf("config: COOKIE_PERSISTS is a legacy spelling of COOKIE_PERSIST; rename it in your .env")
+	}
 	cfg.Cookie.Secure = s.bool("COOKIE_SECURE", true)
 	cfg.Cookie.Domain = s.get("COOKIE_DOMAIN")
 
