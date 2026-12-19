@@ -456,6 +456,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **The saas starter can create a team (#307)**: the dashboard linked to
+  `/teams/new`, which no route served, so a new saas app had no way to create
+  a team and every team, settings and billing page was out of reach. A
+  signed-in user now creates one at `/teams/new`, owns it, and lands on it.
+  The slug comes from the name (`data.TeamSlug`: lower-case ASCII letters,
+  digits and dashes), numbered when it is taken. Existing apps copy
+  `handlers/dashboard`, `data/team.go`, `routes-saas.go` and
+  `views/dashboard/new-team.html` from a new app.
 - **`logging.RecoveryMiddleware` broke off nothing (#172)**: it recovered a
   handler's `panic(http.ErrAbortHandler)` and wrote a 500 into a body that
   had begun, so an admin export the database failed in the middle of ended

@@ -24,8 +24,10 @@ func saasRoutes(app *tjo.Tjo, mux *chi.Mux, models data.Models, opts ...billing.
 		Models: models,
 	}
 
-	// Dashboard routes
+	// Dashboard routes, and creating a team, which the dashboard links to.
 	mux.Get("/dashboard", dashboardHandlers.Index)
+	mux.Get("/teams/new", dashboardHandlers.NewTeam)
+	mux.Post("/teams", dashboardHandlers.CreateTeam)
 
 	billingHandlers, err := billing.NewHandlers(context.Background(), app, models, opts...)
 	if err != nil {

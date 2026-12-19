@@ -159,6 +159,69 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// NewTeam shows the form that creates a team, for a signed-in user.
+func (h *Handlers) NewTeam(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.requireUserID(w, r); !ok {
+		return
+	}
+	if err := h.App.HTTP.Render.Page(w, r, "dashboard/new-team", nil); err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		h.App.Error500(w, r)
+	}
+}
+
+// CreateTeam creates a team owned by the signed-in user and takes them to it.
+// The name is checked like UpdateSettings checks it; the slug comes from the
+// name (data.TeamSlug), numbered when it is taken.
+func (h *Handlers) CreateTeam(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.requireUserID(w, r)
+	if !ok {
+		return
+	}
+
+	var name string
+	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		name = strings.TrimSpace(body.Name)
+	} else {
+		name = strings.TrimSpace(r.FormValue("name"))
+	}
+
+	if name == "" || utf8.RuneCountInString(name) > 100 {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team name must be between 1 and 100 characters"})
+			return
+		}
+		h.App.HTTP.Session.Put(r.Context(), "error", "Team name must be between 1 and 100 characters")
+		http.Redirect(w, r, "/teams/new", http.StatusSeeOther)
+		return
+	}
+
+	team, err := h.Models.Teams.Create(r.Context(), name, userID)
+	if err != nil {
+		h.App.Logging.Logger.Error(err.Error())
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create team"})
+			return
+		}
+		h.App.Error500(w, r)
+		return
+	}
+
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusCreated, map[string]any{"id": team.ID, "name": team.Name, "slug": team.Slug})
+		return
+	}
+	h.App.HTTP.Session.Put(r.Context(), "flash", "Team created")
+	http.Redirect(w, r, "/team/"+team.Slug, http.StatusSeeOther)
+}
+
 // TeamDashboard displays a specific team's dashboard. Requires an authenticated
 // session and membership in the requested team.
 func (h *Handlers) TeamDashboard(w http.ResponseWriter, r *http.Request) {
