@@ -453,3 +453,20 @@ func TestChainMiddleware(t *testing.T) {
 		}
 	}
 }
+// A handler that panics with http.ErrAbortHandler is asking the server to
+// break the connection off; ErrorHandler passes it on rather than ending
+// the response cleanly with an error body.
+func TestErrorHandlerLetsAnAbortThrough(t *testing.T) {
+	handler := ErrorHandler(false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"partial":`))
+		panic(http.ErrAbortHandler)
+	}))
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	}()
+	if got != http.ErrAbortHandler {
+		t.Errorf("recovered %v, want http.ErrAbortHandler through", got)
+	}
+}

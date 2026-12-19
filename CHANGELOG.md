@@ -404,6 +404,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **`logging.RecoveryMiddleware` broke off nothing (#172)**: it recovered a
+  handler's `panic(http.ErrAbortHandler)` and wrote a 500 into a body that
+  had begun, so an admin export the database failed in the middle of ended
+  cleanly through every app's router, and the browser kept the first rows as
+  the whole file. It now passes `http.ErrAbortHandler` on without logging it
+  as a panic, as chi's `Recoverer` does, and a panic after the response has
+  begun is logged and breaks the connection off instead of writing a 500
+  into it. `api.ErrorHandler` passes `http.ErrAbortHandler` on too.
 - **Admin: a record is its key as the database holds it (#172)**: a
   database finds a row under other spellings of its key (`02`, ` 2`, `+2`,
   and `2abc` on MySQL), and the panel used the URL's spelling after finding
