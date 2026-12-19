@@ -3,9 +3,12 @@ package auth
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jimmitjoo/tjo/clock"
 )
 
 type orgStore struct {
@@ -13,6 +16,7 @@ type orgStore struct {
 	members     map[string]*Membership // orgID + "/" + accountID
 	invitations map[string]*Invitation // hex hash
 	accepted    map[string]bool
+	failInsert  error // when non-nil, simulates a membership write failure inside AcceptInvitation
 }
 
 func newOrgStore() *orgStore {
@@ -50,7 +54,11 @@ func (s *orgStore) MembershipsFor(_ context.Context, accountID string) ([]*Membe
 func (s *orgStore) AddMember(_ context.Context, m *Membership) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.members[mk(m.OrganizationID, m.AccountID)] = m
+	k := mk(m.OrganizationID, m.AccountID)
+	if _, exists := s.members[k]; !exists {
+		cp := *m
+		s.members[k] = &cp
+	}
 	return nil
 }
 
@@ -71,16 +79,32 @@ func (s *orgStore) SaveInvitation(_ context.Context, inv *Invitation) error {
 	return nil
 }
 
-func (s *orgStore) ConsumeInvitation(_ context.Context, hash []byte) (*Invitation, error) {
+func (s *orgStore) AcceptInvitation(_ context.Context, hash []byte, accountID, email string, now time.Time) (*Membership, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := key(hash)
 	inv, ok := s.invitations[k]
-	if !ok || s.accepted[k] {
+	if !ok || s.accepted[k] || !now.Before(inv.Expiry) || !strings.EqualFold(strings.TrimSpace(email), inv.Email) {
 		return nil, ErrInvitationInvalid
 	}
+	if s.failInsert != nil {
+		return nil, s.failInsert
+	}
 	s.accepted[k] = true
-	return inv, nil
+	mkKey := mk(inv.OrganizationID, accountID)
+	if existing, exists := s.members[mkKey]; exists {
+		cp := *existing
+		return &cp, nil
+	}
+	m := &Membership{
+		OrganizationID: inv.OrganizationID,
+		AccountID:      accountID,
+		Role:           inv.Role,
+		JoinedAt:       now,
+	}
+	s.members[mkKey] = m
+	cp := *m
+	return &cp, nil
 }
 
 func (s *orgStore) CountOwners(_ context.Context, orgID string) (int, error) {
@@ -187,6 +211,16 @@ func TestAcceptInvitation(t *testing.T) {
 		if _, err := AcceptInvitation(ctx, store, inv.PlainText, "u-other", "someone.else@example.com"); !errors.Is(err, ErrInvitationInvalid) {
 			t.Errorf("an uninvited address accepted the invitation: %v", err)
 		}
+
+		// Regression (#368): the refused attempt must not burn the invitation;
+		// the invited account must still be able to accept it afterward.
+		m, err := AcceptInvitation(ctx, store, inv.PlainText, "u-invited", "invited@example.com")
+		if err != nil {
+			t.Fatalf("the invited address can no longer accept after a refused attempt by someone else: %v", err)
+		}
+		if m.OrganizationID != "org-1" || m.AccountID != "u-invited" || m.Role != RoleMember {
+			t.Errorf("unexpected membership: %+v", m)
+		}
 	})
 
 	t.Run("is single use", func(t *testing.T) {
@@ -204,11 +238,57 @@ func TestAcceptInvitation(t *testing.T) {
 
 	t.Run("expired invitations are refused", func(t *testing.T) {
 		store := newOrgStore()
-		inv, _ := NewInvitation("org-1", "a@example.com", RoleMember, "owner", -time.Minute)
+		base := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		inv, _ := NewInvitation("org-1", "a@example.com", RoleMember, "owner", time.Hour)
+		inv.Expiry = base.Add(time.Minute)
 		store.SaveInvitation(ctx, inv)
 
-		if _, err := AcceptInvitation(ctx, store, inv.PlainText, "u1", "a@example.com"); !errors.Is(err, ErrInvitationInvalid) {
+		expiredCtx := clock.With(ctx, func() time.Time { return base.Add(2 * time.Minute) })
+		if _, err := AcceptInvitation(expiredCtx, store, inv.PlainText, "u1", "a@example.com"); !errors.Is(err, ErrInvitationInvalid) {
 			t.Errorf("an expired invitation was accepted: %v", err)
+		}
+	})
+
+	t.Run("existing sole owner accepting member invitation keeps owner role", func(t *testing.T) {
+		store := newOrgStore()
+		joined := time.Date(2025, 1, 10, 9, 0, 0, 0, time.UTC)
+		_ = store.AddMember(ctx, &Membership{OrganizationID: "org-1", AccountID: "u-owner", Role: RoleOwner, JoinedAt: joined})
+		inv, _ := NewInvitation("org-1", "owner@example.com", RoleMember, "u-owner", time.Hour)
+		_ = store.SaveInvitation(ctx, inv)
+
+		m, err := AcceptInvitation(ctx, store, inv.PlainText, "u-owner", "owner@example.com")
+		if err != nil {
+			t.Fatalf("AcceptInvitation: %v", err)
+		}
+		if m.Role != RoleOwner || !m.JoinedAt.Equal(joined) {
+			t.Errorf("owner membership overwritten: got %+v, want role=%s joined=%v", m, RoleOwner, joined)
+		}
+		if owners, _ := store.CountOwners(ctx, "org-1"); owners != 1 {
+			t.Errorf("CountOwners = %d, want 1", owners)
+		}
+		if _, err := AcceptInvitation(ctx, store, inv.PlainText, "u-owner", "owner@example.com"); !errors.Is(err, ErrInvitationInvalid) {
+			t.Errorf("consumed invitation accepted twice: %v", err)
+		}
+	})
+
+	t.Run("failed membership insert does not burn the invitation", func(t *testing.T) {
+		store := newOrgStore()
+		inv, _ := NewInvitation("org-1", "retry@example.com", RoleMember, "owner", time.Hour)
+		_ = store.SaveInvitation(ctx, inv)
+
+		boom := errors.New("temporary db outage")
+		store.failInsert = boom
+		if _, err := AcceptInvitation(ctx, store, inv.PlainText, "u-retry", "retry@example.com"); !errors.Is(err, boom) {
+			t.Fatalf("AcceptInvitation err = %v, want %v", err, boom)
+		}
+
+		store.failInsert = nil
+		m, err := AcceptInvitation(ctx, store, inv.PlainText, "u-retry", "retry@example.com")
+		if err != nil {
+			t.Fatalf("retry after failed insert failed: %v", err)
+		}
+		if m.AccountID != "u-retry" || m.Role != RoleMember {
+			t.Errorf("unexpected membership after retry: %+v", m)
 		}
 	})
 

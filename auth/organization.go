@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/jimmitjoo/tjo/clock"
 )
 
 // Organizations, and why multi-tenancy lives here rather than in a tenancy
@@ -126,7 +128,7 @@ func NewInvitation(orgID, email string, role Role, invitedBy string, ttl time.Du
 		Email:          strings.ToLower(strings.TrimSpace(email)),
 		Role:           role,
 		InvitedBy:      invitedBy,
-		Expiry:         tok.Expiry,
+		Expiry:         tok.Expiry.UTC().Truncate(time.Microsecond),
 	}, nil
 }
 
@@ -149,13 +151,16 @@ type OrganizationStore interface {
 	// SaveInvitation persists an invitation. Only the hash is stored.
 	SaveInvitation(ctx context.Context, inv *Invitation) error
 
-	// ConsumeInvitation atomically finds an unaccepted, unexpired invitation
-	// by hash and marks it accepted.
+	// AcceptInvitation atomically claims an unaccepted, unexpired invitation
+	// matching hash and normalized email, and inserts the membership in one
+	// transaction.
 	//
-	// Atomic for the same reason ResetStore.Consume is: a read followed by a
-	// write lets two requests both accept, and two memberships is a state the
-	// rest of this package does not expect.
-	ConsumeInvitation(ctx context.Context, hash []byte) (*Invitation, error)
+	// Atomic and conditional so a wrong email, an expired or already-used
+	// token, or a failed membership insert never spends the invitation (issue
+	// #368). When the account is already a member of the organization, the
+	// invitation is consumed while the existing membership's role and JoinedAt
+	// are preserved and returned.
+	AcceptInvitation(ctx context.Context, hash []byte, accountID, email string, now time.Time) (*Membership, error)
 
 	// CountOwners returns how many owners an organization has.
 	CountOwners(ctx context.Context, orgID string) (int, error)
@@ -182,41 +187,30 @@ func Authorize(ctx context.Context, store OrganizationStore, perms Permissions, 
 	return nil
 }
 
-// AcceptInvitation consumes an invitation and creates the membership.
+// AcceptInvitation consumes an invitation and creates the membership in one
+// atomic store operation.
 //
-// The email on the invitation is checked against the accepting account's
-// address. Without it, anyone who obtains the link -- a forwarded email, a
-// shared inbox, a leaked notification -- joins the organization, which turns an
-// invitation into a bearer token for membership.
+// Callers must pass the accepting account's verified email address. Without
+// checking it before consuming, anyone who obtains the link -- a forwarded
+// email, a shared inbox, a leaked notification -- either joins the organization
+// or burns the invitation with a refused click (issue #368).
+//
+// If the account is already a member of the organization, the invitation is
+// marked used and the existing membership (including its role and JoinedAt) is
+// returned unchanged, so accepting a lower-privilege invitation cannot demote
+// an organization's last owner.
+//
+// On MySQL/MariaDB, accepting two distinct invitations for the same
+// (organization, account) concurrently can return a deadlock error (1213); the
+// transaction rolls back and the loser's invitation remains unspent.
 func AcceptInvitation(ctx context.Context, store OrganizationStore, plainToken, accountID, accountEmail string) (*Membership, error) {
-	if plainToken == "" || accountID == "" {
+	email := strings.ToLower(strings.TrimSpace(accountEmail))
+	if plainToken == "" || accountID == "" || email == "" {
 		return nil, ErrInvitationInvalid
 	}
 
-	inv, err := store.ConsumeInvitation(ctx, HashResetToken(plainToken))
-	if err != nil || inv == nil {
-		return nil, ErrInvitationInvalid
-	}
-
-	if !time.Now().Before(inv.Expiry) {
-		return nil, ErrInvitationInvalid
-	}
-
-	if !strings.EqualFold(strings.TrimSpace(accountEmail), inv.Email) {
-		return nil, ErrInvitationInvalid
-	}
-
-	m := &Membership{
-		OrganizationID: inv.OrganizationID,
-		AccountID:      accountID,
-		Role:           inv.Role,
-		JoinedAt:       time.Now().UTC(),
-	}
-	if err := store.AddMember(ctx, m); err != nil {
-		return nil, err
-	}
-
-	return m, nil
+	now := clock.Now(ctx).UTC().Truncate(time.Microsecond)
+	return store.AcceptInvitation(ctx, HashResetToken(plainToken), accountID, email, now)
 }
 
 // RemoveMember removes someone, refusing to remove the last owner.

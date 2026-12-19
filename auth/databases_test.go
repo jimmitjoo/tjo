@@ -152,6 +152,7 @@ func authStores(db *sql.DB, dialect Dialect, suffix string) []struct {
 	reset := NewSQLResetStore(db, dialect).WithTable("t317_reset" + suffix)
 	ident := NewSQLIdentityStore(db, dialect).WithTable("t317_ident" + suffix)
 	pass := NewSQLPasskeyStore(db, dialect).WithTable("t317_passkey" + suffix)
+	org := NewSQLOrganizationStore(db, dialect).WithTables("t317_org_mem"+suffix, "t317_org_inv"+suffix)
 	return []struct {
 		name, table, index string
 		store              migrator
@@ -159,6 +160,7 @@ func authStores(db *sql.DB, dialect Dialect, suffix string) []struct {
 		{"reset", reset.table, reset.table + "_user", reset},
 		{"identity", ident.table, ident.table + "_account_provider", ident},
 		{"passkey", pass.table, pass.table + "_account", pass},
+		{"org", org.membershipsTable, org.membershipsTable + "_account", org},
 	}
 }
 
