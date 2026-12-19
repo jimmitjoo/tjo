@@ -58,8 +58,11 @@ func RewriteSQLiteTimes(ctx context.Context, db *sql.DB, table, key string, colu
 	}
 	var values []value
 	for _, column := range columns {
+		// As text: the driver parses a DATETIME column itself, and an
+		// offset-less value (CURRENT_TIMESTAMP's) in the DSN's _timezone,
+		// while that text is UTC whatever the connection says.
 		rows, err := tx.QueryContext(ctx,
-			"SELECT "+key+", "+column+" FROM "+table+" WHERE "+column+" IS NOT NULL")
+			"SELECT "+key+", CAST("+column+" AS TEXT) FROM "+table+" WHERE "+column+" IS NOT NULL")
 		if err != nil {
 			return 0, err
 		}
@@ -94,14 +97,11 @@ func RewriteSQLiteTimes(ctx context.Context, db *sql.DB, table, key string, colu
 	return len(values), nil
 }
 
-// sqliteTime is the instant a SQLite time column holds: a time.Time when the
-// driver parsed it (DATETIME and TIMESTAMP columns), and otherwise text in one
-// of sqliteOldTimeLayouts, with time.Time.String()'s monotonic reading cut off.
+// sqliteTime is the instant a SQLite time column's text holds, in one of
+// sqliteOldTimeLayouts, with time.Time.String()'s monotonic reading cut off.
 func sqliteTime(v any) (time.Time, error) {
 	var s string
 	switch v := v.(type) {
-	case time.Time:
-		return v, nil
 	case string:
 		s = v
 	case []byte:

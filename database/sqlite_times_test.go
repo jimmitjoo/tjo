@@ -26,9 +26,9 @@ var oldTimes = []struct{ stored, want string }{
 	{"2026-12-19 19:26:37.12+00:00", "2026-12-19 19:26:37.12+00:00"},
 }
 
-func openRewriteTable(t *testing.T, decl string) *sql.DB {
+func openRewriteTable(t *testing.T, decl, params string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "x.db"))
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "x.db")+params)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,12 +64,18 @@ func storedTimes(t *testing.T, db *sql.DB, column string) []sql.NullString {
 }
 
 // Each old format becomes the one OpenDB writes now, NULLs stay NULL, and a
-// second run changes nothing. DATETIME columns are parsed by the driver and
-// TEXT columns are not, so both are covered.
+// second run changes nothing. The driver parses DATETIME columns and not TEXT
+// ones, and it parses an offset-less value in the DSN's _timezone, which
+// withTimeFormat keeps when the DSN sets one: CURRENT_TIMESTAMP's text is UTC
+// whatever the connection says.
 func TestRewriteSQLiteTimes(t *testing.T) {
-	for _, decl := range []string{"DATETIME", "TEXT"} {
-		t.Run(decl, func(t *testing.T) {
-			db := openRewriteTable(t, decl)
+	for _, c := range []struct{ name, decl, params string }{
+		{"DATETIME", "DATETIME", ""},
+		{"TEXT", "TEXT", ""},
+		{"DATETIME in Stockholm", "DATETIME", "?_timezone=Europe/Stockholm"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openRewriteTable(t, c.decl, c.params)
 			ctx := context.Background()
 
 			n, err := RewriteSQLiteTimes(ctx, db, "tokens", "id", "expiry", "used_at")
@@ -104,7 +110,7 @@ func TestRewriteSQLiteTimes(t *testing.T) {
 // A value that is not a time stops the rewrite before anything is written,
 // and says which row it was.
 func TestRewriteSQLiteTimesRefusesWhatIsNotATime(t *testing.T) {
-	db := openRewriteTable(t, "TEXT")
+	db := openRewriteTable(t, "TEXT", "")
 	if _, err := db.Exec(`INSERT INTO tokens (expiry) VALUES ('next tuesday')`); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +124,7 @@ func TestRewriteSQLiteTimesRefusesWhatIsNotATime(t *testing.T) {
 }
 
 func TestRewriteSQLiteTimesValidatesNames(t *testing.T) {
-	db := openRewriteTable(t, "TEXT")
+	db := openRewriteTable(t, "TEXT", "")
 	for _, names := range [][]string{
 		{"tokens; DROP TABLE tokens", "id", "expiry"},
 		{"tokens", "id--", "expiry"},
