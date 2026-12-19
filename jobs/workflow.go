@@ -169,7 +169,7 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 				job_id     ` + mysqlKey + ` NOT NULL,
 				name       ` + mysqlKey + ` NOT NULL,
 				status     VARCHAR(32) NOT NULL,
-				result     TEXT,
+				result     ` + mysqlLong + `,
 				attempts   INT NOT NULL DEFAULT 0,
 				last_error TEXT,
 				updated_at DATETIME(6) NOT NULL,
@@ -178,7 +178,7 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_events (
 				job_id     ` + mysqlKey + ` NOT NULL,
 				name       ` + mysqlKey + ` NOT NULL,
-				payload    TEXT,
+				payload    ` + mysqlLong + `,
 				created_at DATETIME(6) NOT NULL,
 				PRIMARY KEY (job_id, name)
 			)`,
@@ -210,8 +210,12 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 	return ensureSchema(ctx, ws.db, ws.dialect,
 		schemaObject{name: "tjo_workflow_steps", ddl: stmts[0]},
 		schemaObject{name: "tjo_workflow_events", ddl: stmts[1]},
-		binaryKeys("tjo_workflow_steps", keyColumn{name: "job_id"}, keyColumn{name: "name"}),
-		binaryKeys("tjo_workflow_events", keyColumn{name: "job_id"}, keyColumn{name: "name"}),
+		mysqlTypes("tjo_workflow_steps",
+			mysqlColumn{name: "job_id", typ: mysqlKey}, mysqlColumn{name: "name", typ: mysqlKey},
+			mysqlColumn{name: "result", typ: mysqlLong, null: true}),
+		mysqlTypes("tjo_workflow_events",
+			mysqlColumn{name: "job_id", typ: mysqlKey}, mysqlColumn{name: "name", typ: mysqlKey},
+			mysqlColumn{name: "payload", typ: mysqlLong, null: true}),
 	)
 }
 
@@ -224,10 +228,24 @@ type StepRecord struct {
 	UpdatedAt time.Time
 }
 
+// stored is name as the workflow tables hold it. On MySQL the name column is
+// a mysqlKey, and a longer name was cut off: Notify kept its first 191
+// characters, so a workflow waiting on the whole name never saw the event,
+// and a checkpoint was refused, so its step ran on every replay (#352). On
+// Postgres and SQLite the column is TEXT and holds the name as it is, which
+// is also what a workflow parked there before this version finds.
+func (ws *Workflows) stored(name string) string {
+	if ws.dialect != DialectMySQL {
+		return name
+	}
+	return fitKey(name)
+}
+
 // Steps returns the checkpoints of a job, oldest first.
 //
 // This is what makes a stuck workflow diagnosable: it names the step it is on
-// and how many times that step has been tried.
+// and how many times that step has been tried. On MySQL a name longer than
+// 191 bytes is listed as its SHA-256; see stored.
 func (ws *Workflows) Steps(ctx context.Context, jobID string) ([]StepRecord, error) {
 	rows, err := ws.db.QueryContext(ctx, rebind(ws.dialect,
 		`SELECT name, status, attempts, last_error, updated_at FROM tjo_workflow_steps
@@ -273,7 +291,7 @@ func (w *Workflow) load(ctx context.Context, name string) (StepStatus, []byte, e
 	)
 	err := w.ws.db.QueryRowContext(ctx, rebind(w.ws.dialect,
 		`SELECT status, result FROM tjo_workflow_steps WHERE job_id = ? AND name = ?`),
-		w.jobID, name).Scan(&status, &result)
+		w.jobID, w.ws.stored(name)).Scan(&status, &result)
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -320,7 +338,7 @@ func (w *Workflow) record(ctx context.Context, name string, status StepStatus, r
 	}
 
 	if _, err := w.ws.db.ExecContext(ctx, rebind(w.ws.dialect, q),
-		w.jobID, name, string(status), res, bump, lastErr, now, bump); err != nil {
+		w.jobID, w.ws.stored(name), string(status), res, bump, lastErr, now, bump); err != nil {
 		return fmt.Errorf("jobs: checkpoint step %q: %w", name, err)
 	}
 	return nil
@@ -482,7 +500,7 @@ func (w *Workflow) event(ctx context.Context, name string) ([]byte, bool, error)
 	var payload sql.NullString
 	err := w.ws.db.QueryRowContext(ctx, rebind(w.ws.dialect,
 		`SELECT payload FROM tjo_workflow_events WHERE job_id = ? AND name = ?`),
-		w.jobID, name).Scan(&payload)
+		w.jobID, w.ws.stored(name)).Scan(&payload)
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -518,14 +536,18 @@ func (ws *Workflows) Notify(ctx context.Context, jobID, name string, payload any
 	var q string
 	switch ws.dialect {
 	case DialectMySQL:
-		q = `INSERT IGNORE INTO tjo_workflow_events (job_id, name, payload, created_at) VALUES (?, ?, ?, ?)`
+		// Not INSERT IGNORE: that turns every error into a warning, "data
+		// too long" included and in strict mode too, and Notify returned nil
+		// for an event it had cut off (#352).
+		q = `INSERT INTO tjo_workflow_events (job_id, name, payload, created_at) VALUES (?, ?, ?, ?)
+		     ON DUPLICATE KEY UPDATE job_id = job_id`
 	default:
 		q = `INSERT INTO tjo_workflow_events (job_id, name, payload, created_at) VALUES (?, ?, ?, ?)
 		     ON CONFLICT (job_id, name) DO NOTHING`
 	}
 
 	now := time.Now().UTC()
-	if _, err := ws.db.ExecContext(ctx, rebind(ws.dialect, q), jobID, name, encoded, now); err != nil {
+	if _, err := ws.db.ExecContext(ctx, rebind(ws.dialect, q), jobID, ws.stored(name), encoded, now); err != nil {
 		return fmt.Errorf("jobs: deliver event %q: %w", name, err)
 	}
 

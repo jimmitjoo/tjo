@@ -186,7 +186,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			queue        ` + mysqlKey + ` NOT NULL,
 			type         ` + mysqlKey + ` NOT NULL,
 			priority     INT NOT NULL DEFAULT 0,
-			payload      TEXT NOT NULL,
+			payload      ` + mysqlLong + ` NOT NULL,
 			status       VARCHAR(32) NOT NULL,
 			attempts     INT NOT NULL DEFAULT 0,
 			max_attempts INT NOT NULL DEFAULT 3,
@@ -272,10 +272,13 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		schemaObject{name: "batch_id", columnOn: "tjo_jobs", ddl: addBatchCol},
 		// Set by Notify on a running workflow, read by Park (#349).
 		schemaObject{name: "wake_requested", columnOn: "tjo_jobs", ddl: addWakeCol},
-		binaryKeys("tjo_jobs",
-			keyColumn{name: "id"}, keyColumn{name: "queue"}, keyColumn{name: "type"},
-			keyColumn{name: "locked_by", null: true}, keyColumn{name: "unique_key", null: true},
-			keyColumn{name: "unique_key_orig", null: true}, keyColumn{name: "batch_id", null: true}),
+		mysqlTypes("tjo_jobs",
+			mysqlColumn{name: "id", typ: mysqlKey}, mysqlColumn{name: "queue", typ: mysqlKey},
+			mysqlColumn{name: "type", typ: mysqlKey}, mysqlColumn{name: "locked_by", typ: mysqlKey, null: true},
+			mysqlColumn{name: "unique_key", typ: mysqlKey, null: true},
+			mysqlColumn{name: "unique_key_orig", typ: mysqlKey, null: true},
+			mysqlColumn{name: "batch_id", typ: mysqlKey, null: true},
+			mysqlColumn{name: "payload", typ: mysqlLong}),
 		schemaObject{name: claimIndex, indexOn: "tjo_jobs", ddl: index},
 		schemaObject{name: uniqueIndex, indexOn: "tjo_jobs", required: true, ddl: uniqueIdx},
 		schemaObject{name: batchIndex, indexOn: "tjo_jobs", ddl: batchIdx},
@@ -325,9 +328,9 @@ type schemaObject struct {
 	name     string
 	indexOn  string   // the table, when this is an index
 	columnOn string   // the table, when this is a column added via ALTER TABLE
-	keysOn   string   // the table, when this is the binary collation of keys
-	keys     []string // those key columns
-	required bool     // fail migration instead of warning if an index cannot be created
+	typesOn  string        // the table, when this is the MySQL types of its columns
+	types    []mysqlColumn // those columns
+	required bool          // fail migration instead of warning if an index cannot be created
 	ddl      string
 }
 
@@ -336,14 +339,29 @@ type schemaObject struct {
 // default collation ignores case and accents (#351).
 const mysqlKey = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
 
-// keyColumn is a column of mysqlKey type.
-type keyColumn struct {
+// mysqlLong is the MySQL type of a column that holds a value: a payload, a
+// step result, a serialized job. TEXT holds 65,535 bytes, and a longer value
+// was refused, or cut off where sql_mode is not strict (#352).
+const mysqlLong = "LONGTEXT"
+
+// mysqlColumn is a column and the MySQL type this version declares it with.
+type mysqlColumn struct {
 	name string
+	typ  string // mysqlKey or mysqlLong
 	null bool
 }
 
-// binaryKeys is a table's key columns being binary, which MySQL tables made
-// before #351 are not. Other dialects compare bytes already.
+// has is the condition on information_schema.columns for c having its type.
+func (c mysqlColumn) has() string {
+	if c.typ == mysqlKey {
+		return `(column_name = ? AND data_type = 'varchar' AND collation_name = 'utf8mb4_bin')`
+	}
+	return `(column_name = ? AND data_type = 'longtext')`
+}
+
+// mysqlTypes is a table's columns having the types this version declares,
+// which MySQL tables made before #351 and #352 do not: keys that ignore case
+// and accents, and values cut off at 64 KB. Other dialects have neither.
 //
 // ensureSchema says the ALTER TABLE that converts them and never runs it.
 // Changing a column's collation rebuilds the table with ALGORITHM=COPY, which
@@ -355,16 +373,15 @@ type keyColumn struct {
 // The ALTER can fail on MySQL 8 when two rows differ only in trailing spaces:
 // its default collation is NO PAD and utf8mb4_bin is PAD SPACE, so the two
 // become one key. It then fails with the duplicate and changes nothing.
-func binaryKeys(table string, columns ...keyColumn) schemaObject {
-	o := schemaObject{name: table + " key collation", keysOn: table}
+func mysqlTypes(table string, columns ...mysqlColumn) schemaObject {
+	o := schemaObject{name: table + " column types", typesOn: table, types: columns}
 	modify := make([]string, len(columns))
 	for i, c := range columns {
 		null := " NOT NULL"
 		if c.null {
 			null = " NULL"
 		}
-		o.keys = append(o.keys, c.name)
-		modify[i] = "MODIFY " + c.name + " " + mysqlKey + null
+		modify[i] = "MODIFY " + c.name + " " + c.typ + null
 	}
 	o.ddl = "ALTER TABLE " + table + " " + strings.Join(modify, ", ")
 	return o
@@ -399,10 +416,10 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 		if exists {
 			continue
 		}
-		if o.keysOn != "" {
-			// Said, never run: see binaryKeys.
-			slog.Warn("jobs: the key columns of this table ignore case and accents, so different keys can be taken for one; run the ddl once, at a quiet moment",
-				"table", o.keysOn, "ddl", o.ddl)
+		if o.typesOn != "" {
+			// Said, never run: see mysqlTypes.
+			slog.Warn("jobs: this table has column types from an older version, with keys that ignore case and accents and values cut off at 64 KB; run the ddl once, at a quiet moment",
+				"table", o.typesOn, "ddl", o.ddl)
 			continue
 		}
 
@@ -436,17 +453,18 @@ func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject)
 		want  = 1
 	)
 	switch {
-	case o.keysOn != "" && dialect != DialectMySQL:
+	case o.typesOn != "" && dialect != DialectMySQL:
 		return true, nil
-	case o.keysOn != "":
-		query = `SELECT COUNT(*) FROM information_schema.columns
-		         WHERE table_schema = DATABASE() AND table_name = ? AND collation_name = 'utf8mb4_bin'
-		           AND column_name IN (?` + strings.Repeat(", ?", len(o.keys)-1) + `)`
-		args = []any{o.keysOn}
-		for _, k := range o.keys {
-			args = append(args, k)
+	case o.typesOn != "":
+		has := make([]string, len(o.types))
+		args = []any{o.typesOn}
+		for i, c := range o.types {
+			has[i] = c.has()
+			args = append(args, c.name)
 		}
-		want = len(o.keys)
+		query = `SELECT COUNT(*) FROM information_schema.columns
+		         WHERE table_schema = DATABASE() AND table_name = ? AND (` + strings.Join(has, " OR ") + `)`
+		want = len(o.types)
 	case o.columnOn != "" && dialect == DialectPostgres:
 		query = `SELECT COUNT(*) FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped`
 		args = []any{o.columnOn, o.name}
@@ -494,13 +512,16 @@ const (
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 )
 
-// maxUniqueKeyLen matches the VARCHAR(191) index column width on MySQL/MariaDB.
-// Longer keys are SHA-256 hashed so two long keys sharing a 191-byte prefix
-// never truncate and falsely deduplicate each other.
+// maxUniqueKeyLen matches the VARCHAR(191) width of mysqlKey.
 const maxUniqueKeyLen = 191
 
-func normalizeUniqueKey(key string) string {
-	if len(key) <= maxUniqueKeyLen {
+// fitKey is key as a mysqlKey column can hold it. A longer key is its
+// SHA-256, so two long keys sharing their first 191 bytes are never cut off
+// to one: unique keys on every dialect, and on MySQL step and event names. A
+// key written the way a hash is stored is hashed as well, or it would be the
+// long key whose hash it spells.
+func fitKey(key string) string {
+	if len(key) <= maxUniqueKeyLen && !strings.HasPrefix(key, "sha256:") {
 		return key
 	}
 	sum := sha256.Sum256([]byte(key))
@@ -562,7 +583,7 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 
 	var uniqueKey any
 	if job.UniqueKey != "" {
-		uniqueKey = normalizeUniqueKey(job.UniqueKey)
+		uniqueKey = fitKey(job.UniqueKey)
 	}
 	var batchID any
 	if job.BatchID != "" {
@@ -627,7 +648,7 @@ func (q *SQLQueue) settleMySQLUnique(ctx context.Context, execer sqlQueryExecer,
 		return nil
 	case err != nil:
 		return err
-	case n == 0, queue != q.name, key.String != normalizeUniqueKey(job.UniqueKey):
+	case n == 0, queue != q.name, key.String != fitKey(job.UniqueKey):
 		return fmt.Errorf("jobs: duplicate job id %q", job.ID)
 	}
 	return nil
