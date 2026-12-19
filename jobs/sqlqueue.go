@@ -585,6 +585,10 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
 	defer cancel()
 
+	// The claim is stamped with now, so its lease is counted from here, on
+	// the wall clock as well for the worker that keeps it (#292). q.clock
+	// may be a test's.
+	leased := time.Now()
 	now := q.clock()
 	if err := q.sweepIfDue(ctx, now); err != nil {
 		return nil, err
@@ -618,7 +622,7 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 
 	switch {
 	case err == nil:
-		job.lease = token
+		job.lease, job.leased = token, leased
 		return job, nil
 	case errors.Is(err, ErrNoJob):
 		return nil, err

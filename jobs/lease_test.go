@@ -4,10 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 // A job that takes longer than LockTimeout must still run once.
@@ -17,11 +22,15 @@ import (
 // five. Every other worker's next poll after the timeout took the job again:
 // with the timeout at one second and a 3.5 s handler, three copies ran at
 // once.
+//
+// In a synctest bubble: the lease, the handler and the workers' polls keep the
+// bubble's time, which stands still while a goroutine waits on the database.
+// In real time a second's claim on a loaded CI runner lost to one slow Extend
+// (since_confirmed=872ms on SQLite under the jsonv2 canary), and the job ran
+// twice for a reason that was the machine's (#292).
 func TestAJobLongerThanItsLeaseRunsOnce(t *testing.T) {
-	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
-		// A second, extended every third of one. Shorter would do on an idle
-		// machine and would fail on a loaded one, where the extending
-		// goroutine can be kept waiting for longer than a short claim lasts.
+	eachSQLQueueInBubble(t, func(t *testing.T, q *SQLQueue) {
+		// A second, extended every third of one.
 		q.LockTimeout = time.Second
 
 		var runs, running, peak atomic.Int32
@@ -635,5 +644,148 @@ func TestKeepLeaseCancelsBeforeLeaseExpiresWhenDatabaseIsDown(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for handler cancellation")
+	}
+}
+
+// lateAnswerQueue claims at once and hands the job over late, as one slow
+// round trip to the database does: the claim's locked_at is already counting
+// down when Pop returns. It records when the claim was asked for and when each
+// Extend of it was confirmed.
+type lateAnswerQueue struct {
+	*SQLQueue
+	delay time.Duration
+
+	mu       sync.Mutex
+	asked    time.Time
+	extended []time.Time
+}
+
+func (l *lateAnswerQueue) Pop(ctx context.Context) (*Job, error) {
+	l.mu.Lock()
+	l.asked = time.Now()
+	l.mu.Unlock()
+	job, err := l.SQLQueue.Pop(ctx)
+	if err == nil {
+		time.Sleep(l.delay)
+	}
+	return job, err
+}
+
+func (l *lateAnswerQueue) Extend(ctx context.Context, job *Job) error {
+	err := l.SQLQueue.Extend(ctx, job)
+	if err == nil {
+		l.mu.Lock()
+		l.extended = append(l.extended, time.Now())
+		l.mu.Unlock()
+	}
+	return err
+}
+
+// The worker dated a claim from when Pop returned and waited a third of the
+// lease from there before its first Extend. The row was dated when the claim
+// was made. With the answer three quarters of a lease late, the first Extend
+// came after the claim had expired, when any other worker could have taken
+// the job: the same shape as the scheduler's overlap lock (#292). In a
+// synctest bubble, so the late answer and the lease are on its clock.
+func TestAClaimAnsweredLateIsExtendedBeforeItExpires(t *testing.T) {
+	synctest.Test(t, claimAnsweredLate)
+}
+
+func claimAnsweredLate(t *testing.T) {
+	const lease = 1500 * time.Millisecond
+	sq := sqliteQueue(t)
+	sq.LockTimeout = lease
+	q := &lateAnswerQueue{SQLQueue: sq, delay: lease * 3 / 4}
+
+	done := make(chan struct{})
+	var cancelled atomic.Bool
+	proc := NewJobProcessor(DefaultRetryConfig())
+	proc.RegisterHandlerFunc("held", func(ctx context.Context, job *Job) error {
+		defer close(done)
+		select {
+		case <-time.After(lease / 2):
+			return nil
+		case <-ctx.Done():
+			cancelled.Store(true)
+			return ctx.Err()
+		}
+	})
+	if err := q.Push(NewJob("held", "default", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	w := NewWorker("late-answer", q, proc)
+	w.Start()
+	defer func() {
+		w.Stop()
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = w.Wait(stopCtx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the job did not run")
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if cancelled.Load() {
+		t.Fatal("the handler was cancelled: its claim was not kept")
+	}
+	if len(q.extended) == 0 {
+		t.Fatal("the claim was never extended")
+	}
+	if first := q.extended[0].Sub(q.asked); first >= lease {
+		t.Fatalf("the first Extend was confirmed %v after the claim was asked for, past its %v lease", first.Round(time.Millisecond), lease)
+	}
+}
+
+// eachSQLQueueInBubble is eachSQLQueue, with each queue opened and used inside
+// a synctest bubble. A server's database is made outside it, so that what the
+// first connection initialises for the whole process (the resolver's state)
+// belongs to no bubble.
+func eachSQLQueueInBubble(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
+	t.Helper()
+	inBubble := func(t *testing.T, driver, dsn string, dialect Dialect, server bool) {
+		synctest.Test(t, func(t *testing.T) {
+			db, err := sql.Open(driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if driver == "sqlite" {
+				db.SetMaxOpenConns(1) // as sqliteQueue
+			}
+			if server {
+				ownDSN.Store(db, dsn)
+			}
+			t.Cleanup(func() {
+				ownDSN.Delete(db)
+				db.Close()
+			})
+			q := NewSQLQueue(db, "default", dialect)
+			if err := q.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			fn(t, q)
+		})
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		inBubble(t, "sqlite", filepath.Join(t.TempDir(), "jobs.db"), DialectSQLite, false)
+	})
+	for _, srv := range []struct {
+		name, env, driver string
+		dialect           Dialect
+	}{
+		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", DialectPostgres},
+		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", DialectMySQL},
+	} {
+		t.Run(srv.name, func(t *testing.T) {
+			dsn := os.Getenv(srv.env)
+			if dsn == "" {
+				t.Skipf("%s is not set", srv.env)
+			}
+			inBubble(t, srv.driver, testdb.Isolate(t, srv.driver, dsn), srv.dialect, true)
+		})
 	}
 }
