@@ -54,8 +54,15 @@ func OrganizationFrom(ctx context.Context) (string, error) {
 //
 // It returns an error rather than an unscoped builder when no organization is
 // active, so the mistake is loud.
+//
+// The filter goes in with Require, not Where, so nothing chained after it can
+// widen it: qb.Where("status", "=", "draft").OrWhere("status", "=", "unpaid")
+// is "organization_id = ? AND (status = ? OR status = ?)", for a select, a
+// count, an Update and a Delete alike. With Where it was one more AND in a
+// flat chain, which the first OrWhere stepped around. A builder without a
+// Require method does not compile here, rather than scope a query that way.
 func ScopeTo[T any](ctx context.Context, qb interface {
-	Where(string, string, interface{}) T
+	Require(string, string, interface{}) T
 }, column string) (T, error) {
 	var zero T
 
@@ -67,7 +74,7 @@ func ScopeTo[T any](ctx context.Context, qb interface {
 		column = "organization_id"
 	}
 
-	return qb.Where(column, "=", orgID), nil
+	return qb.Require(column, "=", orgID), nil
 }
 
 // MustBelong checks membership before a scoped operation.
