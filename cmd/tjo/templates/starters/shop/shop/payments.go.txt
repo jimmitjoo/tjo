@@ -178,10 +178,12 @@ func (s *Shop) Driver() payments.Driver { return s.payDriver }
 // of our own, to its order. It cannot return an error to the Manager, so a
 // failure is logged at error level, and the event is not delivered again.
 // What picks it up depends on the order: a pending order is synced by the
-// expiry sweep once past its hold; a refund is applied again by the next
-// click on Refund. A success for a cancelled order is not picked up by
-// anything: the log line is the alarm, and the payment is in the provider's
-// dashboard.
+// expiry sweep once past its hold; a refund of an order not yet refunded is
+// applied again by the next click on Refund. Nothing else is picked up: not
+// a refund that fails once the order is refunded (Refund does nothing for a
+// refunded order), and not a success for a cancelled order. There the log
+// line is the alarm, the next event of the payment applies it, and the
+// payment is in the provider's dashboard.
 func (s *Shop) onPaymentEvent(ctx context.Context, ev payments.Event) {
 	in := ev.Intent
 	if in == nil && ev.Refund != nil && s.Payments != nil {

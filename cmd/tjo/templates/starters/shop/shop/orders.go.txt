@@ -454,10 +454,13 @@ func (s *Shop) ApplyIntent(ctx context.Context, in *payments.Intent) error {
 		if err != nil {
 			return err
 		}
-		if refunded {
-			return s.settleRefunded(ctx, pid)
+		if s.refundsJudged != nil {
+			s.refundsJudged()
 		}
-		return s.settleUnrefunded(ctx, pid, now)
+		if refunded {
+			return s.settleRefunded(ctx, pid, now.ID)
+		}
+		return s.settleUnrefunded(ctx, pid, now.ID)
 	case payments.StatusCanceled:
 		return s.settleCancelled(ctx, pid, in)
 	}
@@ -664,7 +667,15 @@ func (s *Shop) refundedInFull(ctx context.Context, in *payments.Intent) (bool, e
 	return succeeded >= captured, nil
 }
 
-func (s *Shop) settleRefunded(ctx context.Context, pid string) error {
+// settleRefunded makes the order refunded, and then judges its payment
+// again: the judgement that brought the caller here can be older than a
+// refund's failure. That failure's own judgement may have read the order
+// before this move, found it not refunded, and left it; or sent it to
+// review, which this move undid. After the move, either the failure has
+// been read here, or its judgement reads the order as refunded: one of the
+// two sends it to review (#297). Neither move calls the other back, so an
+// order goes from refunded to review at most once a call.
+func (s *Shop) settleRefunded(ctx context.Context, pid, intentID string) error {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
 		return err
@@ -680,15 +691,37 @@ func (s *Shop) settleRefunded(ctx context.Context, pid string) error {
 	if errors.Is(err, statemachine.ErrStale) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return s.settleUnrefunded(ctx, pid, intentID)
 }
 
 // settleUnrefunded sends a refunded order whose refunds no longer cover the
 // payment to review: a refund that had succeeded failed afterwards. Its
 // stock is left as it is, as for any refund.
-func (s *Shop) settleUnrefunded(ctx context.Context, pid string, in *payments.Intent) error {
+//
+// The payment is judged again here, on a read made after the order's. The
+// judgement that brought the caller here can be older than the order's
+// status: another call may have seen the refund succeed and made the order
+// refunded in between, and a refund that is still pending, or not yet
+// asked for, then looks like one that failed (#297). The order became
+// refunded only once its refunds had succeeded, so a read after the
+// order's sees them, unless one has since failed or been cancelled.
+func (s *Shop) settleUnrefunded(ctx context.Context, pid, intentID string) error {
 	o, err := s.OrderByPublicID(ctx, pid)
-	if err != nil || o.Status != OrderRefunded || o.PaymentIntentID != in.ID {
+	if err != nil || o.Status != OrderRefunded || o.PaymentIntentID != intentID {
+		return err
+	}
+	in, err := s.Payments.GetIntent(ctx, intentID)
+	if err != nil {
+		return err
+	}
+	if full, err := s.refundedInFull(ctx, in); err != nil || full {
+		return err
+	}
+	failed, err := s.aRefundFailed(ctx, in)
+	if err != nil || !failed {
 		return err
 	}
 	reason := fmt.Sprintf("a refund that had succeeded failed afterwards: %d of %d %s is refunded", in.RefundedAmount.Amount, in.CapturedAmount.Amount, in.Amount.Currency)
@@ -703,6 +736,34 @@ func (s *Shop) settleUnrefunded(ctx context.Context, pid string, in *payments.In
 		return nil
 	}
 	return err
+}
+
+// aRefundFailed reports whether a refund of in has failed or been
+// cancelled at the provider. Without any refund records (a provider that
+// reports only a total), a total that fell short is all there is to go on,
+// and counts as one.
+//
+// It is defensive: through the Manager, settleUnrefunded never finds an
+// order short without one. A refunded order's succeeded refunds covered
+// its payment, a succeeded refund can only become failed or cancelled, and
+// a total the provider reports only grows
+// (TestStripeALowerRefundTotalLeavesARefundedOrderRefunded). It keeps a
+// short payment with no failure in it, should a provider ever report one,
+// from being taken for a failure.
+func (s *Shop) aRefundFailed(ctx context.Context, in *payments.Intent) (bool, error) {
+	refunds, err := s.Payments.ListRefunds(ctx, in.ID)
+	if err != nil {
+		return false, err
+	}
+	if len(refunds) == 0 {
+		return true, nil
+	}
+	for _, r := range refunds {
+		if r.Status == payments.RefundStatusFailed || r.Status == payments.RefundStatusCanceled {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // CancelOrder cancels a pending order, but only once its payment, if it has

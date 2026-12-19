@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -341,6 +342,249 @@ func TestStripeConcurrentRefundsAreOne(t *testing.T) {
 	if n := len(c.st.madeRefunds()); n != 1 {
 		t.Errorf("Stripe made %d refunds, want 1", n)
 	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+}
+
+// holdRefund starts refund, a click on Refund, with its refund held at the
+// provider by the gate setGate installs, and returns once the provider has
+// it. The func it returns lets the refund go and returns the click's error.
+// The test's cleanup lets it go too: a test that ends first, at a t.Fatal
+// or because the window it waits for never comes, would otherwise leave the
+// request open, and the fake's server waiting for it at Close.
+func holdRefund(t *testing.T, setGate func(gate, entered chan struct{}), refund func() error) func() error {
+	t.Helper()
+	gate, entered := make(chan struct{}), make(chan struct{})
+	setGate(gate, entered)
+	done := make(chan error, 1)
+	go func() { done <- refund() }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("the click ended before its refund reached the provider: %v", err)
+	}
+	var once sync.Once
+	var err error
+	release := func() error {
+		once.Do(func() { close(gate); err = <-done })
+		return err
+	}
+	t.Cleanup(func() { _ = release() })
+	return release
+}
+
+// refundHeld is a click on Refund for o whose refund Stripe holds (see
+// holdRefund).
+func (c *stripeCheckout) refundHeld(t *testing.T, o *shop.Order) func() error {
+	t.Helper()
+	return holdRefund(t, func(gate, entered chan struct{}) {
+		c.st.set(func(f *stripeFake) { f.refundGate, f.refundEntered = gate, entered })
+	}, func() error { return c.s.RefundOrder(context.Background(), o.PublicID) })
+}
+
+// inTheWindow has between run in the next judgement of a payment's refunds
+// the shop makes, after the judgement and before the move it makes, and
+// returns whether that judgement came. The judgements made in the window
+// run through.
+func inTheWindow(s *shop.Shop, between func()) (judged func() bool) {
+	var j atomic.Bool
+	shop.SetRefundsJudged(s, func() {
+		if j.CompareAndSwap(false, true) {
+			between()
+		}
+	})
+	return j.Load
+}
+
+// apply applies o's payment as it is now, as a webhook or a click does.
+func (c *stripeCheckout) apply(t *testing.T, o *shop.Order) {
+	t.Helper()
+	ctx := context.Background()
+	in, err := c.s.Payments.GetIntent(ctx, c.get(t, o.PublicID).PaymentIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.s.ApplyIntent(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #297: a call that judged the payment's refunds before another call
+// settled them does not send the refunded order to review. The call is a
+// second click, which finds the rest held by the first click's refund and
+// applies the payment as it is (TestStripeConcurrentRefundsAreOne), or a
+// webhook. Between its judgement and its move the refund it saw under way,
+// or not yet asked for, succeeds, and the order becomes refunded.
+func TestStripeARefundSettledWhileAnotherCallJudgedIsNotReviewed(t *testing.T) {
+	cases := []struct {
+		name string
+		// setup runs before the call judges, and returns what to run in
+		// its window.
+		setup func(t *testing.T, c *stripeCheckout, o *shop.Order) func()
+	}{
+		{
+			// The first click's refund is at Stripe: the Manager counts
+			// it, and it is pending.
+			name: "a refund under way",
+			setup: func(t *testing.T, c *stripeCheckout, o *shop.Order) func() {
+				release := c.refundHeld(t, o)
+				return func() {
+					if err := release(); err != nil {
+						t.Errorf("the first click: %v", err)
+					}
+				}
+			},
+		},
+		{
+			name: "a refund not yet asked for",
+			setup: func(t *testing.T, c *stripeCheckout, o *shop.Order) func() {
+				return func() {
+					if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+						t.Errorf("the click: %v", err)
+					}
+				}
+			},
+		},
+		{
+			// Stripe answered the refund pending, and says later that it
+			// succeeded.
+			name: "a refund pending at Stripe",
+			setup: func(t *testing.T, c *stripeCheckout, o *shop.Order) func() {
+				c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+				if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+					t.Fatal(err)
+				}
+				return func() {
+					for _, rf := range c.st.settleRefunds("succeeded") {
+						c.deliver(t, "refund.updated", rf)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newStripeCheckout(t)
+			o := c.paid(t)
+			judged := inTheWindow(c.s, tc.setup(t, c, o))
+			c.apply(t, o)
+			if !judged() {
+				t.Fatal("ApplyIntent never judged the refunds")
+			}
+			c.wantStatus(t, o, shop.OrderRefunded)
+			if n := len(c.st.madeRefunds()); n != 1 {
+				t.Errorf("Stripe made %d refunds, want 1", n)
+			}
+		})
+	}
+}
+
+// A refund that failed before does not send a refunded order to review:
+// once the refunds that succeeded cover the payment, an old failure is
+// history. The order went to review when its refund failed at Stripe, is
+// refunded again, and a call judges while that refund is under way (as in
+// #297).
+func TestStripeAnEarlierFailedRefundDoesNotReviewARacedRetry(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	for _, rf := range c.st.settleRefunds("failed") {
+		c.deliver(t, "charge.refund.updated", rf)
+	}
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+	release := c.refundHeld(t, o)
+	judged := inTheWindow(c.s, func() {
+		if err := release(); err != nil {
+			t.Errorf("refunding again: %v", err)
+		}
+	})
+	c.apply(t, o)
+	if !judged() {
+		t.Fatal("ApplyIntent never judged the refunds")
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+}
+
+// The mirror of #297: a judgement that saw the refund succeed, and moves
+// the order after the refund failed, does not leave it refunded. The event
+// for the pending refund's success judges it in full; in its window Stripe
+// fails the refund, and that failure's own judgement finds the order still
+// paid and leaves it.
+func TestStripeARefundThatFailsWhileItsSuccessIsJudgedGoesToReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	judged := inTheWindow(c.s, func() {
+		for _, rf := range c.st.settleRefunds("failed") {
+			c.deliver(t, "charge.refund.updated", rf)
+		}
+	})
+	for _, rf := range c.st.settleRefunds("succeeded") {
+		c.deliver(t, "charge.refund.updated", rf)
+	}
+	if !judged() {
+		t.Fatal("the success never judged the refunds")
+	}
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+}
+
+// The mirror of #297 for an order already refunded: a stale judgement that
+// the refunds cover the payment does not take the order out of the review
+// its refund's failure sent it to. A success delivered again judges in
+// full; in its window the refund fails.
+func TestStripeAStaleSuccessDoesNotTakeAFailedRefundOutOfReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	judged := inTheWindow(c.s, func() {
+		for _, rf := range c.st.settleRefunds("failed") {
+			c.deliver(t, "charge.refund.updated", rf)
+		}
+		c.wantStatus(t, o, shop.OrderNeedsReview)
+	})
+	c.apply(t, o)
+	if !judged() {
+		t.Fatal("ApplyIntent never judged the refunds")
+	}
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+}
+
+// Two refunds in Stripe's dashboard refund the order; one of them failing
+// afterwards sends it to review.
+func TestStripeAPartialRefundThatFailsAfterAnotherSucceededGoesToReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	id := c.providerID(t, o)
+	a := map[string]any{"id": "re_a", "amount": 5000, "currency": "sek", "status": "succeeded", "payment_intent": id}
+	b := map[string]any{"id": "re_b", "amount": 7500, "currency": "sek", "status": "succeeded", "payment_intent": id}
+	c.deliver(t, "charge.refunded", map[string]any{"object": "charge", "payment_intent": id, "currency": "sek", "amount_refunded": 12500,
+		"refunds": map[string]any{"data": []any{a, b}}})
+	c.wantStatus(t, o, shop.OrderRefunded)
+	b["status"], b["failure_reason"] = "failed", "expired_or_canceled_card"
+	c.deliver(t, "charge.refund.updated", b)
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+}
+
+// A refund total Stripe reports lower than before, with no refunds listed,
+// does not lower the payment's: the Manager keeps the highest, so the
+// order stays refunded. It is why the shop's check for a provider that
+// reports only a total (aRefundFailed) is defensive.
+func TestStripeALowerRefundTotalLeavesARefundedOrderRefunded(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	id := c.providerID(t, o)
+	c.deliver(t, "charge.refunded", map[string]any{"object": "charge", "payment_intent": id, "currency": "sek", "amount_refunded": 12500})
+	c.wantStatus(t, o, shop.OrderRefunded)
+	c.deliver(t, "charge.refunded", map[string]any{"object": "charge", "payment_intent": id, "currency": "sek", "amount_refunded": 2500})
+	c.apply(t, o)
 	c.wantStatus(t, o, shop.OrderRefunded)
 }
 

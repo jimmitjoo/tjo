@@ -251,6 +251,10 @@ type Shop struct {
 	payDriver   payments.Driver
 	receipts    *receipts
 	now         func() time.Time
+	// refundsJudged, set only by tests (export_test.go), runs in
+	// ApplyIntent between judging a payment's refunds and moving its order:
+	// the window two calls raced in (#297).
+	refundsJudged func()
 }
 
 // New builds a Shop on db, whose DATABASE_TYPE is dbType. jm runs the image
