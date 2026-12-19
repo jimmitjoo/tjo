@@ -272,6 +272,29 @@ func TestAutomaticCertificatesRedirectWith308(t *testing.T) {
 	if rec.Code >= 300 && rec.Code < 400 {
 		t.Fatalf("ACME challenge path was redirected (%d to %q)", rec.Code, rec.Header().Get("Location"))
 	}
+
+	// Empty Host refuses with 400 rather than redirecting to "https:///...".
+	emptyHost := httptest.NewRequest(http.MethodGet, "http://example.com/pay?id=1", nil)
+	emptyHost.Host = ""
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, emptyHost)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("empty Host: status = %d, want 400", rec.Code)
+	}
+
+	// IPv6 literals keep brackets after port stripping so the Location URL stays valid.
+	for _, host := range []string{"[::1]:80", "[::1]"} {
+		ipv6 := httptest.NewRequest(http.MethodPost, "http://[::1]/pay?id=1", nil)
+		ipv6.Host = host
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, ipv6)
+		if rec.Code != http.StatusPermanentRedirect {
+			t.Errorf("IPv6 host %q: status = %d, want 308", host, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "https://[::1]/pay?id=1" {
+			t.Errorf("IPv6 host %q: Location = %q, want %q", host, got, "https://[::1]/pay?id=1")
+		}
+	}
 }
 
 // Configurations that cannot work have to fail at start-up, where somebody is
