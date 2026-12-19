@@ -232,6 +232,9 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestEveryAdminScreenPassesTheCSPScanForEveryRole",
 		"--- PASS: TestEveryRoleGetsOnlyWhatItsPolicyAllows",
 		"--- PASS: TestStaffRolesComeFromTheirOwnLists",
+		"--- PASS: TestAnOrdersCustomerIsShownToWhoMayReadCustomers",
+		"--- PASS: TestSupportEditsACustomersNotesButNotItsEmail",
+		"--- PASS: TestAnAdminAddsAVariantFromItsProduct",
 		"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
 	} {
 		if !strings.Contains(out, want) {

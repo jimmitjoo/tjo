@@ -25,6 +25,7 @@ import (
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/inventory"
+	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/security"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
@@ -882,6 +883,166 @@ func TestTheWarehouseCannotReadAnOrdersEmailAnywhere(t *testing.T) {
 	}
 }
 
+// addCustomer stores a customer as checkout would, lower-cased, and links
+// the orders to it.
+func addCustomer(t *testing.T, s *shop.Shop, email string, orders ...int64) int64 {
+	t.Helper()
+	ctx := context.Background()
+	id, err := s.Table("customers").InsertGetID(ctx, map[string]any{"email": strings.ToLower(email), "notes": "Prefers DHL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range orders {
+		if _, err := s.Table("orders").Where("id", "=", o).Update(ctx, map[string]any{"customer_id": id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+// An order's customer is a belongs-to into customers, and its label is the
+// customer's address: support, who may read customers, sees it; the
+// warehouse, who may not, sees the key. The warehouse gets no customer
+// screen at all, and support reads a customer's orders on it, newest
+// first, with their totals as money.
+func TestAnOrdersCustomerIsShownToWhoMayReadCustomers(t *testing.T) {
+	app, a := newShopApp(t)
+	older := addOrder(t, a.Shop, "order-one", "Zed@Kund.example", 10000)
+	newer := addOrder(t, a.Shop, "order-two", "zed@kund.example", 20000)
+	customer := addCustomer(t, a.Shop, "Zed@Kund.example", older, newer)
+	label := fmt.Sprintf(`<div class="ro" id="customer_id">%s</div>`, "zed@kund.example")
+
+	login(t, app, testSupportID)
+	if body := app.Get(fmt.Sprintf("/admin/r/orders/%d", older)).Body.String(); !strings.Contains(body, label) {
+		t.Error("support: the order's customer is not labelled with the customer's address")
+	}
+	res := app.Get(fmt.Sprintf("/admin/r/customers/%d", customer))
+	body := res.Body.String()
+	if res.Code != http.StatusOK || !strings.Contains(body, "zed@kund.example") || !strings.Contains(body, "Prefers DHL") {
+		t.Fatalf("support: the customer screen = %d without the address and notes", res.Code)
+	}
+	two, one := strings.Index(body, "order-two"), strings.Index(body, "order-one")
+	if two < 0 || one < 0 || two > one {
+		t.Error("support: the customer's orders are not listed newest first")
+	}
+	if !strings.Contains(body, fmt.Sprintf(`href="/admin/r/orders/%d?return=customers%%2F%d"`, newer, customer)) {
+		t.Error("support: a customer's order does not link to its screen")
+	}
+	total := a.Shop.Format(money.New(20000, a.Shop.Config.Currency))
+	if !strings.Contains(body, ">"+total+"<") || strings.Contains(body, ">20000<") {
+		t.Errorf("support: the customer's orders do not show their total as %q", total)
+	}
+	if list := app.Get("/admin/r/orders").Body.String(); !strings.Contains(list, ">"+total+"<") {
+		t.Errorf("support: the order list does not show the total as %q", total)
+	}
+
+	login(t, app, testWarehouseID)
+	body = app.Get(fmt.Sprintf("/admin/r/orders/%d", older)).Body.String()
+	if !strings.Contains(body, fmt.Sprintf(`<div class="ro" id="customer_id">%d</div>`, customer)) {
+		t.Error("warehouse: the order's customer is not shown as its key")
+	}
+	if strings.Contains(body, "kund.example") {
+		t.Error("warehouse: the order screen shows the customer's address")
+	}
+	for _, path := range []string{"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer)} {
+		if res := app.Get(path); res.Code != http.StatusForbidden && res.Code != http.StatusNotFound {
+			t.Errorf("warehouse: GET %s = %d, want 403 or 404", path, res.Code)
+		}
+	}
+	if strings.Contains(app.Get("/admin/").Body.String(), "/admin/r/customers") {
+		t.Error("warehouse: the nav offers customers")
+	}
+}
+
+// A customer's address is what links its orders: nobody changes it in the
+// panel, and a form posting it is refused whole. Support and the admins
+// keep the notes; the warehouse touches neither.
+func TestSupportEditsACustomersNotesButNotItsEmail(t *testing.T) {
+	app, a := newShopApp(t)
+	customer := addCustomer(t, a.Shop, "zed@kund.example")
+	path := fmt.Sprintf("/admin/r/customers/%d", customer)
+	stored := func() (email, notes string) {
+		t.Helper()
+		if err := a.Shop.DB.QueryRow("SELECT email, notes FROM customers WHERE id = ?", customer).Scan(&email, &notes); err != nil {
+			t.Fatal(err)
+		}
+		return email, notes
+	}
+
+	for _, staff := range []int{testSupportID, testAdminID} {
+		login(t, app, staff)
+		form := app.Get(path).Body.String()
+		if !strings.Contains(form, `name="notes"`) || strings.Contains(form, `name="email"`) {
+			t.Errorf("user %d: the customer form does not offer the notes and only them", staff)
+		}
+		_, before := stored()
+		if res := app.Post(path, url.Values{"notes": {"Called"}, "email": {"evil@example.com"}}); res.Code != http.StatusForbidden {
+			t.Errorf("user %d: posting the email = %d, want 403", staff, res.Code)
+		}
+		if email, notes := stored(); email != "zed@kund.example" || notes != before {
+			t.Errorf("user %d: after the refused post: %q, %q", staff, email, notes)
+		}
+		if res := app.Post(path, url.Values{"notes": {fmt.Sprintf("Called by %d", staff)}}); res.Code != http.StatusSeeOther {
+			t.Errorf("user %d: saving the notes = %d, want 303", staff, res.Code)
+		}
+		if _, notes := stored(); notes != fmt.Sprintf("Called by %d", staff) {
+			t.Errorf("user %d: notes = %q after saving them", staff, notes)
+		}
+		if res := app.Post("/admin/r/customers", url.Values{"email": {"new@example.com"}}); res.Code == http.StatusSeeOther {
+			t.Errorf("user %d may create a customer", staff)
+		}
+	}
+
+	login(t, app, testWarehouseID)
+	if res := app.Post(path, url.Values{"notes": {"Warehouse"}}); res.Code != http.StatusForbidden && res.Code != http.StatusNotFound {
+		t.Errorf("warehouse: saving the notes = %d, want 403 or 404", res.Code)
+	}
+	if _, notes := stored(); strings.Contains(notes, "Warehouse") {
+		t.Error("the warehouse changed a customer's notes")
+	}
+}
+
+// A product's variants are listed on it with their prices as money, and an
+// admin adds one from there: the form starts with the product, and the
+// save comes back to it. Nobody else is offered Add.
+func TestAnAdminAddsAVariantFromItsProduct(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	product := fmt.Sprintf("/admin/r/products/%d", f.mug)
+	add := fmt.Sprintf(`href="/admin/r/variants/new?product_id=%d&amp;return=products%%2F%d"`, f.mug, f.mug)
+
+	login(t, app, testAdminID)
+	body := app.Get(product).Body.String()
+	if !strings.Contains(body, add) {
+		t.Fatal("admin: the product's variants have no Add button")
+	}
+	if price := a.Shop.Format(money.New(12500, a.Shop.Config.Currency)); !strings.Contains(body, ">"+price+"<") {
+		t.Errorf("admin: a variant's price is not shown as %q", price)
+	}
+	form := app.Get(fmt.Sprintf("/admin/r/variants/new?product_id=%d&return=products%%2F%d", f.mug, f.mug)).Body.String()
+	if !strings.Contains(form, fmt.Sprintf(`<option value="%d" selected>`, f.mug)) {
+		t.Error("admin: the new variant does not start with its product")
+	}
+	res := app.Post(fmt.Sprintf("/admin/r/variants?return=products%%2F%d", f.mug), url.Values{
+		"product_id": {strconv.FormatInt(f.mug, 10)}, "sku": {"MUG-NEW"}, "name": {"New"}, "price_minor": {"9900"}, "active": {"on"},
+	})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != product {
+		t.Errorf("admin: adding a variant = %d to %q, want 303 to %s", res.Code, res.Header().Get("Location"), product)
+	}
+	var n int
+	a.Shop.DB.QueryRow("SELECT COUNT(*) FROM product_variants WHERE sku = 'MUG-NEW' AND product_id = ?", f.mug).Scan(&n)
+	if n != 1 {
+		t.Error("admin: the variant was not added to the product")
+	}
+
+	for _, staff := range []int{testSupportID, testWarehouseID} {
+		login(t, app, staff)
+		if strings.Contains(app.Get(product).Body.String(), "/admin/r/variants/new") {
+			t.Errorf("user %d is offered Add on a product's variants", staff)
+		}
+	}
+}
+
 // The order's secrets are hidden from everyone: the checkout key, the
 // provider's payment ids, the receipt's claim and Klarna's token.
 func TestNobodySeesAnOrdersSecrets(t *testing.T) {
@@ -981,6 +1142,7 @@ func TestEveryAdminScreenPassesTheCSPScanForEveryRole(t *testing.T) {
 	app, a := newShopApp(t)
 	f := addFixture(t, a.Shop)
 	order := addOrder(t, a.Shop, "order-one", "zed@kund.example", 10000)
+	customer := addCustomer(t, a.Shop, "zed@kund.example", order)
 
 	scriptTag := regexp.MustCompile(`<script[^>]*>`)
 	for _, staff := range []int{testAdminID, testSupportID, testWarehouseID} {
@@ -990,6 +1152,8 @@ func TestEveryAdminScreenPassesTheCSPScanForEveryRole(t *testing.T) {
 			"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/r/products/new",
 			"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/r/variants/new",
 			"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order),
+			"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer),
+			fmt.Sprintf("/admin/r/variants/new?product_id=%d&return=products%%2F%d", f.mug, f.mug),
 			"/admin/p/stock", "/admin/p/search", "/admin/p/order-actions",
 		} {
 			res := app.Get(path)
@@ -1025,7 +1189,9 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 	app, a := newShopApp(t)
 	f := addFixture(t, a.Shop)
 	order := addOrder(t, a.Shop, "order-one", "zed@kund.example", 10000)
-	addOrder(t, a.Shop, "order-two", "ada@kund.example", 20000)
+	second := addOrder(t, a.Shop, "order-two", "ada@kund.example", 20000)
+	customer := addCustomer(t, a.Shop, "zed@kund.example", order)
+	addCustomer(t, a.Shop, "ada@kund.example", second)
 
 	status := func(pid string) string {
 		var s string
@@ -1039,6 +1205,8 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 		"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/r/products/new",
 		"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/r/variants/new",
 		"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order), "/admin/r/orders/new",
+		"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer), "/admin/r/customers/new",
+		"/admin/r/customers?q=kund", "/admin/r/customers?f_email=zed", "/admin/r/customers?sort=email",
 		"/admin/p/stock", "/admin/p/search", "/admin/p/order-actions",
 		"/admin/r/orders?q=KUND", "/admin/r/orders?q=zed%40", "/admin/r/orders?f_email=zed", "/admin/r/orders?f_EMAIL=zed",
 		"/admin/r/orders?sort=email&dir=asc", "/admin/r/orders?q=SECRET", "/admin/r/orders?q=ck-",
@@ -1060,6 +1228,9 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 			if who == "customer" && res.Code == http.StatusOK {
 				t.Errorf("customer: %s = 200", path)
 			}
+			if who == "warehouse" && strings.HasPrefix(path, "/admin/r/customers") && res.Code == http.StatusOK {
+				t.Errorf("warehouse: %s = 200", path)
+			}
 		}
 
 		// Deletes, single and bulk, for every resource.
@@ -1073,12 +1244,14 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 			{"/admin/r/products/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mug, 10)}}},
 			{"/admin/r/variants/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}},
 			{"/admin/r/orders/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(order, 10)}}},
+			{fmt.Sprintf("/admin/r/customers/%d/delete", customer), url.Values{}},
+			{"/admin/r/customers/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(customer, 10)}}},
 		} {
 			if res := app.Post(del.path, del.form); res.Code == http.StatusSeeOther {
 				t.Errorf("%s: POST %s = 303", who, del.path)
 			}
 		}
-		for table, id := range map[string]int64{"products": f.mug, "product_variants": f.mugBlue, "orders": order} {
+		for table, id := range map[string]int64{"products": f.mug, "product_variants": f.mugBlue, "orders": order, "customers": customer} {
 			var n int
 			a.Shop.DB.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE id = ?", id).Scan(&n)
 			if n != 1 {

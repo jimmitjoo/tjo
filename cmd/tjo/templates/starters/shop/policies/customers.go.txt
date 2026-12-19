@@ -1,0 +1,30 @@
+package policies
+
+import (
+	"context"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/authz"
+)
+
+// Customers: admins and support read them, with their address, and write
+// their notes, and nothing else on them. The address is what links a
+// customer's orders, so it is read only for everyone (it is admin:"readonly"
+// on shop.Customer too), and checkout, not the panel, makes a customer: no
+// create, and no delete. The warehouse has no use for an address book and
+// gets none of it.
+func Customers(ctx context.Context, actor authz.Actor, ability string, _ *shop.Customer) bool {
+	if !actor.HasRole(shop.RoleAdmin, shop.RoleSupport) {
+		return false
+	}
+	switch {
+	case reading(ability):
+		return true
+	case ability == "update":
+		field := authz.FieldFrom(ctx)
+		return field == "" || field == "notes"
+	default:
+		return false
+	}
+}

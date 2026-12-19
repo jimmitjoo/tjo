@@ -29,6 +29,7 @@ func Register(gate *authz.Gate) {
 	authz.PolicyFor(gate, "products", Products)
 	authz.PolicyFor(gate, "variants", Variants)
 	authz.PolicyFor(gate, "orders", Orders)
+	authz.PolicyFor(gate, "customers", Customers)
 	authz.PolicyFor(gate, "stock", Stock)
 	authz.PolicyFor(gate, "search", SearchIndex)
 	authz.PolicyFor(gate, "order-actions", OrderActions)

@@ -101,7 +101,7 @@ type Order struct {
 	Status      OrderStatus `db:"status"`
 	Email       string      `db:"email"`
 	// The customer the address names: see customers.go. Nil for none.
-	CustomerID      *int64 `db:"customer_id"`
+	CustomerID      *int64 `db:"customer_id" admin:"belongsTo=customers.id:email,label=Customer"`
 	Currency        string `db:"currency"`
 	TotalMinor      int64  `db:"total_minor"`
 	VATMinor        int64  `db:"vat_minor"`
