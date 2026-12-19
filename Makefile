@@ -1,4 +1,4 @@
-.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint-workflows comparison-check
+.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint lint-workflows comparison-check
 
 # Get version from git tag (exact match), fallback to "dev"
 VERSION := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
@@ -24,6 +24,14 @@ GOTOOLCHAIN_PINNED := $(shell awk '/^toolchain /{print $$2}' go.mod)
 
 vuln:
 	@GOTOOLCHAIN=$(GOTOOLCHAIN_PINNED) go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
+
+## lint: gofmt and staticcheck, as ci.yml's lint job runs them
+#
+# The staticcheck version is the one ci.yml runs; scripts/release checks that
+# the two agree (#333). With the pinned toolchain for the reason on vuln.
+lint:
+	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "$$out"; echo "gofmt -w the files above"; exit 1; fi
+	@GOTOOLCHAIN=$(GOTOOLCHAIN_PINNED) go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
 ## lint-workflows: checks the GitHub Actions workflows
 #

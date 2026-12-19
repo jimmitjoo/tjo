@@ -219,6 +219,36 @@ jobs:
       - name: Lint workflows
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/*.yml
 
+  # Nothing checked formatting or ran a linter, and when one was first run it
+  # found 35 unformatted files and, among 45 findings, an XML error response
+  # that could not be encoded and a throttler cap nothing read (#333). The
+  # source invariants (no INSERT IGNORE, no CREATE INDEX IF NOT EXISTS on
+  # MySQL, rows loops that check Err) are tests in sql_invariants_test.go and
+  # run in the test job. Run the same thing locally with make lint.
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "::error::gofmt -l lists files that are not formatted; run gofmt -w on them"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
   # Go 1.27 makes encoding/json/v2 the implementation behind encoding/json.
   # It deliberately keeps v1's semantics, so this is a canary rather than a
   # migration: measured before it was written, the v1 API under jsonv2 still
