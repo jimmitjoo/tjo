@@ -51,6 +51,7 @@ func eachIdempotencyStore(t *testing.T, fn func(t *testing.T, store cache.Cache)
 
 	t.Run("redis", func(t *testing.T) {
 		mr := miniredis.RunT(t)
+		runMiniredisInRealTime(t, mr)
 		pool := &redis.Pool{
 			Dial: func() (redis.Conn, error) {
 				return redis.Dial("tcp", mr.Addr())
@@ -113,6 +114,36 @@ func eachIdempotencyStore(t *testing.T, fn func(t *testing.T, store cache.Cache)
 			fn(t, c)
 		})
 	}
+}
+
+// runMiniredisInRealTime moves mr's clock along with the wall clock until the
+// test ends. miniredis expires keys only when FastForward is called, so
+// without this a lock on it never expired and a test that waited past the
+// lock's TTL passed with renewal switched off (#247).
+func runMiniredisInRealTime(t *testing.T, mr *miniredis.Miniredis) {
+	t.Helper()
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		last := time.Now()
+		for {
+			select {
+			case <-stop:
+				return
+			case now := <-tick.C:
+				mr.FastForward(now.Sub(last))
+				last = now
+			}
+		}
+	}()
+	// Cleanups run last in, first out, so this stops before RunT closes mr.
+	t.Cleanup(func() {
+		close(stop)
+		<-stopped
+	})
 }
 
 func newIdempotencyRouter(store cache.Cache, handler http.HandlerFunc, opts ...IdempotencyOption) http.Handler {
