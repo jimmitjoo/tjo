@@ -96,13 +96,17 @@ func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*d
 		return nil, "", false
 	}
 
-	teamSlug := strings.TrimSpace(r.PathValue("team"))
+	teamSlug := r.PathValue("team")
 	if teamSlug == "" {
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing team"})
 		} else {
 			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		}
+		return nil, "", false
+	}
+	if !data.IsValidTeamSlug(teamSlug) {
+		h.teamNotFound(w, r)
 		return nil, "", false
 	}
 

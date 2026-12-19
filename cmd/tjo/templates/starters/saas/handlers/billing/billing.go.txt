@@ -357,6 +357,10 @@ func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*d
 		}
 		return nil, "", false
 	}
+	if !data.IsValidTeamSlug(teamSlug) {
+		h.teamNotFound(w, r)
+		return nil, "", false
+	}
 
 	team, role, err := h.Models.Teams.GetForMember(r.Context(), teamSlug, userID)
 	if err != nil {

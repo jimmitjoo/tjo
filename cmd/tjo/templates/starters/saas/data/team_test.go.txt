@@ -150,8 +150,78 @@ func TestTeamSlugKeepsLowerCaseASCIIAndDashes(t *testing.T) {
 		"":                       "team",
 		strings.Repeat("ab", 50): strings.Repeat("ab", 30),
 	} {
-		if got := data.TeamSlug(name); got != want {
+		got := data.TeamSlug(name)
+		if got != want {
 			t.Errorf("TeamSlug(%q) = %q, want %q", name, got, want)
+		}
+		if !data.IsValidTeamSlug(got) {
+			t.Errorf("TeamSlug(%q) = %q, which failed IsValidTeamSlug", name, got)
+		}
+	}
+}
+
+func TestIsValidTeamSlug(t *testing.T) {
+	for _, valid := range []string{
+		"a",
+		"0",
+		"acme",
+		"rocket-labs",
+		"rocket-labs-2",
+		"a-b-c-123",
+		strings.Repeat("a", 255),
+	} {
+		if !data.IsValidTeamSlug(valid) {
+			t.Errorf("IsValidTeamSlug(%q) = false, want true", valid)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		" ",
+		"ACME",
+		"Acme",
+		"acme ",
+		" acme",
+		"acme\t",
+		"acme\n",
+		"\x00",
+		"acme\x00",
+		"ac\x00me",
+		"-",
+		"-acme",
+		"acme-",
+		"acme--labs",
+		"acme_labs",
+		"acme.labs",
+		"åsa",
+		strings.Repeat("a", 256),
+	} {
+		if data.IsValidTeamSlug(invalid) {
+			t.Errorf("IsValidTeamSlug(%q) = true, want false", invalid)
+		}
+	}
+}
+
+// Regression (#296): malformed slugs return sql.ErrNoRows before reaching the
+// database, so neither PostgreSQL NUL-byte errors nor MySQL/MariaDB collation
+// matches can happen.
+func TestGetBySlugAndGetForMemberSkipDatabaseOnMalformedSlugs(t *testing.T) {
+	app, models := newTeamModels(t)
+	ctx := context.Background()
+
+	if _, err := app.Data.DB.Pool.Exec("DROP TABLE team_members"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Data.DB.Pool.Exec("DROP TABLE teams"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{"", "\x00", "acme\x00", "ACME", "acme ", " acme", "-acme", "acme-"} {
+		if team, err := models.Teams.GetBySlug(ctx, bad); !errors.Is(err, sql.ErrNoRows) || team != nil {
+			t.Errorf("GetBySlug(%q) = %+v, %v; want nil, sql.ErrNoRows", bad, team, err)
+		}
+		if team, role, err := models.Teams.GetForMember(ctx, bad, 1); !errors.Is(err, sql.ErrNoRows) || team != nil || role != "" {
+			t.Errorf("GetForMember(%q, 1) = %+v, %q, %v; want nil, \"\", sql.ErrNoRows", bad, team, role, err)
 		}
 	}
 }

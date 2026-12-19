@@ -130,12 +130,15 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 	// SQLite; here they must have run.
 	for _, want := range []string{
 		"--- PASS: TestTeamRoutesLookTheSameToANonMemberWhetherOrNotTheTeamExists",
+		"--- PASS: TestMalformedTeamSlugsAnswerTeamNotFoundWithoutQueryingTheDatabase",
 		"--- PASS: TestATeamOwnerWithoutAMembershipRowIsRefused",
 		"--- PASS: TestSaaSRoutesReachTheirHandlers",
 		"--- PASS: TestSaaSRoutesWithoutStripeKeysCloseBillingOnly",
 		"--- PASS: TestAnOwnerWhoseRowSaysMemberCannotManageTheTeam",
 		"--- PASS: TestInsertLeavesNoTeamWhenTheOwnerCannotBeAdded",
 		"--- PASS: TestGetForMemberFindsOnlyAMembersTeam",
+		"--- PASS: TestIsValidTeamSlug",
+		"--- PASS: TestGetBySlugAndGetForMemberSkipDatabaseOnMalformedSlugs",
 		"--- PASS: TestCanManageBillingTakesTheRoleOnly",
 		"--- PASS: TestDashboardTeamRoutesRequireAuthAndMembership",
 		"--- PASS: TestBillingEndToEndThroughRouter",
