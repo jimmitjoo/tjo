@@ -27,21 +27,27 @@ func TestAgentDocsStayFresh(t *testing.T) {
 		return string(raw)
 	}
 
-	// 1. Pinned version in llms.txt and llms-full.txt matches cmd/tjo/templates/go.mod.txt.
+	// 1. Pinned version in llms.txt and llms-full.txt matches cmd/tjo/templates/go.mod.txt,
+	// and SECURITY.md's supported minor line matches its major.minor.
 	goModTpl := readRepo("cmd/tjo/templates/go.mod.txt")
-	verMatch := regexp.MustCompile(`github\.com/jimmitjoo/tjo\s+(v[0-9]+\.[0-9]+\.[0-9]+)`).FindStringSubmatch(goModTpl)
+	verMatch := regexp.MustCompile(`github\.com/jimmitjoo/tjo\s+(v([0-9]+\.[0-9]+)\.[0-9]+)`).FindStringSubmatch(goModTpl)
 	if verMatch == nil {
 		t.Fatalf("could not find pinned tjo version in cmd/tjo/templates/go.mod.txt")
 	}
 	pinnedVersion := verMatch[1]
+	minorLine := "v" + verMatch[2] + ".x"
 
 	llmsTxt := readRepo("llms.txt")
 	llmsFull := readRepo("llms-full.txt")
+	securityMD := readRepo("SECURITY.md")
 	if !strings.Contains(llmsTxt, "Version: "+pinnedVersion) {
 		t.Errorf("llms.txt does not declare Version: %s", pinnedVersion)
 	}
 	if !strings.Contains(llmsFull, "Version "+pinnedVersion) && !strings.Contains(llmsFull, "Version: "+pinnedVersion) {
 		t.Errorf("llms-full.txt does not declare Version %s", pinnedVersion)
+	}
+	if !strings.Contains(securityMD, minorLine) {
+		t.Errorf("SECURITY.md does not mention supported minor line %s", minorLine)
 	}
 
 	// 2. Every docs/*.md file is linked in llms.txt.
@@ -177,5 +183,77 @@ func TestAgentDocsStayFresh(t *testing.T) {
 	}
 	if !strings.Contains(cliDoc, "go:embed") && !strings.Contains(cliDoc, "embedded") {
 		t.Errorf("skills/tjo/reference/cli.md should document that the skeleton is embedded")
+	}
+}
+
+// TestRelativeMarkdownLinksResolve guards issue #336: every relative Markdown
+// link in readme.md, AGENTS.md, SECURITY.md, llms*.txt, skills/tjo/** and
+// docs/*.md must resolve to an existing file or directory in the repository.
+func TestRelativeMarkdownLinksResolve(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var files []string
+	for _, rel := range []string{"readme.md", "AGENTS.md", "SECURITY.md", "llms.txt", "llms-full.txt"} {
+		files = append(files, filepath.Join(repoRoot, rel))
+	}
+	for _, dir := range []string{"docs", "skills/tjo"} {
+		err := filepath.WalkDir(filepath.Join(repoRoot, filepath.FromSlash(dir)), func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() && strings.HasSuffix(d.Name(), ".md") {
+				files = append(files, p)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Match Markdown inline links [text](target) and images ![alt](target),
+	// ignoring fenced code blocks and inline code spans.
+	linkRe := regexp.MustCompile(`\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
+	inlineCodeRe := regexp.MustCompile("`[^`]*`")
+
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		relFile, _ := filepath.Rel(repoRoot, file)
+		inFence := false
+		for lineNo, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = !inFence
+				continue
+			}
+			if inFence {
+				continue
+			}
+			cleaned := inlineCodeRe.ReplaceAllString(line, "")
+			for _, m := range linkRe.FindAllStringSubmatch(cleaned, -1) {
+				target := m[1]
+				if strings.HasPrefix(target, "http://") ||
+					strings.HasPrefix(target, "https://") ||
+					strings.HasPrefix(target, "mailto:") ||
+					strings.HasPrefix(target, "#") {
+					continue
+				}
+				pathPart, _, _ := strings.Cut(target, "#")
+				pathPart, _, _ = strings.Cut(pathPart, "?")
+				if pathPart == "" {
+					continue
+				}
+				resolved := filepath.Join(filepath.Dir(file), filepath.FromSlash(pathPart))
+				if _, err := os.Stat(resolved); err != nil {
+					t.Errorf("%s:%d: broken relative link %q (resolved to %s): %v", relFile, lineNo+1, target, resolved, err)
+				}
+			}
+		}
 	}
 }
