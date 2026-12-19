@@ -157,6 +157,17 @@ jobs:
           TJO_TEST_MARIADB_DSN: root:secret@tcp(127.0.0.1:3307)/tjotest?parseTime=true&loc=UTC
         run: go test -count=1 -timeout 20m -run '^TestShopPackageTestsPassOnExternalDBs$' ./cmd/tjo/
 
+      # Every starter's migrations plus make auth (and make session on the three
+      # external engines) run up -> down all -> up on isolated databases across
+      # SQLite, PostgreSQL, MySQL and MariaDB (#330).
+      - name: Starter, auth and session migrations across four databases
+        if: matrix.module == '.'
+        env:
+          TJO_TEST_POSTGRES_DSN: postgres://tjo:secret@localhost:5432/tjotest?sslmode=disable
+          TJO_TEST_MYSQL_DSN: root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC
+          TJO_TEST_MARIADB_DSN: root:secret@tcp(127.0.0.1:3307)/tjotest?parseTime=true&loc=UTC
+        run: go test -race -count=1 -timeout 10m -run '^TestStarterMigrationsUpDownUpAcrossEngines$' ./cmd/tjo/
+
   # Scorecard rates the repository against automated supply-chain checks and
   # publishes the result. Several of them -- Signed-Releases, Pinned-Dependencies,
   # Token-Permissions, Vulnerabilities, Security-Policy -- are things v0.8.0 and
