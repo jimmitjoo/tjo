@@ -831,7 +831,7 @@ func TestTheWarehouseCannotReadAnOrdersEmailAnywhere(t *testing.T) {
 	addOrder(t, a.Shop, "order-two", "ada@kund.example", 20000)
 
 	login(t, app, testSupportID)
-	for _, path := range []string{"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", first), "/admin/p/order-actions"} {
+	for _, path := range []string{"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", first)} {
 		res := app.Get(path)
 		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "zed@kund.example") {
 			t.Errorf("support: GET %s = %d without the order's email", path, res.Code)
@@ -845,7 +845,6 @@ func TestTheWarehouseCannotReadAnOrdersEmailAnywhere(t *testing.T) {
 	for _, path := range []string{
 		"/admin/r/orders",
 		fmt.Sprintf("/admin/r/orders/%d", first),
-		"/admin/p/order-actions",
 		"/admin/r/orders?f_email=zed",
 		"/admin/r/orders?sort=email",
 		"/admin/r/orders?q=zed",
@@ -1072,7 +1071,6 @@ func TestNobodySeesAnOrdersSecrets(t *testing.T) {
 		for _, path := range []string{
 			"/admin/r/orders",
 			fmt.Sprintf("/admin/r/orders/%d", id),
-			"/admin/p/order-actions",
 			"/admin/r/orders?f_payment_token=tok",
 			"/admin/r/orders?sort=payment_token",
 			"/admin/r/orders?q=SECRET",
@@ -1172,7 +1170,7 @@ func TestEveryAdminScreenPassesTheCSPScanForEveryRole(t *testing.T) {
 			"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order),
 			"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer),
 			fmt.Sprintf("/admin/r/variants/new?product_id=%d&return=products%%2F%d", f.mug, f.mug),
-			"/admin/p/stock", "/admin/p/search", "/admin/p/order-actions",
+			"/admin/p/stock", "/admin/p/search",
 		} {
 			res := app.Get(path)
 			if res.Code != http.StatusOK && res.Code != http.StatusForbidden {
@@ -1225,7 +1223,7 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 		"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order), "/admin/r/orders/new",
 		"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer), "/admin/r/customers/new",
 		"/admin/r/customers?q=kund", "/admin/r/customers?f_email=zed", "/admin/r/customers?sort=email",
-		"/admin/p/stock", "/admin/p/search", "/admin/p/order-actions",
+		"/admin/p/stock", "/admin/p/search",
 		"/admin/r/orders?q=KUND", "/admin/r/orders?q=zed%40", "/admin/r/orders?f_email=zed", "/admin/r/orders?f_EMAIL=zed",
 		"/admin/r/orders?sort=email&dir=asc", "/admin/r/orders?q=SECRET", "/admin/r/orders?q=ck-",
 	}
@@ -1300,7 +1298,8 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 		}
 	}
 
-	// Order actions a role is not for, posted by hand.
+	// Order actions a role is not for, posted by hand: refused before the
+	// order's status is asked, and nothing changes.
 	for _, c := range []struct{ who, do string }{
 		{"warehouse", "refund"}, {"warehouse", "cancel"}, {"warehouse", "receipt"},
 		{"support", "refund"}, {"support", "fulfil"},
@@ -1308,19 +1307,40 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 	} {
 		login(t, app, roles[c.who])
 		before := status("order-two")
-		res := app.Post("/admin/p/order-actions", url.Values{"order": {"order-two"}, "do": {c.do}})
-		loc := res.Header().Get("Location")
+		res := app.Post(fmt.Sprintf("/admin/r/orders/%d/run/%s", second, c.do), url.Values{})
 		if status("order-two") != before {
 			t.Errorf("%s %s changed the order: %s -> %s", c.who, c.do, before, status("order-two"))
 		}
-		if c.who != "customer" && !strings.Contains(loc, "may+not") {
-			t.Errorf("%s %s was not refused by role: %d %s", c.who, c.do, res.Code, loc)
+		if res.Code != http.StatusForbidden {
+			t.Errorf("%s %s = %d, want 403", c.who, c.do, res.Code)
 		}
-		if c.who == "customer" && res.Code == http.StatusSeeOther {
-			t.Errorf("customer %s = 303", c.do)
+		if loc := res.Header().Get("Location"); loc != "" {
+			t.Errorf("%s %s redirects to %s", c.who, c.do, loc)
 		}
-		if strings.Contains(loc, "kund") {
-			t.Errorf("the redirect carries the email: %s", loc)
+	}
+	// And the bulk ones, the same.
+	for _, c := range []struct {
+		who, path, action string
+		id                int64
+	}{
+		{"support", "/admin/r/orders/bulk", "fulfil", second},
+		{"customer", "/admin/r/orders/bulk", "fulfil", second},
+		{"support", "/admin/r/products/bulk", "unpublish", f.mug},
+		{"warehouse", "/admin/r/products/bulk", "unpublish", f.mug},
+		{"support", "/admin/r/variants/bulk", "deactivate", f.mugBlue},
+	} {
+		login(t, app, roles[c.who])
+		if res := app.Post(c.path, url.Values{"action": {c.action}, "ids": {strconv.FormatInt(c.id, 10)}}); res.Code != http.StatusForbidden {
+			t.Errorf("%s bulk %s = %d, want 403", c.who, c.action, res.Code)
 		}
+	}
+	if status("order-two") != "paid" {
+		t.Error("a refused bulk changed the order")
+	}
+	var published, active bool
+	a.Shop.DB.QueryRow("SELECT published FROM products WHERE id = ?", f.mug).Scan(&published)
+	a.Shop.DB.QueryRow("SELECT active FROM product_variants WHERE id = ?", f.mugBlue).Scan(&active)
+	if !published || !active {
+		t.Errorf("a refused bulk changed the catalogue: published %v, active %v", published, active)
 	}
 }

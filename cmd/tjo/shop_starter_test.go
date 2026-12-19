@@ -245,6 +245,16 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestAnAdminAddsAVariantFromItsProduct",
 		"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
 		"--- PASS: TestPlaceOrderFoldsOnlyASCIILetters",
+		"--- PASS: TestAdminOffersWhatTheStatusAllows",
+		"--- PASS: TestEachOrderActionThroughThePanel",
+		"--- PASS: TestACancelTheProviderRefusesIsAProblem",
+		"--- PASS: TestARefundUnderWayIsNotOfferedAgain",
+		"--- PASS: TestBulkMarkSentSendsThePaidAndSkipsTheRest",
+		"--- PASS: TestProductBulkPublishReindexesOnce",
+		"--- PASS: TestVariantBulkDeactivate",
+		"--- PASS: TestTheOrderActionsPageIsGone",
+		"--- PASS: TestSetPublishedReindexesOnce",
+		"--- PASS: TestDeactivateVariantsTakesThemOffSale",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -706,6 +716,8 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestCancelWaitsForTheProviderToConfirm",
 				"--- PASS: TestTheSweepSyncsCancelsAndRenews",
 				"--- PASS: TestARefundIsMadeOnceAndRefundsTheOrder",
+				"--- PASS: TestSetPublishedReindexesOnce",
+				"--- PASS: TestDeactivateVariantsTakesThemOffSale",
 				"--- PASS: TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached",
 				"--- PASS: TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe",
 				"--- PASS: TestStripeAFailedRefundLeavesTheOrderRefundable",

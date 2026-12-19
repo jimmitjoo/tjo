@@ -279,58 +279,68 @@ func TestTheFakeDriverNeedsDebug(t *testing.T) {
 	}
 }
 
-// Point 6: the admin marks orders sent and refunds them, once however often
-// the button is pressed; orders themselves are read only.
+// Point 6: the admin marks orders sent and refunds them from the order's
+// screen in the panel, once however often the button is pressed; orders
+// themselves are read only.
 func TestAdminFulfilsAndRefundsOrders(t *testing.T) {
 	app, a, f, _ := newCheckoutApp(t)
 	ctx := context.Background()
 	pid := checkout(t, app, f)
 	app.Post("/orders/"+pid+"/fake-pay", url.Values{})
+	screen := fmt.Sprintf("/admin/r/orders/%d", orderID(t, a, pid))
 
-	act := func(do string) {
+	act := func(do string) *httptest.ResponseRecorder {
 		t.Helper()
-		res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {do}})
-		if res.Code != http.StatusSeeOther {
-			t.Fatalf("%s = %d", do, res.Code)
-		}
+		return app.Post(screen+"/run/"+do, url.Values{})
 	}
 	login(t, app, testCustomerID)
-	if res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"refund"}}); res.Code != http.StatusForbidden {
+	if res := act("refund"); res.Code != http.StatusForbidden {
 		t.Errorf("not staff refunding: %d, want 403", res.Code)
 	}
 	// Support cancels and resends receipts, the warehouse marks orders
 	// sent, and only an admin refunds.
 	for _, staff := range []int{testSupportID, testWarehouseID} {
 		login(t, app, staff)
-		app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"refund"}})
+		if res := act("refund"); res.Code != http.StatusForbidden {
+			t.Errorf("user %d refunding = %d, want 403", staff, res.Code)
+		}
 		if got := orderStatus(t, a, pid); got != shop.OrderPaid {
 			t.Fatalf("user %d refunded the order: status %s", staff, got)
 		}
-		if page := app.Get("/admin/p/order-actions").Body.String(); strings.Contains(page, `value="refund"`) {
+		if page := app.Get(screen).Body.String(); strings.Contains(page, "/run/refund") {
 			t.Errorf("user %d is offered a refund", staff)
 		}
 	}
 	login(t, app, testSupportID)
-	app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"fulfil"}})
+	if res := act("fulfil"); res.Code != http.StatusForbidden {
+		t.Errorf("support marking the order sent = %d, want 403", res.Code)
+	}
 	if got := orderStatus(t, a, pid); got != shop.OrderPaid {
 		t.Fatalf("support marked the order sent: status %s", got)
 	}
 	login(t, app, testWarehouseID)
-	if page := app.Get("/admin/p/order-actions").Body.String(); !strings.Contains(page, `value="fulfil"`) {
+	if page := app.Get(screen).Body.String(); !strings.Contains(page, screen+"/run/fulfil") {
 		t.Error("the warehouse is not offered to mark the paid order sent")
 	}
 
 	login(t, app, testAdminID)
-	page := app.Get("/admin/p/order-actions")
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), pid) {
-		t.Fatalf("order actions page = %d", page.Code)
+	page := app.Get(screen)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), pid) || !strings.Contains(page.Body.String(), screen+"/run/refund") {
+		t.Fatalf("the order's screen = %d, without its refund", page.Code)
 	}
-	act("fulfil")
+	if res := act("fulfil"); res.Code != http.StatusSeeOther || res.Header().Get("Location") != screen+"?ran=fulfil" {
+		t.Fatalf("fulfil = %d to %q", res.Code, res.Header().Get("Location"))
+	}
 	if got := orderStatus(t, a, pid); got != shop.OrderFulfilled {
 		t.Fatalf("status = %s, want fulfilled", got)
 	}
-	act("refund")
-	act("refund")
+	if res := act("refund"); res.Code != http.StatusSeeOther {
+		t.Fatalf("refund = %d\n%s", res.Code, res.Body.String())
+	}
+	// A second press finds the order refunded: nothing to do, and said so.
+	if res := act("refund"); res.Code != http.StatusUnprocessableEntity || !strings.Contains(res.Body.String(), "Refund does not apply") {
+		t.Errorf("a second refund = %d, want 422 saying it does not apply", res.Code)
+	}
 	if got := orderStatus(t, a, pid); got != shop.OrderRefunded {
 		t.Fatalf("status = %s, want refunded", got)
 	}
@@ -473,13 +483,23 @@ func TestThePayPageWithCheckoutClosedIs503(t *testing.T) {
 
 // The admin is offered what each order's status allows, and nothing else.
 func TestAdminOffersWhatTheStatusAllows(t *testing.T) {
-	app, _, f, _ := newCheckoutApp(t)
-	checkout(t, app, f)
+	app, a, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
 	login(t, app, testAdminID)
-	page := app.Get("/admin/p/order-actions").Body.String()
-	if !strings.Contains(page, `value="cancel"`) || strings.Contains(page, `value="fulfil"`) || strings.Contains(page, `value="refund"`) {
+	page := app.Get(fmt.Sprintf("/admin/r/orders/%d", orderID(t, a, pid))).Body.String()
+	if !strings.Contains(page, "/run/cancel") || strings.Contains(page, "/run/fulfil") || strings.Contains(page, "/run/refund") || strings.Contains(page, "/run/receipt") {
 		t.Errorf("a pending order's actions are not just cancel:\n%s", page)
 	}
+}
+
+// orderID is the order's key in the panel.
+func orderID(t *testing.T, a *application, pid string) int64 {
+	t.Helper()
+	o, err := a.Shop.OrderByPublicID(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o.ID
 }
 
 // receiptMail waits for the receipt mail to the customer: the job may run
@@ -580,8 +600,9 @@ func TestCheckoutWithoutMailOrSellerDoesNotStart(t *testing.T) {
 	}
 }
 
-// The admin sees each paid order's receipt and can send one that has not
-// gone out; a sent one offers nothing.
+// Support (and the admins) can send a paid order's receipt that has not
+// gone out, from the order's screen; the warehouse may not, and a sent one
+// offers nothing.
 func TestAdminSendsAReceiptThatHasNotGoneOut(t *testing.T) {
 	t.Setenv("SMTP_HOST", "smtp.example")
 	t.Setenv("SMTP_PORT", "587")
@@ -589,29 +610,39 @@ func TestAdminSendsAReceiptThatHasNotGoneOut(t *testing.T) {
 	app, a, f, _ := newCheckoutApp(t)
 	pid := checkout(t, app, f)
 	app.Post("/orders/"+pid+"/fake-pay", url.Values{})
-	login(t, app, testAdminID)
 	o, err := a.Shop.OrderByPublicID(context.Background(), pid)
 	if err != nil {
 		t.Fatal(err)
 	}
+	screen := fmt.Sprintf("/admin/r/orders/%d", o.ID)
+	login(t, app, testWarehouseID)
+	if res := app.Post(screen+"/run/receipt", url.Values{}); res.Code != http.StatusForbidden {
+		t.Errorf("the warehouse sending a receipt = %d, want 403", res.Code)
+	}
+	login(t, app, testSupportID)
 	if a.Shop.ReceiptStatus(o) == shop.ReceiptNone {
-		page := app.Get("/admin/p/order-actions").Body.String()
-		if !strings.Contains(page, `value="receipt"`) {
+		page := app.Get(screen).Body.String()
+		if !strings.Contains(page, screen+"/run/receipt") {
 			t.Fatalf("a paid order without its receipt offers no Send receipt:\n%s", page)
 		}
-		res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"receipt"}, "csrf_token": {app.CSRFToken()}})
+		res := app.Post(screen+"/run/receipt", url.Values{})
 		if res.Code != http.StatusSeeOther {
-			t.Fatalf("Send receipt = %d", res.Code)
+			t.Fatalf("Send receipt = %d\n%s", res.Code, res.Body.String())
 		}
 	}
 	receiptMail(t, app, a, pid)
 	// An order not paid has no receipt to send.
-	if _, err := a.Shop.PlaceOrder(context.Background(), shop.Cart{f.mugBlue: 1}, "pending@example.com", "key-pending"); err != nil {
+	pending, err := a.Shop.PlaceOrder(context.Background(), shop.Cart{f.mugBlue: 1}, "pending@example.com", "key-pending")
+	if err != nil {
 		t.Fatal(err)
 	}
-	page := app.Get("/admin/p/order-actions").Body.String()
-	if !strings.Contains(page, ">sent<") || strings.Contains(page, `value="receipt"`) {
-		t.Errorf("a sent receipt is not shown as sent, or Send receipt is offered for a sent or unpaid order:\n%s", page)
+	for _, path := range []string{screen, fmt.Sprintf("/admin/r/orders/%d", pending.ID)} {
+		if page := app.Get(path).Body.String(); strings.Contains(page, "/run/receipt") {
+			t.Errorf("Send receipt is offered for a sent or unpaid order: %s", path)
+		}
+	}
+	if res := app.Post(screen+"/run/receipt", url.Values{}); res.Code != http.StatusUnprocessableEntity {
+		t.Errorf("sending a sent receipt again = %d, want 422", res.Code)
 	}
 	n := 0
 	for _, m := range app.Mails() {
@@ -625,7 +656,8 @@ func TestAdminSendsAReceiptThatHasNotGoneOut(t *testing.T) {
 }
 
 // A receipt the admin could not send says so as what it is, not as a
-// provider's refusal.
+// provider's refusal, and never with the error's own text, which stays in
+// the log.
 func TestAdminSaysWhyAReceiptWasNotSent(t *testing.T) {
 	t.Setenv("SMTP_HOST", "smtp.example")
 	t.Setenv("SMTP_PORT", "587")
@@ -638,12 +670,12 @@ func TestAdminSaysWhyAReceiptWasNotSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	login(t, app, testAdminID)
-	res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"receipt"}, "csrf_token": {app.CSRFToken()}})
-	loc, err := url.Parse(res.Header().Get("Location"))
-	if err != nil {
-		t.Fatal(err)
+	res := app.Post(fmt.Sprintf("/admin/r/orders/%d/run/receipt", orderID(t, a, pid)), url.Values{})
+	body := res.Body.String()
+	if res.Code != http.StatusUnprocessableEntity || !strings.Contains(body, "The receipt could not be sent.") {
+		t.Errorf("the admin was told %d:\n%s", res.Code, body)
 	}
-	if msg := loc.Query().Get("msg"); !strings.HasPrefix(msg, "The receipt could not be sent: ") {
-		t.Errorf("the admin was told %q", msg)
+	if strings.Contains(body, "shop: ") || strings.Contains(body, "did not confirm") || res.Header().Get("Location") != "" {
+		t.Errorf("the answer carries the error's text or a redirect: %q\n%s", res.Header().Get("Location"), body)
 	}
 }

@@ -1,0 +1,415 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/search"
+)
+
+// The order, product and variant actions in the admin panel, through the
+// application's routes, for each role.
+
+// recordingDriver is the fake payment driver, with every call that reaches
+// the provider written down: what an action asked of the provider is what a
+// real one would have been asked.
+type recordingDriver struct {
+	*payments.FakeDriver
+	mu    sync.Mutex
+	calls []string
+}
+
+func (d *recordingDriver) note(call string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, call)
+}
+
+// take returns the calls so far and forgets them.
+func (d *recordingDriver) take() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := d.calls
+	d.calls = nil
+	return out
+}
+
+func (d *recordingDriver) CreateIntent(ctx context.Context, req payments.CreateIntentRequest, method string) (payments.ProviderIntent, error) {
+	d.note("CreateIntent")
+	return d.FakeDriver.CreateIntent(ctx, req, method)
+}
+
+func (d *recordingDriver) Confirm(ctx context.Context, id string, req payments.ConfirmRequest) (payments.ProviderIntent, error) {
+	d.note("Confirm")
+	return d.FakeDriver.Confirm(ctx, id, req)
+}
+
+func (d *recordingDriver) FetchIntent(ctx context.Context, id string) (payments.ProviderIntent, error) {
+	d.note("FetchIntent")
+	return d.FakeDriver.FetchIntent(ctx, id)
+}
+
+func (d *recordingDriver) Capture(ctx context.Context, id string, amount *money.Money, key string) (payments.ProviderIntent, error) {
+	d.note("Capture")
+	return d.FakeDriver.Capture(ctx, id, amount, key)
+}
+
+func (d *recordingDriver) Cancel(ctx context.Context, id, key string) (payments.ProviderIntent, error) {
+	d.note("Cancel")
+	return d.FakeDriver.Cancel(ctx, id, key)
+}
+
+func (d *recordingDriver) Refund(ctx context.Context, id string, amount money.Money, reason, key string) (payments.ProviderRefund, error) {
+	d.note("Refund")
+	return d.FakeDriver.Refund(ctx, id, amount, reason, key)
+}
+
+// newRecordedApp is the checkout app with its payments going through a
+// recordingDriver.
+func newRecordedApp(t *testing.T) (*application, *recordingDriver, func(*testing.T) string, func(id int), func(path string, form url.Values) *http.Response) {
+	t.Helper()
+	app, a, f, fake := newCheckoutApp(t)
+	rec := &recordingDriver{FakeDriver: fake}
+	if err := a.Shop.EnablePayments(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	// Enough blue mugs for a few orders of two.
+	if err := a.Shop.Inventory.SetStock(context.Background(), shop.StockKey(f.mugBlue), 20); err != nil {
+		t.Fatal(err)
+	}
+	place := func(t *testing.T) string {
+		t.Helper()
+		return checkout(t, app, f)
+	}
+	as := func(id int) { login(t, app, id) }
+	send := func(path string, form url.Values) *http.Response { return app.Post(path, form).Result() }
+	return a, rec, place, as, send
+}
+
+// Each order action, for each role it is for and one it is not: what the
+// policy refuses is 403 and asks the provider nothing; what the order's
+// status does not allow now is 422, and asks the provider nothing either
+// (refunding an unpaid order makes no refund); what is allowed calls the
+// shop, which asks the provider exactly what that action needs.
+func TestEachOrderActionThroughThePanel(t *testing.T) {
+	a, provider, place, as, send := newRecordedApp(t)
+	pending := place(t)
+	paid := place(t)
+	as(testCustomerID)
+	send("/orders/"+paid+"/fake-pay", url.Values{})
+	if got := orderStatus(t, a, paid); got != shop.OrderPaid {
+		t.Fatalf("status = %s, want paid", got)
+	}
+	provider.take()
+
+	screen := func(pid string) string { return fmt.Sprintf("/admin/r/orders/%d", orderID(t, a, pid)) }
+	for _, c := range []struct {
+		name  string
+		who   int
+		pid   string
+		do    string
+		code  int
+		calls string
+		then  shop.OrderStatus
+	}{
+		{"an admin refunding an unpaid order", testAdminID, pending, "refund", http.StatusUnprocessableEntity, "", shop.OrderPending},
+		{"the warehouse refunding", testWarehouseID, paid, "refund", http.StatusForbidden, "", shop.OrderPaid},
+		{"support refunding", testSupportID, paid, "refund", http.StatusForbidden, "", shop.OrderPaid},
+		{"support cancelling a paid order", testSupportID, paid, "cancel", http.StatusUnprocessableEntity, "", shop.OrderPaid},
+		{"the warehouse cancelling", testWarehouseID, pending, "cancel", http.StatusForbidden, "", shop.OrderPending},
+		{"the warehouse sending an unpaid order", testWarehouseID, pending, "fulfil", http.StatusUnprocessableEntity, "", shop.OrderPending},
+		{"support sending an order", testSupportID, paid, "fulfil", http.StatusForbidden, "", shop.OrderPaid},
+		{"a customer sending an order", testCustomerID, paid, "fulfil", http.StatusForbidden, "", shop.OrderPaid},
+		{"support cancelling a pending order", testSupportID, pending, "cancel", http.StatusSeeOther, "FetchIntent,Cancel", shop.OrderCancelled},
+		{"the warehouse sending a paid order", testWarehouseID, paid, "fulfil", http.StatusSeeOther, "", shop.OrderFulfilled},
+		{"the warehouse sending it again", testWarehouseID, paid, "fulfil", http.StatusUnprocessableEntity, "", shop.OrderFulfilled},
+		{"an admin refunding a sent order", testAdminID, paid, "refund", http.StatusSeeOther, "Refund", shop.OrderRefunded},
+		{"an admin refunding it again", testAdminID, paid, "refund", http.StatusUnprocessableEntity, "", shop.OrderRefunded},
+		{"an admin cancelling a cancelled order", testAdminID, pending, "cancel", http.StatusUnprocessableEntity, "", shop.OrderCancelled},
+	} {
+		as(c.who)
+		res := send(screen(c.pid)+"/run/"+c.do, url.Values{})
+		if res.StatusCode != c.code {
+			t.Errorf("%s = %d, want %d", c.name, res.StatusCode, c.code)
+		}
+		if got := strings.Join(provider.take(), ","); got != c.calls {
+			t.Errorf("%s asked the provider %q, want %q", c.name, got, c.calls)
+		}
+		if got := orderStatus(t, a, c.pid); got != c.then {
+			t.Errorf("after %s the order is %s, want %s", c.name, got, c.then)
+		}
+		if c.code == http.StatusSeeOther && res.Header.Get("Location") != screen(c.pid)+"?ran="+c.do {
+			t.Errorf("%s goes to %q", c.name, res.Header.Get("Location"))
+		}
+	}
+	o, _ := a.Shop.OrderByPublicID(context.Background(), paid)
+	if refunds, _ := a.Shop.Payments.ListRefunds(context.Background(), o.PaymentIntentID); len(refunds) != 1 {
+		t.Errorf("%d refunds, want 1", len(refunds))
+	}
+}
+
+// A provider that will not cancel now keeps the order, and the person is
+// told so in the shop's words, not the provider's.
+func TestACancelTheProviderRefusesIsAProblem(t *testing.T) {
+	a, provider, place, as, send := newRecordedApp(t)
+	pid := place(t)
+	provider.SetNextCancelError(fmt.Errorf("payment_intent_unexpected_state: PROVIDER-DETAIL"))
+	as(testSupportID)
+	res := send(fmt.Sprintf("/admin/r/orders/%d/run/cancel", orderID(t, a, pid)), url.Values{})
+	body := readBody(t, res)
+	if res.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(body, "still processing the payment") {
+		t.Errorf("a refused cancel = %d:\n%s", res.StatusCode, body)
+	}
+	if strings.Contains(body, "PROVIDER-DETAIL") || strings.Contains(res.Header.Get("Location"), "PROVIDER") {
+		t.Error("the provider's error reached the page")
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPending {
+		t.Errorf("status %s, want pending", got)
+	}
+}
+
+// A refund whose answer was lost is under way at the provider: the order's
+// screen does not offer it again, and a refund posted from a page drawn
+// before is refused without asking the provider for a second one. The
+// error the provider gave is not shown.
+func TestARefundUnderWayIsNotOfferedAgain(t *testing.T) {
+	a, provider, place, as, send := newRecordedApp(t)
+	pid := place(t)
+	as(testCustomerID)
+	send("/orders/"+pid+"/fake-pay", url.Values{})
+	provider.take()
+	screen := fmt.Sprintf("/admin/r/orders/%d", orderID(t, a, pid))
+
+	as(testAdminID)
+	provider.SetNextRefundError(fmt.Errorf("provider: 503 PROVIDER-DETAIL"))
+	res := send(screen+"/run/refund", url.Values{})
+	body := readBody(t, res)
+	if res.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(body, "Refund did not work.") || strings.Contains(body, "PROVIDER-DETAIL") {
+		t.Errorf("a refund the provider did not answer = %d:\n%s", res.StatusCode, body)
+	}
+	if got := strings.Join(provider.take(), ","); got != "Refund" {
+		t.Errorf("the refund asked the provider %q, want one Refund", got)
+	}
+	if page := readBody(t, send(screen, nil)); strings.Contains(page, "/run/refund") {
+		t.Error("a refund under way is offered again")
+	}
+	if res := send(screen+"/run/refund", url.Values{}); res.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("a second refund while one is under way = %d, want 422", res.StatusCode)
+	}
+	if calls := provider.take(); len(calls) != 0 {
+		t.Errorf("a refund under way asked the provider %v again", calls)
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPaid {
+		t.Errorf("status %s, want paid until the refund is made", got)
+	}
+}
+
+// Mark sent on the list's selected orders sends the paid ones, skips the
+// rest and says how many of each; support, who may not send orders, may not
+// send them in bulk either.
+func TestBulkMarkSentSendsThePaidAndSkipsTheRest(t *testing.T) {
+	a, provider, place, as, send := newRecordedApp(t)
+	first, pending, second := place(t), place(t), place(t)
+	as(testCustomerID)
+	for _, pid := range []string{first, second} {
+		send("/orders/"+pid+"/fake-pay", url.Values{})
+	}
+	provider.take()
+	ids := []string{}
+	for _, pid := range []string{first, pending, second} {
+		ids = append(ids, strconv.FormatInt(orderID(t, a, pid), 10))
+	}
+
+	as(testSupportID)
+	if res := send("/admin/r/orders/bulk", url.Values{"action": {"fulfil"}, "ids": ids}); res.StatusCode != http.StatusForbidden {
+		t.Errorf("support marking orders sent = %d, want 403", res.StatusCode)
+	}
+	as(testWarehouseID)
+	res := send("/admin/r/orders/bulk", url.Values{"action": {"fulfil"}, "ids": ids})
+	loc, _ := url.Parse(res.Header.Get("Location"))
+	if res.StatusCode != http.StatusSeeOther || loc.Path != "/admin/r/orders" {
+		t.Fatalf("bulk Mark sent = %d to %v", res.StatusCode, loc)
+	}
+	if q := loc.Query(); q.Get("ran") != "fulfil" || q.Get("ok") != "2" || q.Get("failed") != "0" || q.Get("skipped") != "1" {
+		t.Errorf("bulk Mark sent reports %v, want 2 done and 1 skipped", q)
+	}
+	for pid, want := range map[string]shop.OrderStatus{first: shop.OrderFulfilled, second: shop.OrderFulfilled, pending: shop.OrderPending} {
+		if got := orderStatus(t, a, pid); got != want {
+			t.Errorf("order %s is %s, want %s", pid, got, want)
+		}
+	}
+	if calls := provider.take(); len(calls) != 0 {
+		t.Errorf("marking orders sent asked the provider %v", calls)
+	}
+}
+
+// countingSearch counts the writes to the search index.
+type countingSearch struct {
+	search.Driver
+	mu               sync.Mutex
+	indexed, deleted int
+	// fail makes every write to the index fail.
+	fail bool
+}
+
+func (c *countingSearch) Index(ctx context.Context, index string, docs ...search.Document) error {
+	c.mu.Lock()
+	c.indexed++
+	fail := c.fail
+	c.mu.Unlock()
+	if fail {
+		return fmt.Errorf("the search service is down")
+	}
+	return c.Driver.Index(ctx, index, docs...)
+}
+
+func (c *countingSearch) Delete(ctx context.Context, index string, ids ...string) error {
+	c.mu.Lock()
+	c.deleted++
+	c.mu.Unlock()
+	return c.Driver.Delete(ctx, index, ids...)
+}
+
+// An admin publishes and unpublishes the selected products from the list,
+// and the search index is rebuilt once for all of them. Nobody else may.
+func TestProductBulkPublishReindexesOnce(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	ctx := context.Background()
+	counting := &countingSearch{Driver: a.Shop.Search}
+	a.Shop.Search = counting
+	draft := func(slug string) int64 {
+		id, err := a.Shop.Table("products").InsertGetID(ctx, map[string]any{
+			"slug": slug, "name": "Honey " + slug, "description": "About " + slug, "vat_category": "food", "published": false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	one, two := draft("one"), draft("two")
+	ids := []string{strconv.FormatInt(one, 10), strconv.FormatInt(two, 10), strconv.FormatInt(f.hidden, 10)}
+
+	for _, staff := range []int{testSupportID, testWarehouseID} {
+		login(t, app, staff)
+		if res := app.Post("/admin/r/products/bulk", url.Values{"action": {"publish"}, "ids": ids}); res.Code != http.StatusForbidden {
+			t.Errorf("user %d publishing = %d, want 403", staff, res.Code)
+		}
+	}
+
+	login(t, app, testAdminID)
+	if list := app.Get("/admin/r/products").Body.String(); !strings.Contains(list, `value="publish"`) || !strings.Contains(list, `value="unpublish"`) {
+		t.Error("the products list offers no publish and unpublish")
+	}
+	res := app.Post("/admin/r/products/bulk", url.Values{"action": {"publish"}, "ids": ids})
+	loc, _ := url.Parse(res.Header().Get("Location"))
+	if res.Code != http.StatusSeeOther || loc.Query().Get("ok") != "3" {
+		t.Fatalf("publish = %d to %v", res.Code, loc)
+	}
+	if counting.indexed != 1 {
+		t.Errorf("publishing three products wrote the index %d times, want once", counting.indexed)
+	}
+	if found, err := a.Shop.SearchProducts(ctx, "honey", 10); err != nil || len(found) != 2 {
+		t.Errorf("the storefront search finds %d, %v; want both honeys", len(found), err)
+	}
+	// The product's screen still opens after the bulk wrote it.
+	if res := app.Get(fmt.Sprintf("/admin/r/products/%d", one)); res.Code != http.StatusOK {
+		t.Errorf("a published product's screen = %d", res.Code)
+	}
+
+	before := counting.deleted
+	res = app.Post("/admin/r/products/bulk", url.Values{"action": {"unpublish"}, "ids": ids[:2]})
+	if res.Code != http.StatusSeeOther {
+		t.Fatalf("unpublish = %d", res.Code)
+	}
+	if counting.deleted != before+1 {
+		t.Errorf("unpublishing two products deleted from the index %d times, want once", counting.deleted-before)
+	}
+	if found, _ := a.Shop.SearchProducts(ctx, "honey", 10); len(found) != 0 {
+		t.Errorf("unpublished products are still found: %d", len(found))
+	}
+	var published bool
+	a.Shop.DB.QueryRow("SELECT published FROM products WHERE id = ?", f.hidden).Scan(&published)
+	if !published {
+		t.Error("a product that was not selected was unpublished")
+	}
+
+	// An index that cannot be rebuilt does not undo the publish, and the
+	// panel says the products were published, which they were.
+	counting.fail = true
+	res = app.Post("/admin/r/products/bulk", url.Values{"action": {"publish"}, "ids": ids[:1]})
+	loc, _ = url.Parse(res.Header().Get("Location"))
+	if q := loc.Query(); res.Code != http.StatusSeeOther || q.Get("ok") != "1" || q.Get("failed") != "0" {
+		t.Errorf("publish with the index down = %d to %v, want it done", res.Code, loc)
+	}
+	a.Shop.DB.QueryRow("SELECT published FROM products WHERE id = ?", one).Scan(&published)
+	if !published {
+		t.Error("the product was not published because the index was down")
+	}
+}
+
+// The warehouse takes the selected variants off sale; the admins may too,
+// and support may not.
+func TestVariantBulkDeactivate(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	active := func(id int64) bool {
+		var on bool
+		a.Shop.DB.QueryRow("SELECT active FROM product_variants WHERE id = ?", id).Scan(&on)
+		return on
+	}
+	ids := url.Values{"action": {"deactivate"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}
+
+	login(t, app, testSupportID)
+	if res := app.Post("/admin/r/variants/bulk", ids); res.Code != http.StatusForbidden {
+		t.Errorf("support deactivating = %d, want 403", res.Code)
+	}
+	login(t, app, testWarehouseID)
+	res := app.Post("/admin/r/variants/bulk", ids)
+	loc, _ := url.Parse(res.Header().Get("Location"))
+	if res.Code != http.StatusSeeOther || loc.Query().Get("ok") != "1" {
+		t.Fatalf("the warehouse deactivating = %d to %v", res.Code, loc)
+	}
+	if active(f.mugBlue) || !active(f.mugSand) {
+		t.Errorf("after deactivating blue: blue %v, sand %v", active(f.mugBlue), active(f.mugSand))
+	}
+	login(t, app, testAdminID)
+	if res := app.Post("/admin/r/variants/bulk", url.Values{"action": {"deactivate"}, "ids": {strconv.FormatInt(f.mugSand, 10)}}); res.Code != http.StatusSeeOther || active(f.mugSand) {
+		t.Errorf("an admin deactivating = %d", res.Code)
+	}
+}
+
+// The order actions page is gone: the order's own screen has its actions.
+func TestTheOrderActionsPageIsGone(t *testing.T) {
+	app, _ := newShopApp(t)
+	login(t, app, testAdminID)
+	if res := app.Get("/admin/p/order-actions"); res.Code != http.StatusNotFound {
+		t.Errorf("GET the old page = %d, want 404", res.Code)
+	}
+	if res := app.Post("/admin/p/order-actions", url.Values{"order": {"x"}, "do": {"refund"}}); res.Code != http.StatusNotFound {
+		t.Errorf("POST the old page = %d, want 404", res.Code)
+	}
+	if strings.Contains(app.Get("/admin/").Body.String(), "order-actions") {
+		t.Error("the panel still links the old page")
+	}
+}
+
+func readBody(t *testing.T, res *http.Response) string {
+	t.Helper()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}

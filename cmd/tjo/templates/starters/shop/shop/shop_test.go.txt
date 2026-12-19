@@ -16,12 +16,14 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"${APP_NAME}/shop"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/search"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
 )
@@ -585,5 +587,86 @@ func TestUploadImageKeepsToTheFrameworksPixelLimit(t *testing.T) {
 	// already costs some 200 MB per request, so the shop asks no more.
 	if shop.MaxImagePixels > 25_000_000 {
 		t.Errorf("MaxImagePixels = %d, want at most 25_000_000", shop.MaxImagePixels)
+	}
+}
+
+// countingSearch counts the writes to the search index.
+type countingSearch struct {
+	search.Driver
+	mu      sync.Mutex
+	indexed int
+}
+
+func (c *countingSearch) Index(ctx context.Context, index string, docs ...search.Document) error {
+	c.mu.Lock()
+	c.indexed++
+	c.mu.Unlock()
+	return c.Driver.Index(ctx, index, docs...)
+}
+
+// The panel's bulk publish changes every selected product and rebuilds the
+// search index once, not once a product; unpublishing takes a product out
+// of the search the same way.
+func TestSetPublishedReindexesOnce(t *testing.T) {
+	s := newShop(t)
+	ctx := context.Background()
+	counting := &countingSearch{Driver: s.Search}
+	s.Search = counting
+
+	honey := addProduct(t, s, "honey", "food", false)
+	jam := addProduct(t, s, "honey-jam", "food", false)
+	draft := addProduct(t, s, "honey-draft", "food", false)
+
+	if err := s.SetPublished(ctx, []int64{honey, jam}, true); err != nil {
+		t.Fatal(err)
+	}
+	if counting.indexed != 1 {
+		t.Errorf("publishing two products wrote the index %d times, want once", counting.indexed)
+	}
+	found, err := s.SearchProducts(ctx, "honey", 10)
+	if err != nil || len(found) != 2 {
+		t.Fatalf("after publishing: %d found, %v; want honey and jam", len(found), err)
+	}
+	for _, p := range found {
+		if p.ID == draft {
+			t.Error("the product not selected was published")
+		}
+	}
+
+	if err := s.SetPublished(ctx, []int64{jam}, false); err != nil {
+		t.Fatal(err)
+	}
+	found, err = s.SearchProducts(ctx, "honey", 10)
+	if err != nil || len(found) != 1 || found[0].ID != honey {
+		t.Errorf("after unpublishing jam: %v, %v; want honey only", found, err)
+	}
+	if err := s.SetPublished(ctx, nil, true); err != nil || counting.indexed != 2 {
+		t.Errorf("publishing nothing: %v, index written %d times, want no write", err, counting.indexed)
+	}
+}
+
+// Deactivating variants takes them off sale and leaves the others alone.
+func TestDeactivateVariantsTakesThemOffSale(t *testing.T) {
+	s := newShop(t)
+	ctx := context.Background()
+	mug := addProduct(t, s, "mug", "standard", true)
+	blue := addVariant(t, s, mug, "MUG-BLUE", 12500, 3, true)
+	red := addVariant(t, s, mug, "MUG-RED", 12500, 3, true)
+
+	if err := s.DeactivateVariants(ctx, []int64{blue}); err != nil {
+		t.Fatal(err)
+	}
+	offers, err := s.Offers(ctx, []int64{blue, red})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, onSale := offers[blue]; onSale {
+		t.Error("the deactivated variant is still for sale")
+	}
+	if _, onSale := offers[red]; !onSale {
+		t.Error("a variant that was not selected went off sale")
+	}
+	if n, _ := s.Inventory.OnHand(ctx, shop.StockKey(blue)); n != 3 {
+		t.Errorf("the deactivated variant's stock is %d, want it kept at 3", n)
 	}
 }

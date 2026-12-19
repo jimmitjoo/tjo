@@ -14,7 +14,9 @@ import (
 //
 // The warehouse is allowed the update itself, so it can open the form and
 // save it, and refused every column but active, so the form offers only
-// that and a POST carrying any other column is refused whole.
+// that and a POST carrying any other column is refused whole. The list's
+// bulk deactivate (run:deactivate) is the same switch for the selected
+// variants: the admins' and the warehouse's.
 func Variants(ctx context.Context, actor authz.Actor, ability string, _ *shop.Variant) bool {
 	field := authz.FieldFrom(ctx)
 	switch {
@@ -27,6 +29,8 @@ func Variants(ctx context.Context, actor authz.Actor, ability string, _ *shop.Va
 			return true
 		}
 		return actor.HasRole(shop.RoleWarehouse) && (field == "" || field == "active")
+	case ability == "run:deactivate":
+		return actor.HasRole(shop.RoleAdmin, shop.RoleWarehouse)
 	default:
 		return false
 	}

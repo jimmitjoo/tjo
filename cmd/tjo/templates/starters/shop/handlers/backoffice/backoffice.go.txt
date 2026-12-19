@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -100,13 +102,6 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 	userID := opts.UserID
 	gate := Gate()
 	actor := Actor(s.Config, userID)
-	can := func(ctx admin.Context, ability string, res authz.Resource) bool {
-		who, err := actor(ctx)
-		if err != nil || !who.IsAuthenticated() {
-			return false
-		}
-		return gate.Allows(authz.WithActor(ctx, who), ability, res)
-	}
 	panel := admin.New(admin.Config{
 		DB:         s.DB,
 		Driver:     s.DBType,
@@ -145,6 +140,14 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 				OrderBy:    "id",
 				Add:        true,
 			}},
+			// Publish and unpublish the selected products, and rebuild the
+			// search index once for all of them.
+			BulkActions: []admin.BulkAction{
+				{Name: "publish", Label: "Publish", Run: setPublished(s, true)},
+				{Name: "unpublish", Label: "Unpublish", Confirm: true,
+					Question: "Unpublish the selected products? They leave the storefront and its search.",
+					Run:      setPublished(s, false)},
+			},
 		},
 		admin.Resource{
 			Model:       shop.Variant{},
@@ -154,15 +157,27 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			FieldOverrides: map[string]admin.Field{
 				"price_minor": {Label: "Price incl VAT (entered in minor units)", Required: true, Format: price},
 			},
+			BulkActions: []admin.BulkAction{{
+				Name: "deactivate", Label: "Deactivate", Confirm: true,
+				Question: "Take the selected variants off sale? Their stock is kept.",
+				Run: func(ctx admin.Context, ids []string) error {
+					keys, err := int64s(ids)
+					if err != nil {
+						return err
+					}
+					return s.DeactivateVariants(ctx, keys)
+				},
+			}},
 		},
 		// Orders change only through the shop, which keeps their stock and
-		// payments in step: here they are read, and moved from the Order
-		// actions page. customer_id shows the customer's address to whoever
-		// may read customers, and the key to anyone else.
+		// payments in step: here they are read, and moved by their actions
+		// (orderActions). customer_id shows the customer's address to
+		// whoever may read customers, and the key to anyone else.
 		admin.Resource{
 			Model:       shop.Order{},
 			Table:       "orders",
 			ReadOnly:    true,
+			RowActions:  orderActions(s),
 			ListColumns: []string{"id", "public_id", "status", "email", "total_minor", "created_at"},
 			FieldOverrides: map[string]admin.Field{
 				"total_minor": {Label: "Total", Format: price},
@@ -195,7 +210,6 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 	panel.AddPage(
 		admin.Page{Path: "stock", Title: "Stock", Body: stockBody(s), Post: stockPost(s)},
 		admin.Page{Path: "search", Title: "Search index", Body: searchBody(), Post: searchPost(s)},
-		admin.Page{Path: "order-actions", Title: "Order actions", Body: ordersBody(s, can), Post: ordersPost(s, can)},
 	)
 	if err := panel.Err(); err != nil {
 		return nil, err
@@ -404,164 +418,167 @@ func searchPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 	}
 }
 
-var ordersTemplate = template.Must(template.New("orders").Parse(`
-{{if .Message}}<p>{{.Message}}</p>{{end}}
-<p>Fulfil a paid order once it is sent. Cancel a pending order its customer
-will not pay: the payment is cancelled at the provider first, and the order
-is kept while the provider still processes it. Refund repays the order in
-full; a second click finds the first refund. The order is refunded once the
-provider has made the refund; a refund the provider refuses or fails can be
-tried again. A paid order's receipt is mailed by itself, once. Send receipt
-mails it when it has not gone out: "unknown" is a send that may have gone
-out but was never confirmed, so ask the customer before sending it again.</p>
-<table>
-<thead><tr><th>Order</th><th>Status</th>{{if .ShowEmail}}<th>Email</th>{{end}}<th>Total</th><th>Placed</th><th>Receipt</th><th></th></tr></thead>
-<tbody>
-{{range .Orders}}<tr>
-<td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .RefundPending}}, refund pending{{end}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td>{{if $.ShowEmail}}<td>{{.Email}}</td>{{end}}
-<td>{{.Total}}</td><td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td><td>{{.Receipt}}</td>
-<td>{{range .Actions}}<form method="post" action="{{$.Action}}">{{$.CSRF}}<input type="hidden" name="order" value="{{.Order}}">
-<input type="hidden" name="do" value="{{.Do}}"><button type="submit">{{.Label}}</button></form>{{end}}</td>
-</tr>{{else}}<tr><td colspan="{{if .ShowEmail}}7{{else}}6{{end}}">No orders yet.</td></tr>{{end}}
-</tbody>
-</table>`))
-
-// ordersLimit bounds the order actions page to the newest orders; the
-// orders resource lists them all.
-const ordersLimit = 100
-
-type orderAction struct{ Order, Do, Label string }
-
-type orderRow struct {
-	*shop.Order
-	Total string
-	// RefundPending is a refund the provider has not finished: the order
-	// keeps its status until it succeeds, and can be refunded again if it
-	// fails.
-	RefundPending bool
-	// Receipt is where the receipt is, for an order that was paid.
-	Receipt string
-	Actions []orderAction
+// int64s reads the panel's selected keys, which it has found as rows.
+func int64s(ids []string) ([]int64, error) {
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("backoffice: %q is not a product id", id)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
-// allowedTo asks the orders policy whether this person may take an order
-// action: run:fulfil, run:cancel, run:refund, run:receipt.
-type allowedTo func(ctx admin.Context, ability string, res authz.Resource) bool
-
-func ordersBody(s *shop.Shop, can allowedTo) func(ctx admin.Context) (admin.Content, error) {
-	return func(ctx admin.Context) (admin.Content, error) {
-		orders, err := s.RecentOrders(ctx, ordersLimit)
+// setPublished is the products' bulk publish and unpublish. A search index
+// that could not be rebuilt afterwards is logged, not a failure: the
+// products did change, and saying they did not would be the wrong answer.
+// The storefront checks every hit against the table, so an unpublished
+// product is not shown meanwhile; rebuild from the Search index page.
+func setPublished(s *shop.Shop, published bool) func(ctx admin.Context, ids []string) error {
+	return func(ctx admin.Context, ids []string) error {
+		keys, err := int64s(ids)
 		if err != nil {
-			return "", err
+			return err
 		}
-		// The page is the orders list by other means, so it shows what the
-		// orders resource would: no email to somebody who may not read it,
-		// and only the actions this person may take.
-		showEmail := can(ctx, "view", authz.Resource{Name: "orders", Field: "email"})
-		rows := make([]orderRow, 0, len(orders))
-		for _, o := range orders {
-			row := orderRow{Order: o, Total: s.Format(o.Money(o.TotalMinor))}
-			act := func(do, label string) {
-				if !can(ctx, "run:"+do, authz.Resource{Name: "orders", Record: o}) {
-					return
-				}
-				row.Actions = append(row.Actions, orderAction{Order: o.PublicID, Do: do, Label: label})
-			}
-			refund, err := s.RefundState(ctx, o)
-			if err != nil {
-				return "", err
-			}
-			row.RefundPending = refund == shop.RefundPending
-			switch o.Status {
-			case shop.OrderPending:
-				act("cancel", "Cancel")
-			case shop.OrderPaid:
-				act("fulfil", "Mark sent")
-			}
-			switch o.Status {
-			case shop.OrderPaid, shop.OrderFulfilled, shop.OrderNeedsReview:
-				if !row.RefundPending {
-					act("refund", "Refund")
-				}
-			}
-			switch o.Status {
-			case shop.OrderPaid, shop.OrderFulfilled, shop.OrderRefunded:
-				if s.ReceiptsEnabled() {
-					receipt := s.ReceiptStatus(o)
-					row.Receipt = string(receipt)
-					if receipt == shop.ReceiptNone || receipt == shop.ReceiptUnknown {
-						act("receipt", "Send receipt")
-					}
-				}
-			}
-			rows = append(rows, row)
+		err = s.SetPublished(ctx, keys, published)
+		if errors.Is(err, shop.ErrReindex) {
+			slog.ErrorContext(ctx, "backoffice: rebuild the search index from the panel", "error", err)
+			return nil
 		}
-		var buf bytes.Buffer
-		err = ordersTemplate.Execute(&buf, map[string]any{
-			"Orders":    rows,
-			"ShowEmail": showEmail,
-			"Mount":     MountPath,
-			"Action":    MountPath + "/p/order-actions",
-			"CSRF":      template.HTML(admin.CSRFField(ctx)),
-			"Message":   ctx.Request.URL.Query().Get("msg"),
-		})
-		return admin.Content(buf.String()), err
+		return err
 	}
 }
 
-func ordersPost(s *shop.Shop, can allowedTo) func(ctx admin.Context) (string, error) {
-	return func(ctx admin.Context) (string, error) {
-		back := func(msg string) string {
-			return MountPath + "/p/order-actions?msg=" + url.QueryEscape(msg)
-		}
-		pid := ctx.Request.PostFormValue("order")
-		do := ctx.Request.PostFormValue("do")
-		switch do {
-		case "fulfil", "cancel", "refund", "receipt":
-		default:
-			return back("Choose an action."), nil
-		}
-		// Asked on the POST, not only when the button is drawn: a button
-		// that is not shown is a suggestion to the browser.
+// orderActions are what staff do to an order, on its screen in the panel:
+// mark it sent (also for the selected orders on the list), cancel it,
+// refund it and send its receipt. Who may is the orders policy's run:
+// abilities; when each applies is the order's status, asked again when the
+// action is posted. Each calls the shop, which keeps the payment, the stock
+// and the order in step, so an action the shop refuses changes nothing.
+//
+// What the person is told is a Problem, written for them: a provider's
+// error is never shown, and is logged by the panel.
+func orderActions(s *shop.Shop) []admin.RowAction {
+	// order reads the record's order the way the shop does. When cannot
+	// fail, so an order that cannot be read offers nothing.
+	order := func(ctx admin.Context, record map[string]any) *shop.Order {
+		pid, _ := record["public_id"].(string)
 		o, err := s.OrderByPublicID(ctx, pid)
-		if errors.Is(err, shop.ErrNotFound) {
-			return back("No such order."), nil
-		}
 		if err != nil {
-			return "", err
+			return nil
 		}
-		if !can(ctx, "run:"+do, authz.Resource{Name: "orders", Record: o}) {
-			return back("Your role may not do that."), nil
-		}
-		switch do {
-		case "fulfil":
-			err = s.FulfilOrder(ctx, pid)
-		case "cancel":
-			err = s.CancelOrder(ctx, pid)
-		case "refund":
-			err = s.RefundOrder(ctx, pid)
-		case "receipt":
-			err = s.ResendReceipt(ctx, pid)
-		}
-		switch {
-		case err == nil:
-			return back("Done."), nil
-		case errors.Is(err, shop.ErrNotFound):
-			return back("No such order."), nil
-		case errors.Is(err, shop.ErrOrderState):
-			return back("The order's status does not allow that."), nil
-		case errors.Is(err, shop.ErrPaymentInFlight):
-			return back("The provider is still processing the payment, so the order is kept. Try again later."), nil
-		case errors.Is(err, shop.ErrAlreadyPaid):
-			return back("The payment went through: the order is paid."), nil
-		case errors.Is(err, shop.ErrReceiptInFlight):
-			return back("The receipt is being sent. Try again in a few minutes if it does not arrive."), nil
-		case errors.Is(err, shop.ErrReceiptsOff):
-			return back("Receipts are not enabled."), nil
-		}
-		if do == "receipt" {
-			return back("The receipt could not be sent: " + err.Error()), nil
-		}
-		return back("The provider did not confirm it: " + err.Error()), nil
+		return o
 	}
+	is := func(o *shop.Order, statuses ...shop.OrderStatus) bool {
+		return o != nil && slices.Contains(statuses, o.Status)
+	}
+	// run calls the shop for the record's order. Its refusals are told as
+	// Problems; any other error is the panel's to log and report as failed.
+	run := func(do func(ctx context.Context, pid string) error) func(admin.Context, string, map[string]any) error {
+		return func(ctx admin.Context, _ string, record map[string]any) error {
+			pid, _ := record["public_id"].(string)
+			err := do(ctx, pid)
+			if text, known := orderProblem(err); known {
+				return admin.Problem(text)
+			}
+			return err
+		}
+	}
+
+	return []admin.RowAction{
+		{
+			Name: "fulfil", Label: "Mark sent", Bulk: true,
+			When: func(ctx admin.Context, record map[string]any) bool {
+				return is(order(ctx, record), shop.OrderPaid)
+			},
+			Run: run(s.FulfilOrder),
+		},
+		{
+			// The payment is cancelled at the provider first, and the order
+			// kept while the provider still processes it.
+			Name: "cancel", Label: "Cancel", Danger: true, Confirm: true,
+			Question: "Cancel this order? Its payment is cancelled at the provider and its stock released.",
+			When: func(ctx admin.Context, record map[string]any) bool {
+				return is(order(ctx, record), shop.OrderPending)
+			},
+			Run: run(s.CancelOrder),
+		},
+		{
+			// In full, once: the order is refunded when the provider has
+			// made the refund, and one under way is not offered again. A
+			// refund the provider refused or failed can be tried again.
+			Name: "refund", Label: "Refund", Danger: true, Confirm: true,
+			Question: "Refund this order in full?",
+			When: func(ctx admin.Context, record map[string]any) bool {
+				o := order(ctx, record)
+				if !is(o, shop.OrderPaid, shop.OrderFulfilled, shop.OrderNeedsReview) || o.PaymentIntentID == "" {
+					return false
+				}
+				state, err := s.RefundState(ctx, o)
+				return err == nil && state != shop.RefundPending
+			},
+			Run: run(s.RefundOrder),
+		},
+		{
+			// A paid order's receipt is mailed by itself, once. This sends
+			// one that has not gone out: "unknown" is a send that may have
+			// gone out but was never confirmed, so ask the customer first.
+			Name: "receipt", Label: "Send receipt", Confirm: true,
+			Question: "Send the receipt? If an earlier send is unknown, ask the customer first: it may have arrived.",
+			When: func(ctx admin.Context, record map[string]any) bool {
+				o := order(ctx, record)
+				if !s.ReceiptsEnabled() || !is(o, shop.OrderPaid, shop.OrderFulfilled, shop.OrderRefunded) {
+					return false
+				}
+				receipt := s.ReceiptStatus(o)
+				return receipt == shop.ReceiptNone || receipt == shop.ReceiptUnknown
+			},
+			Run: func(ctx admin.Context, _ string, record map[string]any) error {
+				pid, _ := record["public_id"].(string)
+				err := s.ResendReceipt(ctx, pid)
+				if text, known := orderProblem(err); known || err == nil {
+					return problem(text)
+				}
+				// Not the provider's: the receipt itself could not be made
+				// or mailed. Said as that, with the reason logged.
+				slog.ErrorContext(ctx, "backoffice: the receipt could not be sent", "order", pid, "error", err)
+				return admin.Problem("The receipt could not be sent. The reason is in the server's log.")
+			},
+		},
+	}
+}
+
+// orderProblems are the shop's refusals, as the person who took the action
+// is told them: what happened, never the provider's own words.
+var orderProblems = []struct {
+	err  error
+	text string
+}{
+	{shop.ErrNotFound, "This order no longer exists."},
+	{shop.ErrOrderState, "The order's status does not allow that now. Reload it to see where it is."},
+	{shop.ErrPaymentInFlight, "The provider is still processing the payment, so the order is kept. Try again later."},
+	{shop.ErrAlreadyPaid, "The payment went through: the order is paid."},
+	{shop.ErrReceiptInFlight, "The receipt is being sent. Try again in a few minutes if it does not arrive."},
+	{shop.ErrReceiptsOff, "Receipts are not enabled."},
+}
+
+// orderProblem is the text for one of the shop's refusals, and whether err
+// is one.
+func orderProblem(err error) (string, bool) {
+	for _, p := range orderProblems {
+		if errors.Is(err, p.err) {
+			return p.text, true
+		}
+	}
+	return "", false
+}
+
+// problem is a Problem for text, or nil for none.
+func problem(text string) error {
+	if text == "" {
+		return nil
+	}
+	return admin.Problem(text)
 }
