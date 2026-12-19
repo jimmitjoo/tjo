@@ -40,6 +40,12 @@ var ErrOverflow = errors.New("money: amount out of range")
 // ErrUnknownCurrency is returned for a code this package does not know.
 var ErrUnknownCurrency = errors.New("money: unknown currency")
 
+// ErrAmbiguous is returned by Parse when a currency with at least three
+// minor-unit digits receives an input whose only separator could be either a
+// decimal point or a thousands separator (1 to 3 non-zero-leading digits
+// followed by 3 digits, such as "1,000" or "1.255").
+var ErrAmbiguous = errors.New("money: ambiguous amount")
+
 // currency is what the package knows about an ISO 4217 code.
 type currency struct {
 	digits int    // minor-unit digits
@@ -65,29 +71,125 @@ var home = map[string][]string{
 // JSON and Scan; New trusts its caller, as a constant does.
 func New(minor int64, currency string) Money { return Money{Amount: minor, Currency: currency} }
 
-// Parse reads a decimal amount such as "199.50" or "199,5" exactly. More
-// decimals than the currency has is an error rather than a rounding.
+// Parse reads a decimal amount such as "199.50" or "199,5" without grouping.
+// More decimals than the currency has is an error rather than a rounding.
+//
+// For a currency with at least three minor-unit digits (such as KWD), an input
+// whose only separator could be thousands grouping (1 to 3 non-zero-leading
+// digits followed by 3 digits, such as "1,000" or "1.000") is rejected with
+// ErrAmbiguous: write the amount without grouping or use ParseLocale. Inputs
+// that cannot be grouped thousands (such as "0.500" or "1000.000") parse as
+// decimals.
 func Parse(s, code string) (Money, error) {
 	c, ok := currencies[code]
 	if !ok {
 		return Money{}, fmt.Errorf("%w: %q", ErrUnknownCurrency, code)
 	}
-	s = strings.ReplaceAll(strings.TrimSpace(s), ",", ".")
-	neg := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
-	whole, frac, dot := strings.Cut(s, ".")
-	if whole == "" || (dot && frac == "") || len(frac) > c.digits || strings.ContainsAny(whole+frac, "+-.") {
-		return Money{}, fmt.Errorf("money: %q is not an amount in %s", s, code)
+	raw := strings.TrimSpace(s)
+	norm := strings.ReplaceAll(raw, ",", ".")
+	neg := strings.HasPrefix(norm, "-")
+	norm = strings.TrimPrefix(norm, "-")
+	whole, frac, dot := strings.Cut(norm, ".")
+	if whole == "" || (dot && frac == "") || !isASCIIUint(whole) || !isASCIIUint(frac) || len(frac) > c.digits {
+		return Money{}, fmt.Errorf("money: %q is not an amount in %s", raw, code)
 	}
-	frac += strings.Repeat("0", c.digits-len(frac))
-	n, err := strconv.ParseInt(whole+frac, 10, 64)
-	if err != nil {
-		return Money{}, fmt.Errorf("money: %q is not an amount in %s", s, code)
+	if c.digits >= 3 && dot && len(frac) == 3 && isLeadingGroup(whole) {
+		return Money{}, fmt.Errorf("%w: %q in %s (could be grouped thousands or three decimals: write without grouping or use ParseLocale with a locale)", ErrAmbiguous, raw, code)
 	}
+	return parseMinorUnits(raw, code, whole, frac, neg, c.digits)
+}
+
+// ParseLocale reads a numeric amount (without a currency symbol or code)
+// formatted for locale, accepting only that locale's decimal separator and
+// optional thousands grouping (so "1,000" in en-US is 1000 KWD while "1.000"
+// is 1 KWD, and vice versa in de-DE). Uses the same locale conventions as
+// Format; an unknown language reads as English.
+func ParseLocale(s, code, locale string) (Money, error) {
+	c, ok := currencies[code]
+	if !ok {
+		return Money{}, fmt.Errorf("%w: %q", ErrUnknownCurrency, code)
+	}
+	_, conv := conventionFor(locale)
+	raw := strings.TrimSpace(s)
+	rest := raw
+	neg := false
+	switch {
+	case strings.HasPrefix(rest, "-"):
+		neg = true
+		rest = strings.TrimPrefix(rest, "-")
+	case strings.HasPrefix(rest, "\u2212"):
+		neg = true
+		rest = strings.TrimPrefix(rest, "\u2212")
+	}
+	whole, frac, dot := strings.Cut(rest, conv.decimal)
+	if whole == "" || (dot && frac == "") || !isASCIIUint(frac) || len(frac) > c.digits {
+		return Money{}, fmt.Errorf("money: %q is not an amount in %s (%s)", raw, code, locale)
+	}
+	wholeDigits, ok := stripLocaleGrouping(whole, conv.group)
+	if !ok {
+		return Money{}, fmt.Errorf("money: %q is not an amount in %s (%s)", raw, code, locale)
+	}
+	return parseMinorUnits(raw, code, wholeDigits, frac, neg, c.digits)
+}
+
+func parseMinorUnits(raw, code, whole, frac string, neg bool, digits int) (Money, error) {
+	padded := whole + frac + strings.Repeat("0", digits-len(frac))
 	if neg {
-		n = -n
+		padded = "-" + padded
+	}
+	n, err := strconv.ParseInt(padded, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return Money{}, fmt.Errorf("%w: %q in %s", ErrOverflow, raw, code)
+		}
+		return Money{}, fmt.Errorf("money: %q is not an amount in %s", raw, code)
 	}
 	return Money{Amount: n, Currency: code}, nil
+}
+
+func stripLocaleGrouping(whole, group string) (string, bool) {
+	norm := whole
+	if group == "\u00a0" || group == "\u202f" {
+		norm = strings.ReplaceAll(norm, "\u00a0", " ")
+		norm = strings.ReplaceAll(norm, "\u202f", " ")
+		group = " "
+	}
+	if !strings.Contains(norm, group) {
+		if !isASCIIUint(norm) {
+			return "", false
+		}
+		return norm, true
+	}
+	parts := strings.Split(norm, group)
+	// First group must be 1..3 digits and non-zero so a misplaced decimal
+	// like "0,500" in en-US is rejected instead of read as 500.
+	if !isLeadingGroup(parts[0]) || !isASCIIUint(parts[0]) {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString(parts[0])
+	for _, p := range parts[1:] {
+		if len(p) != 3 || !isASCIIUint(p) {
+			return "", false
+		}
+		b.WriteString(p)
+	}
+	return b.String(), true
+}
+
+// isLeadingGroup reports whether s can be the first group before a thousands
+// separator: 1 to 3 digits and not starting with '0'.
+func isLeadingGroup(s string) bool {
+	return len(s) >= 1 && len(s) <= 3 && s[0] != '0'
+}
+
+func isASCIIUint(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Add returns m + o.
@@ -246,17 +348,21 @@ var conventions = map[string]convention{
 	"en": {".", ",", false}, "ja": {".", ",", false},
 }
 
+func conventionFor(locale string) (string, convention) {
+	b, _, _ := strings.Cut(strings.ToLower(strings.ReplaceAll(locale, "_", "-")), "-")
+	if conv, ok := conventions[b]; ok {
+		return b, conv
+	}
+	return "en", conventions["en"]
+}
+
 // Format writes m the way readers of locale ("sv-SE", "en", the tag of an
 // i18n.Printer) expect: "1 234,50 kr" in Swedish, "$1,234.50" in English. A
 // currency foreign to the language is written with its code ("SEK 1,234.50"),
 // so "$" in Stockholm is not mistaken for anything. Spaces are non-breaking,
 // so an amount never wraps across lines. An unknown language reads as English.
 func (m Money) Format(locale string) string {
-	b, _, _ := strings.Cut(strings.ToLower(strings.ReplaceAll(locale, "_", "-")), "-")
-	conv, ok := conventions[b]
-	if !ok {
-		b, conv = "en", conventions["en"]
-	}
+	b, conv := conventionFor(locale)
 	c, known := currencies[m.Currency]
 	if !known {
 		c = currency{digits: 2, symbol: m.Currency}
