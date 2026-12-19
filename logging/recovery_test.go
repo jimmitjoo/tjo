@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -180,5 +181,115 @@ func TestRecoveryMiddlewareWriterKeepsHijackAndDuplex(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusInternalServerError {
 		t.Errorf("a panic after a 103 = %d, want 500", res.StatusCode)
+	}
+}
+
+// Each way a handler begins its response counts: a final status (101
+// too, which ends the HTTP exchange), a write, a flush with or without its
+// error, a ReadFrom and a hijack. An informational status does not.
+func TestStartedWriterCountsEveryWayAResponseBegins(t *testing.T) {
+	for name, begin := range map[string]func(*startedWriter){
+		"200":        func(w *startedWriter) { w.WriteHeader(http.StatusOK) },
+		"101":        func(w *startedWriter) { w.WriteHeader(http.StatusSwitchingProtocols) },
+		"write":      func(w *startedWriter) { w.Write([]byte("x")) },
+		"flush":      func(w *startedWriter) { w.Flush() },
+		"flushError": func(w *startedWriter) { w.FlushError() },
+		"readFrom":   func(w *startedWriter) { w.ReadFrom(strings.NewReader("x")) },
+		"hijack":     func(w *startedWriter) { w.Hijack() },
+	} {
+		w := &startedWriter{ResponseWriter: httptest.NewRecorder()}
+		begin(w)
+		if !w.started {
+			t.Errorf("%s: not counted as begun", name)
+		}
+	}
+	w := &startedWriter{ResponseWriter: httptest.NewRecorder()}
+	w.WriteHeader(http.StatusEarlyHints)
+	if w.started {
+		t.Error("a 103 counted as begun")
+	}
+}
+
+// A flush reaches the connection: an event stream's first event is sent
+// when the handler flushes, not when it returns.
+func TestStartedWriterFlushes(t *testing.T) {
+	for name, flush := range map[string]func(*startedWriter){
+		"Flush":      func(w *startedWriter) { w.Flush() },
+		"FlushError": func(w *startedWriter) { w.FlushError() },
+	} {
+		rec := httptest.NewRecorder()
+		flush(&startedWriter{ResponseWriter: rec})
+		if !rec.Flushed {
+			t.Errorf("%s did not flush", name)
+		}
+	}
+}
+
+// A status alone, then a panic, is broken off: the 200 is on the wire, and
+// a 500 after it is not seen.
+func TestRecoveryMiddlewareBreaksOffAfterAStatusAlone(t *testing.T) {
+	h := RecoveryMiddleware(New(Config{Level: InfoLevel, Writer: io.Discard, EnableJSON: true}))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		panic("after the status")
+	}))
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	}()
+	if got != http.ErrAbortHandler {
+		t.Errorf("recovered %v, want http.ErrAbortHandler", got)
+	}
+}
+
+// The log entry has the stack, naming the function that panicked: with
+// chi's Recoverer gone it is the only place the stack is.
+func TestRecoveryMiddlewareLogsTheStack(t *testing.T) {
+	var logs bytes.Buffer
+	h := RecoveryMiddleware(New(Config{Level: InfoLevel, Writer: &logs, EnableJSON: true}))(http.HandlerFunc(panickingHandler))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	var entry struct {
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+		Stack   string `json:"stack"`
+		Fields  struct {
+			Stack string `json:"stack"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &entry); err != nil {
+		t.Fatalf("%v: %s", err, logs.String())
+	}
+	stack := entry.Stack + entry.Fields.Stack
+	if !strings.Contains(stack, "logging.panickingHandler") {
+		t.Errorf("the stack does not name the panicking function: %q", logs.String())
+	}
+}
+
+func panickingHandler(http.ResponseWriter, *http.Request) { panic("in panickingHandler") }
+
+type pusher struct {
+	http.ResponseWriter
+	pushed string
+}
+
+func (p *pusher) Push(target string, _ *http.PushOptions) error {
+	p.pushed = target
+	return nil
+}
+
+// A server push reaches the connection's own Push, and is
+// http.ErrNotSupported where there is none.
+func TestStartedWriterPushes(t *testing.T) {
+	p := &pusher{ResponseWriter: httptest.NewRecorder()}
+	w := &startedWriter{ResponseWriter: p}
+	if err := w.Push("/app.css", nil); err != nil || p.pushed != "/app.css" {
+		t.Errorf("Push = %v, pushed %q", err, p.pushed)
+	}
+	if w.started {
+		t.Error("a push counted as the response begun")
+	}
+	w = &startedWriter{ResponseWriter: httptest.NewRecorder()}
+	if err := w.Push("/app.css", nil); !errors.Is(err, http.ErrNotSupported) {
+		t.Errorf("Push without a pusher = %v", err)
 	}
 }

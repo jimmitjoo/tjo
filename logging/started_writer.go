@@ -53,4 +53,13 @@ func (w *startedWriter) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(w.ResponseWriter, r)
 }
 
+// Push is the connection's server push, which does not begin the
+// response, and http.ErrNotSupported where there is none.
+func (w *startedWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
 func (w *startedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
