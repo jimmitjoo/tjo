@@ -58,3 +58,16 @@ recipient's own.
 
 Signed webhook delivery with a delivery log is #158; until then the webhook
 channel is a plain POST with a ten-second timeout.
+
+**Webhook addresses.** A webhook URL often comes from a user (an endpoint a
+customer configures), so the channel guards it the way `webhook.Outbound`
+does. It refuses to connect to a loopback, private, link-local or other
+non-public address, and the check is made on the address the name resolves to,
+so a public name pointing at `127.0.0.1` is refused too. It does not follow
+redirects: a 3xx is a failure, so a public endpoint cannot send the POST on
+to an internal one. It ignores `HTTP_PROXY`. To post to a service on your own
+network, or to an `httptest` server in a test, allow it:
+
+```go
+n := notify.New(app, notify.WithAllowPrivateURLs())
+```
