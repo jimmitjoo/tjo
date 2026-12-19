@@ -27,6 +27,11 @@ const (
 	inboundDedupIndex    = "tjo_inbound_webhooks_dedup"
 	inboundReceivedIndex = "tjo_inbound_webhooks_received"
 	inboundJobPrefix     = "webhook.inbound."
+	inboundJobKeyPrefix  = "webhook-inbound:"
+
+	// inboundInFlightRetryAfter is the Retry-After, in seconds, of the 503
+	// for a redelivery that finds another run of its event in flight.
+	inboundInFlightRetryAfter = "60"
 )
 
 // InboundStatus describes the processing state of a stored inbound webhook.
@@ -325,7 +330,9 @@ type validatableVerifier interface {
 // Each request is verified with verifier, stored and deduplicated atomically
 // in tjo_inbound_webhooks alongside EnqueueTx in one SQL transaction, and
 // answered with 202 Accepted (or 200 OK for duplicates) so slow business logic
-// never stalls the provider's delivery timeout.
+// never stalls the provider's delivery timeout. A redelivery of an event that
+// has failed for good is run again (202), or answered 503 with Retry-After
+// while another run of it is still in flight.
 func (in *Inbound) Handler(provider string, verifier Verifier, fn HandlerFunc, opts ...ProviderOption) (http.Handler, error) {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
@@ -429,6 +436,8 @@ func (in *Inbound) serveInbound(w http.ResponseWriter, r *http.Request, provider
 		return
 	}
 
+	d := delivery{provider: provider, jobType: jobType, pcfg: pcfg, event: verified, dedupID: dedupID}
+
 	// Atomically store the raw event (deduplicating on provider + event ID)
 	// and enqueue its processing job inside ONE SQL transaction.
 	tx, err := in.beginTx(r.Context())
@@ -446,31 +455,82 @@ func (in *Inbound) serveInbound(w http.ResponseWriter, r *http.Request, provider
 		return
 	}
 	if !inserted {
-		// Duplicate delivery: nothing to enqueue, answer 200 OK so the provider
-		// stops retrying.
+		// Ended before the redelivery is looked at. On MySQL the failed
+		// INSERT holds a shared lock on the duplicate's index record, and a
+		// re-arm asking for an exclusive one in the same transaction
+		// deadlocked two concurrent duplicates (1213, #337).
 		_ = tx.Rollback()
+		in.serveRedelivery(r.Context(), w, d, now)
+		return
+	}
+	in.enqueueAndCommit(r.Context(), w, tx, d, rowID)
+}
+
+// delivery is a verified request on its way to the store and the queue.
+type delivery struct {
+	provider string
+	jobType  string
+	pcfg     providerConfig
+	event    VerifiedEvent
+	dedupID  string
+}
+
+// serveRedelivery answers a delivery of an event that is stored already. A
+// failed event is run again; it used to be answered 200 duplicate like the
+// rest, and was lost unless someone pressed Retry in ops (#337).
+func (in *Inbound) serveRedelivery(ctx context.Context, w http.ResponseWriter, d delivery, now time.Time) {
+	tx, err := in.beginTx(ctx)
+	if err != nil {
+		in.logger.Error("webhook: could not start transaction", "provider", d.provider, "error", err)
+		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "storage unavailable"})
+		return
+	}
+	defer tx.Rollback()
+
+	rowID, err := in.rearmFailedTx(ctx, tx, d.provider, d.dedupID, now)
+	if err != nil {
+		in.logger.Error("webhook: could not re-arm failed inbound event", "provider", d.provider, "event_id", d.dedupID, "error", err)
+		writeWebhookJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not store webhook"})
+		return
+	}
+	if rowID == "" {
+		// Processed, or pending with its job still to run: answer 200 OK so
+		// the provider stops retrying.
 		writeWebhookJSON(w, http.StatusOK, map[string]string{
 			"status":   "duplicate",
-			"event_id": verified.ID,
+			"event_id": d.event.ID,
+		})
+		return
+	}
+	in.enqueueAndCommit(ctx, w, tx, d, rowID)
+}
+
+// enqueueAndCommit enqueues the processing job for the stored event rowID in
+// tx and commits. 202 means this request enqueued the job that will run.
+func (in *Inbound) enqueueAndCommit(ctx context.Context, w http.ResponseWriter, tx *sql.Tx, d delivery, rowID string) {
+	job := processingJob(d.jobType, d.pcfg, rowID, d.provider, d.event)
+	if err := in.jobs.EnqueueTx(ctx, tx, job); err != nil {
+		in.logger.Error("webhook: could not enqueue processing job", "provider", d.provider, "event_id", d.dedupID, "error", err)
+		writeWebhookJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not enqueue webhook"})
+		return
+	}
+	if job.Deduplicated {
+		// Another job for this event is live: an ops Retry, or the job that
+		// has just marked the event failed and not yet been settled by its
+		// worker. That job may still fail for good, so 202 here, with the row
+		// pending and no job of its own, could lose the event. Leave the row
+		// failed and have the provider come back once that job has ended.
+		_ = tx.Rollback()
+		w.Header().Set("Retry-After", inboundInFlightRetryAfter)
+		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error":    "event is being processed, retry later",
+			"event_id": d.event.ID,
 		})
 		return
 	}
 
-	job := jobs.NewJob(jobType, pcfg.queue, map[string]interface{}{
-		"webhook_id": rowID,
-		"provider":   provider,
-		"event_id":   verified.ID,
-		"event_type": verified.EventType,
-	}).WithMaxAttempts(pcfg.maxAttempts)
-
-	if err := in.jobs.EnqueueTx(r.Context(), tx, job); err != nil {
-		in.logger.Error("webhook: could not enqueue processing job", "provider", provider, "event_id", dedupID, "error", err)
-		writeWebhookJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not enqueue webhook"})
-		return
-	}
-
 	if err := tx.Commit(); err != nil {
-		in.logger.Error("webhook: could not commit inbound event", "provider", provider, "event_id", dedupID, "error", err)
+		in.logger.Error("webhook: could not commit inbound event", "provider", d.provider, "event_id", d.dedupID, "error", err)
 		writeWebhookJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not commit webhook"})
 		return
 	}
@@ -478,8 +538,45 @@ func (in *Inbound) serveInbound(w http.ResponseWriter, r *http.Request, provider
 	writeWebhookJSON(w, http.StatusAccepted, map[string]string{
 		"status":   "accepted",
 		"id":       rowID,
-		"event_id": verified.ID,
+		"event_id": d.event.ID,
 	})
+}
+
+// processingJob is the job that runs the provider's handler for the stored
+// event rowID. Its unique key allows one live job per event, so a redelivery
+// and an ops Retry of the event's old job cannot run it twice at once.
+func processingJob(jobType string, pcfg providerConfig, rowID, provider string, verified VerifiedEvent) *jobs.Job {
+	return jobs.NewJob(jobType, pcfg.queue, map[string]interface{}{
+		"webhook_id": rowID,
+		"provider":   provider,
+		"event_id":   verified.ID,
+		"event_type": verified.EventType,
+	}).WithMaxAttempts(pcfg.maxAttempts).WithUniqueKey(inboundJobKeyPrefix + rowID)
+}
+
+// rearmFailedTx sets a failed event back to pending and returns its id, or ""
+// when the event is not failed. The update comes first so that SQLite takes
+// its write lock at once, rather than a read lock that two concurrent
+// redeliveries then both fail to upgrade. It changes status, so the winner of
+// two concurrent redeliveries counts 1 on MySQL with or without
+// clientFoundRows, and the loser 0.
+func (in *Inbound) rearmFailedTx(ctx context.Context, tx *sql.Tx, provider, eventID string, now time.Time) (string, error) {
+	res, err := tx.ExecContext(ctx, in.rebind(
+		`UPDATE tjo_inbound_webhooks SET status = ?, last_error = NULL, updated_at = ?
+		 WHERE provider = ? AND provider_event_id = ? AND status = ?`),
+		string(InboundStatusPending), now, provider, eventID, string(InboundStatusFailed))
+	if err != nil {
+		return "", err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return "", err
+	}
+	var id string
+	err = tx.QueryRowContext(ctx, in.rebind(
+		`SELECT id FROM tjo_inbound_webhooks WHERE provider = ? AND provider_event_id = ?`),
+		provider, eventID).Scan(&id)
+	return id, err
 }
 
 func publicVerifyError(err error) string {
@@ -568,11 +665,14 @@ func (in *Inbound) processJob(ctx context.Context, job *jobs.Job, fn HandlerFunc
 		if job.Attempts >= job.MaxAttempts {
 			nextStatus = InboundStatusFailed
 		}
+		// Never over a processed row. A worker that lost its lease can end
+		// after another worker has handled the event, and a failed row is
+		// one the next redelivery runs again (#337).
 		if _, err := in.db.ExecContext(saveCtx, in.rebind(
 			`UPDATE tjo_inbound_webhooks
 			 SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
-			 WHERE id = ?`),
-			string(nextStatus), retErr.Error(), now, webhookID); err != nil {
+			 WHERE id = ? AND status <> ?`),
+			string(nextStatus), retErr.Error(), now, webhookID, string(InboundStatusProcessed)); err != nil {
 			in.logger.Error("webhook: could not record inbound event failure", "id", webhookID, "error", err)
 		}
 	}()

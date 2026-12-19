@@ -51,13 +51,39 @@ app.HTTP.Router.Post("/webhooks/stripe", stripeHandler.ServeHTTP)
    collation on MySQL/MariaDB) and calls `JobManager.EnqueueTx`.
    - New events commit both the stored row and the processing job and respond
      `202 Accepted`.
-   - Replayed deliveries hit the unique index, roll back without enqueuing a
-     second job, and respond `200 OK` so the provider stops retrying.
+   - Replayed deliveries of an event that is processed, or still pending,
+     hit the unique index, roll back without enqueuing a second job, and
+     respond `200 OK` so the provider stops retrying.
+   - A replayed delivery of an event that has **failed** for good runs it
+     again: see step 3.
 3. **Process and retry:** workers run your `HandlerFunc` asynchronously.
    Returning an error (or panicking) records `last_error` and triggers the job
    queue's exponential backoff. Permanently failed webhook jobs appear in the
    ops dashboard (`ops.Config.Queues`), where operators can inspect the error
    and click Retry.
+   - **A redelivery of a failed event re-arms it.** Providers keep
+     redelivering an event until it is acknowledged, so when one arrives for
+     a `failed` event, the handler sets it back to `pending`, enqueues a new
+     processing job and responds `202 Accepted`. Your `HandlerFunc` runs
+     again without anyone pressing Retry.
+   - **One live job per event.** Every processing job carries the unique key
+     `webhook-inbound:<id>`, so a redelivery and an ops Retry cannot run one
+     event twice at the same time.
+   - **`503` with `Retry-After` means another run is in flight.** A
+     redelivery that finds a live job for its event (an ops Retry of the old
+     job, or the job that has just failed for good and is still being settled)
+     leaves the event `failed`, enqueues nothing and responds
+     `503 Service Unavailable` with `Retry-After`. The provider tries again
+     later, and by then the live job has ended: `200` if it succeeded, `202`
+     if it failed and the event is re-armed.
+   - **Retry after a redelivery is refused.** Once a redelivery has re-armed
+     the event, pressing Retry on the old failed job in ops shows an error:
+     the unique index refuses it while the new job holds the key. The event
+     is queued already, so there is nothing to do.
+   - **Upgrading:** processing jobs enqueued before this change have no
+     unique key. For those events only, an ops Retry plus a redelivery can
+     still start two runs, once. Handlers must be safe to run more than once
+     anyway: delivery is at least once.
 
 ### Signing format and provider adapters
 
