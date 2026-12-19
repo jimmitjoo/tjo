@@ -501,7 +501,8 @@ func (w *Workflow) event(ctx context.Context, name string) ([]byte, bool, error)
 // Waking is a second statement rather than part of the insert because the job
 // may not be parked yet -- Notify racing a workflow that has not reached its
 // WaitForEvent is normal, and the event simply being there when it arrives is
-// the correct outcome.
+// the correct outcome. A workflow that has looked and is about to park is
+// marked instead, and parks as due now.
 func (ws *Workflows) Notify(ctx context.Context, jobID, name string, payload any) error {
 	var encoded any
 	if payload != nil {
@@ -526,11 +527,18 @@ func (ws *Workflows) Notify(ctx context.Context, jobID, name string, payload any
 		return fmt.Errorf("jobs: deliver event %q: %w", name, err)
 	}
 
-	// Due now. A parked job is 'pending' with a scheduled_at in the future;
-	// pulling that forward is all it takes to have it claimed on the next poll.
+	// Due now, and a wake for a run that is about to park. A parked job is
+	// 'pending' with a scheduled_at in the future; pulling that forward is
+	// all it takes to have it claimed on the next poll. A running job may
+	// have looked before the insert above and be about to park: Park
+	// replaces scheduled_at, so wake_requested tells it to park as due now
+	// instead (#349). One statement for every status, with no branch: a
+	// running row's scheduled_at is read by nothing until Park, Retry or the
+	// sweep writes or keeps a time already past, and a claim clears
+	// wake_requested.
 	if _, err := ws.db.ExecContext(ctx, rebind(ws.dialect,
-		`UPDATE tjo_jobs SET scheduled_at = ?, updated_at = ?
-		 WHERE id = ? AND status IN ('pending', 'retrying', 'scheduled')`),
+		`UPDATE tjo_jobs SET scheduled_at = ?, wake_requested = TRUE, updated_at = ?
+		 WHERE id = ? AND status IN ('pending', 'retrying', 'scheduled', 'running')`),
 		now, now, jobID); err != nil {
 		return fmt.Errorf("jobs: wake job %s: %w", jobID, err)
 	}
