@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"strings"
 	"testing"
@@ -16,6 +18,10 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"SESSION_TYPE":  "cookie",
 		"DATABASE_TYPE": "",
 		"CACHE":         "",
+		// Kept empty so a developer's shell cannot change the cases that
+		// assert on these keys, issue #338.
+		"COOKIE_PERSIST":  "",
+		"COOKIE_PERSISTS": "",
 	}
 	for k, v := range overrides {
 		base[k] = v
@@ -122,6 +128,80 @@ func TestEmptyKeyIsRefusedOutsideDebug(t *testing.T) {
 		}
 		if err := cfg.RequireEncryptionKey(); err != nil {
 			t.Fatalf("RequireEncryptionKey() = %v, want no error in debug mode", err)
+		}
+	})
+}
+
+// TestCookiePersistSpellings covers issue #338. Config read COOKIE_PERSISTS
+// while the .env template and the documentation teach COOKIE_PERSIST, so a
+// project following its own template with COOKIE_PERSIST=false silently ran
+// with persistence on. The documented spelling now wins; the old one stays a
+// fallback for existing apps whose .env holds it.
+func TestCookiePersistSpellings(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{name: "documented spelling false", env: map[string]string{"COOKIE_PERSIST": "false"}, want: false},
+		{name: "documented spelling true", env: map[string]string{"COOKIE_PERSIST": "true"}, want: true},
+		{name: "legacy spelling false", env: map[string]string{"COOKIE_PERSISTS": "false"}, want: false},
+		{name: "documented spelling wins over legacy", env: map[string]string{"COOKIE_PERSIST": "true", "COOKIE_PERSISTS": "false"}, want: true},
+		{name: "default when unset", env: nil, want: true},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, tt.env)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Cookie.Persist != tt.want {
+				t.Errorf("Cookie.Persist = %v, want %v", cfg.Cookie.Persist, tt.want)
+			}
+		})
+	}
+}
+
+// TestLegacyCookiePersistsWarns covers the rest of issue #338: COOKIE_PERSISTS
+// keeps working only as a fallback for existing .env files, and Load tells
+// the app once per startup to rename it to the documented key.
+func TestLegacyCookiePersistsWarns(t *testing.T) {
+	var buf bytes.Buffer
+	oldOut := log.Default().Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	t.Run("legacy spelling warns", func(t *testing.T) {
+		buf.Reset()
+		setEnv(t, map[string]string{"COOKIE_PERSISTS": "false"})
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Cookie.Persist != false {
+			t.Errorf("Cookie.Persist = %v, want false", cfg.Cookie.Persist)
+		}
+		if !strings.Contains(buf.String(), "COOKIE_PERSISTS") {
+			t.Errorf("warning does not name the legacy key, got %q", buf.String())
+		}
+		if !strings.Contains(buf.String(), "COOKIE_PERSIST") {
+			t.Errorf("warning does not name the documented key, got %q", buf.String())
+		}
+	})
+
+	t.Run("documented spelling does not warn", func(t *testing.T) {
+		buf.Reset()
+		setEnv(t, map[string]string{"COOKIE_PERSIST": "false", "COOKIE_PERSISTS": "false"})
+
+		if _, err := Load(); err != nil {
+			t.Fatal(err)
+		}
+		if buf.String() != "" {
+			t.Errorf("no warning is due when COOKIE_PERSIST is set, got %q", buf.String())
 		}
 	})
 }
