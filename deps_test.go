@@ -1,6 +1,7 @@
 package tjo
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"reflect"
@@ -8,14 +9,99 @@ import (
 	"testing"
 )
 
-// TestCoreLinksNoOptInModule covers issue #97. The readme says "import only
-// what you need", and the core imported every opt-in module itself: an
-// application that renders one page linked 701 packages, among them the AWS
-// SDK, MinIO, three mail vendors, badger and the OpenTelemetry SDK.
+const (
+	// corePackageBudget caps the total dependency closure (`go list -deps .`)
+	// of the root package. Measured at 325 on Linux, 335 on Windows and 348 on
+	// macOS (Go 1.27); headroom covers minor stdlib splits across Go versions
+	// while still catching any accidental SDK leak (#332).
+	corePackageBudget = 365
+
+	// coreNonStdlibBudget caps the non-stdlib packages linked by the root
+	// package (97 on Linux, 106 on Windows, 121 on macOS), so third-party
+	// growth is caught independently of Go stdlib changes (#332).
+	coreNonStdlibBudget = 135
+
+	modulePath = "github.com/jimmitjoo/tjo"
+)
+
+// allowedCorePackages is the allowlist of packages in this repository that the
+// root package may link. Every other package in the module (llm, payments,
+// pdf, tax, admin, ops, auth, api, sse, sanitize, email, sms, otel, websocket,
+// notify, and any package added later) is opt-in by default and must not enter
+// the core's closure unless explicitly added here in a reviewed diff (#332).
+var allowedCorePackages = map[string]bool{
+	modulePath:                          true,
+	modulePath + "/authz":               true,
+	modulePath + "/cache":               true,
+	modulePath + "/clock":               true,
+	modulePath + "/config":              true,
+	modulePath + "/events":              true,
+	modulePath + "/filesystems":         true,
+	modulePath + "/i18n":                true,
+	modulePath + "/internal/clientip":   true,
+	modulePath + "/internal/jsonstrict": true,
+	modulePath + "/internal/sqlerr":     true,
+	modulePath + "/jobs":                true,
+	modulePath + "/logging":             true,
+	modulePath + "/render":              true,
+	modulePath + "/scheduler":           true,
+	modulePath + "/security":            true,
+	modulePath + "/session":             true,
+	modulePath + "/validate":            true,
+}
+
+// forbiddenCoreVendors guards third-party SDKs that belong only in opt-in
+// packages, so even an indirect dependency cannot pull them into every app.
+var forbiddenCoreVendors = []string{
+	"github.com/aws/",
+	"github.com/minio/",
+	"github.com/dgraph-io/",
+	"go.opentelemetry.io/",
+	"github.com/sendgrid/",
+	"github.com/mailgun/",
+	"github.com/SparkPost/",
+	"github.com/CloudyKit/",
+	"github.com/anthropics/",
+	"github.com/openai/",
+	"github.com/gorilla/websocket",
+	"github.com/microcosm-cc/bluemonday",
+	"github.com/go-webauthn/",
+	"github.com/coreos/go-oidc",
+}
+
+func checkCoreDeps(deps, nonStdDeps []string) []string {
+	var violations []string
+	for _, dep := range deps {
+		if dep == modulePath || strings.HasPrefix(dep, modulePath+"/") {
+			if !allowedCorePackages[dep] {
+				violations = append(violations, fmt.Sprintf("the core links opt-in package %s (not in allowedCorePackages)", dep))
+			}
+			continue
+		}
+		for _, prefix := range forbiddenCoreVendors {
+			if strings.HasPrefix(dep, prefix) {
+				violations = append(violations, fmt.Sprintf("the core links forbidden vendor %s", dep))
+				break
+			}
+		}
+	}
+	if len(deps) > corePackageBudget {
+		violations = append(violations, fmt.Sprintf("the core links %d packages, exceeding budget %d", len(deps), corePackageBudget))
+	}
+	if len(nonStdDeps) > coreNonStdlibBudget {
+		violations = append(violations, fmt.Sprintf("the core links %d non-stdlib packages, exceeding budget %d", len(nonStdDeps), coreNonStdlibBudget))
+	}
+	return violations
+}
+
+// TestCoreLinksNoOptInModule covers issues #97 and #332. The readme says
+// "import only what you need", and the core once imported every opt-in module
+// itself: an application that rendered one page linked 701 packages.
 //
 // What an application links from the framework is the dependency closure of
-// this package, so that is what is checked. A module the application
-// registers is its own import, and is allowed to pull in whatever it needs.
+// this package, so that is what is checked: an allowlist of tjo packages the
+// core may link (making every new package opt-in by default), forbidden vendor
+// prefixes, and a package-count budget so growth is always a deliberate diff.
 func TestCoreLinksNoOptInModule(t *testing.T) {
 	gobin, err := exec.LookPath("go")
 	if err != nil {
@@ -26,38 +112,56 @@ func TestCoreLinksNoOptInModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("go list -deps: %v", err)
 	}
-
-	// Prefixes, so a new package under one of them is caught too: the
-	// opt-in modules (each its own Go module), the object-storage SDKs, Badger,
-	// every OpenTelemetry package, and the mail vendors.
-	forbidden := []string{
-		"github.com/jimmitjoo/tjo/email",
-		"github.com/jimmitjoo/tjo/sms",
-		"github.com/jimmitjoo/tjo/otel",
-		"github.com/jimmitjoo/tjo/websocket",
-		"github.com/jimmitjoo/tjo/filesystems/s3filesystem",
-		"github.com/jimmitjoo/tjo/filesystems/miniofilesystem",
-		"github.com/jimmitjoo/tjo/cache/badgercache",
-		"github.com/aws/",
-		"github.com/minio/",
-		"github.com/dgraph-io/",
-		"go.opentelemetry.io/",
-		"github.com/sendgrid/",
-		"github.com/mailgun/",
-		"github.com/SparkPost/",
-		"github.com/CloudyKit/",
+	nonStdOut, err := exec.Command(gobin, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", ".").Output()
+	if err != nil {
+		t.Fatalf("go list non-stdlib -deps: %v", err)
 	}
 
 	deps := strings.Fields(string(out))
-	for _, dep := range deps {
-		for _, prefix := range forbidden {
-			if strings.HasPrefix(dep, prefix) {
-				t.Errorf("the core links %s", dep)
-				break
-			}
-		}
+	nonStdDeps := strings.Fields(string(nonStdOut))
+
+	for _, v := range checkCoreDeps(deps, nonStdDeps) {
+		t.Error(v)
 	}
-	t.Logf("the core links %d packages", len(deps))
+	t.Logf("the core links %d packages (%d non-stdlib)", len(deps), len(nonStdDeps))
+}
+
+func TestCoreDepsGuardCatchesLeaksAndBudgetOverflow(t *testing.T) {
+	t.Run("unlisted tjo package is rejected", func(t *testing.T) {
+		got := checkCoreDeps([]string{modulePath, modulePath + "/notify"}, nil)
+		if len(got) != 1 || !strings.Contains(got[0], "github.com/jimmitjoo/tjo/notify") {
+			t.Fatalf("got %v, want single violation naming notify", got)
+		}
+	})
+
+	t.Run("forbidden vendor is rejected", func(t *testing.T) {
+		got := checkCoreDeps([]string{modulePath, "github.com/anthropics/anthropic-sdk-go"}, nil)
+		if len(got) != 1 || !strings.Contains(got[0], "anthropic-sdk-go") {
+			t.Fatalf("got %v, want single violation naming anthropic-sdk-go", got)
+		}
+	})
+
+	t.Run("total package budget overflow is rejected", func(t *testing.T) {
+		deps := make([]string, corePackageBudget+1)
+		for i := range deps {
+			deps[i] = fmt.Sprintf("fmt/fake%d", i)
+		}
+		got := checkCoreDeps(deps, nil)
+		if len(got) != 1 || !strings.Contains(got[0], "exceeding budget") {
+			t.Fatalf("got %v, want budget violation", got)
+		}
+	})
+
+	t.Run("non-stdlib package budget overflow is rejected", func(t *testing.T) {
+		nonStd := make([]string, coreNonStdlibBudget+1)
+		for i := range nonStd {
+			nonStd[i] = fmt.Sprintf("example.com/pkg%d", i)
+		}
+		got := checkCoreDeps([]string{modulePath}, nonStd)
+		if len(got) != 1 || !strings.Contains(got[0], "non-stdlib") {
+			t.Fatalf("got %v, want non-stdlib budget violation", got)
+		}
+	})
 }
 
 // TestNoJetDependencyOrServiceField guards issue #111: Jet is replaced by
