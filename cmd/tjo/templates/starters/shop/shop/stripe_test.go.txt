@@ -506,6 +506,57 @@ func TestStripeAnEarlierFailedRefundDoesNotReviewARacedRetry(t *testing.T) {
 	c.wantStatus(t, o, shop.OrderRefunded)
 }
 
+// The mirror of #297: a judgement that saw the refund succeed, and moves
+// the order after the refund failed, does not leave it refunded. The event
+// for the pending refund's success judges it in full; in its window Stripe
+// fails the refund, and that failure's own judgement finds the order still
+// paid and leaves it.
+func TestStripeARefundThatFailsWhileItsSuccessIsJudgedGoesToReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+	if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	judged := inTheWindow(c.s, func() {
+		for _, rf := range c.st.settleRefunds("failed") {
+			c.deliver(t, "charge.refund.updated", rf)
+		}
+	})
+	for _, rf := range c.st.settleRefunds("succeeded") {
+		c.deliver(t, "charge.refund.updated", rf)
+	}
+	if !judged() {
+		t.Fatal("the success never judged the refunds")
+	}
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+}
+
+// The mirror of #297 for an order already refunded: a stale judgement that
+// the refunds cover the payment does not take the order out of the review
+// its refund's failure sent it to. A success delivered again judges in
+// full; in its window the refund fails.
+func TestStripeAStaleSuccessDoesNotTakeAFailedRefundOutOfReview(t *testing.T) {
+	c := newStripeCheckout(t)
+	o := c.paid(t)
+	if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	judged := inTheWindow(c.s, func() {
+		for _, rf := range c.st.settleRefunds("failed") {
+			c.deliver(t, "charge.refund.updated", rf)
+		}
+		c.wantStatus(t, o, shop.OrderNeedsReview)
+	})
+	c.apply(t, o)
+	if !judged() {
+		t.Fatal("ApplyIntent never judged the refunds")
+	}
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+}
+
 // Two refunds in Stripe's dashboard refund the order; one of them failing
 // afterwards sends it to review.
 func TestStripeAPartialRefundThatFailsAfterAnotherSucceededGoesToReview(t *testing.T) {
