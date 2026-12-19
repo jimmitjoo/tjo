@@ -94,10 +94,11 @@ answer on every surface that touches a column:
   the search box (`?q=`) and the search box's column count;
 - the form's inputs, and the fields a POST may carry;
 - a has-many block on the edit screen, and a belongs-to column's labels,
-  judged by the *related* resource when one is registered for that table: no
-  `ActionList` on it and there is no block (and the belongs-to is a plain key
-  input), rows it refuses to `ActionView` are left out, and a label column it
-  refuses shows the key instead;
+  judged by the *related* resource when one is registered for that table (or
+  named by the relation's `Resource`): no `ActionList` on it and there is no
+  block (and the belongs-to is a plain key input), rows it refuses to
+  `ActionView` are left out, and a label column it refuses shows the key
+  instead (see [Relations](#relations));
 - the history, whose entries keep every change and show only the columns this
   person may read on this record.
 
@@ -301,10 +302,112 @@ admin.Resource{
 
 Every selected record is authorized individually before a bulk action runs.
 
+### Relations
+
+A **belongs-to** column (`belongsTo=table.key:label`, or `Field.Relation`)
+holds another table's key, and the panel shows that row's label instead:
+
+```go
+FieldOverrides: map[string]admin.Field{
+    "customer_id": {Kind: admin.KindSelect, Label: "Customer", Relation: &admin.BelongsTo{
+        Table: "customers", Key: "id", Label: "email",
+        Resource: "customers", // the registered resource, when it is not the one named after the table
+        Limit:    200,         // the dropdown's cap; 0 is DefaultOptionsLimit (500)
+    }},
+},
+```
+
+- **Labels follow the related resource.** A label is shown only to someone who
+  may list the related resource, read its label column and view that row;
+  anyone else sees the key. The related resource is `Resource` when it is set,
+  else the one named after the table, else the first registered on it.
+- **A list labels the keys on its page**, with one `WHERE key IN (...)` query per
+  belongs-to column, however many rows the related table has.
+- **On the form**, a related table with up to `Limit` rows is a dropdown. Past
+  `Limit`, the column is an input for the key, with the current row's label
+  beside it when it may be read. A posted key is checked either way: it must
+  name a row that exists and that the person may view.
+
+A **has-many** block lists, on a record's edit screen, the rows of another table
+that point at it:
+
+```go
+HasMany: []admin.HasMany{{
+    Title:      "Orders",
+    Table:      "orders",
+    Resource:   "orders",      // the registered resource, when it is not the table's
+    ForeignKey: "customer_id",
+    Columns:    []string{"public_id", "status", "total_minor", "created_at"},
+    OrderBy:    "created_at",  // default: the related key
+    Desc:       true,          // descending; the default order (the key) is always descending
+    Limit:      25,            // 0 is DefaultHasManyLimit
+    Add:        true,          // an "Add <singular>" button
+}},
+```
+
+With a registered related resource, the block is that resource's:
+
+- it needs `ActionList` on it, or there is no block;
+- it needs the foreign key to be readable, or there is no block: the block says
+  which rows point at this record, and that is the foreign key;
+- its columns are the ones it lets this person read;
+- its rows are the ones it lets them view, and each links to its own screen.
+
+The rows are ordered before `Limit` cuts them: by `OrderBy`, or by the related
+key, descending (the newest first). `OrderBy` on a column the person may not
+read is not used, and the key, descending, is. For a table that is not a
+registered resource there is no default order; set `OrderBy`. A relation that
+names a resource the panel does not have, an `OrderBy` that resource lacks, an
+`OrderBy` named like a credential (`password`, `token`, `secret` and the like,
+which are never shown either), a `ForeignKey` that registered resource does
+not show (`Hidden`, or not one of its fields: the block would be shown to
+nobody), or `Add` without a registered resource is an error from `Err` and
+`Handler`.
+
+**`Add`** shows an "Add &lt;singular&gt;" button to someone who may create the
+related resource and write its foreign key. It opens
+`/r/<related>/new?<foreign key>=<id>&return=<resource>/<id>`:
+
+- The create form starts with the foreign key filled in. Any column the person
+  may write on a new record can be filled in from the form's URL this way.
+  That is only where the form starts: the POST is read and checked like any
+  other.
+- **`return`** sends the save, and the form's back and cancel links, to that
+  record. It is read as a registered resource and an id, and the panel builds
+  the URL itself. Anything else is ignored and the save goes to the list as
+  usual: another host, `//`, `..`, an unknown resource, a `/`, `\`, `%` or
+  control character in the id, or a `return` longer than 512 bytes. A
+  redirect that goes wherever a link says is a phishing page's best friend.
+  Each row of a has-many block links with a `return` too, so the edit screen
+  it opens saves, and deletes, back to the record the block is on (a delete
+  that would return to the row it deleted goes to the list, also when the
+  return names another resource on the same table).
+
+Has-many is a list with links, not an inline formset: rows are created and
+edited on their own screens.
+
+### `Format`: how a value reads
+
+`Field.Format func(any) string` renders a stored value for reading. Money kept
+in minor units is the usual reason:
+
+```go
+FieldOverrides: map[string]admin.Field{
+    "total_minor": {Label: "Total", Format: func(v any) string { return formatMoney(v) }},
+},
+```
+
+It is used for list cells, for a field the form shows read only, and for the
+cells of a has-many block (with the related resource's fields). It is **never**
+used for an input. An input's value is posted back and parsed as the column's
+kind, so a formatted value there would be written back as text or refused. It
+is not called for NULL, which renders empty. It has no tag; set it in
+`FieldOverrides`, which copies it. Mind the booleans below when you do.
+
 ### `FieldOverrides` replaces the booleans
 
-An override sets `Label`, `Kind`, `Relation` and `Choices` only when they are
-given, and takes `Hidden`, `ReadOnly`, `Required` and `Searchable` **as
+An override sets `Label`, `Kind`, `Relation`, `Choices` and `Format` only when
+they are given, and takes `Hidden`, `ReadOnly`, `Required` and `Searchable` **as
 written**, false included. So an override that only meant to change a label
 also un-hides a sensitive column, makes a `readonly` one writable, and takes
 the column out of the search box:

@@ -4,6 +4,7 @@ import (
 	"embed"
 	"html/template"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -209,12 +210,33 @@ type input struct {
 	Field   Field
 	Value   any
 	Choices []Choice
+
+	// Display is the value as a field shown read only renders it: its
+	// Format, or for a belongs-to the related row's label.
+	Display string
+
+	// Current is the related row's label beside a key input, when the
+	// person may read it.
+	Current string
 }
 
 type relatedBlock struct {
 	Title   string
-	Columns []string
-	Rows    []map[string]any
+	Headers []string
+	Rows    []relatedRow
+
+	// AddURL opens the related resource's create form for this record,
+	// labelled AddLabel. Empty for no Add button.
+	AddURL   string
+	AddLabel string
+}
+
+// relatedRow is one row of a has-many block: its cells as they are shown,
+// and its screen when the block is a registered resource's.
+type relatedRow struct {
+	Cells     []string
+	URL       string
+	CanUpdate bool
 }
 
 type formPage struct {
@@ -232,6 +254,11 @@ type formPage struct {
 	Action    string
 	BackURL   string
 	HasFiles  bool
+
+	// DeleteAction is where the delete form posts: a URL of its own, never
+	// Action with "/delete" on the end, which after a return parameter is
+	// the update route.
+	DeleteAction string
 }
 
 type customPage struct {
@@ -322,6 +349,7 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 		out.Action = p.url("r", resource.slug())
 	} else {
 		out.Action = p.url("r", resource.slug(), id)
+		out.DeleteAction = p.url("r", resource.slug(), id, "delete")
 	}
 
 	// One answer to which columns this person may read and write on this
@@ -353,17 +381,39 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 			out.HasFiles = true
 		}
 
-		if field.Relation != nil {
-			choices, listable, err := p.options(ctx, field.Relation)
+		switch {
+		case field.ReadOnly || field.PrimaryKey:
+			// Shown, not offered: no choices to load. A belongs-to shows
+			// the related row's label, when the person may read it.
+			in.Display = formatted(field, in.Value)
+			if field.Relation != nil && in.Value != nil {
+				if label := p.labelOf(ctx, field.Relation, in.Value); label != "" {
+					in.Display = label
+				}
+			}
+
+		case field.Relation != nil:
+			choices, state, err := p.options(ctx, field.Relation)
 			if err != nil {
 				return out, err
 			}
-			if !listable {
+			switch state {
+			case optionsNotListable:
 				// The related resource may not be listed: no dropdown of its
 				// rows, a plain input for the key instead.
 				in.Field.Kind = KindText
 				in.Field.Relation = nil
-			} else {
+			case optionsOverLimit:
+				// Too many rows for a dropdown: an input for the key, and
+				// the label of the row it names now.
+				in.Field.Kind = KindText
+				in.Field.Relation = nil
+				if in.Value != nil {
+					if label := p.labelOf(ctx, field.Relation, in.Value); label != "" {
+						in.Current = out.T("admin.current_label", "label", label)
+					}
+				}
+			default:
 				// The current value stays selectable when it is not among
 				// the choices (a row this person may not see, or past the
 				// limit), or saving the form would unlink it. readForm does
@@ -374,7 +424,8 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 				}
 				in.Choices = choices
 			}
-		} else if len(field.Choices) > 0 {
+
+		case len(field.Choices) > 0:
 			in.Choices = field.Choices
 		}
 
@@ -383,7 +434,7 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 
 	if !creating {
 		for _, h := range resource.HasMany {
-			block, ok, err := p.related(ctx, h, id)
+			block, ok, err := p.related(ctx, resource, h, id)
 			if err != nil {
 				return out, err
 			}
@@ -416,6 +467,7 @@ func (p *Panel) renderFormWithProblems(w http.ResponseWriter, r *http.Request, c
 		p.fail(w, err)
 		return
 	}
+	page.withReturn(p.returnTo(r))
 
 	w.WriteHeader(http.StatusUnprocessableEntity)
 	p.render(w, r, page)
@@ -464,4 +516,31 @@ func (e Entry) Summary() string {
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// labelOf is the label of one related key, or "" where the person may not
+// read it, or where the key is not one the column can hold: a key typed into
+// a create form's URL ("abc" for an integer is an error on PostgreSQL) is no
+// reason for the form to fail, and the label beside it is only a help.
+func (p *Panel) labelOf(ctx Context, rel *BelongsTo, key any) string {
+	labels, err := p.labels(ctx, rel, []any{key})
+	if err != nil {
+		return ""
+	}
+	return labels[display(key)]
+}
+
+// withReturn makes the form go back to target, the record a return
+// parameter named (see returnTo): its actions, the save and the delete,
+// carry the parameter to the POST, and its back and cancel links lead there.
+func (f *formPage) withReturn(target, param string) {
+	if target == "" {
+		return
+	}
+	query := "?" + url.Values{"return": {param}}.Encode()
+	f.Action += query
+	if f.DeleteAction != "" {
+		f.DeleteAction += query
+	}
+	f.BackURL = target
 }

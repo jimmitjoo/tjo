@@ -43,6 +43,8 @@ a:hover { text-decoration: underline; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
 .card + .card { margin-top: 20px; }
 .card h3 { margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-inline-end: 16px; border-bottom: 1px solid var(--line); }
+.card-head h3 { border-bottom: 0; }
 
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; }

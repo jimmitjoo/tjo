@@ -1,5 +1,5 @@
 // Package backoffice is the shop's admin panel: products, variants, stock,
-// the search index and orders, at /admin, for the staff in
+// the search index, orders and customers, at /admin, for the staff in
 // SHOP_ADMIN_USER_IDS, SHOP_SUPPORT_USER_IDS and SHOP_WAREHOUSE_USER_IDS,
 // each allowed what the policies package says.
 package backoffice
@@ -25,6 +25,7 @@ import (
 	"github.com/jimmitjoo/tjo/admin"
 	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/money"
 )
 
 // MountPath is where the panel is served.
@@ -121,16 +122,28 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		CSRFToken: opts.CSRFToken,
 	})
 
+	// Amounts are minor units in the database and money on the screen, in
+	// the cells and the read-only fields: the inputs keep minor units, which
+	// is what they post back. An order's lines are a table the panel does
+	// not register (it would list every line of every order), so their
+	// amounts are shown in minor units. An override takes Hidden, ReadOnly, Required
+	// and Searchable as written, so each says all of them.
+	price := formatMinor(s)
 	panel.Register(
 		admin.Resource{
 			Model:       shop.Product{},
 			Table:       "products",
 			ListColumns: []string{"id", "name", "slug", "vat_category", "published"},
+			// Add opens a new variant with the product filled in, and the
+			// save comes back here.
 			HasMany: []admin.HasMany{{
 				Title:      "Variants",
 				Table:      "product_variants",
+				Resource:   "variants",
 				ForeignKey: "product_id",
 				Columns:    []string{"id", "sku", "name", "price_minor", "active"},
+				OrderBy:    "id",
+				Add:        true,
 			}},
 		},
 		admin.Resource{
@@ -138,20 +151,44 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			Table:       "product_variants",
 			Name:        "variants",
 			ListColumns: []string{"id", "sku", "name", "product_id", "price_minor", "active"},
+			FieldOverrides: map[string]admin.Field{
+				"price_minor": {Label: "Price incl VAT (entered in minor units)", Required: true, Format: price},
+			},
 		},
 		// Orders change only through the shop, which keeps their stock and
 		// payments in step: here they are read, and moved from the Order
-		// actions page.
+		// actions page. customer_id shows the customer's address to whoever
+		// may read customers, and the key to anyone else.
 		admin.Resource{
 			Model:       shop.Order{},
 			Table:       "orders",
 			ReadOnly:    true,
 			ListColumns: []string{"id", "public_id", "status", "email", "total_minor", "created_at"},
+			FieldOverrides: map[string]admin.Field{
+				"total_minor": {Label: "Total", Format: price},
+				"vat_minor":   {Label: "VAT", Format: price},
+			},
 			HasMany: []admin.HasMany{{
 				Title:      "Lines",
 				Table:      "order_lines",
 				ForeignKey: "order_id",
 				Columns:    []string{"sku", "product_name", "variant_name", "quantity", "unit_price_minor", "total_minor"},
+				OrderBy:    "id",
+			}},
+		},
+		// Customers are made by checkout, one per address: here support and
+		// the admins read them with their orders, newest first, and keep
+		// notes.
+		admin.Resource{
+			Model:       shop.Customer{},
+			Table:       "customers",
+			ListColumns: []string{"id", "email", "created_at"},
+			HasMany: []admin.HasMany{{
+				Title:      "Orders",
+				Table:      "orders",
+				Resource:   "orders",
+				ForeignKey: "customer_id",
+				Columns:    []string{"public_id", "status", "total_minor", "created_at"},
 			}},
 		},
 	)
@@ -164,6 +201,32 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		return nil, err
 	}
 	return panel, nil
+}
+
+// formatMinor renders an amount in minor units as the shop shows money, in
+// its currency: 12500 is "125,00 kr" in a Swedish shop. A cell the driver
+// hands back as text is read as a number first.
+func formatMinor(s *shop.Shop) func(any) string {
+	return func(v any) string {
+		var minor int64
+		switch n := v.(type) {
+		case int64:
+			minor = n
+		case int:
+			minor = int64(n)
+		case int32:
+			minor = int64(n)
+		case string:
+			parsed, err := strconv.ParseInt(n, 10, 64)
+			if err != nil {
+				return n
+			}
+			minor = parsed
+		default:
+			return fmt.Sprint(v)
+		}
+		return s.Format(money.New(minor, s.Config.Currency))
+	}
 }
 
 // imageUploader stores an uploaded product image with shop.UploadImage: it

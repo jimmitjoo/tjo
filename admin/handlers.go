@@ -70,21 +70,22 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 	// A belongs-to column holds an id, and an id in a table is the same puzzle
 	// it is in a dropdown. The related labels are loaded once per page rather
 	// than once per row, which is the difference between two queries and
-	// twenty-six. They are the related resource's data, so they are the
-	// labels its permissions let this person see; any other row shows its
-	// key.
+	// twenty-six, and for the keys on the page, however many rows the
+	// related table has. They are the related resource's data, so they are
+	// the labels its permissions let this person see; any other row shows
+	// its key.
 	labels := map[string]map[string]string{}
 	for _, f := range fields {
 		if f.Relation == nil {
 			continue
 		}
-		choices, _, err := p.options(ctx, f.Relation)
+		keys := make([]any, 0, len(visible))
+		for _, row := range visible {
+			keys = append(keys, row[f.Name])
+		}
+		lookup, err := p.labels(ctx, f.Relation, keys)
 		if err != nil {
 			continue
-		}
-		lookup := make(map[string]string, len(choices))
-		for _, c := range choices {
-			lookup[c.Value] = c.Label
 		}
 		labels[f.Name] = lookup
 	}
@@ -107,11 +108,9 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 	for _, row := range visible {
 		cells := make([]string, 0, len(fields))
 		for _, f := range fields {
-			value := display(row[f.Name])
-			if lookup, ok := labels[f.Name]; ok {
-				if label, found := lookup[value]; found && label != "" {
-					value = label
-				}
+			value := formatted(f, row[f.Name])
+			if label, found := labels[f.Name][display(row[f.Name])]; found {
+				value = label
 			}
 			cells = append(cells, value)
 		}
@@ -169,13 +168,31 @@ func (p *Panel) handleForm(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	page, err := p.formPage(ctx, resource, record, id, nil, nil)
+	// A new record's form may start from its URL: the foreign key of the
+	// has-many Add button that opened it.
+	var values map[string]any
+	if creating {
+		values = p.prefill(ctx, resource, r.URL.Query())
+	}
+
+	page, err := p.formPage(ctx, resource, record, id, values, nil)
 	if err != nil {
 		p.fail(w, err)
 		return
 	}
+	page.withReturn(p.returnTo(r))
 
 	p.render(w, r, page)
+}
+
+// afterSave sends the browser on from a saved form: to the record its
+// return parameter names, or to the list.
+func (p *Panel) afterSave(w http.ResponseWriter, r *http.Request, resource *Resource) {
+	target, _ := p.returnTo(r)
+	if target == "" {
+		target = p.url("r", resource.slug())
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -218,7 +235,7 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	p.record(ctx, ActionCreate, resource, id, diff(nil, values, resource.Fields()))
 
-	http.Redirect(w, r, p.url("r", resource.slug()), http.StatusSeeOther)
+	p.afterSave(w, r, resource)
 }
 
 func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
@@ -280,7 +297,7 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	p.record(ctx, ActionUpdate, resource, id, diff(existing, values, resource.Fields()))
 
-	http.Redirect(w, r, p.url("r", resource.slug()), http.StatusSeeOther)
+	p.afterSave(w, r, resource)
 }
 
 func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -320,7 +337,15 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	p.record(ctx, ActionDelete, resource, id, diff(existing, nil, resource.Fields()))
 
-	http.Redirect(w, r, p.url("r", resource.slug()), http.StatusSeeOther)
+	// Back where the screen came from, as a save goes, unless that is the
+	// row just deleted: by table and key, since two resources on one table
+	// are one row.
+	target, param := p.returnTo(r)
+	if name, key, _ := strings.Cut(param, "/"); target == "" ||
+		(p.resource(name).Table == resource.Table && p.resource(name).key() == resource.key() && key == id) {
+		target = p.url("r", resource.slug())
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 // handleBulk runs an action over the selected rows.

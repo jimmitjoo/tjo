@@ -156,6 +156,53 @@ major version is 0, breaking changes may land in a minor release.
   `backoffice.Gate`. Existing shops keep their own `handlers/backoffice`; to
   adopt the roles, copy `policies/`, `shop.Config.Role` and the backoffice
   changes from a new shop.
+- **Admin relations (#172)**: `BelongsTo` gains `Resource` (the registered
+  resource the related rows are, when it is not the table's) and `Limit` (the
+  dropdown's cap, `DefaultOptionsLimit` = 500 when zero); past the limit the
+  form offers a key input with the current row's label beside it. `HasMany`
+  gains `Resource`, `OrderBy` and `Desc` (the rows are ordered before `Limit`
+  cuts them, by default the related key, descending), and `Add`: an "Add
+  `<singular>`" button, for whoever may create the related resource and write
+  its foreign key, opening its create form with the key filled in. A block
+  over a registered resource is shown only to whoever may read its foreign
+  key, and each of its rows links to its screen. A create or edit form takes
+  `?return=<resource>/<id>` (at most 512 bytes) and goes back there after the
+  save or the delete; the panel builds that URL from a registered resource
+  and an escaped id, so it cannot leave the panel. A create form starts from
+  the columns in its URL that the person may write. A relation naming a
+  resource the panel does not have, an `OrderBy` that resource lacks or that
+  is named like a credential, a `ForeignKey` it does not show, or `Add`
+  without a resource is an error from `Panel.Err` and `Handler`.
+- **Shop starter customers (#172)**: a `customers` table, one row per email
+  address with its ASCII letters lower-cased (and everything else exact, on
+  all four databases), and `orders.customer_id`. The migration
+  (`create_shop_zcustomers`, named to run after the orders) links the orders
+  placed before it, and its backfill can be run again. Its down file drops
+  the column and the table (tested on all four databases by running the
+  files), but `tjo migrate down` runs it only once up and down share a
+  version, as #260 numbers them: today `tjo new` gives each file a version of
+  its own, so a starter's migrations do not roll back (tracked in #257).
+  Migrate a shop that takes orders with checkout stopped (docs/shop.md says
+  why). A customer is a convenience for staff, not an identity.
+  `PlaceOrder` finds or creates the customer in the order's transaction (a
+  lost insert race finds the winner's row, under a savepoint), so racing
+  checkouts with one address make one customer. In the panel:
+  - customers are for admin and support, with notes they write, the address
+    read only for everyone, and no access for the warehouse;
+  - an order's customer is labelled with the address for whoever may read
+    customers, and shows the id to the warehouse;
+  - a customer lists its orders, newest first;
+  - a product lists its variants, with Add for the admins;
+  - order totals, VAT and variant prices are shown as money (an order's
+    lines, an unregistered table, still show minor units).
+
+  Existing shops copy the migration, `shop/customers.go`, the `PlaceOrder`
+  step, `policies/customers.go` and the backoffice changes from a new shop
+  (see docs/shop.md).
+- **`admin.Field.Format` (#172)**: `func(any) string` renders a stored value
+  for reading in list cells, read-only form fields and has-many cells (money
+  in minor units, say), never in an input, and is not called for NULL. Set it
+  with `FieldOverrides`, which copies it.
 
 ### Changed
 
@@ -201,6 +248,14 @@ major version is 0, breaking changes may land in a minor release.
   resource by its table, not only by a name equal to the table.
 - **Admin: search and text filters are case-insensitive contains (#172)**,
   with `%` and `_` taken as text, on every database.
+- **Admin has-many blocks are ordered and headed (#172)**: a block over a
+  registered resource lists the newest rows (its key, descending) unless
+  `OrderBy` says otherwise, where it used to take whichever rows the
+  database found first; for a table that is not a registered resource set
+  `OrderBy`, as there is no default. Its headings are the related resource's
+  field labels, translated like the list's, instead of the column names. A
+  read-only belongs-to on a form shows the related row's label, when it may
+  be read, instead of the key.
 
 ### Changed
 
@@ -253,6 +308,10 @@ major version is 0, breaking changes may land in a minor release.
   one hung call leaves room for a retry, and `WithIdempotencyLockTTL` raises
   values under 1s to 1s: 2ns gave a renewal interval of 0, and the lock was
   never renewed.
+- **Admin lists labelled only the first 500 related rows (#172)**: a
+  belongs-to column read the related table's first 500 rows, ordered by the
+  label, and showed a bare key for a row past them. A list now reads the
+  labels of the keys on its page, with one `WHERE key IN (...)` per column.
 - **Admin search overrode the filters (#172)**: the search box was appended
   as `filter AND a LIKE ? OR b LIKE ?`, so every row matching a later search
   column came back whatever the filters said (prerelease E5). It is one group

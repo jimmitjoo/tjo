@@ -95,19 +95,21 @@ var (
 // credential for the order or its payment, and a screen that renders
 // whatever is in a table renders those too unless told not to.
 type Order struct {
-	ID              int64       `db:"id"`
-	PublicID        string      `db:"public_id"`
-	CheckoutKey     string      `db:"checkout_key" admin:"hidden"`
-	Status          OrderStatus `db:"status"`
-	Email           string      `db:"email"`
-	Currency        string      `db:"currency"`
-	TotalMinor      int64       `db:"total_minor"`
-	VATMinor        int64       `db:"vat_minor"`
-	PaymentProvider string      `db:"payment_provider"`
-	PaymentAttempt  int64       `db:"payment_attempt"`
-	RefundAttempt   int64       `db:"refund_attempt"`
-	PaymentIntentID string      `db:"payment_intent_id" admin:"hidden"`
-	ReviewReason    string      `db:"review_reason"`
+	ID          int64       `db:"id"`
+	PublicID    string      `db:"public_id"`
+	CheckoutKey string      `db:"checkout_key" admin:"hidden"`
+	Status      OrderStatus `db:"status"`
+	Email       string      `db:"email"`
+	// The customer the address names: see customers.go. Nil for none.
+	CustomerID      *int64 `db:"customer_id" admin:"belongsTo=customers.id:email,label=Customer"`
+	Currency        string `db:"currency"`
+	TotalMinor      int64  `db:"total_minor"`
+	VATMinor        int64  `db:"vat_minor"`
+	PaymentProvider string `db:"payment_provider"`
+	PaymentAttempt  int64  `db:"payment_attempt"`
+	RefundAttempt   int64  `db:"refund_attempt"`
+	PaymentIntentID string `db:"payment_intent_id" admin:"hidden"`
+	ReviewReason    string `db:"review_reason"`
 	// The receipt: the token of the send under way, when it was claimed,
 	// and when it went out (Unix milliseconds). See receipts.go.
 	ReceiptClaim     string `db:"receipt_claim" admin:"hidden"`
@@ -177,8 +179,9 @@ func (o *Order) Money(minor int64) money.Money { return money.New(minor, o.Curre
 // price: the cart holds ids and quantities only.
 //
 // The stock is reserved first in the order's transaction, so the order and
-// its hold commit or roll back together. A key used before returns the order
-// placed with it.
+// its hold commit or roll back together, and the order is linked to the
+// customer its address names, created in the same transaction when it is
+// new. A key used before returns the order placed with it.
 func (s *Shop) PlaceOrder(ctx context.Context, cart Cart, email, checkoutKey string) (*Order, error) {
 	if s.Payments == nil {
 		return nil, ErrCheckoutClosed
@@ -222,11 +225,16 @@ func (s *Shop) PlaceOrder(ctx context.Context, cart Cart, email, checkoutKey str
 		if err := s.Inventory.ReserveTx(ctx, tx, OrderReference(pid), items, HoldFor); err != nil {
 			return err
 		}
+		customer, err := s.customerFor(ctx, tx, email)
+		if err != nil {
+			return err
+		}
 		id, err := s.tx(tx, "orders").InsertGetID(ctx, map[string]any{
 			"public_id":    pid,
 			"checkout_key": checkoutKey,
 			"status":       string(OrderPending),
 			"email":        email,
+			"customer_id":  customer,
 			"currency":     s.Config.Currency,
 			"total_minor":  priced.Breakdown.Gross.Amount,
 			"vat_minor":    priced.Breakdown.VAT.Amount,

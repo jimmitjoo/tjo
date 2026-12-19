@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -230,6 +232,11 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestEveryAdminScreenPassesTheCSPScanForEveryRole",
 		"--- PASS: TestEveryRoleGetsOnlyWhatItsPolicyAllows",
 		"--- PASS: TestStaffRolesComeFromTheirOwnLists",
+		"--- PASS: TestAnOrdersCustomerIsShownToWhoMayReadCustomers",
+		"--- PASS: TestSupportEditsACustomersNotesButNotItsEmail",
+		"--- PASS: TestAnAdminAddsAVariantFromItsProduct",
+		"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
+		"--- PASS: TestPlaceOrderFoldsOnlyASCIILetters",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -330,15 +337,18 @@ func scaffoldStarterForTest(t *testing.T, template, dbType string) (work, appDir
 	return work, appDir
 }
 
-// TestShopMigrationsApplyOnExternalDBs runs the shop's PostgreSQL and MySQL
-// migrations up, down and up again against real servers when their
-// TJO_TEST_*_DSN variables are set (MariaDB uses the MySQL files), and
-// inserts a product and a variant to prove the defaults the admin panel and
-// the storefront rely on.
+// TestShopMigrationsApplyOnExternalDBs runs the shop's migrations up, down
+// and up again, in the order tjo new numbers them, on SQLite and, when their
+// TJO_TEST_*_DSN variables are set, against real PostgreSQL, MySQL and
+// MariaDB servers (MariaDB uses the MySQL files). It inserts a product and a
+// variant to prove the defaults the admin panel and the storefront rely on,
+// and checks that the customers migration links the orders already placed,
+// one customer per address in any letter case, and goes back cleanly.
 func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 	cases := []struct {
 		name, envKey, driver, dialect string
 	}{
+		{"sqlite", "", "sqlite", "sqlite"},
 		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", "postgres"},
 		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", "mysql"},
 		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql", "mysql"},
@@ -346,19 +356,28 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dsn := strings.TrimSpace(os.Getenv(tc.envKey))
-			if dsn == "" {
-				t.Skipf("%s not set", tc.envKey)
+			var dsn string
+			if tc.envKey == "" {
+				dsn = filepath.Join(t.TempDir(), "shop.db")
+			} else {
+				dsn = strings.TrimSpace(os.Getenv(tc.envKey))
+				if dsn == "" {
+					t.Skipf("%s not set", tc.envKey)
+				}
+				dsn = isolatedTestDB(t, tc.dialect, dsn)
 			}
-			db, err := sql.Open(tc.driver, isolatedTestDB(t, tc.dialect, dsn))
+			db, err := sql.Open(tc.driver, dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
+			if tc.driver == "sqlite" {
+				db.SetMaxOpenConns(1)
+			}
 
-			read := func(dir string) string {
+			read := func(name, dir string) string {
 				t.Helper()
-				b, err := templateFS.ReadFile("templates/starters/shop/migrations/create_shop_tables." + tc.dialect + "." + dir + ".sql")
+				b, err := templateFS.ReadFile("templates/starters/shop/migrations/" + name + "." + tc.dialect + "." + dir + ".sql")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -375,20 +394,126 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 					}
 				}
 			}
-
-			// In a database of its own, so down drops nothing anybody else
-			// made: on PostgreSQL it cascades to their foreign keys.
-			up, down := read("up"), read("down")
-			run(up)
-			run(down)
-			run(up)
-
 			ph := func(n int) string {
 				if tc.dialect == "postgres" {
 					return "$" + string(rune('0'+n))
 				}
 				return "?"
 			}
+			count := func(query string) int {
+				t.Helper()
+				var n int
+				if err := db.QueryRow(query).Scan(&n); err != nil {
+					t.Fatalf("%s: %v", query, err)
+				}
+				return n
+			}
+
+			// In the order tjo new numbers them, which is by name: the
+			// customers migration alters orders, so it comes last.
+			migrations := []string{"create_shop_orders", "create_shop_tables", "create_shop_zcustomers"}
+			up := func(names ...string) {
+				for _, name := range names {
+					run(read(name, "up"))
+				}
+			}
+			down := func(names ...string) {
+				for i := len(names) - 1; i >= 0; i-- {
+					run(read(names[i], "down"))
+				}
+			}
+
+			// In a database of its own, so down drops nothing anybody else
+			// made: on PostgreSQL it cascades to their foreign keys.
+			up(migrations[:2]...)
+			// Folded in ASCII only, as PlaceOrder folds: Kim and kim are one
+			// customer, and É and é, ß and ss, or the Kelvin sign and K are
+			// two, on every database.
+			emails := []string{"Kim@Example.com", "kim@example.com", "ada@example.com",
+				"\u00c9VA@example.com", "\u00e9va@example.com", "stra\u00dfe@example.de", "strasse@example.de", "\u212Aim@example.com",
+				// Every ASCII capital, A and Z too, is folded.
+				"ABCDEFGHIJKLMNOPQRSTUVWXYZ@x.com"}
+			foldASCII := func(s string) string {
+				b := []byte(s)
+				for i, c := range b {
+					if 'A' <= c && c <= 'Z' {
+						b[i] = c + 'a' - 'A'
+					}
+				}
+				return string(b)
+			}
+			for i, email := range emails {
+				if _, err := db.Exec("INSERT INTO orders (public_id, checkout_key, email, currency, total_minor, vat_minor, expires_at) VALUES ("+
+					ph(1)+", "+ph(2)+", "+ph(3)+", 'SEK', 100, 20, 0)", "pid-"+string(rune('a'+i)), "ck-"+string(rune('a'+i)), email); err != nil {
+					t.Fatalf("insert order: %v", err)
+				}
+			}
+			linked := func() {
+				t.Helper()
+				if n := count("SELECT COUNT(*) FROM customers"); n != len(emails)-1 {
+					t.Errorf("%d customers for %d addresses, want %d", n, len(emails)-1, len(emails)-1)
+				}
+				if n := count("SELECT COUNT(*) FROM orders WHERE customer_id IS NULL"); n != 0 {
+					t.Errorf("%d orders are linked to no customer", n)
+				}
+				rows, err := db.Query("SELECT orders.email, customers.email FROM orders JOIN customers ON customers.id = orders.customer_id")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var order, customer string
+					if err := rows.Scan(&order, &customer); err != nil {
+						t.Fatal(err)
+					}
+					if customer != foldASCII(order) {
+						t.Errorf("the order from %q is linked to the customer %q, want %q", order, customer, foldASCII(order))
+					}
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The backfill run again finds every address there and every
+			// order linked: it adds and changes nothing.
+			backfill := func() {
+				t.Helper()
+				for _, stmt := range strings.Split(read(migrations[2], "up"), ";") {
+					if stmt = strings.TrimSpace(stmt); strings.Contains(stmt, "INSERT INTO customers") || strings.Contains(stmt, "UPDATE orders") {
+						run(stmt)
+					}
+				}
+			}
+
+			up(migrations[2])
+			linked()
+			backfill()
+			linked()
+			if tc.dialect == "postgres" {
+				// The whole migration, again: every statement of it is.
+				up(migrations[2])
+				linked()
+			}
+			down(migrations[2])
+			if _, err := db.Exec("SELECT customer_id FROM orders"); err == nil {
+				t.Error("orders.customer_id survived the customers migration's down")
+			}
+			if _, err := db.Exec("SELECT id FROM customers"); err == nil {
+				t.Error("customers survived its migration's down")
+			}
+			up(migrations[2])
+			linked()
+
+			down(migrations...)
+			up(migrations...)
+
+			if _, err := db.Exec("INSERT INTO customers (email) VALUES ('kim@example.com')"); err != nil {
+				t.Fatalf("insert customer: %v", err)
+			}
+			if _, err := db.Exec("INSERT INTO customers (email) VALUES ('kim@example.com')"); err == nil {
+				t.Error("a second customer with the same address was accepted")
+			}
+
 			if _, err := db.Exec("INSERT INTO products (slug, name, vat_category) VALUES ("+ph(1)+", "+ph(2)+", "+ph(3)+")", "mug", "Mug", "standard"); err != nil {
 				t.Fatalf("insert product: %v", err)
 			}
@@ -406,6 +531,65 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 			}
 			if _, err := db.Exec("INSERT INTO product_variants (product_id, sku, name, price_minor) VALUES ("+ph(1)+", "+ph(2)+", "+ph(3)+", "+ph(4)+")", id, "MUG-1", "Again", 100); err == nil {
 				t.Error("a second variant with the same SKU was accepted")
+			}
+		})
+	}
+}
+
+// tjo new numbers a starter's migrations in the order it walks their files,
+// which is by name (#257). The customers migration alters orders, so its
+// name must sort after create_shop_orders and create_shop_tables, for every
+// database, whether up and down share a version or not.
+func TestShopCustomersMigrationIsNumberedAfterTheOrders(t *testing.T) {
+	for _, dbType := range []string{"sqlite", "postgres", "mysql"} {
+		t.Run(dbType, func(t *testing.T) {
+			_, appDir := scaffoldStarterForTest(t, "shop", dbType)
+			entries, err := os.ReadDir(filepath.Join(appDir, "migrations"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			type file struct {
+				version int64
+				name    string
+			}
+			var files []file
+			for _, e := range entries {
+				if !strings.HasSuffix(e.Name(), ".sql") {
+					continue
+				}
+				v, name, ok := strings.Cut(e.Name(), "_")
+				n, err := strconv.ParseInt(v, 10, 64)
+				if !ok || err != nil {
+					t.Fatalf("migration %s has no version", e.Name())
+				}
+				files = append(files, file{n, name})
+			}
+			last := func(stem string) int64 {
+				var v int64
+				for _, f := range files {
+					if strings.HasPrefix(f.name, stem+".") && f.version > v {
+						v = f.version
+					}
+				}
+				if v == 0 {
+					t.Fatalf("no %s migration for %s", stem, dbType)
+				}
+				return v
+			}
+			first := func(stem string) int64 {
+				v := int64(math.MaxInt64)
+				for _, f := range files {
+					if strings.HasPrefix(f.name, stem+".") && f.version < v {
+						v = f.version
+					}
+				}
+				return v
+			}
+			customers := first("create_shop_zcustomers")
+			for _, before := range []string{"create_shop_orders", "create_shop_tables"} {
+				if last(before) >= customers {
+					t.Errorf("the customers migration is numbered before %s", before)
+				}
 			}
 		})
 	}
@@ -505,6 +689,8 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestSearchShowsOnlyPublishedProducts",
 				"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
 				"--- PASS: TestPlaceOrderPricesFromTheDatabaseAndHoldsStock",
+				"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
+				"--- PASS: TestPlaceOrderFoldsOnlyASCIILetters",
 				"--- PASS: TestAnUnclearCreateNeverMakesASecondPayment",
 				"--- PASS: TestASuccessDeliveredTwicePaysOnce",
 				"--- PASS: TestALateSuccessRevivesACancelledOrderOrSendsItToReview",

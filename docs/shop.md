@@ -38,7 +38,7 @@ only for a variant it creates, so it is safe to run again.
 | `policies/` | Who among the staff may do what in the admin panel: one policy per resource and page. |
 | `routes-shop.go` | Wires the three together, with the payment webhook, the expiry sweep and receipts. |
 | `views/mail/` | The receipt mail, HTML and text, in the mail layout `tjo make auth` uses too. |
-| `migrations/` | `products`, `product_variants`, `orders` and `order_lines`. |
+| `migrations/` | `products`, `product_variants`, `orders`, `order_lines` and `customers`. |
 
 ## Prices, VAT and stock
 
@@ -100,6 +100,69 @@ the order page.
 Every move is a compare and set on the status (`statemachine`), recorded in
 `tjo_state_history`, so two events for one payment cannot both move an
 order.
+
+### Customers
+
+Every order is linked to a customer (`orders.customer_id`): one row of
+`customers` per email address, with its ASCII letters lower-cased and unique,
+so `Kim@Example.com` and `kim@example.com` are one customer. The order keeps
+the address as it was typed. `PlaceOrder` finds or creates the customer in the
+order's transaction:
+
+1. It looks the customer up by the address with its ASCII letters
+   lower-cased.
+2. If there is none, it inserts one.
+3. If that insert fails on the unique address, because a checkout with the
+   same address committed meanwhile, it looks again and finds that row.
+
+The insert runs under a savepoint, since a failed statement aborts the whole
+transaction on PostgreSQL. Racing checkouts with one address make one
+customer on all four databases.
+
+**Only ASCII letters are folded, on all four databases.** Everything else in
+an address is compared exactly: `É` and `é`, `ß` and `ss`, the Kelvin sign
+(U+212A) and `K`, or `İ` and `I` make two customers. That is the same on every
+database because nothing is left to it: `PlaceOrder` folds in Go, the
+migration folds the old orders the same way (`TRANSLATE` on PostgreSQL, a
+`REPLACE` per letter on MySQL and MariaDB, `LOWER` on SQLite, which is ASCII
+only there), and `customers.email` compares bytes (on MySQL and MariaDB it is
+`utf8mb4_bin`, not the accent- and case-blind collation of the shop's other
+text). A database's own `LOWER` folds more on some databases than others, and
+an old order would then belong to another customer than a new one with the
+same address.
+
+**A customer is not an identity.** Anybody can check out with any address, so
+a customer row is a convenience for staff: what one address has ordered.
+Never decide who may see or do something by `customer_id` (an account page
+that shows "your orders" by it would show them to whoever typed the address).
+A customer's account, if the shop gets one, is a login of its own.
+
+The migration (`create_shop_zcustomers`) links the orders placed before it.
+Its backfill can be run again: it adds and changes nothing the second time.
+
+**Migrate a shop that takes orders with checkout stopped**, and start the new
+binary after the migration:
+
+- On MySQL and MariaDB, adding the foreign key to `orders` copies the table,
+  which blocks writes to it for as long as that takes.
+- On PostgreSQL the migration holds its lock on `orders` until it commits,
+  through the backfill, so checkouts wait for it.
+- A binary from before the migration does not set `customer_id`: an order it
+  places meanwhile is linked to no customer. (Running the backfill's two
+  statements again links it.)
+
+The `z` in the name is its place in line. `tjo new` numbers a starter's
+migrations in the order of their file names, and this one alters `orders`,
+so it must come after `create_shop_orders`.
+
+**An existing shop** generated before customers came gets none of this by
+upgrading the framework. To adopt them:
+
+1. Copy from a new shop: the migration, `shop/customers.go`, `Order.CustomerID`
+   and the customer step in `PlaceOrder`, `policies/customers.go`, and the
+   customers resource in `handlers/backoffice`.
+2. Give the migration a version after your existing ones, then run
+   `migrate`.
 
 ### Payments
 
@@ -459,8 +522,8 @@ with the lists empty, nobody gets in, and an id in two lists stops the app.
 | Role | List | May |
 |---|---|---|
 | admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish, refund, rebuild the search index. |
-| support | `SHOP_SUPPORT_USER_IDS` | Read products, variants and orders with the customer's email; cancel orders and send receipts. |
-| warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email; mark orders sent, keep the stock, switch a variant on or off (`active`) and nothing else on it. |
+| support | `SHOP_SUPPORT_USER_IDS` | Read products, variants and orders with the customer's email; read customers and write their notes; cancel orders and send receipts. |
+| warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email, and no customers; mark orders sent, keep the stock, switch a variant on or off (`active`) and nothing else on it. |
 
 The rules are plain Go in the `policies` package, one policy per resource,
 which the panel asks through `admin.PolicyAuthorizer`. Change who may do what
@@ -469,8 +532,21 @@ filtered, sorted or searched, and a form posting it is refused with 403 and
 nothing written (see [the admin panel's field
 permissions](admin.md#field-permissions)).
 
-- Nobody can delete products or variants (unpublish a product or deactivate a
-  variant instead).
+- Nobody can delete products, variants or customers (unpublish a product or
+  deactivate a variant instead).
+- **Customers** are made by checkout, never in the panel. A customer's
+  address is read only for everyone, since it is what links its orders. Its
+  notes are for support and the admins, and its screen lists its orders,
+  newest first. An order's Customer shows the customer's address to whoever
+  may read customers, and the customer's id to the warehouse.
+- **A product lists its variants**, each a link to its screen. An admin adds
+  one from there: the new variant's form starts with the product, and the save
+  comes back to it.
+- **Amounts are shown as money** in the shop's currency and locale (order
+  totals and VAT, variant prices), through `admin.Field.Format`. The inputs
+  still take minor units (`12500` for 125,00 kr), as they are stored. An
+  order's lines are not a registered resource, so their unit prices and
+  totals are shown in minor units.
 - Orders are read only in the panel and change through the Order actions
   page, which offers each role the actions it may take and checks them again
   when the form is posted.
