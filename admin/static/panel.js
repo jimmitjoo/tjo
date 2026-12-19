@@ -5,18 +5,35 @@
 (function () {
   "use strict";
 
+  // A browser without SubmitEvent.submitter (Safari before 15.4, Chrome
+  // before 81, Firefox before 75) does not say which button sent a form, so
+  // the last submit control activated is remembered instead. Captured, so it
+  // is recorded before anything else sees the click; a browser fires one for
+  // the default button on Enter too. Spent by the next submit, so a stale
+  // button never answers for a later one.
+  var lastSubmitter = null;
+  document.addEventListener("click", function (event) {
+    var control = event.target && event.target.closest ? event.target.closest("button, input") : null;
+    lastSubmitter = control && control.form && (control.type === "submit" || control.type === "image") ? control : null;
+  }, true);
+
   // data-confirm asks before a form is sent. On a submit button it is that
   // button's question (one form, several actions, one of them a delete); on
-  // the form it is asked whatever sent it. A form sent with Enter can have no
-  // submitter, so the form's own question is the fallback, never nothing.
+  // the form it is asked whatever sent it, so a form sent with Enter, which
+  // can have no submitter, still asks the form's question.
   // The text arrives as an attribute, escaped by html/template there, and is
   // never interpolated into script.
   document.addEventListener("submit", function (event) {
+    var form = event.target;
+    var submitter = event.submitter;
+    if (submitter === undefined) {
+      submitter = lastSubmitter && lastSubmitter.form === form ? lastSubmitter : null;
+    }
+    lastSubmitter = null;
+
     if (event.defaultPrevented) {
       return;
     }
-    var form = event.target;
-    var submitter = event.submitter;
     var message = null;
     if (submitter && submitter.hasAttribute("data-confirm")) {
       message = submitter.getAttribute("data-confirm");
