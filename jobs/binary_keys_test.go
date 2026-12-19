@@ -130,6 +130,41 @@ func keyCollations(t *testing.T, q *SQLQueue) map[string]string {
 	return got
 }
 
+// longColumns are the columns #352 makes LONGTEXT on MySQL and MariaDB, and
+// whether they are NOT NULL.
+var longColumns = map[string]map[string]bool{
+	"tjo_jobs":            {"payload": true},
+	"tjo_job_batches":     {"then_job": false, "catch_job": false, "finally_job": false},
+	"tjo_workflow_steps":  {"result": false},
+	"tjo_workflow_events": {"payload": false},
+}
+
+// longTypes returns the data type of every long column, by table.column.
+func longTypes(t *testing.T, q *SQLQueue) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	for table, columns := range longColumns {
+		for c := range columns {
+			var typ string
+			if err := q.db.QueryRow(`SELECT data_type FROM information_schema.columns
+				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, table, c).Scan(&typ); err != nil {
+				t.Fatalf("%s.%s: %v", table, c, err)
+			}
+			got[table+"."+c] = strings.ToLower(typ)
+		}
+	}
+	return got
+}
+
+func assertLongValues(t *testing.T, q *SQLQueue, when string) {
+	t.Helper()
+	for key, typ := range longTypes(t, q) {
+		if typ != "longtext" {
+			t.Errorf("%s: %s is %s, want longtext", when, key, typ)
+		}
+	}
+}
+
 func assertBinaryKeys(t *testing.T, q *SQLQueue, when string) {
 	t.Helper()
 	got := keyCollations(t, q)
@@ -142,9 +177,9 @@ func assertBinaryKeys(t *testing.T, q *SQLQueue, when string) {
 	}
 }
 
-// makeKeysOld sets the key columns back to what CREATE TABLE made before
-// #351: the table's default collation.
-func makeKeysOld(t *testing.T, q *SQLQueue) {
+// makeColumnsOld sets the key and value columns back to what CREATE TABLE
+// made before #351 and #352: the table's default collation, and TEXT.
+func makeColumnsOld(t *testing.T, q *SQLQueue) {
 	t.Helper()
 	for table, columns := range keyColumns {
 		var modify []string
@@ -155,6 +190,13 @@ func makeKeysOld(t *testing.T, q *SQLQueue) {
 			}
 			modify = append(modify, "MODIFY "+c+" VARCHAR(191)"+null)
 		}
+		for c, notNull := range longColumns[table] {
+			null := " NULL"
+			if notNull {
+				null = " NOT NULL"
+			}
+			modify = append(modify, "MODIFY "+c+" TEXT"+null)
+		}
 		if _, err := q.db.Exec(`ALTER TABLE ` + table + ` ` + strings.Join(modify, ", ")); err != nil {
 			t.Fatal(err)
 		}
@@ -162,6 +204,11 @@ func makeKeysOld(t *testing.T, q *SQLQueue) {
 	for key, collation := range keyCollations(t, q) {
 		if collation == "utf8mb4_bin" {
 			t.Fatalf("setting up an old table: %s is still utf8mb4_bin", key)
+		}
+	}
+	for key, typ := range longTypes(t, q) {
+		if typ != "text" {
+			t.Fatalf("setting up an old table: %s is %s, want text", key, typ)
 		}
 	}
 }
@@ -179,7 +226,7 @@ func migrateSaying(t *testing.T, db *sql.DB, dialect Dialect) (map[string]string
 	advised := map[string]string{}
 	for _, line := range bytes.Split(buf.Bytes(), []byte("\n")) {
 		var rec struct{ Msg, Table, DDL string }
-		if json.Unmarshal(line, &rec) == nil && strings.Contains(rec.Msg, "key columns") {
+		if json.Unmarshal(line, &rec) == nil && strings.Contains(rec.Msg, "column types from an older version") {
 			advised[rec.Table] = rec.DDL
 		}
 	}
@@ -203,8 +250,9 @@ func TestMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 			t.Fatalf("Migrate on a new database: err=%v, advised %v", err, advised)
 		}
 		assertBinaryKeys(t, q, "new tables")
+		assertLongValues(t, q, "new tables")
 
-		makeKeysOld(t, q)
+		makeColumnsOld(t, q)
 		for i := range 3 {
 			if err := q.Push(NewJob("old", "default", nil).WithUniqueKey(fmt.Sprintf("k%d", i))); err != nil {
 				t.Fatal(err)
@@ -225,6 +273,11 @@ func TestMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 				t.Errorf("Migrate converted %s at start", key)
 			}
 		}
+		for key, typ := range longTypes(t, q) {
+			if typ != "text" {
+				t.Errorf("Migrate converted %s to %s at start", key, typ)
+			}
+		}
 		if err := migrateAll(asRowsOnlyRole(t, q), q.dialect); err != nil {
 			t.Errorf("Migrate as a rows-only role on old tables: %v", err)
 		}
@@ -239,6 +292,7 @@ func TestMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 			}
 		}
 		assertBinaryKeys(t, q, "after the advised statements")
+		assertLongValues(t, q, "after the advised statements")
 		if got := q.Size(); got != 3 {
 			t.Errorf("after the advised statements the queue holds %d jobs, want the 3 from before", got)
 		}
@@ -262,7 +316,7 @@ func TestTheAdvisedConversionFailsWhenTwoOldKeysBecomeOne(t *testing.T) {
 		if err := migrateAll(q.db, q.dialect); err != nil {
 			t.Fatal(err)
 		}
-		makeKeysOld(t, q)
+		makeColumnsOld(t, q)
 		for _, name := range []string{"s", "s "} {
 			if _, err := q.db.Exec(`INSERT INTO tjo_workflow_steps (job_id, name, status, attempts, updated_at)
 				VALUES ('j', ?, 'completed', 1, NOW(6))`, name); err != nil {
