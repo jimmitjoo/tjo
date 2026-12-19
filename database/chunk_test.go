@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func chunkTable(t *testing.T, n int) *sql.DB {
@@ -40,15 +39,27 @@ func TestChunkByIDWalksEveryChunkOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		walkChunksByID(t, db, dialect)
+		// The column as ChunkByID accepts it, bare or with its table, which
+		// rows.Columns gives as the bare name.
+		for _, column := range []string{"id", "tjo_qb_chunk.id"} {
+			t.Run(column, func(t *testing.T) { walkChunksByID(t, db, dialect, column) })
+		}
 	})
 }
 
-func walkChunksByID(t *testing.T, db *sql.DB, dialect Dialect) {
+// A quoted column is accepted too, and rows.Columns gives it unquoted.
+func TestChunkByIDTakesAQuotedColumn(t *testing.T) {
+	db := chunkTable(t, 25)
+	for _, column := range []string{`"id"`, "`id`"} {
+		t.Run(column, func(t *testing.T) { walkChunksByID(t, db, DialectQuestion, column) })
+	}
+}
+
+func walkChunksByID(t *testing.T, db *sql.DB, dialect Dialect, column string) {
 	var ids []int
 	calls := 0
 	err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_chunk").Select("id", "name").
-		ChunkByID(context.Background(), 10, "id", func(rows *sql.Rows) bool {
+		ChunkByID(context.Background(), 10, column, func(rows *sql.Rows) bool {
 			if calls++; calls > 10 {
 				t.Errorf("the callback ran %d times for 25 rows in chunks of 10", calls)
 				return false
@@ -76,31 +87,35 @@ func walkChunksByID(t *testing.T, db *sql.DB, dialect Dialect) {
 
 // A chunk that stopped on an error read as the end of the rows, so Chunk
 // and ChunkByID returned nil having processed part of the table (#333, no
-// rows.Err).
+// rows.Err). SQLite raises the error itself on row 3 of the view, so the
+// rows end on it every time, with no cancel to race.
 func TestChunkReportsAnErrorThatEndedTheRows(t *testing.T) {
-	db := chunkTable(t, 500)
-	for name, chunk := range map[string]func(*QueryBuilder, context.Context, func(*sql.Rows) bool) error{
-		"Chunk": func(qb *QueryBuilder, ctx context.Context, fn func(*sql.Rows) bool) error {
-			return qb.Chunk(ctx, 500, fn)
+	db := chunkTable(t, 10)
+	if _, err := db.Exec(`CREATE VIEW tjo_qb_chunk_boom AS
+		SELECT id, CASE WHEN id = 3 THEN abs(-9223372036854775808) ELSE 0 END AS boom FROM tjo_qb_chunk`); err != nil {
+		t.Fatal(err)
+	}
+	for name, chunk := range map[string]func(*QueryBuilder, func(*sql.Rows) bool) error{
+		"Chunk": func(qb *QueryBuilder, fn func(*sql.Rows) bool) error {
+			return qb.Chunk(context.Background(), 10, fn)
 		},
-		"ChunkByID": func(qb *QueryBuilder, ctx context.Context, fn func(*sql.Rows) bool) error {
-			return qb.ChunkByID(ctx, 500, "id", fn)
+		"ChunkByID": func(qb *QueryBuilder, fn func(*sql.Rows) bool) error {
+			return qb.ChunkByID(context.Background(), 10, "id", fn)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			err := chunk(NewQueryBuilder(db).WithDialect(DialectQuestion).Table("tjo_qb_chunk").Select("id"), ctx,
+			read := 0
+			err := chunk(NewQueryBuilder(db).WithDialect(DialectQuestion).Table("tjo_qb_chunk_boom").Select("id", "boom"),
 				func(rows *sql.Rows) bool {
-					rows.Next()
-					cancel()
-					time.Sleep(50 * time.Millisecond) // database/sql closes the rows on cancel
 					for rows.Next() {
+						read++
 					}
-					return false // so no next chunk's query sees the cancel instead
+					// Stop here, so no next chunk's query, which would start
+					// at the bad row, reports the error instead of rows.Err.
+					return false
 				})
 			if err == nil {
-				t.Errorf("%s returned nil for rows that ended on %v", name, context.Canceled)
+				t.Errorf("%s returned nil for rows that ended on an error after %d rows", name, read)
 			}
 		})
 	}

@@ -1266,9 +1266,17 @@ func lastValue(rows *sql.Rows, column string) (any, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	// rows.Columns gives the bare name: "id" for users.id, "id", `id`.
+	bare := column
+	if i := strings.LastIndexByte(bare, '.'); i >= 0 && !isQuoted(bare) {
+		bare = bare[i+1:]
+	}
+	if isQuoted(bare) {
+		bare = bare[1 : len(bare)-1]
+	}
 	at := -1
 	for i, name := range names {
-		if strings.EqualFold(name, column) {
+		if strings.EqualFold(name, bare) {
 			at = i
 		}
 	}
@@ -1321,4 +1329,9 @@ func Published(qb *QueryBuilder) *QueryBuilder {
 // Draft is a predefined scope for draft/unpublished content.
 func Draft(qb *QueryBuilder) *QueryBuilder {
 	return qb.Where("published", "=", false)
+}
+
+// isQuoted reports whether s is one identifier in double quotes or backticks.
+func isQuoted(s string) bool {
+	return len(s) >= 2 && (s[0] == '"' && s[len(s)-1] == '"' || s[0] == '`' && s[len(s)-1] == '`')
 }
