@@ -2,11 +2,8 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -14,55 +11,6 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
-
-func sqliteStore(t *testing.T) *SQLResetStore {
-	t.Helper()
-
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "auth.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// One writer, which is what SQLite wants and what the transaction in
-	// Consume relies on for exclusivity.
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
-
-	s := NewSQLResetStore(db, DialectSQLite)
-	if err := s.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-func postgresStore(t *testing.T) *SQLResetStore {
-	t.Helper()
-
-	dsn := os.Getenv("TJO_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
-	}
-
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Ping(); err != nil {
-		t.Fatalf("ping: %v", err)
-	}
-	t.Cleanup(func() {
-		db.Exec("DROP TABLE IF EXISTS tjo_reset_tokens")
-		db.Close()
-	})
-
-	if _, err := db.Exec("DROP TABLE IF EXISTS tjo_reset_tokens"); err != nil {
-		t.Fatal(err)
-	}
-	s := NewSQLResetStore(db, DialectPostgres)
-	if err := s.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 func runStoreSuite(t *testing.T, store *SQLResetStore) {
 	ctx := context.Background()
@@ -229,9 +177,10 @@ func runStoreSuite(t *testing.T, store *SQLResetStore) {
 	})
 }
 
-func TestSQLResetStoreOnSQLite(t *testing.T) { runStoreSuite(t, sqliteStore(t)) }
-
-// The same contract on PostgreSQL, where atomicity comes from UPDATE ...
-// RETURNING rather than from a transaction over a serialised writer. Two
-// different mechanisms, so testing one proves nothing about the other.
-func TestSQLResetStoreOnPostgres(t *testing.T) { runStoreSuite(t, postgresStore(t)) }
+// The same contract on every database. Atomicity comes from UPDATE ...
+// RETURNING on PostgreSQL, from SELECT ... FOR UPDATE in a transaction on
+// MySQL and MariaDB, and from a transaction over a serialised writer on
+// SQLite: different mechanisms, so testing one proves nothing about another.
+func TestSQLResetStoreOnEveryDatabase(t *testing.T) {
+	eachAuthDatabase(t, func(t *testing.T, d authDB) { runStoreSuite(t, d.resetTokens(t)) })
+}

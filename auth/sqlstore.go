@@ -105,15 +105,16 @@ func (s *SQLResetStore) Migrate(ctx context.Context) error {
 		)`
 	}
 
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+	index := s.table + "_user"
+	if err := ensureSchema(ctx, s.db, s.dialect,
+		schemaObject{name: s.table, ddl: ddl},
+		// InvalidateUser filters on both, so the index has to cover both or
+		// every password change scans the table.
+		schemaObject{name: index, indexOn: s.table, ddl: `CREATE INDEX ` + index + ` ON ` + s.table + ` (user_id, purpose)`},
+	); err != nil {
 		return fmt.Errorf("auth: migrate reset tokens: %w", err)
 	}
-
-	// InvalidateUser filters on both, so the index has to cover both or every
-	// password change scans the table.
-	_, err := s.db.ExecContext(ctx,
-		`CREATE INDEX IF NOT EXISTS `+s.table+`_user ON `+s.table+` (user_id, purpose)`)
-	return err
+	return nil
 }
 
 func (s *SQLResetStore) Save(ctx context.Context, t *ResetToken) error {

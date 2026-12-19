@@ -70,15 +70,17 @@ func (s *SQLPasskeyStore) Migrate(ctx context.Context) error {
 		)`
 	}
 
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+	index := s.table + "_account"
+	if err := ensureSchema(ctx, s.db, s.dialect,
+		schemaObject{name: s.table, ddl: ddl},
+		// Every registration ceremony lists an account's credentials to build
+		// the exclude list, so this lookup is on the hot path of both
+		// ceremonies.
+		schemaObject{name: index, indexOn: s.table, ddl: `CREATE INDEX ` + index + ` ON ` + s.table + ` (account_id)`},
+	); err != nil {
 		return fmt.Errorf("auth: migrate passkeys: %w", err)
 	}
-
-	// Every registration ceremony lists an account's credentials to build the
-	// exclude list, so this lookup is on the hot path of both ceremonies.
-	_, err := s.db.ExecContext(ctx,
-		`CREATE INDEX IF NOT EXISTS `+s.table+`_account ON `+s.table+` (account_id)`)
-	return err
+	return nil
 }
 
 // AddPasskey stores a credential.

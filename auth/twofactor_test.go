@@ -160,70 +160,76 @@ func TestTOTPURI(t *testing.T) {
 }
 
 func TestRecoveryCodesAreSingleUse(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	codes, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(codes) != RecoveryCodeCount {
-		t.Fatalf("%d codes, want %d", len(codes), RecoveryCodeCount)
-	}
+		codes, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(codes) != RecoveryCodeCount {
+			t.Fatalf("%d codes, want %d", len(codes), RecoveryCodeCount)
+		}
 
-	owner, err := UseRecoveryCode(ctx, store, codes[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if owner != "user-1" {
-		t.Fatalf("code belonged to %q, want user-1", owner)
-	}
+		owner, err := UseRecoveryCode(ctx, store, codes[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner != "user-1" {
+			t.Fatalf("code belonged to %q, want user-1", owner)
+		}
 
-	if _, err := UseRecoveryCode(ctx, store, codes[0]); !errors.Is(err, ErrInvalidCode) {
-		t.Fatalf("a recovery code was spent twice: %v", err)
-	}
+		if _, err := UseRecoveryCode(ctx, store, codes[0]); !errors.Is(err, ErrInvalidCode) {
+			t.Fatalf("a recovery code was spent twice: %v", err)
+		}
 
-	// The others still work.
-	if _, err := UseRecoveryCode(ctx, store, codes[1]); err != nil {
-		t.Fatalf("a second code was invalidated by the first: %v", err)
-	}
+		// The others still work.
+		if _, err := UseRecoveryCode(ctx, store, codes[1]); err != nil {
+			t.Fatalf("a second code was invalidated by the first: %v", err)
+		}
+	})
 }
 
 // Re-issuing invalidates the old set. Otherwise "regenerate my recovery codes"
 // leaves the ones printed on the paper someone lost still working.
 func TestReissuingRecoveryCodesInvalidatesTheOldOnes(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	old, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fresh, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+		old, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := UseRecoveryCode(ctx, store, old[0]); !errors.Is(err, ErrInvalidCode) {
-		t.Fatal("a superseded recovery code still works")
-	}
-	if _, err := UseRecoveryCode(ctx, store, fresh[0]); err != nil {
-		t.Fatal(err)
-	}
+		if _, err := UseRecoveryCode(ctx, store, old[0]); !errors.Is(err, ErrInvalidCode) {
+			t.Fatal("a superseded recovery code still works")
+		}
+		if _, err := UseRecoveryCode(ctx, store, fresh[0]); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Purposes keep the flows apart. A recovery code redeemable at the password
 // reset endpoint would be a second way in that nobody designed.
 func TestARecoveryCodeIsNotAPasswordResetToken(t *testing.T) {
-	ctx := context.Background()
-	store := sqliteStore(t)
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		ctx := context.Background()
+		store := d.resetTokens(t)
 
-	codes, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+		codes, err := NewRecoveryCodes(ctx, store, "user-1", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := Redeem(ctx, store, codes[0], PurposePasswordReset); !errors.Is(err, ErrInvalidReset) {
-		t.Fatalf("a recovery code was redeemed as a password reset: %v", err)
-	}
+		if _, err := Redeem(ctx, store, codes[0], PurposePasswordReset); !errors.Is(err, ErrInvalidReset) {
+			t.Fatalf("a recovery code was redeemed as a password reset: %v", err)
+		}
+	})
 }

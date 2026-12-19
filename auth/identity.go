@@ -277,18 +277,16 @@ func (s *SQLIdentityStore) Migrate(ctx context.Context) error {
 		)`
 	}
 
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+	index := s.table + "_account_provider"
+	if err := ensureSchema(ctx, s.db, s.dialect,
+		schemaObject{name: s.table, ddl: ddl},
+		// One identity per provider per account, so that "unlink Google" is
+		// unambiguous and so that two Google accounts cannot quietly share
+		// one application account.
+		schemaObject{name: index, indexOn: s.table, ddl: `CREATE UNIQUE INDEX ` + index + ` ON ` + s.table + ` (account_id, provider)`},
+	); err != nil {
 		return fmt.Errorf("auth: migrate identities: %w", err)
 	}
-
-	// One identity per provider per account, so that "unlink Google" is
-	// unambiguous and so that two Google accounts cannot quietly share one
-	// application account.
-	if _, err := s.db.ExecContext(ctx,
-		`CREATE UNIQUE INDEX IF NOT EXISTS `+s.table+`_account_provider ON `+s.table+` (account_id, provider)`); err != nil {
-		return fmt.Errorf("auth: index identities: %w", err)
-	}
-
 	return nil
 }
 
