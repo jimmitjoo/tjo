@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jimmitjoo/tjo/httpclient"
 )
@@ -506,7 +507,10 @@ func (e *meiliHTTPError) Error() string {
 
 func isMeiliIndexNotFound(err error) bool {
 	var he *meiliHTTPError
-	return errors.As(err, &he) && (he.Code == "index_not_found" || he.Status == http.StatusNotFound)
+	// Meilisearch's own code, never the status alone: a 404 from a wrong base
+	// path, a proxy or an ingress has no code, and read as a missing index it
+	// made Delete succeed and Search find nothing (#379).
+	return errors.As(err, &he) && he.Code == "index_not_found"
 }
 
 func isMeiliUnindexedFilter(err error) bool {
@@ -550,7 +554,9 @@ func (m *Meilisearch) doJSON(ctx context.Context, method, path string, in, out a
 		_ = json.Unmarshal(respBytes, &eb)
 		msg := eb.Message
 		if msg == "" {
-			msg = strings.TrimSpace(string(respBytes))
+			// Not a Meilisearch error, so likely a proxy's or a web server's
+			// page: enough of it to recognize, not all of it.
+			msg = cutUTF8(strings.TrimSpace(string(respBytes)), maxForeignBody)
 		}
 		return &meiliHTTPError{Status: res.StatusCode, Code: eb.Code, Msg: msg}
 	}
@@ -567,4 +573,19 @@ func escapeMeiliString(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	return s
+}
+
+// maxForeignBody is how much of a body that is not Meilisearch's goes into
+// an error.
+const maxForeignBody = 512
+
+// cutUTF8 returns at most n bytes of s, ending on a whole character.
+func cutUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
