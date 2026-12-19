@@ -100,29 +100,32 @@ func getDSN() string {
 	return "mysql://" + cfg.Config.Database.DSN(cfg.RootPath)
 }
 
-func showHelp() {
-	color.Yellow(`Available commands:
+func helpText() string {
+	var b strings.Builder
+	b.WriteString(`Available commands:
 
-	help                     - show this help
-	version                  - show Tjo version
-	new <name>               - create a new Tjo project
-	  -t, --template <name>  - use starter template (default, blog, api, saas, shop)
-	  -d, --db <type>        - configure database (postgres, mysql, mariadb, sqlite)
-	run                      - run the application
-	run --watch (-w)         - run with hot-reload (uses air)
-	mcp                      - start MCP server for AI assistants
-	migrate                  - runs all migrations up
-	migrate down             - runs the last migration down
-	migrate reset            - drops all tables and migrates them back up
-	make auth                - creates authentication system
-	make handler <name>      - creates a new handler
-	make migration <name>    - creates up/down migrations
-	make model <name>        - creates a new model
-	make policy <name>       - creates an authorization policy and its test
-	make session             - creates session table
-	make mail <name>         - creates email template
-	deploy init              - write deploy.conf
-	deploy                   - build, ship and restart over SSH (no Docker)
+	help                         - show this help
+	version                      - show Tjo version
+	new <name>                   - create a new Tjo project
+	  -t, --template <name>      - use starter template (default, blog, api, saas, shop)
+	  -d, --db <type>            - configure database (postgres, mysql, mariadb, sqlite)
+	run                          - run the application
+	run --watch (-w)             - run with hot-reload (uses air)
+	mcp                          - start MCP server for AI assistants
+	migrate, migrate up [n|all]  - runs all migrations up (or n steps)
+	migrate down [n]             - runs the last migration down (or n steps)
+	migrate down all             - rolls back all migrations
+	migrate reset                - drops all tables and migrates them back up
+`)
+	for _, cmd := range makeCommands() {
+		usage := "make " + cmd.name
+		if cmd.args != "" {
+			usage += " " + cmd.args
+		}
+		fmt.Fprintf(&b, "\t%-28s - %s\n", usage, cmd.help)
+	}
+	b.WriteString(`	deploy init                  - write deploy.conf
+	deploy                       - build, ship and restart over SSH (no Docker)
 
 Examples:
 	tjo new myapp
@@ -133,6 +136,11 @@ Examples:
 	tjo deploy init
 	tjo deploy
 	`)
+	return b.String()
+}
+
+func showHelp() {
+	color.Yellow("%s", helpText())
 }
 
 func isBinaryAsset(path string) bool {

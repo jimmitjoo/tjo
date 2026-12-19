@@ -173,6 +173,38 @@ var writesFrameworkCode = map[string]bool{
 	"listener": true, "factory": true,
 }
 
+type makeCommand struct {
+	name string
+	args string
+	help string
+	run  func(arg3 string) error
+}
+
+// makeCommands is the single table used by both doMake and showHelp, so a new
+// generator cannot be added without appearing in `tjo help`.
+func makeCommands() []makeCommand {
+	return []makeCommand{
+		{name: "key", help: "generates a 32-character encryption key", run: func(string) error { handleKey(); return nil }},
+		{name: "auth", help: "creates authentication system", run: func(string) error { return doAuth() }},
+		{name: "handler", args: "<name>", help: "creates a new handler", run: doHandler},
+		{name: "controller", args: "<name>", help: "creates a resource controller", run: doResourceController},
+		{name: "api-controller", args: "<name>", help: "creates a JSON API controller", run: doAPIController},
+		{name: "middleware", args: "<name>", help: "creates a middleware", run: doMiddleware},
+		{name: "model", args: "<name>", help: "creates a new model", run: doModel},
+		{name: "migration", args: "<name>", help: "creates up/down migrations", run: doMigration},
+		{name: "factory", args: "<name>", help: "creates a test factory", run: doFactory},
+		{name: "event", args: "<name>", help: "creates a domain event", run: doEvent},
+		{name: "listener", args: "<name>", help: "creates an event listener", run: doListener},
+		{name: "policy", args: "<name>", help: "creates an authorization policy and its test", run: doPolicy},
+		{name: "session", help: "creates session table", run: func(string) error { return doSession() }},
+		{name: "mail", args: "<name>", help: "creates email template", run: doMail},
+		{name: "locale", args: "<tag>", help: "creates an i18n message catalogue", run: doLocale},
+		{name: "test", args: "<name>", help: "creates a test file", run: doTest},
+		{name: "docker", help: "creates Dockerfile and docker-compose config", run: func(string) error { return doDocker() }},
+		{name: "deploy", help: "creates deploy.sh, GitHub Actions workflow and Makefile", run: func(string) error { return doMakeDeployScripts() }},
+	}
+}
+
 func doMake(arg2, arg3 string) error {
 	if writesFrameworkCode[arg2] {
 		pinned, err := pinnedFrameworkVersion()
@@ -184,66 +216,13 @@ func doMake(arg2, arg3 string) error {
 		}
 	}
 
-	switch arg2 {
-	case "key":
-		handleKey()
-
-	case "auth":
-		return doAuth()
-
-	case "mail":
-		return doMail(arg3)
-
-	case "handler":
-		return doHandler(arg3)
-
-	case "factory":
-		return doFactory(arg3)
-
-	case "event":
-		return doEvent(arg3)
-
-	case "listener":
-		return doListener(arg3)
-
-	case "migration":
-		return doMigration(arg3)
-
-	case "model":
-		return doModel(arg3)
-
-	case "session":
-		return doSession()
-
-	case "locale":
-		return doLocale(arg3)
-
-	case "api-controller":
-		return doAPIController(arg3)
-
-	case "controller":
-		return doResourceController(arg3)
-
-	case "middleware":
-		return doMiddleware(arg3)
-
-	case "policy":
-		return doPolicy(arg3)
-
-	case "test":
-		return doTest(arg3)
-
-	case "docker":
-		return doDocker()
-
-	case "deploy":
-		return doMakeDeployScripts()
-
-	default:
-		return errors.New("Unknown subcommand " + arg2)
+	for _, cmd := range makeCommands() {
+		if cmd.name == arg2 {
+			return cmd.run(arg3)
+		}
 	}
 
-	return nil
+	return errors.New("Unknown subcommand " + arg2)
 }
 
 func handleKey() {
