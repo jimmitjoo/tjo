@@ -40,9 +40,10 @@ var ErrOverflow = errors.New("money: amount out of range")
 // ErrUnknownCurrency is returned for a code this package does not know.
 var ErrUnknownCurrency = errors.New("money: unknown currency")
 
-// ErrAmbiguous is returned by Parse when a three-decimal currency receives an
-// input whose only separator is followed by three digits, which could be
-// either a decimal point or a thousands separator.
+// ErrAmbiguous is returned by Parse when a currency with at least three
+// minor-unit digits receives an input whose only separator could be either a
+// decimal point or a thousands separator (1 to 3 non-zero-leading digits
+// followed by 3 digits, such as "1,000" or "1.255").
 var ErrAmbiguous = errors.New("money: ambiguous amount")
 
 // currency is what the package knows about an ISO 4217 code.
@@ -73,10 +74,12 @@ func New(minor int64, currency string) Money { return Money{Amount: minor, Curre
 // Parse reads a decimal amount such as "199.50" or "199,5" without grouping.
 // More decimals than the currency has is an error rather than a rounding.
 //
-// For a currency with three minor-unit digits (such as KWD), an input whose
-// only separator is followed by three digits (such as "1,000" or "1.000") is
-// rejected with ErrAmbiguous: write the amount without grouping or use
-// ParseLocale.
+// For a currency with at least three minor-unit digits (such as KWD), an input
+// whose only separator could be thousands grouping (1 to 3 non-zero-leading
+// digits followed by 3 digits, such as "1,000" or "1.000") is rejected with
+// ErrAmbiguous: write the amount without grouping or use ParseLocale. Inputs
+// that cannot be grouped thousands (such as "0.500" or "1000.000") parse as
+// decimals.
 func Parse(s, code string) (Money, error) {
 	c, ok := currencies[code]
 	if !ok {
@@ -90,16 +93,17 @@ func Parse(s, code string) (Money, error) {
 	if whole == "" || (dot && frac == "") || !isASCIIUint(whole) || !isASCIIUint(frac) || len(frac) > c.digits {
 		return Money{}, fmt.Errorf("money: %q is not an amount in %s", raw, code)
 	}
-	if c.digits == 3 && dot && len(frac) == 3 {
-		return Money{}, fmt.Errorf("%w: %q in %s (three-decimal currency: write without grouping or use ParseLocale with a locale)", ErrAmbiguous, raw, code)
+	if c.digits >= 3 && dot && len(frac) == 3 && isLeadingGroup(whole) {
+		return Money{}, fmt.Errorf("%w: %q in %s (could be grouped thousands or three decimals: write without grouping or use ParseLocale with a locale)", ErrAmbiguous, raw, code)
 	}
 	return parseMinorUnits(raw, code, whole, frac, neg, c.digits)
 }
 
-// ParseLocale reads a decimal amount formatted for locale, accepting only that
-// locale's decimal separator and optional thousands grouping (so "1,000" in
-// en-US is 1000 KWD while "1.000" is 1 KWD, and vice versa in de-DE). Uses the
-// same locale conventions as Format; an unknown language reads as English.
+// ParseLocale reads a numeric amount (without a currency symbol or code)
+// formatted for locale, accepting only that locale's decimal separator and
+// optional thousands grouping (so "1,000" in en-US is 1000 KWD while "1.000"
+// is 1 KWD, and vice versa in de-DE). Uses the same locale conventions as
+// Format; an unknown language reads as English.
 func ParseLocale(s, code, locale string) (Money, error) {
 	c, ok := currencies[code]
 	if !ok {
@@ -159,7 +163,7 @@ func stripLocaleGrouping(whole, group string) (string, bool) {
 	parts := strings.Split(norm, group)
 	// First group must be 1..3 digits and non-zero so a misplaced decimal
 	// like "0,500" in en-US is rejected instead of read as 500.
-	if len(parts[0]) < 1 || len(parts[0]) > 3 || parts[0][0] == '0' || !isASCIIUint(parts[0]) {
+	if !isLeadingGroup(parts[0]) || !isASCIIUint(parts[0]) {
 		return "", false
 	}
 	var b strings.Builder
@@ -171,6 +175,12 @@ func stripLocaleGrouping(whole, group string) (string, bool) {
 		b.WriteString(p)
 	}
 	return b.String(), true
+}
+
+// isLeadingGroup reports whether s can be the first group before a thousands
+// separator: 1 to 3 digits and not starting with '0'.
+func isLeadingGroup(s string) bool {
+	return len(s) >= 1 && len(s) <= 3 && s[0] != '0'
 }
 
 func isASCIIUint(s string) bool {

@@ -38,7 +38,7 @@ func TestParseIsExact(t *testing.T) {
 }
 
 func TestParseThreeDecimalCurrencyRejectsAmbiguous(t *testing.T) {
-	for _, in := range []string{"1,000", "1.000", "12,500", "-1,000", "-1.000", "1.255", "0.500", "0,500"} {
+	for _, in := range []string{"1,000", "1.000", "12,500", "123,456", "-1,000", "-1.000", "1.255"} {
 		if _, err := money.Parse(in, "SEK"); err == nil {
 			t.Fatalf("SEK %q accepted; expected precision error", in)
 		}
@@ -59,18 +59,24 @@ func TestParseThreeDecimalCurrencyRejectsAmbiguous(t *testing.T) {
 		}
 	}
 
-	// Unambiguous three-decimal inputs still parse.
+	// Unambiguous three-decimal inputs still parse (including amounts whose
+	// whole part cannot be a leading thousands group, such as 0.* or 4+ digits).
 	for in, want := range map[string]int64{
-		"1000":    1_000_000,
-		"1000.5":  1_000_500,
-		"1000.50": 1_000_500,
-		"1000,5":  1_000_500,
-		"1.5":     1_500,
-		"1.25":    1_250,
-		"-1.5":    -1_500,
-		"0":       0,
-		"0.5":     500,
-		"0.05":    50,
+		"1000":      1_000_000,
+		"1000.000":  1_000_000,
+		"12345.500": 12_345_500,
+		"1000.5":    1_000_500,
+		"1000.50":   1_000_500,
+		"1000,5":    1_000_500,
+		"1.5":       1_500,
+		"1.25":      1_250,
+		"-1.5":      -1_500,
+		"0":         0,
+		"0.5":       500,
+		"0.05":      50,
+		"0.500":     500,
+		"0,750":     750,
+		"-0.500":    -500,
 	} {
 		m, err := money.Parse(in, "KWD")
 		if err != nil || m.Amount != want {
@@ -158,6 +164,8 @@ func TestParseLocale(t *testing.T) {
 		{"-", "KWD", "en-US"},
 		{".5", "KWD", "en-US"},
 		{"1.", "KWD", "en-US"},
+		{"$1,000.00", "USD", "en-US"},   // currency symbols are not accepted
+		{"1 000,00 kr", "SEK", "sv-SE"}, // currency symbols are not accepted
 	}
 	for _, tc := range invalid {
 		if m, err := money.ParseLocale(tc.in, tc.code, tc.locale); err == nil {
