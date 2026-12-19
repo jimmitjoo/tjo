@@ -55,6 +55,9 @@ func (m TeamModel) Get(ctx context.Context, id int) (*Team, error) {
 
 // GetBySlug returns a team by slug
 func (m TeamModel) GetBySlug(ctx context.Context, slug string) (*Team, error) {
+	if !IsValidTeamSlug(slug) {
+		return nil, sql.ErrNoRows
+	}
 	return database.One[*Team](ctx, m.table().Where("slug", "=", slug))
 }
 
@@ -69,6 +72,9 @@ type teamMembership struct {
 // userID is not a member of both return sql.ErrNoRows, and cost the same
 // query, so neither the answer nor its timing tells them apart.
 func (m TeamModel) GetForMember(ctx context.Context, slug string, userID int) (*Team, string, error) {
+	if !IsValidTeamSlug(slug) {
+		return nil, "", sql.ErrNoRows
+	}
 	row, err := database.One[teamMembership](ctx, m.table().
 		Select("teams.id", "teams.name", "teams.slug", "teams.owner_id", "teams.created_at", "teams.updated_at", "team_members.role").
 		Join("team_members", "team_members.team_id = teams.id").
@@ -132,6 +138,34 @@ func (m TeamModel) Insert(ctx context.Context, team Team) (int, error) {
 // maxSlugBase is how many characters of a name a slug keeps, so a numbered
 // slug stays well inside the column.
 const maxSlugBase = 60
+
+// maxSlugLength matches the teams.slug column width.
+const maxSlugLength = 255
+
+// IsValidTeamSlug reports whether slug has the shape TeamSlug produces:
+// lower-case ASCII letters and digits separated by single dashes, with no
+// leading or trailing dash, no whitespace, and no control bytes.
+func IsValidTeamSlug(slug string) bool {
+	if len(slug) == 0 || len(slug) > maxSlugLength {
+		return false
+	}
+	prevDash := true
+	for i := 0; i < len(slug); i++ {
+		b := slug[i]
+		switch {
+		case b >= 'a' && b <= 'z', b >= '0' && b <= '9':
+			prevDash = false
+		case b == '-':
+			if prevDash {
+				return false
+			}
+			prevDash = true
+		default:
+			return false
+		}
+	}
+	return !prevDash
+}
 
 // ErrNoFreeSlug is returned by Create when every numbered slug it tries for a
 // name is taken.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"${APP_NAME}/middleware"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
@@ -494,5 +496,86 @@ func TestASignedInUserCreatesATeamFromTheDashboard(t *testing.T) {
 	}
 	if len(after) != len(before) {
 		t.Errorf("bad names created %d teams", len(after)-len(before))
+	}
+}
+
+// Regression (#296): a team slug that does not match the starter's slug shape
+// (%00, upper case, trailing spaces, leading/trailing/double dashes) must
+// answer teamNotFound (the same 404 as #240) without touching the database or
+// logging a database error, even for the team's own owner.
+func TestMalformedTeamSlugsAnswerTeamNotFoundWithoutQueryingTheDatabase(t *testing.T) {
+	app, _, _ := newSaaSApp(t, true)
+	signIn(t, app, testOwnerID)
+
+	badSlugs := []string{
+		"%00",
+		"acme%00",
+		"ACME",
+		"Acme",
+		"acme%20",
+		"%20acme",
+		"%20",
+		"-acme",
+		"acme-",
+		"acme--inc",
+	}
+
+	type key struct {
+		rt     teamRoute
+		asJSON bool
+	}
+	baselines := make(map[key]*httptest.ResponseRecorder, len(teamRoutes)*2)
+	for _, rt := range teamRoutes {
+		for _, asJSON := range []bool{true, false} {
+			missing := send(app, rt.method, fmt.Sprintf(rt.path, "no-such-team"), asJSON)
+			if missing.Code != http.StatusNotFound {
+				t.Fatalf("baseline %s %s %s = %d, want 404", kind(asJSON), rt.method, fmt.Sprintf(rt.path, "no-such-team"), missing.Code)
+			}
+			baselines[key{rt, asJSON}] = missing
+		}
+	}
+
+	// Phase 1: with a live database containing "acme", none of the malformed
+	// variants may resolve to "acme" (e.g. via TrimSpace or collation).
+	for _, slug := range badSlugs {
+		for _, rt := range teamRoutes {
+			for _, asJSON := range []bool{true, false} {
+				path := fmt.Sprintf(rt.path, slug)
+				what := fmt.Sprintf("live-db %s %s %s", kind(asJSON), rt.method, path)
+				got := send(app, rt.method, path, asJSON)
+				requireSameResponse(t, what, got, baselines[key{rt, asJSON}])
+			}
+		}
+	}
+
+	// Phase 2: drop the team tables and capture error logs. Any route that
+	// still queries the database for a malformed slug will fail with a SQL
+	// error and write an error log line (the #296 Postgres %00 log-spam vector).
+	var logBuf bytes.Buffer
+	app.Logging.Logger = logging.New(logging.Config{
+		Level:      logging.ErrorLevel,
+		Writer:     &logBuf,
+		Service:    "test",
+		EnableJSON: true,
+	})
+	if _, err := app.Data.DB.Pool.Exec("DROP TABLE team_members"); err != nil {
+		t.Fatalf("drop team_members: %v", err)
+	}
+	if _, err := app.Data.DB.Pool.Exec("DROP TABLE teams"); err != nil {
+		t.Fatalf("drop teams: %v", err)
+	}
+
+	for _, slug := range badSlugs {
+		for _, rt := range teamRoutes {
+			for _, asJSON := range []bool{true, false} {
+				path := fmt.Sprintf(rt.path, slug)
+				what := fmt.Sprintf("no-db %s %s %s", kind(asJSON), rt.method, path)
+				got := send(app, rt.method, path, asJSON)
+				requireSameResponse(t, what, got, baselines[key{rt, asJSON}])
+			}
+		}
+	}
+	if logBuf.Len() > 0 {
+		t.Fatalf("malformed team slugs queried the database and logged errors:\n%s", logBuf.String())
 	}
 }
