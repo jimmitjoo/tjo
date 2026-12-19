@@ -45,8 +45,11 @@ func New(config *APIConfig) *API {
 	}
 	api.VersionRouter = NewVersionRouter(versionConfig)
 	
-	// Setup rate limiter
-	if config.RateLimitPerMin > 0 {
+	// Setup rate limiter: the configured one, else a TokenBucket for
+	// RateLimitPerMin.
+	if config.RateLimiter != nil {
+		api.RateLimiter = config.RateLimiter
+	} else if config.RateLimitPerMin > 0 {
 		api.RateLimiter = NewTokenBucket(
 			config.RateLimitPerMin,
 			config.RateLimitPerMin,
@@ -101,13 +104,27 @@ func (api *API) setupMiddleware() {
 	// API Version
 	api.Router.Use(APIVersion(api.Config.Version))
 	
-	// Rate limiting
-	if api.RateLimiter != nil {
-		api.Router.Use(RateLimitMiddleware(api.RateLimiter, IPKeyFunc))
-	}
+	// Rate limiting, with whatever api.RateLimiter is when the request
+	// arrives. Mounting RateLimitMiddleware(api.RateLimiter, ...) here took
+	// the value of the moment, so a limiter assigned after New, as
+	// docs/extending.md shows, was never asked; with RateLimitPerMin 0 the
+	// API had no limit at all (#346). Assign it before serving.
+	api.Router.Use(api.rateLimit)
 	
 	// Content type checking
 	api.Router.Use(ContentTypeJSON)
+}
+
+// rateLimit applies api.RateLimiter, read per request; nil is no limit.
+func (api *API) rateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limiter := api.RateLimiter
+		if limiter == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		RateLimitMiddleware(limiter, IPKeyFunc)(next).ServeHTTP(w, r)
+	})
 }
 
 // Use adds middleware to the API

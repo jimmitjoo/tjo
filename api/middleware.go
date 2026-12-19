@@ -35,6 +35,11 @@ type APIConfig struct {
 	AllowedOrigins []string
 	EnableMetrics  bool
 	Debug          bool
+
+	// RateLimiter, when set, limits every request instead of the
+	// process-local TokenBucket that RateLimitPerMin builds: a limiter
+	// shared between instances, such as one backed by Redis.
+	RateLimiter RateLimiter
 }
 
 // ErrorHandler handles panics and errors in API routes
