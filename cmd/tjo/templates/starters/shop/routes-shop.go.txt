@@ -12,12 +12,33 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/scheduler"
+	"github.com/jimmitjoo/tjo/search"
+	"github.com/jimmitjoo/tjo/webhook"
 )
 
-// shopRoutes builds the shop from SHOP_* in the environment and mounts its
-// routes on mux. Checkout, orders and payments are not here yet.
+// shopRoutes builds the shop from SHOP_* and PAYMENTS_DRIVER in the
+// environment and mounts its routes on mux. Without a payment driver the
+// shop shows its catalogue and cart, and checkout answers 503.
 func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
-	cfg, err := shop.ConfigFromEnv(os.Getenv)
+	// The application's settings, which tests set without touching the
+	// process environment, then the environment.
+	getenv := func(key string) string {
+		if app.Env != nil {
+			if v, ok := app.Env(key); ok {
+				return v
+			}
+		}
+		return os.Getenv(key)
+	}
+	cfg, err := shop.ConfigFromEnv(getenv)
+	if err != nil {
+		return nil, err
+	}
+	// Before anything is built: a fake driver without DEBUG stops the
+	// application here.
+	driver, payCfg, err := shop.PaymentsFromEnv(getenv, app.Debug)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +72,13 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 		return nil, err
 	}
 
-	h := &storefront.Handlers{App: app, Shop: s}
+	if driver != nil {
+		if err := enablePayments(ctx, app, mux, s, driver); err != nil {
+			return nil, err
+		}
+	}
+
+	h := &storefront.Handlers{App: app, Shop: s, PublishableKey: payCfg.PublishableKey, AppURL: payCfg.AppURL}
 	mux.Get("/", h.Home)
 	mux.Get("/products", h.Products)
 	mux.Get("/products/{slug}", h.Product)
@@ -60,9 +87,62 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	mux.Post("/cart/update", h.UpdateCart)
 	mux.Get(storefront.MediaPath+"/*", media.ServeHTTP)
 
+	mux.Get("/checkout", h.Checkout)
+	mux.Post("/checkout", h.PlaceOrder)
+	mux.Get("/orders/{order}", h.Order)
+	// Only the pay page gets Stripe's policy.
+	mux.With(storefront.WithPayCSP).Get("/orders/{order}/pay", h.PayPage)
+	mux.Post("/orders/{order}/pay", h.Pay)
+	mux.Post("/orders/{order}/cancel", h.CancelOrder)
+	if s.PaymentDriver() == "fake" {
+		mux.Post("/orders/{order}/fake-pay", h.FakePay)
+	}
+
 	// The panel's own policy allows its inline styles; the rest of the
 	// application keeps the strict one.
 	mux.Mount(backoffice.MountPath, backoffice.Handler(panel))
 
 	return s, nil
+}
+
+// enablePayments opens checkout: the payments tables, the provider's
+// webhook at /webhooks/<driver>, and the sweep of expired orders, every
+// minute.
+func enablePayments(ctx context.Context, app *tjo.Tjo, mux *chi.Mux, s *shop.Shop, driver payments.Driver) error {
+	if err := s.EnablePayments(ctx, driver); err != nil {
+		return err
+	}
+
+	// Webhooks are stored as they arrive and applied by a job, which
+	// retries one that fails: an event for a payment not stored yet, say.
+	var opts []webhook.InboundOption
+	if app.Clock != nil {
+		opts = append(opts, webhook.WithClock(app.Clock))
+	}
+	inbound, err := webhook.NewInbound(s.DB, search.DialectForType(s.DBType), app.Background.Jobs, opts...)
+	if err != nil {
+		return err
+	}
+	if err := inbound.Migrate(ctx); err != nil {
+		return fmt.Errorf("webhook tables: %w", err)
+	}
+	hook, err := s.Payments.WebhookHandler(driver.Name(), inbound)
+	if err != nil {
+		return err
+	}
+	path := "/webhooks/" + driver.Name()
+	// Signed by the provider, not posted by a browser.
+	app.ExemptCSRF(path)
+	mux.Post(path, hook.ServeHTTP)
+
+	if app.Schedule != nil {
+		err := app.Schedule.Add("shop:sweep-orders", "* * * * *", func(ctx context.Context) error {
+			_, err := s.SweepOrders(ctx)
+			return err
+		}, scheduler.WithoutOverlapping())
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

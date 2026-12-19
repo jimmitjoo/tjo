@@ -349,9 +349,11 @@ jobs:
           fi
 
       # The shop's own walk through the running app: migrate and seed twice,
-      # then the storefront, an image variant, and a product added to the
-      # cart through the real form with its CSRF token. Its generated tests
-      # run in the build below; this is what they cannot see.
+      # then the storefront, an image variant, a product added to the cart
+      # through the real form with its CSRF token, and a checkout paid with
+      # the fake driver (which the script also checks will not start without
+      # DEBUG). Its generated tests run in the build below; this is what
+      # they cannot see.
       - name: Smoke test the shop
         if: matrix.template == 'shop'
         working-directory: ${{ runner.temp }}/demo

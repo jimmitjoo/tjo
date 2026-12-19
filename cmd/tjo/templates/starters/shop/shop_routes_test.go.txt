@@ -44,17 +44,27 @@ func requireSQLiteProject(t *testing.T) {
 }
 
 // newShopApp builds the application with its routes, in production's
-// security policy, and a test-only route that signs a user in.
+// security policy, checkout closed, and test-only routes that sign a user
+// in, read the cart and forget the session's orders.
 func newShopApp(t *testing.T) (*tjotest.App, *application) {
+	t.Helper()
+	return newShopAppWith(t, "", false)
+}
+
+// newShopAppWith is newShopApp with PAYMENTS_DRIVER set to driver, and
+// DEBUG as debug says.
+func newShopAppWith(t *testing.T, driver string, debug bool) (*tjotest.App, *application) {
 	t.Helper()
 	requireSQLiteProject(t)
 	t.Setenv("SHOP_ADMIN_USER_IDS", strconv.Itoa(testAdminID))
 	t.Setenv("SHOP_MEDIA_DIR", t.TempDir())
+	t.Setenv("PAYMENTS_DRIVER", driver)
 
 	app := tjotest.New(t, func(g *tjo.Tjo) {
 		g.Migrations = os.DirFS("migrations")
 	})
 	app.HTTP.Security = security.ProductionSecurityConfig()
+	app.Debug = debug
 
 	a := &application{
 		App:        app.Tjo,
@@ -74,6 +84,10 @@ func newShopApp(t *testing.T) (*tjotest.App, *application) {
 	})
 	app.Router().Get("/__test/cart", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(app.HTTP.Session.GetString(r.Context(), "cart")))
+	})
+	app.Router().Post("/__test/forget-orders", func(w http.ResponseWriter, r *http.Request) {
+		app.HTTP.Session.Remove(r.Context(), "shop_orders")
+		w.WriteHeader(http.StatusNoContent)
 	})
 	return app, a
 }
@@ -167,14 +181,19 @@ func TestStorefrontPagesRenderThroughTheRouter(t *testing.T) {
 	}
 }
 
-// Checkout is the next pull request; until then nothing answers there.
-func TestCheckoutIsNotRoutedYet(t *testing.T) {
-	app, _ := newShopApp(t)
-	if res := app.Get("/checkout"); res.Code != http.StatusNotFound {
-		t.Errorf("GET /checkout = %d, want 404", res.Code)
+// Without PAYMENTS_DRIVER checkout is closed: 503, and no link to it.
+func TestCheckoutIsClosedWithoutAPaymentDriver(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	app.Post("/cart/items", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}})
+	if res := app.Get("/checkout"); res.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET /checkout = %d, want 503", res.Code)
 	}
-	if res := app.Post("/checkout", url.Values{}); res.Code != http.StatusNotFound {
-		t.Errorf("POST /checkout = %d, want 404", res.Code)
+	if res := app.Post("/checkout", url.Values{}); res.Code != http.StatusServiceUnavailable {
+		t.Errorf("POST /checkout = %d, want 503", res.Code)
+	}
+	if strings.Contains(app.Get("/cart").Body.String(), `href="/checkout"`) {
+		t.Error("the cart links to a closed checkout")
 	}
 }
 

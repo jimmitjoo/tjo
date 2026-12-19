@@ -1,0 +1,358 @@
+package storefront
+
+import (
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+
+	"${APP_NAME}/shop"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/payments"
+)
+
+const (
+	// ordersKey is the session's list of the orders placed in it, which
+	// are the only orders the session may see or act on.
+	ordersKey = "shop_orders"
+	// maxSessionOrders is how many orders a session remembers; the oldest
+	// is forgotten first.
+	maxSessionOrders = 20
+	// checkoutKeyName is the session key of the checkout form's key, which
+	// makes a double submit place one order.
+	checkoutKeyName = "checkout_key"
+)
+
+// PayCSP is the policy of the pay page alone: Stripe.js and its frames,
+// which the application's own policy refuses everywhere else. Its script is
+// in /public/js/shop-pay.js, so script-src still needs no 'unsafe-inline';
+// the Payment Element sets inline styles, which style-src allows here only.
+const PayCSP = "default-src 'self'; " +
+	"script-src 'self' https://js.stripe.com https://*.js.stripe.com; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: https:; " +
+	"font-src 'self' data:; " +
+	"frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com; " +
+	"connect-src 'self' https://api.stripe.com; " +
+	"form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+
+// WithPayCSP gives next the pay page's policy.
+func WithPayCSP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", PayCSP)
+		next.ServeHTTP(w, r)
+	})
+}
+
+type checkoutPage struct {
+	Lines      []cartLine
+	VAT, Gross string
+	Rates      []rateLine
+	Key        string
+}
+
+type orderLineView struct {
+	Name, Variant, UnitPrice, Total string
+	Quantity                        int64
+}
+
+type orderPage struct {
+	ID, Status, Email, Total, VAT string
+	Lines                         []orderLineView
+	Pending, Paid, Cancelled      bool
+	Review                        bool
+	Error                         string
+}
+
+type payPage struct {
+	ID, Total string
+	// Uncertain is a payment the provider has not clearly created: the
+	// page offers to try again, which sends the same request.
+	Uncertain bool
+	// Stripe, or the fake driver's button.
+	Driver         string
+	ClientSecret   string
+	PublishableKey string
+	ReturnURL      string
+}
+
+// Checkout shows what the order will be and asks for an email address.
+func (h *Handlers) Checkout(w http.ResponseWriter, r *http.Request) {
+	if h.Shop.PaymentDriver() == "" {
+		http.Error(w, "Checkout is not open.", http.StatusServiceUnavailable)
+		return
+	}
+	priced, err := h.Shop.PriceCart(r.Context(), h.cart(r))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	if priced.Empty() || len(priced.Removed) > 0 {
+		http.Redirect(w, r, "/cart", http.StatusSeeOther)
+		return
+	}
+	key := h.App.HTTP.Session.GetString(r.Context(), checkoutKeyName)
+	if key == "" {
+		key = shop.NewCheckoutKey()
+		h.App.HTTP.Session.Put(r.Context(), checkoutKeyName, key)
+	}
+	data := checkoutPage{
+		VAT:   h.Shop.Format(priced.Breakdown.VAT),
+		Gross: h.Shop.Format(priced.Breakdown.Gross),
+		Key:   key,
+	}
+	for _, line := range priced.Lines {
+		data.Lines = append(data.Lines, cartLine{
+			Name:      line.Product.Name,
+			Variant:   line.Variant.Name,
+			UnitPrice: h.Shop.Format(line.UnitPrice),
+			Total:     h.Shop.Format(line.Total),
+			Quantity:  line.Quantity,
+		})
+	}
+	for _, rate := range priced.Breakdown.Rates {
+		data.Rates = append(data.Rates, rateLine{Percent: percent(rate.Rate), VAT: h.Shop.Format(rate.VAT)})
+	}
+	if err := h.App.HTTP.Render.Page(w, r, "shop/checkout", data); err != nil {
+		h.App.Logging.Logger.Error("render shop/checkout", map[string]any{"error": err.Error()})
+		h.App.Error500(w, r)
+	}
+}
+
+// PlaceOrder places the order the cart is, priced by the server, and starts
+// its payment. Only the email and the form's key are read from the form.
+func (h *Handlers) PlaceOrder(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if h.Shop.PaymentDriver() == "" {
+		http.Error(w, "Checkout is not open.", http.StatusServiceUnavailable)
+		return
+	}
+	key := h.App.HTTP.Session.GetString(ctx, checkoutKeyName)
+	if key == "" || r.PostFormValue("checkout_key") != key {
+		// A form from before the last order, or another tab: show the
+		// checkout as it is now.
+		http.Redirect(w, r, "/checkout", http.StatusSeeOther)
+		return
+	}
+	o, err := h.Shop.PlaceOrder(ctx, h.cart(r), r.PostFormValue("email"), key)
+	switch {
+	case errors.Is(err, shop.ErrEmail):
+		h.App.HTTP.Session.Put(ctx, "error", "Enter the email address the receipt goes to.")
+		http.Redirect(w, r, "/checkout", http.StatusSeeOther)
+		return
+	case errors.Is(err, shop.ErrEmptyCart), errors.Is(err, shop.ErrCartChanged), errors.Is(err, shop.ErrOutOfStock):
+		h.App.HTTP.Session.Put(ctx, "error", "Your cart changed: some items are no longer for sale or in stock. Check it and try again.")
+		http.Redirect(w, r, "/cart", http.StatusSeeOther)
+		return
+	case err != nil:
+		h.fail(w, r, err)
+		return
+	}
+
+	h.remember(r, o.PublicID)
+	h.App.HTTP.Session.Put(ctx, checkoutKeyName, shop.NewCheckoutKey())
+	h.App.HTTP.Session.Remove(ctx, cartKey)
+	h.startPayment(w, r, o.PublicID)
+}
+
+// Pay retries starting an order's payment after an unclear answer from the
+// provider. It sends the same request again, so it cannot pay twice.
+func (h *Handlers) Pay(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	h.startPayment(w, r, o.PublicID)
+}
+
+func (h *Handlers) startPayment(w http.ResponseWriter, r *http.Request, pid string) {
+	_, err := h.Shop.StartPayment(r.Context(), pid)
+	switch {
+	case errors.Is(err, shop.ErrPaymentRefused):
+		h.App.HTTP.Session.Put(r.Context(), "error", "The payment could not be started, so the order was cancelled.")
+		http.Redirect(w, r, "/orders/"+pid, http.StatusSeeOther)
+		return
+	case errors.Is(err, shop.ErrOrderExpired):
+		h.App.HTTP.Session.Put(r.Context(), "error", "The order expired before it was paid, so it was cancelled. Nothing was charged.")
+		http.Redirect(w, r, "/orders/"+pid, http.StatusSeeOther)
+		return
+	case errors.Is(err, shop.ErrCheckoutClosed):
+		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
+		return
+	case err != nil && !errors.Is(err, shop.ErrPaymentUncertain):
+		h.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/orders/"+pid+"/pay", http.StatusSeeOther)
+}
+
+// PayPage shows the payment form. It reads only the shop's own records: a
+// page view never calls the provider, so reloading it cannot create or
+// change a payment.
+func (h *Handlers) PayPage(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	if o.Status != shop.OrderPending {
+		http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
+		return
+	}
+	if h.Shop.Payments == nil {
+		// Checkout was closed (PAYMENTS_DRIVER emptied) after the order.
+		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
+		return
+	}
+	data := payPage{ID: o.PublicID, Total: h.Shop.Format(o.Money(o.TotalMinor)), Uncertain: o.PaymentIntentID == ""}
+	if o.PaymentIntentID != "" {
+		in, err := h.Shop.Payments.GetIntent(r.Context(), o.PaymentIntentID)
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		data.Driver = in.Provider
+		if in.Provider == "stripe" {
+			data.ClientSecret = in.ClientSecret
+			data.PublishableKey = h.PublishableKey
+			data.ReturnURL = h.AppURL + "/orders/" + o.PublicID
+		}
+	}
+	if err := h.App.HTTP.Render.Page(w, r, "shop/pay", data); err != nil {
+		h.App.Logging.Logger.Error("render shop/pay", map[string]any{"error": err.Error()})
+		h.App.Error500(w, r)
+	}
+}
+
+// Order shows an order as the shop knows it. Like the pay page it never
+// asks the provider: webhooks, and the sweep for those that do not come,
+// keep the order up to date.
+func (h *Handlers) Order(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	h.renderOrder(w, r, o, http.StatusOK, "")
+}
+
+// CancelOrder cancels a pending order, once the provider confirms its
+// payment is cancelled. 409 when it will not: the payment may still go
+// through, so the order and its stock are kept.
+func (h *Handlers) CancelOrder(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	err := h.Shop.CancelOrder(r.Context(), o.PublicID)
+	var msg string
+	switch {
+	case err == nil:
+		http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
+		return
+	case errors.Is(err, shop.ErrPaymentInFlight):
+		msg = "The payment is still being processed, so the order cannot be cancelled now. Try again in a few minutes."
+	case errors.Is(err, shop.ErrAlreadyPaid), errors.Is(err, shop.ErrOrderState):
+		msg = "The order is paid, so it cannot be cancelled here. Contact us for a refund."
+	default:
+		h.fail(w, r, err)
+		return
+	}
+	if o, err = h.Shop.OrderByPublicID(r.Context(), o.PublicID); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	h.renderOrder(w, r, o, http.StatusConflict, msg)
+}
+
+// FakePay pays an order with the fake driver, as a customer would at the
+// provider. It is routed only when PAYMENTS_DRIVER is fake, which needs
+// DEBUG.
+func (h *Handlers) FakePay(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	if o.Status == shop.OrderPending && o.PaymentIntentID != "" {
+		if _, err := h.Shop.Payments.Confirm(r.Context(), o.PaymentIntentID, payments.ConfirmRequest{}); err != nil {
+			h.fail(w, r, err)
+			return
+		}
+	}
+	http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
+}
+
+func (h *Handlers) renderOrder(w http.ResponseWriter, r *http.Request, o *shop.Order, status int, msg string) {
+	lines, err := h.Shop.OrderLines(r.Context(), o.ID)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	data := orderPage{
+		ID:        o.PublicID,
+		Status:    string(o.Status),
+		Email:     o.Email,
+		Total:     h.Shop.Format(o.Money(o.TotalMinor)),
+		VAT:       h.Shop.Format(o.Money(o.VATMinor)),
+		Pending:   o.Status == shop.OrderPending,
+		Paid:      o.Status == shop.OrderPaid || o.Status == shop.OrderFulfilled,
+		Cancelled: o.Status == shop.OrderCancelled,
+		Review:    o.Status == shop.OrderNeedsReview,
+		Error:     msg,
+	}
+	for _, l := range lines {
+		data.Lines = append(data.Lines, orderLineView{
+			Name:      l.ProductName,
+			Variant:   l.VariantName,
+			UnitPrice: h.Shop.Format(o.Money(l.UnitPriceMinor)),
+			Total:     h.Shop.Format(o.Money(l.TotalMinor)),
+			Quantity:  l.Quantity,
+		})
+	}
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+	}
+	if err := h.App.HTTP.Render.Page(w, r, "shop/order", data); err != nil {
+		h.App.Logging.Logger.Error("render shop/order", map[string]any{"error": err.Error()})
+		if status == http.StatusOK {
+			h.App.Error500(w, r)
+		}
+	}
+}
+
+// owned returns the order in the URL if it was placed in this session, and
+// answers 404 otherwise: an order's id is not a password, and a session that
+// did not place it learns nothing, not even that it exists.
+func (h *Handlers) owned(w http.ResponseWriter, r *http.Request) (*shop.Order, bool) {
+	pid := chi.URLParam(r, "order")
+	if pid == "" || !slices.Contains(h.orders(r), pid) {
+		h.App.Error404(w, r)
+		return nil, false
+	}
+	o, err := h.Shop.OrderByPublicID(r.Context(), pid)
+	if errors.Is(err, shop.ErrNotFound) {
+		h.App.Error404(w, r)
+		return nil, false
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return nil, false
+	}
+	return o, true
+}
+
+func (h *Handlers) orders(r *http.Request) []string {
+	return strings.Fields(h.App.HTTP.Session.GetString(r.Context(), ordersKey))
+}
+
+func (h *Handlers) remember(r *http.Request, pid string) {
+	list := slices.DeleteFunc(h.orders(r), func(s string) bool { return s == pid })
+	list = append(list, pid)
+	if len(list) > maxSessionOrders {
+		list = list[len(list)-maxSessionOrders:]
+	}
+	// A new order changes what the session may do: a new token, as at
+	// sign in.
+	_ = h.App.HTTP.Session.RenewToken(r.Context())
+	h.App.HTTP.Session.Put(r.Context(), ordersKey, strings.Join(list, " "))
+}

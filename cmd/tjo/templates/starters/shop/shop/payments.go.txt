@@ -1,0 +1,147 @@
+package shop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"strings"
+
+	"github.com/jimmitjoo/tjo/payments"
+)
+
+// PaymentsConfig is how the shop takes payments, read from the environment
+// by PaymentsFromEnv.
+type PaymentsConfig struct {
+	// Driver is PAYMENTS_DRIVER: "" (checkout closed), "stripe" or "fake".
+	Driver string
+	// PublishableKey is STRIPE_PUBLISHABLE_KEY, for the pay page.
+	PublishableKey string
+	// AppURL is APP_URL.
+	AppURL string
+}
+
+// PaymentsFromEnv builds the payment driver PAYMENTS_DRIVER names, or nil
+// when it is empty: the shop then shows the cart, and checkout answers 503.
+//
+// It fails closed. Stripe needs all three of its keys. The fake driver,
+// which marks any order paid on a button press, is refused unless debug is
+// true: a fake that reached production would give the goods away.
+func PaymentsFromEnv(getenv func(string) string, debug bool) (payments.Driver, PaymentsConfig, error) {
+	cfg := PaymentsConfig{Driver: strings.ToLower(strings.TrimSpace(getenv("PAYMENTS_DRIVER")))}
+	switch cfg.Driver {
+	case "":
+		return nil, cfg, nil
+	case "fake":
+		if !debug {
+			return nil, cfg, errors.New("shop: PAYMENTS_DRIVER=fake is for development and needs DEBUG=true; it would mark every order paid without taking any money")
+		}
+		return payments.NewFakeDriver(), cfg, nil
+	case "stripe":
+		appURL, err := checkAppURL(getenv("APP_URL"), debug)
+		if err != nil {
+			return nil, cfg, err
+		}
+		cfg.AppURL = appURL
+		secret := strings.TrimSpace(getenv("STRIPE_SECRET_KEY"))
+		webhookSecret := strings.TrimSpace(getenv("STRIPE_WEBHOOK_SECRET"))
+		cfg.PublishableKey = strings.TrimSpace(getenv("STRIPE_PUBLISHABLE_KEY"))
+		if secret == "" || webhookSecret == "" || cfg.PublishableKey == "" {
+			return nil, cfg, errors.New("shop: PAYMENTS_DRIVER=stripe needs STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET and STRIPE_PUBLISHABLE_KEY")
+		}
+		d, err := payments.NewStripeDriver(secret, payments.WithStripeWebhookSecrets(webhookSecret))
+		if err != nil {
+			return nil, cfg, fmt.Errorf("shop: stripe: %w", err)
+		}
+		return d, cfg, nil
+	default:
+		return nil, cfg, fmt.Errorf("shop: PAYMENTS_DRIVER %q is not one this shop knows: use stripe, or fake with DEBUG=true", cfg.Driver)
+	}
+}
+
+// checkAppURL is APP_URL for Stripe, which sends the customer back to it
+// after 3-D Secure, as the base of the order page's address: an absolute
+// http(s) URL with a host and at most a path, https unless debug is true.
+// It is returned without a trailing slash.
+func checkAppURL(raw string, debug bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Opaque != "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=stripe needs APP_URL, the shop's absolute address (https://...), for Stripe to send customers back to; it is %q", raw)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", fmt.Errorf("shop: APP_URL is the base of the order pages' addresses: a scheme, a host and at most a path, no user, query or fragment; it is %q", raw)
+	}
+	if u.Scheme != "https" && !debug {
+		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=stripe needs an https APP_URL outside development (DEBUG=true); it is %q", raw)
+	}
+	return strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/"), nil
+}
+
+// EnablePayments opens checkout with driver: it builds the payments Manager,
+// creates its tables when they are missing, and has every payment event
+// move the order it belongs to.
+func (s *Shop) EnablePayments(ctx context.Context, driver payments.Driver) error {
+	if driver == nil {
+		return errors.New("shop: no payment driver")
+	}
+	mgr, err := payments.NewManager(s.DB, s.jobsDialect,
+		payments.WithClock(s.now),
+		payments.WithOnEvent(s.onPaymentEvent),
+	)
+	if err != nil {
+		return err
+	}
+	if err := mgr.Migrate(ctx); err != nil {
+		return fmt.Errorf("shop: payment tables: %w", err)
+	}
+	if err := mgr.RegisterDriver(driver); err != nil {
+		return err
+	}
+	s.Payments = mgr
+	s.driver = driver.Name()
+	s.payDriver = driver
+	return nil
+}
+
+// PaymentDriver is the name of the driver new orders are paid with, or ""
+// when checkout is closed.
+func (s *Shop) PaymentDriver() string { return s.driver }
+
+// Driver is the payment driver itself, or nil when checkout is closed.
+func (s *Shop) Driver() payments.Driver { return s.payDriver }
+
+// onPaymentEvent applies a payment event, from a webhook, a sync or a call
+// of our own, to its order. It cannot return an error to the Manager, so a
+// failure is logged at error level, and the event is not delivered again.
+// What picks it up depends on the order: a pending order is synced by the
+// expiry sweep once past its hold; a refund is applied again by the next
+// click on Refund. A success for a cancelled order is not picked up by
+// anything: the log line is the alarm, and the payment is in the provider's
+// dashboard.
+func (s *Shop) onPaymentEvent(ctx context.Context, ev payments.Event) {
+	in := ev.Intent
+	if in == nil && ev.Refund != nil && s.Payments != nil {
+		got, err := s.Payments.GetIntent(ctx, ev.Refund.IntentID)
+		if err != nil {
+			slog.ErrorContext(ctx, "shop: payment event without its intent", "refund", ev.Refund.ID, "error", err)
+			return
+		}
+		in = got
+	}
+	if in == nil {
+		return
+	}
+	if err := s.ApplyIntent(context.WithoutCancel(ctx), in); err != nil {
+		slog.ErrorContext(ctx, "shop: applying a payment to its order", "intent", in.ID, "reference", in.Reference, "error", err)
+	}
+}
+
+// permanent reports a provider error that says the request was refused for
+// good (a 4xx other than 408, 409 and 429), as opposed to a timeout, a 5xx or
+// a lost connection, after which the request may or may not have happened.
+func permanent(err error) bool {
+	var p interface{ Permanent() bool }
+	return errors.As(err, &p) && p.Permanent()
+}

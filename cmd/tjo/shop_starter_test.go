@@ -141,24 +141,25 @@ func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
 	}
 }
 
-// The checkout is the next pull request. Nothing may route to a half-built
-// one in the meantime.
-func TestShopStarterHasNoCheckoutYet(t *testing.T) {
-	err := fs.WalkDir(templateFS, "templates/starters/shop", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || strings.HasSuffix(p, "_test.go.txt") {
-			return err
-		}
-		data, err := templateFS.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(string(data), `"/checkout`) || strings.Contains(string(data), `action="/checkout`) {
-			t.Errorf("%s refers to a /checkout route", p)
-		}
-		return nil
-	})
+// The pay page's script is a file of the shop's own, which the pay page's
+// policy and the production policy both allow: no secret key, and nothing
+// inline, reaches the browser.
+func TestShopPayScriptIsAFileWithoutSecrets(t *testing.T) {
+	js, err := templateFS.ReadFile("templates/starters/shop/public/js/shop-pay.js")
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, bad := range []string{"sk_", "whsec_", "eval(", "innerHTML"} {
+		if strings.Contains(string(js), bad) {
+			t.Errorf("shop-pay.js contains %q", bad)
+		}
+	}
+	view, err := templateFS.ReadFile("templates/starters/shop/views/shop/pay.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(view), `<script src="/public/js/shop-pay.js" defer></script>`) {
+		t.Error("pay.html does not load shop-pay.js")
 	}
 }
 
@@ -461,6 +462,23 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestAddToCartChecksSaleAndStock",
 				"--- PASS: TestSearchShowsOnlyPublishedProducts",
 				"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
+				"--- PASS: TestPlaceOrderPricesFromTheDatabaseAndHoldsStock",
+				"--- PASS: TestAnUnclearCreateNeverMakesASecondPayment",
+				"--- PASS: TestASuccessDeliveredTwicePaysOnce",
+				"--- PASS: TestALateSuccessRevivesACancelledOrderOrSendsItToReview",
+				"--- PASS: TestAPaymentThatDoesNotMatchTheOrderGoesToReview",
+				"--- PASS: TestCancelWaitsForTheProviderToConfirm",
+				"--- PASS: TestTheSweepSyncsCancelsAndRenews",
+				"--- PASS: TestARefundIsMadeOnceAndRefundsTheOrder",
+				"--- PASS: TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached",
+				"--- PASS: TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe",
+				"--- PASS: TestStripeAFailedRefundLeavesTheOrderRefundable",
+				"--- PASS: TestStripeARefusedRefundCanBeTriedAgain",
+				"--- PASS: TestStripeARefusedCancelKeepsTheHoldUntilStripeLetsGo",
+				"--- PASS: TestStripeTheLastUnitSellsOnce",
+				"--- PASS: TestStripeACancelInTheSameSecondAsTheLastWriteIsNotLost",
+				"--- PASS: TestStripeARefundThatFailsAfterSucceedingSendsTheOrderToReview",
+				"--- PASS: TestStripeASlowCreateRacingACancel",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

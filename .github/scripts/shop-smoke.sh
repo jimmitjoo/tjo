@@ -3,9 +3,11 @@
 #
 # Usage: shop-smoke.sh <app binary> [port]
 # Without a port it takes a free one. Run it from the project directory. It migrates and seeds twice (the second
-# run of each has nothing to do and must still succeed), starts the app,
-# walks the storefront, adds a product to the cart through the real form
-# (CSRF token from the page, cookies in a jar) and reads the cart back.
+# run of each has nothing to do and must still succeed), checks that the fake
+# payment driver refuses to start without DEBUG, starts the app with it and
+# DEBUG=true, walks the storefront, adds a product to the cart through the
+# real form (CSRF token from the page, cookies in a jar), and checks out:
+# the order is placed, paid with the fake driver, and shown as paid.
 set -euo pipefail
 
 bin=$1
@@ -24,7 +26,15 @@ second=$("$bin" seed)
 echo "$second"
 grep -q '0 products and 0 variants created' <<<"$second" || fail "the second seed created something: $second"
 
-PORT=$port "$bin" >"$log" 2>&1 &
+# The fake driver marks orders paid at a button press: without DEBUG the
+# app must refuse to start with it.
+if DEBUG=false PAYMENTS_DRIVER=fake PORT=$port timeout 30 "$bin" >"$work/nodebug.log" 2>&1; then
+  fail "the app started with PAYMENTS_DRIVER=fake and DEBUG=false"
+fi
+grep -q 'DEBUG' "$work/nodebug.log" || { cat "$work/nodebug.log"; fail "the refusal does not name DEBUG"; }
+echo "PAYMENTS_DRIVER=fake without DEBUG: refused"
+
+DEBUG=true PAYMENTS_DRIVER=fake PORT=$port "$bin" >"$log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
@@ -85,8 +95,39 @@ admin=$(curl -s -o /dev/null -w '%{http_code}' "$base/admin/")
 [ "$admin" = 404 ] || fail "the admin panel answered $admin to an anonymous visitor"
 slash=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$base/admin")
 [ "$slash" = "301 $base/admin/" ] || fail "/admin answered $slash, want 301 to /admin/"
-checkout=$(curl -s -o /dev/null -w '%{http_code}' "$base/checkout")
-[ "$checkout" = 404 ] || fail "/checkout answered $checkout; checkout is not built yet"
+
+# Checkout. The posted total is ignored: the order is priced by the server.
+get /checkout 'Place order and pay'
+grep -qF '458,00' "$work/page.html" || fail "the checkout does not total 2 x 229,00"
+token=$(grep -o 'name="csrf_token" value="[^"]*"' "$work/page.html" | head -1 | cut -d'"' -f4)
+key=$(grep -o 'name="checkout_key" value="[^"]*"' "$work/page.html" | head -1 | cut -d'"' -f4)
+[ -n "$key" ] || fail "no checkout key on the checkout page"
+csp=$(curl -s -D - -o /dev/null -c "$jar" -b "$jar" "$base/checkout" | tr -d '\r' | grep -i '^content-security-policy:' || true)
+grep -qi 'stripe' <<<"$csp" && fail "the checkout page allows Stripe: $csp"
+loc=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" -b "$jar" \
+  --data-urlencode "csrf_token=$token" --data-urlencode "checkout_key=$key" \
+  --data-urlencode "email=smoke@example.com" --data-urlencode "total_minor=1" "$base/checkout")
+echo "POST /checkout -> $loc"
+order=$(grep -oE '/orders/[0-9a-f]{32}/pay$' <<<"$loc" | cut -d/ -f3 || true)
+[ -n "$order" ] && [ "${loc%% *}" = 303 ] || fail "placing the order returned $loc"
+
+get "/orders/$order/pay" "/orders/$order/fake-pay"
+token=$(grep -o 'name="csrf_token" value="[^"]*"' "$work/page.html" | head -1 | cut -d'"' -f4)
+csp=$(curl -s -D - -o /dev/null -c "$jar" -b "$jar" "$base/orders/$order/pay" | tr -d '\r' | grep -i '^content-security-policy:' || true)
+grep -qF 'https://js.stripe.com' <<<"$csp" || fail "the pay page does not get Stripe's policy: $csp"
+
+other=$(curl -s -o /dev/null -w '%{http_code}' "$base/orders/$order")
+[ "$other" = 404 ] || fail "another session saw the order: $other"
+forged=$(curl -s -o /dev/null -w '%{http_code}' --data '{"provider_intent_id":"x","status":"succeeded"}' "$base/webhooks/fake")
+case "$forged" in 2*) fail "an unsigned webhook was accepted: $forged" ;; esac
+
+paid=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" -b "$jar" \
+  --data-urlencode "csrf_token=$token" "$base/orders/$order/fake-pay")
+echo "POST /orders/$order/fake-pay -> $paid"
+[ "$paid" = "303 $base/orders/$order" ] || fail "paying returned $paid"
+get "/orders/$order" 'Paid. Thank you'
+grep -qF '458,00' "$work/page.html" || fail "the order does not total 2 x 229,00"
+get /cart 'Your cart is empty'
 
 kill "$pid"
 wait "$pid" 2>/dev/null || true

@@ -1,5 +1,5 @@
 // Package storefront is the shop's public side: the catalogue, search,
-// product pages, the cart and the product images.
+// product pages, the cart, checkout, orders and the product images.
 package storefront
 
 import (
@@ -30,6 +30,11 @@ const MediaPath = "/media"
 type Handlers struct {
 	App  *tjo.Tjo
 	Shop *shop.Shop
+	// PublishableKey is Stripe's publishable key, for the pay page.
+	PublishableKey string
+	// AppURL is the shop's absolute address, which Stripe sends the
+	// customer back to.
+	AppURL string
 }
 
 type productCard struct {
@@ -78,6 +83,8 @@ type cartPage struct {
 	Removed     int
 	MaxQuantity int
 	Empty       bool
+	// CheckoutOpen is whether a payment driver is configured.
+	CheckoutOpen bool
 }
 
 // Home lists the newest products.
@@ -208,6 +215,8 @@ func (h *Handlers) Cart(w http.ResponseWriter, r *http.Request) {
 		Removed:     len(priced.Removed),
 		MaxQuantity: shop.MaxQuantity,
 		Empty:       priced.Empty(),
+
+		CheckoutOpen: h.Shop.PaymentDriver() != "",
 	}
 	for _, line := range priced.Lines {
 		data.Lines = append(data.Lines, cartLine{
@@ -224,10 +233,7 @@ func (h *Handlers) Cart(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	for _, rate := range priced.Breakdown.Rates {
-		data.Rates = append(data.Rates, rateLine{
-			Percent: strconv.FormatFloat(float64(rate.Rate)/100, 'f', -1, 64) + " %",
-			VAT:     h.Shop.Format(rate.VAT),
-		})
+		data.Rates = append(data.Rates, rateLine{Percent: percent(rate.Rate), VAT: h.Shop.Format(rate.VAT)})
 	}
 
 	if err := h.App.HTTP.Render.Page(w, r, "shop/cart", data); err != nil {
@@ -370,6 +376,11 @@ func imageURL(key, variant string) string {
 		}
 	}
 	return ""
+}
+
+// percent writes a VAT rate in basis points as a percentage.
+func percent(basisPoints int64) string {
+	return strconv.FormatFloat(float64(basisPoints)/100, 'f', -1, 64) + " %"
 }
 
 func srcset(key string) string {

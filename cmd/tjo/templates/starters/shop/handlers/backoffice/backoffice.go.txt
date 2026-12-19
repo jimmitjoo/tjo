@@ -1,5 +1,6 @@
-// Package backoffice is the shop's admin panel: products, variants, stock
-// and the search index, at /admin, for the users in SHOP_ADMIN_USER_IDS.
+// Package backoffice is the shop's admin panel: products, variants, stock,
+// the search index and orders, at /admin, for the users in
+// SHOP_ADMIN_USER_IDS.
 package backoffice
 
 import (
@@ -7,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html/template"
 	"mime/multipart"
@@ -129,10 +131,26 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			Name:        "variants",
 			ListColumns: []string{"id", "sku", "name", "product_id", "price_minor", "active"},
 		},
+		// Orders change only through the shop, which keeps their stock and
+		// payments in step: here they are read, and moved from the Order
+		// actions page.
+		admin.Resource{
+			Model:       shop.Order{},
+			Table:       "orders",
+			ReadOnly:    true,
+			ListColumns: []string{"id", "public_id", "status", "email", "total_minor", "created_at"},
+			HasMany: []admin.HasMany{{
+				Title:      "Lines",
+				Table:      "order_lines",
+				ForeignKey: "order_id",
+				Columns:    []string{"sku", "product_name", "variant_name", "quantity", "unit_price_minor", "total_minor"},
+			}},
+		},
 	)
 	panel.AddPage(
 		admin.Page{Path: "stock", Title: "Stock", Body: stockBody(s), Post: stockPost(s)},
 		admin.Page{Path: "search", Title: "Search index", Body: searchBody(), Post: searchPost(s)},
+		admin.Page{Path: "order-actions", Title: "Order actions", Body: ordersBody(s), Post: ordersPost(s)},
 	)
 	if err := panel.Err(); err != nil {
 		return nil, err
@@ -312,5 +330,117 @@ func searchPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 			return "", err
 		}
 		return MountPath + "/p/search?msg=" + url.QueryEscape(fmt.Sprintf("Indexed %d published products.", n)), nil
+	}
+}
+
+var ordersTemplate = template.Must(template.New("orders").Parse(`
+{{if .Message}}<p>{{.Message}}</p>{{end}}
+<p>Fulfil a paid order once it is sent. Cancel a pending order its customer
+will not pay: the payment is cancelled at the provider first, and the order
+is kept while the provider still processes it. Refund repays the order in
+full; a second click finds the first refund. The order is refunded once the
+provider has made the refund; a refund the provider refuses or fails can be
+tried again.</p>
+<table>
+<thead><tr><th>Order</th><th>Status</th><th>Email</th><th>Total</th><th>Placed</th><th></th></tr></thead>
+<tbody>
+{{range .Orders}}<tr>
+<td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .RefundPending}}, refund pending{{end}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td><td>{{.Email}}</td>
+<td>{{.Total}}</td><td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
+<td>{{range .Actions}}<form method="post" action="{{$.Action}}">{{$.CSRF}}<input type="hidden" name="order" value="{{.Order}}">
+<input type="hidden" name="do" value="{{.Do}}"><button type="submit">{{.Label}}</button></form>{{end}}</td>
+</tr>{{else}}<tr><td colspan="6">No orders yet.</td></tr>{{end}}
+</tbody>
+</table>`))
+
+// ordersLimit bounds the order actions page to the newest orders; the
+// orders resource lists them all.
+const ordersLimit = 100
+
+type orderAction struct{ Order, Do, Label string }
+
+type orderRow struct {
+	*shop.Order
+	Total string
+	// RefundPending is a refund the provider has not finished: the order
+	// keeps its status until it succeeds, and can be refunded again if it
+	// fails.
+	RefundPending bool
+	Actions       []orderAction
+}
+
+func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
+	return func(ctx admin.Context) (admin.Content, error) {
+		orders, err := s.RecentOrders(ctx, ordersLimit)
+		if err != nil {
+			return "", err
+		}
+		rows := make([]orderRow, 0, len(orders))
+		for _, o := range orders {
+			row := orderRow{Order: o, Total: s.Format(o.Money(o.TotalMinor))}
+			act := func(do, label string) {
+				row.Actions = append(row.Actions, orderAction{Order: o.PublicID, Do: do, Label: label})
+			}
+			refund, err := s.RefundState(ctx, o)
+			if err != nil {
+				return "", err
+			}
+			row.RefundPending = refund == shop.RefundPending
+			switch o.Status {
+			case shop.OrderPending:
+				act("cancel", "Cancel")
+			case shop.OrderPaid:
+				act("fulfil", "Mark sent")
+			}
+			switch o.Status {
+			case shop.OrderPaid, shop.OrderFulfilled, shop.OrderNeedsReview:
+				if !row.RefundPending {
+					act("refund", "Refund")
+				}
+			}
+			rows = append(rows, row)
+		}
+		var buf bytes.Buffer
+		err = ordersTemplate.Execute(&buf, map[string]any{
+			"Orders":  rows,
+			"Mount":   MountPath,
+			"Action":  MountPath + "/p/order-actions",
+			"CSRF":    template.HTML(admin.CSRFField(ctx)),
+			"Message": ctx.Request.URL.Query().Get("msg"),
+		})
+		return admin.Content(buf.String()), err
+	}
+}
+
+func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
+	return func(ctx admin.Context) (string, error) {
+		back := func(msg string) string {
+			return MountPath + "/p/order-actions?msg=" + url.QueryEscape(msg)
+		}
+		pid := ctx.Request.PostFormValue("order")
+		var err error
+		switch ctx.Request.PostFormValue("do") {
+		case "fulfil":
+			err = s.FulfilOrder(ctx, pid)
+		case "cancel":
+			err = s.CancelOrder(ctx, pid)
+		case "refund":
+			err = s.RefundOrder(ctx, pid)
+		default:
+			return back("Choose an action."), nil
+		}
+		switch {
+		case err == nil:
+			return back("Done."), nil
+		case errors.Is(err, shop.ErrNotFound):
+			return back("No such order."), nil
+		case errors.Is(err, shop.ErrOrderState):
+			return back("The order's status does not allow that."), nil
+		case errors.Is(err, shop.ErrPaymentInFlight):
+			return back("The provider is still processing the payment, so the order is kept. Try again later."), nil
+		case errors.Is(err, shop.ErrAlreadyPaid):
+			return back("The payment went through: the order is paid."), nil
+		}
+		return back("The provider did not confirm it: " + err.Error()), nil
 	}
 }

@@ -1,0 +1,46 @@
+{{define "browserTitle"}}Your order{{end}}
+
+{{define "css"}}{{template "shop-css" .}}{{end}}
+
+{{define "pageContent"}}
+{{template "shop-header" .}}
+<main class="shop-main">
+    <h1>Your order</h1>
+    {{with .Data}}
+    {{if .Error}}<p class="shop-warning" role="alert">{{.Error}}</p>{{end}}
+    <p class="shop-order-status">
+        {{if .Paid}}Paid. Thank you: a receipt goes to {{.Email}}.
+        {{else if .Pending}}Waiting for the payment. If you have paid, it is confirmed in a moment: <a href="/orders/{{.ID}}">reload this page</a>.
+        {{else if .Cancelled}}Cancelled. Nothing was charged.
+        {{else if .Review}}Paid, and we are checking the payment. We will be in touch at {{.Email}}.
+        {{else}}{{.Status}}.{{end}}
+    </p>
+    <table class="shop-cart">
+        <thead>
+            <tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">Quantity</th><th scope="col">Total</th></tr>
+        </thead>
+        <tbody>
+            {{range .Lines}}
+            <tr>
+                <td>{{.Name}} <span class="shop-cart-variant">{{.Variant}}</span></td>
+                <td>{{.UnitPrice}}</td>
+                <td>{{.Quantity}}</td>
+                <td>{{.Total}}</td>
+            </tr>
+            {{end}}
+        </tbody>
+        <tfoot>
+            <tr><th scope="row" colspan="3">Total including VAT</th><td>{{.Total}}</td></tr>
+            <tr class="shop-vat"><th scope="row" colspan="3">Of which VAT</th><td>{{.VAT}}</td></tr>
+        </tfoot>
+    </table>
+    {{if .Pending}}
+    <p><a href="/orders/{{.ID}}/pay">Pay for the order</a></p>
+    <form method="post" action="/orders/{{.ID}}/cancel">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <button type="submit">Cancel the order</button>
+    </form>
+    {{end}}
+    {{end}}
+</main>
+{{end}}

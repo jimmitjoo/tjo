@@ -22,8 +22,35 @@ major version is 0, breaking changes may land in a minor release.
   a demo catalogue and can be run again. The generated `shop` package's
   tests run on SQLite, and on PostgreSQL, MySQL or MariaDB with
   `SHOP_TEST_DSN`. The CI scaffold job builds, tests and smoke-tests the
-  starter. Checkout, orders and payments come next; see
-  docs/shop.md.
+  starter.
+- **Shop starter, part two (#177)**: checkout, orders and payments. An
+  order is priced by the server and holds its stock for 30 minutes in the
+  same transaction; its pages answer only the session that placed it. It is
+  paid with Stripe (`PAYMENTS_DRIVER=stripe`, which needs an absolute,
+  https `APP_URL` with at most a path) or, with `DEBUG=true` only, a fake driver. A payment is
+  created under a stable idempotency key claimed on the order first, so an
+  unclear answer from the provider is retried as the same request, and only
+  while the order holds its stock; an order whose payment was never
+  attached, and so never shown, is cancelled when its hold expires without
+  asking the provider; that cancel is judged by its status change, which
+  locks the order before its payment is checked, so it holds on MySQL and
+  MariaDB, where an UPDATE writing the values a row already has reports no
+  row. Webhooks at `/webhooks/<driver>` move orders through
+  a compare-and-set state machine: a success delivered twice pays once, a
+  payment that does not match the order goes to `needs_review`, and a
+  success after a cancel revives the order or sends it to review.
+  Cancelling waits for the provider to confirm (409 otherwise, and the
+  stock stays held); a sweep every minute syncs expired orders, cancels
+  them or renews the hold of a payment in flight, and releases expired
+  holds. Page views never call the provider. The pay page alone gets
+  Stripe's CSP, with its script in a file. The admin panel marks orders
+  sent and refunds them: an order is refunded when its refund has
+  succeeded, not while the provider still processes it, a refused or failed
+  refund can be tried again under a new attempt, concurrent clicks make
+  one refund, and a refund that fails after it had succeeded sends the
+  order from `refunded` to `needs_review`. The docs list the Stripe
+  webhook events to subscribe to. The generated tests include a fault-injecting Stripe fake.
+  CI's smoke test pays an order with the fake driver.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form
   with `Available` and saving it unchanged dropped what checkouts held.
