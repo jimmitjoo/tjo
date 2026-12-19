@@ -2,7 +2,9 @@ package email
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"sync"
 
 	"github.com/jimmitjoo/tjo"
 	"os"
@@ -22,7 +24,21 @@ import (
 type Module struct {
 	Mail   *Mail
 	config *Config
+
+	// Shutdown state. stop is closed first, to wake a Queue waiting on a
+	// full queue; Jobs is then closed under the write lock, so no Queue is
+	// sending on it; stopped is closed when the listener has sent what was
+	// queued before.
+	mu       sync.RWMutex
+	closed   bool
+	stopOnce sync.Once // makes stop
+	stop     chan struct{}
+	shutOnce sync.Once // runs the shutdown once
+	stopped  chan struct{}
 }
+
+// ErrQueueClosed is what Queue returns after Shutdown, or before Initialize.
+var ErrQueueClosed = errors.New("email: the mail queue is not running")
 
 // Config holds email module configuration
 type Config struct {
@@ -172,8 +188,7 @@ func (m *Module) Initialize(app *tjo.Tjo) error {
 		Results:    make(chan Result, 20),
 	}
 
-	// Queue sends through this listener.
-	go m.Mail.ListenForMail()
+	m.listen()
 
 	app.Background.Mail = m
 	return nil
@@ -186,13 +201,45 @@ func or(a, b string) string {
 	return b
 }
 
-// Shutdown gracefully stops the email module.
-// Closes the Jobs channel to stop the listener goroutine.
+// listen starts the listener Queue sends through.
+func (m *Module) listen() {
+	m.stopped = make(chan struct{})
+	go func() {
+		defer close(m.stopped)
+		m.Mail.ListenForMail()
+	}()
+}
+
+// stopCh is the channel Shutdown closes first, made on first use so that a
+// Module that was never initialized can still be shut down.
+func (m *Module) stopCh() chan struct{} {
+	m.stopOnce.Do(func() { m.stop = make(chan struct{}) })
+	return m.stop
+}
+
+// Shutdown stops the queue and waits, until ctx ends, for the listener to
+// send what was queued before it. A Queue waiting on a full queue returns
+// ErrQueueClosed at once, and so does every Queue after.
 func (m *Module) Shutdown(ctx context.Context) error {
-	if m.Mail != nil && m.Mail.Jobs != nil {
-		close(m.Mail.Jobs)
+	stop := m.stopCh()
+	m.shutOnce.Do(func() {
+		close(stop)
+		m.mu.Lock()
+		m.closed = true
+		if m.Mail != nil && m.Mail.Jobs != nil {
+			close(m.Mail.Jobs)
+		}
+		m.mu.Unlock()
+	})
+	if m.stopped == nil {
+		return nil
 	}
-	return nil
+	select {
+	case <-m.stopped:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Send sends an email message using the configured provider, and is what
@@ -207,10 +254,22 @@ func (m *Module) Send(ctx context.Context, msg Message) error {
 var _ tjo.Mailer = (*Module)(nil)
 var _ tjo.Module = (*Module)(nil)
 
-// Queue adds an email message to the job queue for async sending.
-func (m *Module) Queue(msg Message) {
-	if m.Mail != nil && m.Mail.Jobs != nil {
-		m.Mail.Jobs <- msg
+// Queue hands msg to the listener to send in the background. It waits while
+// the queue is full, and returns ErrQueueClosed after Shutdown (or if the
+// module was never initialized). A queued message lives in memory: one still
+// queued when the process dies is lost, and a failed send is logged.
+func (m *Module) Queue(msg Message) error {
+	stop := m.stopCh()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.Mail == nil || m.Mail.Jobs == nil {
+		return ErrQueueClosed
+	}
+	select {
+	case m.Mail.Jobs <- msg:
+		return nil
+	case <-stop:
+		return ErrQueueClosed
 	}
 }
 

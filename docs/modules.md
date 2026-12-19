@@ -195,12 +195,22 @@ err := app.Background.Mail.Send(ctx, tjo.MailMessage{
 
 // Async send (queued), through the module itself
 if m := app.GetModule("email"); m != nil {
-    m.(*email.Module).Queue(email.Message{
+    if err := m.(*email.Module).Queue(email.Message{
         To:      "user@example.com",
         Subject: "Newsletter",
-    })
+    }); err != nil {
+        // email.ErrQueueClosed: the app is shutting down.
+    }
 }
 ```
+
+`Queue` hands the message to a background sender and returns. It waits only
+while the queue (20 messages) is full, and returns `email.ErrQueueClosed`
+after shutdown. A queued message is held in memory: one still queued when the
+process dies is lost, so mail that must arrive belongs in a job (`jobs`)
+that calls `Send`. A queued send that fails is logged as `email: queued
+message not sent`. `Shutdown` sends what is already queued, within its
+context's deadline.
 
 ### Email Templates
 
