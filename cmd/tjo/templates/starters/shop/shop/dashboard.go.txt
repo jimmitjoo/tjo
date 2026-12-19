@@ -1,0 +1,75 @@
+package shop
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/jimmitjoo/tjo/jobs"
+)
+
+// The figures on the admin panel's dashboard: see handlers/backoffice.
+// Each is one query, and none depends on who asks, which the panel's
+// cache of them needs.
+
+// Now is the shop's clock: the application's, or the machine's.
+func (s *Shop) Now() time.Time { return s.now() }
+
+// RevenueStatuses are the orders whose money the shop has and keeps: paid,
+// and sent. A refunded order is refunded in full, so it is left out rather
+// than subtracted; one in review is paid but not as the order says, and
+// counts once a person has decided; pending and cancelled orders were never
+// paid.
+var RevenueStatuses = []OrderStatus{OrderPaid, OrderFulfilled}
+
+// OrdersPlaced counts the orders placed from from up to, not including,
+// to, whatever their status now.
+func (s *Shop) OrdersPlaced(ctx context.Context, from, to time.Time) (int64, error) {
+	return s.Table("orders").
+		Where("created_at", ">=", s.timeArg(from)).
+		Where("created_at", "<", s.timeArg(to)).
+		Count(ctx)
+}
+
+// Revenue is the total, in minor units of the shop's currency, of the
+// orders placed from from up to, not including, to that are in one of
+// RevenueStatuses. An order in another currency (placed before the shop's
+// changed) is not added to it.
+func (s *Shop) Revenue(ctx context.Context, from, to time.Time) (int64, error) {
+	args := []any{s.Config.Currency}
+	marks := make([]string, len(RevenueStatuses))
+	for i, st := range RevenueStatuses {
+		marks[i] = "?"
+		args = append(args, string(st))
+	}
+	args = append(args, s.timeArg(from), s.timeArg(to))
+
+	var total int64
+	err := s.DB.QueryRowContext(ctx, s.q(`SELECT COALESCE(SUM(total_minor), 0) FROM orders
+		WHERE currency = ? AND status IN (`+strings.Join(marks, ", ")+`) AND created_at >= ? AND created_at < ?`),
+		args...).Scan(&total)
+	return total, err
+}
+
+// OrdersWithStatus counts the orders in status now.
+func (s *Shop) OrdersWithStatus(ctx context.Context, status OrderStatus) (int64, error) {
+	return s.Table("orders").Where("status", "=", string(status)).Count(ctx)
+}
+
+// CustomerCount counts the customers.
+func (s *Shop) CustomerCount(ctx context.Context) (int64, error) {
+	return s.Table("customers").Count(ctx)
+}
+
+// timeArg is a time as a query on created_at binds it: UTC, and on SQLite
+// the text "2006-01-02 15:04:05", which compares as the time it is against
+// CURRENT_TIMESTAMP's text (what the column's default writes) and the
+// driver's; a time.Time would be bound as the driver's longer text, which
+// sorts after CURRENT_TIMESTAMP's. The admin panel's date filters bind it
+// the same way, so a card and the list it links to count the same rows.
+func (s *Shop) timeArg(t time.Time) any {
+	if s.jobsDialect == jobs.DialectSQLite {
+		return t.UTC().Format("2006-01-02 15:04:05")
+	}
+	return t.UTC()
+}

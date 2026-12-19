@@ -1554,3 +1554,63 @@ func TestAnOrderExportNeutralisesEmailsAndKeepsMinorUnits(t *testing.T) {
 		t.Errorf("created at %q, want RFC 3339 in UTC", two[col["Created At"]])
 	}
 }
+
+// The dashboard through the application's router, for each role: the
+// cards its policies let it read, each with a value, and a link only where
+// it may follow one. Only the admins see the revenue. The warehouse gets
+// no customers card, and no link to the customers anywhere on the page. A
+// signed-in customer gets no dashboard at all.
+func TestTheDashboardShowsEachRoleItsCards(t *testing.T) {
+	app, a := newShopApp(t)
+	order := addOrder(t, a.Shop, "order-one", "zed@kund.example", 10000)
+	addCustomer(t, a.Shop, "zed@kund.example", order)
+
+	card := regexp.MustCompile(`(?s)<section class="metric">\s*<h3>(?:<a href="([^"]*)">)?(.*?)(?:</a>)?</h3>\s*<p class="metric-value[^"]*">(.*?)</p>`)
+	for staff, want := range map[int]map[string]string{
+		testAdminID: {
+			"Orders today": "", "Revenue, 30 days": "", "Customers": "/admin/r/customers",
+			"Awaiting fulfilment": "/admin/r/orders?f_status=paid", "Needs review": "/admin/r/orders?f_status=needs_review",
+		},
+		testSupportID: {
+			"Orders today": "", "Customers": "/admin/r/customers",
+			"Awaiting fulfilment": "/admin/r/orders?f_status=paid", "Needs review": "/admin/r/orders?f_status=needs_review",
+		},
+		testWarehouseID: {
+			"Orders today":        "",
+			"Awaiting fulfilment": "/admin/r/orders?f_status=paid", "Needs review": "/admin/r/orders?f_status=needs_review",
+		},
+	} {
+		login(t, app, staff)
+		res := app.Get("/admin/")
+		if res.Code != http.StatusOK {
+			t.Fatalf("user %d: GET /admin/ = %d", staff, res.Code)
+		}
+		body := res.Body.String()
+		got := map[string]string{}
+		for _, m := range card.FindAllStringSubmatch(body, -1) {
+			got[m[2]] = strings.ReplaceAll(m[1], "&amp;", "&")
+			if m[3] == "" || strings.Contains(m[3], "Unavailable") {
+				t.Errorf("user %d: %s = %q", staff, m[2], m[3])
+			}
+		}
+		if len(got) != len(want) {
+			t.Errorf("user %d sees the cards %v, want %v", staff, got, want)
+		}
+		for label, link := range want {
+			if l, ok := got[label]; !ok || l != link {
+				t.Errorf("user %d: %s links to %q (shown %v), want %q", staff, label, l, ok, link)
+			}
+		}
+		if staff == testWarehouseID && strings.Contains(body, "/admin/r/customers") {
+			t.Error("the warehouse's dashboard links to the customers")
+		}
+		if staff != testAdminID && strings.Contains(body, "Revenue") {
+			t.Errorf("user %d is shown the revenue card", staff)
+		}
+	}
+
+	login(t, app, testCustomerID)
+	if res := app.Get("/admin/"); res.Code != http.StatusForbidden || strings.Contains(res.Body.String(), "metric") {
+		t.Errorf("a signed-in customer: GET /admin/ = %d", res.Code)
+	}
+}

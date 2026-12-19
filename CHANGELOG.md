@@ -310,6 +310,37 @@ major version is 0, breaking changes may land in a minor release.
   a hand-made filter on either is ignored. Only the admins export (orders,
   products, variants, customers), in minor units, an order's customer with
   its address beside it; support and the warehouse get no button and a 403.
+- **Admin dashboard metrics (#172)**: `Panel.AddMetric(admin.Metric{...})`
+  puts cards on the dashboard, each a figure its `Value` returns formatted.
+  A card is shown to whoever may take its `Action` (default `ActionList`) on
+  its `Resource` (required) and read each column in `Fields`, asked on every
+  request; anybody else gets nothing of it, and its `Value` is not called.
+  Each card runs in its own goroutine under its own `Timeout` (default 2s,
+  `DefaultMetricTimeout`); the page waits for the slowest and returns when
+  the request goes away. An error, a panic or no answer shows "Unavailable"
+  (`admin.metric_unavailable`) and is logged with `slog.Error`, never on the
+  page. Requests at once share one call, `CacheFor` keeps a success by name
+  (failures are not kept), and a `Value` that ignores its context is not
+  called again until it returns. A `Value` gets a context of its own with
+  no request values (no `authz` actor): the value is shared, the permission
+  check is not, so a per-person figure belongs on a custom page. `Link` is
+  `r/<resource>` with filters and a sort, or `p/<page>`, rebuilt under the
+  mount, shown only to whoever may follow it; `Err` refuses any other link,
+  a search, direction or page in it, and filters or values the list would
+  not honour. Labels translate under
+  `admin.metric.<name>`. The `.metrics` grid is in the panel's stylesheet.
+- **Shop starter dashboard (#172)**: the panel's front page shows orders
+  placed today, revenue over today and the 29 days before (the `paid` and
+  `fulfilled` orders in the shop's currency, as money; refunded, in review,
+  pending and cancelled orders are left out, and a partial refund made at
+  the provider is not seen; kept for a minute), orders awaiting fulfilment
+  and in review (each linking to the orders list filtered by that status),
+  and customers. Revenue is the admins' alone (the policy ability
+  `revenue`); every role sees the order counts, and the warehouse, which has
+  no customers, gets no customers card. The days are
+  `backoffice.Options.Location` (UTC when nil), the days the orders' date
+  filter means, daylight saving days included. Tested on SQLite,
+  PostgreSQL, MySQL and MariaDB.
 
 ### Changed
 

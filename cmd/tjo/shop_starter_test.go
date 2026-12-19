@@ -271,6 +271,12 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestOnlyAnAdminExportsAndSeesTheButton",
 		"--- PASS: TestAnOrderExportNeutralisesEmailsAndKeepsMinorUnits",
 		"--- PASS: TestTheOrderFiltersAndExportOnEveryDatabase",
+		"--- PASS: TestTheDashboardShowsEachRoleItsCards",
+		"--- PASS: TestTheDashboardCardsOnEveryDatabase",
+		"--- PASS: TestTheDashboardCardsKeepThePanelsTimeZone",
+		"--- PASS: TestTheRevenueCardIsKeptForAMinute",
+		"--- PASS: TestTheOrdersListForTheCardsDayHasTheCardsOrders",
+		"--- PASS: TestOrdersTodayJustAfterLocalMidnight",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -747,6 +753,11 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestTheShopsRefusalIsSaidInItsWords",
 				"--- PASS: TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst",
 				"--- PASS: TestTheOrderFiltersAndExportOnEveryDatabase",
+				"--- PASS: TestTheDashboardCardsOnEveryDatabase",
+				"--- PASS: TestTheDashboardCardsKeepThePanelsTimeZone",
+				"--- PASS: TestTheRevenueCardIsKeptForAMinute",
+				"--- PASS: TestTheOrdersListForTheCardsDayHasTheCardsOrders",
+				"--- PASS: TestOrdersTodayJustAfterLocalMidnight",
 				"--- PASS: TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached",
 				"--- PASS: TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe",
 				"--- PASS: TestStripeAFailedRefundLeavesTheOrderRefundable",

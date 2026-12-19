@@ -546,7 +546,7 @@ with the lists empty, nobody gets in, and an id in two lists stops the app.
 
 | Role | List | May |
 |---|---|---|
-| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish and unpublish products (one or the selected ones), refund, rebuild the search index, and export every list as CSV. |
+| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish and unpublish products (one or the selected ones), refund, rebuild the search index, export every list as CSV, and see the dashboard's revenue. |
 | support | `SHOP_SUPPORT_USER_IDS` | Read products, variants and orders with the customer's email; read customers and write their notes; cancel orders and send receipts. |
 | warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email, and no customers; mark orders sent (one or the selected ones), keep the stock, switch a variant on or off (`active`) and nothing else on it, and deactivate the selected variants. |
 
@@ -575,12 +575,48 @@ or the warehouse needs). What each role may filter by:
 
 The warehouse's email and customer filters are not there, and a hand-made
 `?f_email=` or `?f_customer_id=` is ignored: the same orders, the same count.
-The days are UTC (`Location` in `backoffice.New`). An export is the list's
+The days are UTC (`backoffice.Options.Location`). An export is the list's
 filters and search, in key order, with amounts in minor units (`12500`, not
 `125,00 kr`) and times in UTC; an order export has a `Customer label` column
 with the customer's address beside its id, and none of the order's secrets.
 It is refused past 10 000 rows (narrow the filters), and audited as `export`
 (see [CSV export](admin.md#csv-export)).
+
+The panel's front page has five cards (see [Dashboard
+metrics](admin.md#dashboard-metrics)), each shown to whoever may list what it
+counts and read the columns it is made of:
+
+| Card | What it counts | Links to | admin | support | warehouse |
+|---|---|---|---|---|---|
+| Orders today | orders placed today, in any status | nothing | yes | yes | yes |
+| Revenue, 30 days | the totals of the `paid` and `fulfilled` orders placed today and in the 29 days before, in the shop's currency, as money | nothing | yes | no | no |
+| Awaiting fulfilment | `paid` orders | the orders, `?f_status=paid` | yes | yes | yes |
+| Needs review | `needs_review` orders | the orders, `?f_status=needs_review` | yes | yes | yes |
+| Customers | customers | the customers | yes | yes | no: no customers at all |
+
+A card with a link counts exactly what its link lists. Orders today has
+none: the orders list has no filter that means "today" on every day, and a
+list of every order behind a card that says 7 would not be what it says.
+
+Revenue leaves out `refunded` orders (a refund the shop makes is in full,
+so leaving them out and subtracting them are the same), orders in review
+(paid, but not as the order says: they count once someone has decided),
+pending and cancelled orders (never paid), and orders in another currency
+than `SHOP_CURRENCY`. **A partial refund is not seen:** one made in the
+provider's dashboard (Stripe's or Klarna's) leaves the order `paid`, and
+its whole total is counted. It is kept for a minute; the other cards are
+counted on every visit.
+
+Revenue is the admins' alone, like the exports: its card has the ability
+`revenue` (`Action` in `dashboard()`, `backoffice.go`), which the orders
+policy grants to admins only. Support and the warehouse can still read each
+order's total on the list; the month's takings in one figure is the call
+the policy makes. "Today" and the 30 days are days in the panel's time zone,
+`backoffice.Options.Location` (UTC when nil, as `routes-shop.go` leaves
+it), the days the orders list's date filter means, so
+`?f_created_at=<today>` lists the orders the card counts, on the 23- and
+25-hour days of a daylight saving change too. The figures are in
+`shop/dashboard.go`.
 
 Publishing or unpublishing the selected products rebuilds the search index
 once for all of them. If the rebuild fails the products are still changed,
