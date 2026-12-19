@@ -63,7 +63,9 @@ func TestExtractSkeleton(t *testing.T) {
 		"middleware/middleware.go",
 		"package.json",
 		"public/css/styles.css",
-		"public/images/tjo-logo.webp",
+		"public/ico/favicon.ico",
+		"public/ico/favicon.svg",
+		"public/images/tjo-logo.svg",
 		"routes.go",
 		"views/home.html",
 		"views/layouts/base.html",
@@ -78,6 +80,13 @@ func TestExtractSkeleton(t *testing.T) {
 		}
 		if info.IsDir() || info.Size() == 0 {
 			t.Errorf("expected %s to be a non-empty file", rel)
+		}
+	}
+
+	// Replaced assets must not linger in the extracted skeleton (#447).
+	for _, removed := range []string{"public/images/tjo-logo.webp", "public/ico/favicon.png"} {
+		if _, err := os.Stat(filepath.Join(dest, filepath.FromSlash(removed))); err == nil {
+			t.Errorf("removed asset %s still present in extracted skeleton", removed)
 		}
 	}
 

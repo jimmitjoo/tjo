@@ -3,7 +3,10 @@
 [![CI](https://github.com/jimmitjoo/tjo/actions/workflows/ci.yml/badge.svg)](https://github.com/jimmitjoo/tjo/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/jimmitjoo/tjo/badge)](https://scorecard.dev/viewer/?uri=github.com/jimmitjoo/tjo)
 
-![alt tjo](cmd/tjo/skeleton/public/images/tjo-logo.webp)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tjo-logo-dark.svg">
+  <img alt="Tjo" src="docs/assets/tjo-logo.svg" width="220">
+</picture>
 
 Tjo is a modern, full-featured web application framework for Go that provides everything you need to build scalable web applications quickly and securely.
 
