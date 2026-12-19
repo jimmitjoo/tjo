@@ -46,7 +46,7 @@ func (g *Tjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 	}
 
 	if dbType == "sqlite" {
-		dsn = withForeignKeys(withBusyTimeout(dsn))
+		dsn = withTimeFormat(withForeignKeys(withBusyTimeout(dsn)))
 	}
 
 	db, err := sql.Open(dbType, dsn)
@@ -93,4 +93,26 @@ func withForeignKeys(dsn string) string {
 		return dsn + "&_pragma=foreign_keys(1)"
 	}
 	return dsn + "?_pragma=foreign_keys(1)"
+}
+
+// withTimeFormat makes SQLite store every time.Time as UTC text in one
+// sortable format, "2006-01-02 15:04:05.999999999+00:00". SQLite has no time
+// type, so WHERE expiry > ? and ORDER BY created_at compare that text; the
+// driver's default, t.String(), carries the writer's zone and a monotonic
+// reading, and two instants in different zones (or either side of a DST
+// change) then compare as the wrong way round (#389). Values read back come
+// back in UTC. A DSN that sets either parameter keeps its own setting for it.
+func withTimeFormat(dsn string) string {
+	for _, p := range []string{"_time_format=sqlite", "_timezone=UTC"} {
+		name, _, _ := strings.Cut(p, "=")
+		if strings.Contains(dsn, name+"=") {
+			continue
+		}
+		if strings.Contains(dsn, "?") {
+			dsn += "&" + p
+		} else {
+			dsn += "?" + p
+		}
+	}
+	return dsn
 }
