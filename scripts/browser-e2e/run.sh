@@ -69,6 +69,10 @@ set_env MAIL_FROM_NAME "$template app"
 
 go build -o ./e2eapp .
 ./e2eapp migrate >/dev/null
+if [ "$template" = blog ]; then
+  # The user the flows register is the first, so id 1: the blog's author.
+  set_env BLOG_AUTHOR_USER_IDS 1
+fi
 if [ "$template" = shop ]; then
   # The user the flows register is the first, so id 1; the demo catalogue
   # gives the storefront products to show and the panel rows to list.

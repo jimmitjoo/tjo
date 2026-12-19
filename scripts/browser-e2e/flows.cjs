@@ -244,7 +244,17 @@ async function signIn(page, pass) {
         await expectPath(page, "/posts", "when signed in");
         await linksResolve(page);
         await page.goto(base + "/posts/new");
-        await expectPath(page, "/posts/new", "when signed in");
+        await expectPath(page, "/posts/new", "as the blog's author");
+        await page.fill('input[name="title"]', "Written in the browser");
+        await page.fill('input[name="slug"]', "written-in-the-browser");
+        await page.fill('textarea[name="content"]', "Posted through the form under the production CSP.");
+        await submit(page, 'form[action="/posts"][method="POST"]');
+        await expectPath(page, "/posts", "after publishing a post");
+        const post = await page.$$eval('a[href^="/posts/"]', (as) =>
+          as.filter((a) => a.textContent.includes("Written in the browser")).map((a) => a.getAttribute("href"))[0]);
+        if (!post) throw new Error(`${stepName}: the new post is not in the list`);
+        await page.goto(base + post);
+        await linksResolve(page);
       });
     }
 
