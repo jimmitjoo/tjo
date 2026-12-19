@@ -7,6 +7,81 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-19
+
+The shop starter and an admin panel built for it: relations, row and bulk
+actions, filters, CSV export and dashboard metrics, with field permissions
+that hold through every one of them. Then a prerelease review of the whole
+framework, run by several agents against main, and the fixes it led to:
+SSRF guards for outbound webhooks and notifications, CORS and rate limits
+that cannot be talked around, X-Forwarded-For read only behind a trusted
+proxy, case-sensitive keys on MySQL and MariaDB, foreign keys enforced on
+SQLite, locks that hold under load, and starter and `make auth` migrations
+that roll back. Every server-backed test now runs in a database of its own
+on SQLite, PostgreSQL, MySQL and MariaDB.
+
+### Upgrading from v0.22.x
+
+1. `go get github.com/jimmitjoo/tjo@v0.23.0` and
+   `go install github.com/jimmitjoo/tjo/cmd/tjo@v0.23.0`.
+2. **Deliberate breaking changes** (allowed before v1.0, each described in
+   full below):
+   - `api.CORS` with `"*"` answers `*` without credentials (#348). An API
+     that relies on cookies across origins lists those origins.
+   - A limiter built with `api.APIKeyFunc` is mounted after the middleware
+     that checks the key, and that middleware calls
+     `api.WithVerifiedAPIKey` (#347). Until it does, every request is
+     limited per address.
+   - The notify webhook channel refuses internal addresses and redirects
+     (#356). An application that posts to its own network passes
+     `notify.WithAllowPrivateURLs()` to `notify.New`, as do tests with
+     `httptest` servers.
+   - The MinIO driver's `Delete` no longer bypasses governance retention
+     (#357).
+   - The admin's bulk form posts to `POST {mount}/bulk/{resource}`, and a
+     bulk action is authorized with `admin.RunAction(Name)` (#172). Grant
+     each bulk action to whoever ran it before.
+   - A mail without a sender is an error (#272): set `MAIL_FROM_ADDRESS`.
+   - Admin models: embedded structs are columns now. Put `admin:"hidden"`
+     or `db:"-"` on an embedded field that must stay off the panel.
+3. **Run `Migrate` as usual at start.** On MySQL and MariaDB it now:
+   - creates the reset, identity and passkey stores' missing indexes (#317);
+   - converts `tjo_identities` to case-sensitive columns, keeping its rows
+     (#353). On MySQL 8, if two identities of one provider have subjects
+     that differ only in trailing spaces, the conversion stops with error
+     1062 and changes nothing (#444). Find the pairs with
+     `SELECT MIN(provider) AS provider, CONCAT('[', GROUP_CONCAT(subject ORDER BY subject SEPARATOR '] ['), ']') AS subjects, GROUP_CONCAT(account_id ORDER BY subject) AS accounts FROM tjo_identities GROUP BY provider COLLATE utf8mb4_bin, subject COLLATE utf8mb4_bin HAVING COUNT(*) > 1;`
+     (use your table name if you set `WithTable`), delete one row of each
+     pair with `DELETE FROM tjo_identities WHERE provider = ? AND BINARY subject = ?`,
+     and run `Migrate` again. Real OIDC subjects contain no spaces;
+   - adds `tjo_jobs.wake_requested` (#349);
+   - logs, for each existing jobs table whose keys ignore case and accents,
+     the `ALTER TABLE` that converts it, without running it (#351). Run each
+     one once, at a quiet moment: it rebuilds the table and blocks writes
+     until it is done.
+   A role that may not alter the schema gets the statements to run once,
+   as before.
+4. **SQLite** enforces foreign keys on the application's connections now
+   (#339). Run `PRAGMA foreign_key_check;` on an existing database first:
+   orphan rows written while they were off are listed there, and a delete
+   that a `RESTRICT` key used to let through now fails.
+5. **Generated apps keep their own code.** To take the fixes into an app
+   made with an earlier `tjo`:
+   - starter migrations (blog, saas, shop): rename each `.down.sql` to the
+     numeric prefix of its `.up.sql` (#257);
+   - `tjo make auth`: replace the auth migration's `.down.sql` with
+     `cmd/tjo/templates/migrations/auth_tables.<dialect>.down.sql` (#344),
+     and take the per-pool stores from the handler and middleware
+     templates if your tests start the app more than once in one process
+     (#262);
+   - `tjo make middleware cors`: regenerate it, or change `Max-Age` to
+     `strconv.Itoa(config.MaxAge)` (#327).
+
+### Known limitations
+
+- SMTP: a `MAIL_FROM_NAME` that is not ASCII is encoded per RFC 2047 (#287)
+  but has not been checked against every provider's SMTP relay.
+
 ### Added
 
 - **Shop starter, part one (#177)**: `tjo new myshop -t shop` generates a
@@ -341,6 +416,35 @@ major version is 0, breaking changes may land in a minor release.
   `backoffice.Options.Location` (UTC when nil), the days the orders' date
   filter means, daylight saving days included. Tested on SQLite,
   PostgreSQL, MySQL and MariaDB.
+- **Generated apps are tested in a real browser (#250)**: a `browser` CI job
+  generates an app from every starter, adds `tjo make auth`, starts it with
+  `DEBUG=false` so the production CSP applies, and drives it in headless
+  Chromium through registration, activation by mail, login, logout and a
+  password reset by mail, plus the saas dashboard, a blog post published by
+  its author, and the shop's catalogue, cart and admin panel. It fails on any
+  CSP violation, console error, or 4xx/5xx for a page, an asset or a link on
+  those pages. Playwright runs through `npx` in CI only; neither the
+  framework nor generated apps gain a dependency. Run it locally with
+  `scripts/browser-e2e/run.sh <template>`.
+- **`security.ResolveReturnURL` and per-route CSP helpers (#335)**: added
+  `security.ResolveReturnURL` to validate and resolve same-origin relative
+  return paths against an origin URL (rejecting schemes, hosts, `//`,
+  backslashes, control characters, opaque URLs, and `%2f`/`%5c` path bypasses)
+  and `security.ExtendCSP`, `security.ApplyCSPExtension`, and
+  `security.MergeCSP` to append directive sources onto the configured
+  `Content-Security-Policy` instead of replacing it. The SaaS billing checkout
+  and return URL validation and the shop Stripe, Klarna, and backoffice routes
+  now use these helpers so changes to the application's base CSP reach every
+  route.
+- **Changelog fragments (#406)**: a PR no longer edits `CHANGELOG.md`. It
+  writes its entry to `changes/<heading>/<issue>.md`, and `make changelog`
+  folds the fragments into `## [Unreleased]` at release, last under their
+  heading and in file-name order, and deletes them. Every PR used to add to
+  the end of the same heading, so each merge put the next PR in conflict and
+  kept its CI from starting. A fragment that cannot be placed stops the run
+  before anything is written, `go test ./scripts/changelog/` checks the
+  repository's fragments in CI, and `make release` refuses to tag while any
+  are left. See `changes/README.md`.
 
 ### Changed
 
@@ -441,8 +545,19 @@ major version is 0, breaking changes may land in a minor release.
   field labels, translated like the list's, instead of the column names. A
   read-only belongs-to on a form shows the related row's label, when it may
   be read, instead of the key.
-
-### Changed
+- **Tests: core dependency guard now uses an allowlist and package budget (#332)**: inverted `TestCoreLinksNoOptInModule` in `deps_test.go` to an explicit allowlist of the 18 repository packages the core may link (making every existing and future opt-in package forbidden by default), added post-v0.18 vendor SDK prefixes (`anthropics`, `openai`, `gorilla/websocket`, `bluemonday`, `go-webauthn`, `go-oidc`), and added total (`365`) and non-stdlib (`135`) package budgets so core dependency growth requires a deliberate diff.
+- **Brand: replaced brush-stroke logo and Q favicon with the new `tjo` SVG wordmark and `tj` favicon set (#447)**: replaced `public/images/tjo-logo.webp` with `public/images/tjo-logo.svg` across the skeleton and all seven auth views, added `public/ico/favicon.svg` and `public/ico/favicon.ico`, replaced the PNG icon sizes, removed unused `public/ico/favicon.png`, linked `favicon.svg` in `views/layouts/base.html`, and updated `readme.md` with light/dark SVGs under `docs/assets/`. Existing applications keep their own copies; nothing breaks.
+- **AGENTS.md: how we write code**: the principles implementers and
+  reviewers hold a change to, after Linus Torvalds: data structures first,
+  remove the special case, break the API deliberately before v1.0 and never
+  by accident, fix the cause in the shared function, small single-purpose
+  patches, short flat functions, boring over clever, and evidence for every
+  claim.
+- **Contributing: 24 hours to address review**: requested changes on a pull
+  request have to be addressed within 24 hours. After that a maintainer
+  finishes the PR, on the author's branch or from their commits in a new PR,
+  so the author keeps credit for the work. See "Inactive Pull Requests" in
+  `CONTRIBUTING.md`.
 
 - **A mail without a sender is an error (#272)**: a message with no `From`,
   sent by a module with no `MAIL_FROM_ADDRESS`, used to go out over SMTP with
@@ -750,6 +865,201 @@ major version is 0, breaking changes may land in a minor release.
   `handlers/auth-handlers.go` (otherwise removing the old inline JS leaves
   password confirmation unchecked), and add `public/js/confirm.js` plus
   `data-confirm` on blog/SaaS destructive forms.
+- **Starter migration rollback (#257)**: generated up and down files now
+  share one version per migration, in starter order. For existing projects
+  with mismatched filenames, rename each `.down.sql` file to use the same
+  numeric prefix as its matching `.up.sql` file. If a rollback has already
+  been attempted, back up and verify the recorded migration version and
+  actual schema before running migrations again.
+- **`tjo make auth`: a second app in one process no longer gets a closed
+  database (#262)**: the generated reset-token, identity and remember-me
+  stores were each kept in one package-level `sync.Once`, so a second app
+  started in the same process (`go test -count=2`, or two apps in one
+  test binary) reused the first app's closed `*sql.DB` and failed with
+  `sql: database is closed`. They are now kept per pool.
+- **Scheduler: a lock answered late was extended too late (#292)**: the
+  extender of a `WithoutOverlapping` or `OnOneInstance` lock counted the TTL
+  from when `Lock` returned and waited a third of it from there before its
+  first `Extend`, while the store counted it from when `Lock` was sent. With
+  one slow answer from the database the first `Extend` came after the lock
+  had expired, another instance took it and ran the task beside the first
+  run, and the safety margin that cancels a task before its lock runs out
+  was counted from the wrong moment. The extender now counts from when
+  `Lock` was called.
+- **Jobs: a claim answered late was extended too late (#292)**: the same in
+  a worker's lease on an `SQLQueue` job. The claim's `locked_at` is stamped
+  when the claim is made, and the worker counted from when the job reached
+  it. It now counts from the claim, so a slow answer leaves it less of the
+  lease rather than a first `Extend` after the lease is gone.
+- **The reset, identity and passkey stores could not migrate on MySQL
+  (#317)**: their `Migrate` made the index with `CREATE [UNIQUE] INDEX IF NOT
+  EXISTS`, which MariaDB accepts and MySQL 8.0 and 8.4 do not, so on MySQL
+  every `Migrate` returned Error 1064 after the table had been created. Password
+  reset and remember-me, OAuth/OIDC sign-in and passkeys could not be set up
+  there, and the identity store's unique `(account_id, provider)` index, which
+  stops two accounts at one provider sharing an application account, was never
+  made. The three stores now look the table and the index up and create what is
+  missing with a plain `CREATE`, as admin's audit trail does (#256, #268), and a
+  start that loses a race to another instance finds the winner's index and
+  carries on (a concurrent start on PostgreSQL could also fail on `CREATE
+  TABLE IF NOT EXISTS`). On MySQL, run `Migrate` again after upgrading to get
+  the missing indexes; if two identities of one provider already share an
+  account there, the unique index cannot be created and `Migrate` says so.
+  The package's store tests now run on SQLite, PostgreSQL, MySQL and MariaDB.
+- **MCP: `tjo_module_info` and generator tool replies now match the current API and files written (#319)**: fixed `tjo_module_info` for `websocket` (three-argument `BroadcastToRoom(..., nil)`), `email` (`app.SendMail` with `views/mail/` instead of `app.Background.Mail.Send` with missing `email/*.tmpl`), and registration file (`bootstrap.go` instead of `main.go`), and added `badgercache`, `s3filesystem` and `miniofilesystem` to the module list. `tjo_create_mail`, `tjo_setup_docker` and `tjo_setup_auth` now derive their file and route lists directly from the generators and embedded route templates so their replies match every file and route created on disk.
+- **MCP and CLI migrations, route listing, and config introspection (#320)**:
+  `tjo_run_migrations`, `tjo_rollback`, and `tjo migrate up/down <n>` now honor
+  positive step counts through `core.MigrateSteps` and return an error on
+  unparsable or non-positive counts instead of silently running all or rolling
+  back one. `tjo_routes_list` now parses every `routes*.go` file (excluding
+  `*_test.go`), understands `Method`/`MethodFunc` and `Mount`, carries
+  `Route`/`Group` prefixes into local route helpers, and prints each route's
+  actual source file. `tjo_config_describe` now recognises all environment
+  variables read by `config.Load`, the opt-in modules, and the starter
+  templates instead of flagging working configuration as unknown.
+- **Docs: `docs/webhooks.md` now matches `PruneDeliveries` retention (#321)**: updated both passages in `docs/webhooks.md` to match the implementation and godoc (`delivered` and `failed` rows older than `olderThan` are pruned, `held` rows older than `max(olderThan, 30 days)` are abandoned, `pending` rows are never pruned, and there is no `disabled` delivery status), and expanded `TestOutboundSSRFValidationFilteringDispatchTxAndPrune` to assert every delivery status explicitly.
+- **Docs: broken code examples in modules, extending, admin and configuration fixed and compile-checked (#324)**: fixed non-compiling or non-working examples across `docs/modules.md` (`email/welcome.*.tmpl` now define `"body"` and note `views/mail/` + `app.SendMail`, `websocket.WithBufferSizes`, WebSocket JS `type` / `join_room` / `room_message` / `leave_room`, `tracedDB.Query`), `docs/extending.md` (`app := &tjo.Tjo{}` + `app.New(rootPath)`), `docs/admin.md` (`mux.Mount("/admin", ...)`, two-value `app.Data.Files.Get("minio")`, and guarding `tracing.Provider` after `app.New`), and removed Badger as a session backend from `docs/configuration.md`, `docs/framework-comparison.md`, `llms.txt`, `AGENTS.md` and `skills/tjo/reference/packages.md`. Added `docs/examples_test.go` to compile-check the extracted fenced Go blocks and assert the template, protocol, mount and session-backend contracts in CI.
+- **CORS middleware from `tjo make middleware cors` fixes `Access-Control-Max-Age`, `Vary: Origin`, preflight handling, and formatting (#327)**: the template wrote `Access-Control-Max-Age` with `string(rune(int))` (sending 86400 as U+15180 instead of `"86400"`), omitted `Vary: Origin` when matching an explicit origin list, short-circuited every `OPTIONS` request with 204 (including non-preflight `OPTIONS` and disallowed origins), and failed `gofmt`. It now formats `MaxAge` with `strconv.Itoa`, adds `Vary: Origin` whenever the response depends on `Origin`, short-circuits only allowed preflights carrying `Origin` and `Access-Control-Request-Method`, and is `gofmt`-clean.
+- **`make release-check` passed on failing tests, and `make release` committed
+  stray files (#331)**: the test step ended in `|| echo "test FAILED"`, so it
+  printed the verdict, hid the output and exited 0; it now runs `go vet` and
+  `go test -short -race` as plain commands (`make release-test`) and stops on
+  the first failure with its output in view. `make release` checked only
+  unstaged changes and then ran `git add -A`, so a staged change or an
+  untracked file went into the release commit and the tag. It now refuses
+  any tree `git status` does not call clean, commits only
+  `cmd/tjo/templates/go.mod.txt`, and refuses to tag a version that
+  `CHANGELOG.md` (`## [X.Y.Z]`), `llms.txt` (`Version: vX.Y.Z.`) and
+  `llms-full.txt` (`Version vX.Y.Z.`) do not name. `make lint-workflows`
+  runs the same actionlint (1.7.12) as CI. `scripts/release` tests all of it
+  against a throwaway clone.
+- **Webhooks: a redelivery of a failed inbound event runs it again (#337)**:
+  once an event's processing job had failed for good, every redelivery from
+  the provider was answered `200 duplicate` and the handler never ran again,
+  so the event was lost unless someone pressed Retry in ops. A redelivery of a
+  `failed` event now sets it back to `pending`, enqueues a new job and answers
+  `202`. Processing jobs carry the unique key `webhook-inbound:<id>`, so a
+  redelivery and an ops Retry never run one event twice at once; a redelivery
+  that finds another run of its event in flight answers `503` with
+  `Retry-After` and leaves the event `failed`. **Upgrading:** jobs enqueued
+  before this release have no unique key, so for those events an ops Retry
+  plus a redelivery can still start two runs, once.
+- **Webhooks: a late failure no longer marks a processed event failed
+  (#337)**: a worker that had lost its lease and finished after another
+  worker had processed the event wrote its failure over the `processed` row.
+  With redeliveries of failed events now run again, that would have run a
+  handled event a second time.
+- **`COOKIE_PERSIST` is read as documented (#338)**: config read
+  `COOKIE_PERSISTS`, while the generated `.env`, `.env.example` and the docs
+  wrote `COOKIE_PERSIST`, so `COOKIE_PERSIST=false` left the session cookie
+  persistent. The documented spelling is read first, `COOKIE_PERSISTS` keeps
+  working as a fallback for existing `.env` files with a one-time warning to
+  rename it, and `tjo_config_describe` lists the key.
+- **Database: SQLite connections now enforce `PRAGMA foreign_keys = ON`
+  (#339)**: `OpenDB` now appends `_pragma=foreign_keys(1)` to SQLite DSNs
+  unless the DSN already configures `foreign_keys`, so `REFERENCES` and
+  `ON DELETE CASCADE` constraints run on the application's pool instead of
+  being silently ignored. Migration connections (`Migrate` and `tjo migrate`)
+  intentionally leave `foreign_keys` off so standard SQLite table rebuilds
+  (`DROP TABLE` + `ALTER TABLE ... RENAME`) do not trigger `ON DELETE CASCADE`
+  on child tables. **Upgrading:** an existing SQLite database may already hold
+  orphan rows written while `foreign_keys` was off, and deletes against a
+  `RESTRICT` foreign key that used to succeed will now fail; run
+  `PRAGMA foreign_key_check;` on existing SQLite databases to list any
+  violations before upgrading.
+- **Database: SQLite `Migrate` now waits for busy write locks and serializes
+  concurrent runs (#340)**: `migrateURL` (and `tjo migrate` on SQLite) now
+  append `_pragma=busy_timeout(5000)` so migrations wait when the running
+  application briefly holds SQLite's write lock instead of failing immediately
+  with `SQLITE_BUSY`. `Tjo.Migrate` also takes an exclusive advisory lock file
+  (`<db>.migrate.lock` via `flock` on Unix) around SQLite migrations so
+  concurrent instances or deploy steps apply each migration once without
+  leaving `schema_migrations` dirty.
+- **Tax: `PerOrder` shares the order's VAT by largest remainder (#341)**: the
+  difference between the lines' rounded VAT and the VAT rounded once per rate
+  went whole onto the largest line. With many small lines that could be
+  several öre, enough to give a positive line negative VAT (40 lines of
+  0,50 kr excl. VAT at 25 %: the first line got -0,07 kr) or the same article
+  two unit prices on one invoice. Every line is now within an öre of its own
+  exact VAT and on its side of zero. Order and rate totals are unchanged;
+  line VATs under `PerOrder` can differ from earlier versions.
+- **TLS: plain-HTTP redirects with automatic certificates now send 308
+  (#343)**: `autocertConfig` previously passed `nil` to `manager.HTTPHandler`,
+  which used autocert's built-in 302 (for GET/HEAD) and 400 (for POST and
+  other methods) fallback instead of tjo's documented 308 Permanent Redirect.
+  `manager.HTTPHandler` now wraps tjo's 308 redirect handler so ACME HTTP-01
+  challenges continue to work while non-challenge requests preserve their HTTP
+  method and body across the redirect. The redirect handler also rejects an
+  empty `Host` header with 400 and preserves brackets on IPv6 host literals
+  after stripping a port.
+- **CLI: `tjo make auth` now emits a per-dialect down migration (#344)**:
+  `make auth` previously wrote a single PostgreSQL-only down migration
+  (`DROP TABLE IF EXISTS users CASCADE; ...`) for every database, causing
+  `tjo migrate down` and `tjo migrate reset` to fail on SQLite (syntax error
+  on `CASCADE`) and on MySQL/MariaDB (foreign-key error dropping `users`
+  before `tokens`) and leaving `schema_migrations` dirty. `make auth` now
+  copies `auth_tables.{postgres,mysql,sqlite}.down.sql` via
+  `migrationDialect`, dropping child tables before `users` and omitting
+  `CASCADE` outside PostgreSQL.
+- **A workflow event that arrived during the run waited out the whole
+  `WaitPoll` (#349)**: when `Notify` landed after `WaitForEvent` had looked
+  and before the worker parked the job (the usual moment for a payment
+  provider's webhook), its wake matched no row, because the job was still
+  `running`, and `Park` then scheduled the job `WaitPoll` away, 24 hours by
+  default, with the event already stored. `Notify` now also marks a running
+  job (`tjo_jobs.wake_requested`), and `Park` makes a marked job due at once.
+  **Upgrading:** `Migrate` adds the `wake_requested` column to `tjo_jobs`. A
+  role that may not alter the schema gets the `ALTER TABLE` to run once, as
+  for earlier columns.
+- **A failing job could crash the process while scheduling its retry
+  (#350)**: the retry backoff passed a tenth of its delay to
+  `math/rand.Int63n`, which panics on zero or less, and the delay was zero
+  or negative for a `RetryConfig` without `MaxDelay` or `BaseDelay`, a
+  payload `"retry_delay": "0s"`, or the 31st attempt of a job allowed that
+  many (`5s * 2^30` overflowed). The panic came after the handler, past its
+  `recover`, so it took the process down, and the next instance to claim the
+  row crashed the same way. The backoff is now computed in integers and
+  saturates at the cap. A `MaxDelay` of zero or less means the default cap
+  (one hour). The worker also recovers a panic anywhere in processing a job,
+  such as in an event listener, and records it as that job's failure.
+- **Jobs: on MySQL and MariaDB, keys that differ only in case or accents are no longer the same key (#351)**: `tjo_jobs`, `tjo_job_batches`, `tjo_workflow_steps` and `tjo_workflow_events` declared their key columns `VARCHAR(191)` in the server's default collation, which ignores case and accents. A second `WithUniqueKey("cus_aBc")` was deduplicated against `"cus_AbC"`, a worker for queue `emails` ran jobs pushed to `Emails`, and `Step` or `Notify` for `charge-Ab1` got back the checkpoint of `charge-aB1`, so its function never ran. New tables now declare these columns `CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`, as in `auth`, `payments` and `inventory`. **Upgrading:**
+  - Existing tables are not converted at start. Until they are, `Migrate` logs a warning on every start, `jobs: the key columns of this table ignore case and accents ...`, with the `table` and the `ddl` to run. That is one `ALTER TABLE ... MODIFY` per table.
+  - Run each statement once, at a quiet moment. Changing a collation rebuilds the table with `ALGORITHM=COPY`, which blocks writes to it until the copy is done. `tjo_jobs` keeps completed and failed jobs, and `tjo_workflow_steps` keeps every checkpoint, so on a large table that can take minutes, more than the 30 seconds `Migrate` has at start.
+  - Until then the queue works as before, with the old comparison. A role that may not change the schema still starts.
+  - `utf8mb4_bin` still ignores trailing spaces. On MySQL 8, whose default collation does not, two existing keys that differ only in trailing spaces (`"s"` and `"s "`) cannot both be kept. The statement then fails with the duplicate and changes nothing, so remove one of the two rows first (#444).
+- **SMS: Vonage now reports non-2xx responses, empty message lists, and failed
+  later segments (#355)**: `Vonage.Send` previously ignored the HTTP status
+  code and checked only `messages[0]`, reporting partial failures on
+  multi-part SMS messages and non-2xx proxy/API errors without a `messages`
+  array as sent. It now returns an error for any non-2xx response (surfacing
+  `error-text`, `title`, or the response body), for a 2xx response with zero
+  messages, and for every part whose status is not `"0"`, naming the failed
+  part.
+- **SQL cache locks: contention no longer fails with a deadlock (#417)**:
+  `SQLCache.Lock` took a lock with `INSERT IGNORE` and then an `UPDATE`, and
+  on MySQL and MariaDB a holder releasing while others locked the same key
+  made InnoDB fail one of them with `Error 1213` (deadlock). The idempotency
+  middleware answered that caller 503 instead of a replay or a 409, and the
+  scheduler and jobs logged a failure instead of skipping. Lock now writes
+  one upsert per dialect, decides by reading back its own random token
+  rather than by row counts (so `clientFoundRows` no longer matters), and
+  retries a deadlock, lock wait timeout, serialization failure or busy
+  SQLite up to 3 times with a short jittered backoff. Any other error still
+  returns at once. If it gives up after a write that may have applied, it
+  deletes its own row instead of leaving the key locked until the TTL.
+- **Jobs: a unique-key push on MySQL or MariaDB with `clientFoundRows=true`
+  reports `Deduplicated` correctly (#439)**: the push decided from the row
+  count of `ON DUPLICATE KEY UPDATE id = id`, which counts a duplicate it found
+  as affected under that setting. A push the unique key turned away came back
+  `Deduplicated=false`, and a duplicate job id went unreported. It now reads
+  back its own row by id. PostgreSQL and SQLite are unchanged.
+- **SQL cache locks: a `Lock` whose answer comes after its TTL is no longer
+  reported held (#448)**: since #417, `SQLCache.Lock` read its row back and
+  also asked that it had not expired by the time of the read-back. A lock
+  with a short TTL on a slow database then found its own row expired and
+  returned `ErrLockNotAcquired`, as if someone else held the key, and left
+  its row in the table. The lock is now ours exactly when the row holds our
+  token; its TTL runs from the write, as before #417.
 
 ### Security
 
@@ -841,6 +1151,96 @@ major version is 0, breaking changes may land in a minor release.
   `routes.go` from a fresh API starter, set `JWT_SECRET` (at least 32 bytes)
   and `CORS_ALLOWED_ORIGINS` in `.env`, and run `tjo make auth` if you have not
   yet created the `users` table.
+- **`auth.ScopeTo`'s tenant filter did not survive an `OrWhere` (#315)**: it
+  added the filter as one more `Where`, and the builder joins its conditions
+  flat, so `ScopeTo(...).Where("status", "=", "draft").OrWhere("status", "=",
+  "unpaid")`, the chain `docs/query-builder.md` showed, was
+  `organization_id = ? AND status = ? OR status = ?`: every organization's
+  unpaid rows came back, and the same chain on `Update` or `Delete` changed or
+  deleted them. The builder has a new `Require(column, operator, value)`, a
+  condition rendered first and ANDed outside the rest of the WHERE in
+  parentheses (`organization_id = ? AND (status = ? OR status = ?)`), for
+  every statement with a WHERE: `Get`, `All`, `One`, `Count`, `Exists`,
+  `Chunk`, `ChunkByID`, `Update`, `Delete`, `SoftDelete` and `Restore`.
+  `ScopeTo` uses it, and now takes a builder with a `Require` method
+  (`*database.QueryBuilder` has one, so calls compile unchanged). A query
+  without `Require` renders exactly as before. `Chunk` and `ChunkByID` copy
+  the whole builder for each page, so they also keep its dialect now (they
+  used to emit `?` on PostgreSQL). Any query scoped with `ScopeTo` and an
+  `OrWhere` after it read or wrote other tenants' rows before this release;
+  review such queries' effects. Automatic tenant scoping (#171) builds on
+  `Require`. Tested on SQLite, PostgreSQL, MySQL and MariaDB.
+- **Behind a reverse proxy, a client could reset its own rate limit or
+  throttle someone else (#345)**: `security.IPThrottler` (127.0.0.1 and `::1`
+  are trusted by default, a proxy on the same host) and `api.GetClientIP`
+  (behind `TrustedProxyIPKeyFunc`) took the leftmost `X-Forwarded-For` entry,
+  the one the client writes itself; nginx, Caddy and most load balancers
+  append the real peer on the right. `GetClientIP` also took any `X-Real-IP`
+  string first. So varying the header gave one client a fresh bucket per
+  request, and claiming a victim's address collected penalties under it.
+  Both, and the security package's own resolver, now share
+  `internal/clientip`: headers are read only from a trusted peer,
+  `X-Forwarded-For` is walked from the right past the trusted proxies, the
+  first other address is the client, `X-Forwarded-For` comes before
+  `X-Real-IP`, and a value that is not an IP is never a key. An IPv6 proxy
+  (`[::1]:port`) is now recognised as a trusted `::1` in the api package. The
+  fix for GHSA-hm83-wmj9-52fm (v0.8.0) covered a client talking to the app
+  directly, but not one behind a trusted proxy.
+- **A custom `api.RateLimiter` limits requests (#346)**: `api.New` mounted
+  the rate limit middleware with the limiter it had at that moment, so a
+  limiter assigned to `API.RateLimiter` afterwards, as `docs/extending.md`
+  showed, was never asked. With `RateLimitPerMin` 0 the API then ran with no
+  limit at all, and with it set the process-local `TokenBucket` kept running
+  instead of the shared limiter. The middleware now reads `API.RateLimiter`
+  on every request, nil meaning no limit, and `APIConfig.RateLimiter` gives
+  the limiter to `New` directly, the form the docs now show.
+- **`api.APIKeyFunc` no longer gives every invented API key its own rate
+  limit bucket (#347)**: it keyed on the raw `X-API-Key` header before
+  anything had checked it, so one client sending a new made-up key per
+  request was never limited, and every invented key stayed in the limiter's
+  map for ten intervals. It now keys on the id that the authentication
+  middleware records with the new `api.WithVerifiedAPIKey`, hashed to a fixed
+  length, and on the client address for every other request. **Upgrading:**
+  a limiter built with `APIKeyFunc` must now be mounted after the middleware
+  that checks the key, and that middleware must call `WithVerifiedAPIKey`.
+  Until it does, every request is limited per address.
+- **`api.CORS` with `"*"` no longer lets any site read credentialed answers
+  (#348)**: a `"*"` in `APIConfig.AllowedOrigins` was answered with the
+  request's own origin and `Access-Control-Allow-Credentials: true`, which
+  is the combination browsers refuse for a literal `*`. It is now answered
+  with `Access-Control-Allow-Origin: *` and no credentials. An origin listed
+  exactly still gets itself back with credentials, and every answer that
+  depends on the origin now sends `Vary: Origin`, so a shared cache cannot
+  give one origin's answer to another. **Upgrading:** an API that relied on
+  cookies across origins with `"*"` must list those origins.
+- **On MySQL and MariaDB, a social sign-in could resolve to another person's
+  account (#353)**: `auth.SQLIdentityStore` created `provider`, `subject` and
+  `account_id` with the server's case-insensitive collation, while an OIDC
+  subject is case sensitive (Microsoft's pairwise subjects are base64url).
+  Two subjects that differed only in case were one row: the second person's
+  sign-in found the first person's account, and linking one deleted the
+  other's identity. The columns are now `utf8mb4_bin`, and `Migrate`
+  converts an existing table in one `ALTER TABLE`, keeping its rows.
+  PostgreSQL and SQLite were not affected.
+- **The notify webhook channel no longer reaches internal addresses (#356)**:
+  it posted with a plain `http.Client`, so a webhook URL naming `127.0.0.1`,
+  a private range or `169.254.169.254` was accepted, and a 307 or 308 from a
+  public endpoint re-sent the POST, body included, to wherever it pointed.
+  When the URL comes from a user, that is SSRF. The channel now uses the
+  same guard as `webhook.Outbound`, moved to `internal/safehttp` so the two
+  cannot drift: the dialled address must be public, redirects are not
+  followed (a 3xx is a failure), and `HTTP_PROXY` is ignored. An application
+  that posts notification webhooks to its own network passes
+  `notify.WithAllowPrivateURLs()` to `notify.New`, as its tests with
+  `httptest` servers must.
+- **The MinIO driver's `Delete` no longer bypasses Object Lock retention
+  (#357)**: it asked for `GovernanceBypass` on every object, so with a key
+  that may bypass governance mode (admin keys can) an ordinary `Delete`
+  removed objects their owner had locked, such as records that must be
+  kept. The S3 driver never did this. **Upgrading:** deleting an object
+  under governance retention now fails with the server's error, as it does
+  with S3. Remove or shorten the retention first, on purpose, if the object
+  really must go.
 
 ## [0.22.0] - 2026-12-18
 
