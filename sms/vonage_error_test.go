@@ -143,4 +143,26 @@ func TestVonageNon2xxAndEmptyMessagesAreErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("huge proxy error body is truncated in the returned error", func(t *testing.T) {
+		big := "<html>" + strings.Repeat("A", 100*1024) + "</html>"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, big)
+		}))
+		defer srv.Close()
+
+		v := &Vonage{APIKey: "k", APISecret: "s", FromNumber: "Shop", apiBase: srv.URL}
+		err := v.Send("+46700000000", "hi", false)
+		if err == nil {
+			t.Fatal("expected error for 502 HTML page")
+		}
+		if len(err.Error()) > 600 {
+			t.Fatalf("error length = %d, want <= 600 (body must be truncated to 512 bytes)", len(err.Error()))
+		}
+		if !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "<html>") {
+			t.Errorf("error %q missing status or prefix", err.Error())
+		}
+	})
 }

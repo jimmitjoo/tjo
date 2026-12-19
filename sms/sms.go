@@ -173,6 +173,10 @@ func vonageErrorDetail(title, detail string, messages []struct {
 	}
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed != "" && trimmed != "{}" {
+		const maxErrorBodyBytes = 512
+		if len(trimmed) > maxErrorBodyBytes {
+			trimmed = trimmed[:maxErrorBodyBytes] + "...(truncated)"
+		}
 		return trimmed
 	}
 	return ""
