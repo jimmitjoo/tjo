@@ -348,8 +348,14 @@ major version is 0, breaking changes may land in a minor release.
   audited under `02`, missing from the record's history, and a bulk that
   posted one record under four spellings ran it four times. Everything after
   the lookup now uses the record's own key. A key the database cannot read as
-  one (`abc` for an integer key on PostgreSQL) is 404 instead of a 500 with
-  the database's error text.
+  one (`abc` for an integer key on PostgreSQL: invalid input or out of range)
+  is 404 instead of a 500 with the database's error text, and any other
+  database error a plain 500, logged.
+- **Admin: a form Go cannot read is refused (#172)**: more fields than Go
+  parses, or a body over the server's limit, was saved on create and update
+  as a form with fields missing (422 for a required one), and the bulk form
+  and a page's POST showed Go's error text in a 500. All four now answer 400,
+  or 413 for a body over the limit, and log why.
 - **SMTP mail is sent from `MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME` (#272)**:
   the email module filled a message's empty `From` and `FromName` from the
   defaults only on the API drivers (mailgun, sparkpost, sendgrid). Over SMTP,

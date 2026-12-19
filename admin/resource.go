@@ -231,7 +231,10 @@ type Resource struct {
 	// its title, for what its columns do not say: a refund under way, where
 	// its receipt is. Nil shows none, and so does "". It is asked on the
 	// record's screen only, after the record is found and may be viewed,
-	// must not write anything, and is shown as text, escaped.
+	// must not write anything, and is shown as text, escaped. It is not
+	// checked against column permissions: a Status that reads a column
+	// this person may not read shows it, so authorize inside it, or read
+	// only columns everyone who may view the record may read.
 	Status func(ctx Context, record map[string]any) string
 
 	// FieldOverrides adjusts what reflection worked out. The key is the column.

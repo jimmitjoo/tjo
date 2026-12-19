@@ -1190,3 +1190,115 @@ func TestTheRecordScreenShowsItsStatus(t *testing.T) {
 		}
 	})
 }
+
+// A bulk runs and audits each record under the key the database holds,
+// whichever spelling was posted.
+func TestABulkUsesTheStoredKeyNotThePostedSpelling(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		res := post(t, panel.Handler("/admin"), "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": {"02", "+3"}})
+		if loc := res.Header().Get("Location"); !strings.Contains(loc, "ok=2&") {
+			t.Errorf("a bulk of 02 and +3 redirects to %q, want ok=2", loc)
+		}
+		if got := featured.got(); len(got) != 2 || got[0] != "2" || got[1] != "3" {
+			t.Errorf("Run got %q, want [2 3]", got)
+		}
+		for _, id := range []string{"2", "3"} {
+			if n := len(runEntries(t, panel, id)); n != 1 {
+				t.Errorf("article %s's history has %d run entries, want 1", id, n)
+			}
+		}
+	})
+}
+
+// MaxPerPage different ids are a page, and one more is not: here as
+// spellings of one record ("2", "02", "002", ...), which every database
+// finds, so the page runs it once.
+func TestBulkTakesExactlyAPage(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		h := panel.Handler("/admin")
+		spellings := make([]string, 0, MaxPerPage+1)
+		for i := 0; i <= MaxPerPage; i++ {
+			spellings = append(spellings, strings.Repeat("0", i)+"2")
+		}
+		if res := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": spellings[:MaxPerPage]}); res.Code != http.StatusSeeOther {
+			t.Errorf("%d ids = %d, want them run", MaxPerPage, res.Code)
+		}
+		if got := featured.got(); len(got) != 1 || got[0] != "2" {
+			t.Errorf("Run got %q, want article 2 once", got)
+		}
+		if code := post(t, h, "/r/articles/bulk", url.Values{"action": {"feature"}, "ids": spellings}).Code; code != http.StatusNotFound {
+			t.Errorf("%d ids = %d, want 404", MaxPerPage+1, code)
+		}
+		if got := featured.got(); len(got) != 1 {
+			t.Errorf("Run got %q after the refused bulk", got)
+		}
+	})
+}
+
+// A database that fails for another reason than the key (here, a table
+// that is not there) is a server error, not a record that does not exist,
+// and its words are not shown.
+func TestADatabaseFailureIsNotNotFound(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		panel := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		panel.Register(Resource{Model: Article{}, Table: "articles_gone", Name: "gone",
+			RowActions: []RowAction{{Name: "ping", Bulk: true, Run: func(Context, string, map[string]any) error { return nil }}}},
+			Resource{Model: Author{}, Table: "authors"})
+		h := panel.Handler("/admin")
+		for _, res := range []*httptest.ResponseRecorder{
+			get(t, h, "/r/gone/1"),
+			post(t, h, "/r/gone/1", url.Values{"title": {"x"}}),
+			post(t, h, "/r/gone/1/delete", nil),
+			post(t, h, "/r/gone/1/run/ping", nil),
+			post(t, h, "/r/gone/bulk", url.Values{"action": {"ping"}, "ids": {"1"}}),
+		} {
+			if res.Code != http.StatusInternalServerError || strings.TrimSpace(res.Body.String()) != "500 internal server error" {
+				t.Errorf("a failing database = %d %q, want a plain 500", res.Code, strings.TrimSpace(res.Body.String()))
+			}
+		}
+	})
+}
+
+// A form Go cannot read (more parameters than it parses, or a body over
+// the server's limit) is 400 or 413, and none of Go's words.
+func TestAFormThatCannotBeReadIsABadRequest(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		if driver != "sqlite" {
+			t.Skip("no database question")
+		}
+		seed(t, db, driver)
+		panel, featured, _ := actionPanel(t, db, driver, AllowAll, false, nil)
+		h := panel.Handler("/admin")
+		var many strings.Builder
+		many.WriteString("action=feature&title=x")
+		for i := 0; i < 10010; i++ {
+			fmt.Fprintf(&many, "&ids=%d", i)
+		}
+		send := func(h http.Handler, path, body string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest("POST", path, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			return rec
+		}
+		for _, path := range []string{"/r/articles/bulk", "/r/articles", "/r/articles/2"} {
+			res := send(h, path, many.String())
+			if res.Code != http.StatusBadRequest || strings.TrimSpace(res.Body.String()) != "400 bad request" {
+				t.Errorf("POST %s with too many parameters = %d %q, want a plain 400", path, res.Code, strings.TrimSpace(res.Body.String()))
+			}
+			res = send(http.MaxBytesHandler(h, 64), path, "title="+strings.Repeat("x", 200))
+			if res.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(res.Body.String()) != "413 request entity too large" {
+				t.Errorf("POST %s over the limit = %d %q, want a plain 413", path, res.Code, strings.TrimSpace(res.Body.String()))
+			}
+		}
+		if got := featured.got(); len(got) != 0 {
+			t.Errorf("Run got %q", got)
+		}
+	})
+}

@@ -243,9 +243,8 @@ func (p *Panel) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	record, id, found := p.lookup(ctx, resource, r.PathValue("id"))
+	record, id, found := p.load(w, ctx, resource, r.PathValue("id"))
 	if !found {
-		p.deny(w, nil)
 		return
 	}
 
@@ -313,7 +312,7 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		p.fail(w, err)
+		p.badForm(w, ctx, err)
 		return
 	}
 
@@ -374,9 +373,8 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 		keys    = map[string]bool{}
 	)
 	for _, id := range posted {
-		existing, key, found := p.lookup(ctx, resource, id)
+		existing, key, found := p.load(w, ctx, resource, id)
 		if !found {
-			p.deny(w, nil)
 			return
 		}
 		if keys[key] {

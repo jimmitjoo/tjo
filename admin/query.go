@@ -3,8 +3,10 @@ package admin
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -225,7 +227,8 @@ func (p *Panel) find(ctx context.Context, r *Resource, id string) (map[string]an
 	return rows[0], nil
 }
 
-// lookup finds the record id names, with its key as the database holds it.
+// load finds the record id names, with its key as the database holds it,
+// or answers the request itself and returns ok false.
 //
 // A database finds a record under more than one spelling of its key ("02",
 // " 2" and "+2" are 2 to an integer column, and MySQL reads "2abc" as 2), so
@@ -234,17 +237,22 @@ func (p *Panel) find(ctx context.Context, r *Resource, id string) (map[string]an
 // the record's own URL, and a bulk that selected one record twice runs it
 // once.
 //
-// ok is false for no such record, and for an id the database could not
-// read as a key at all ("abc" for an integer key on PostgreSQL), which is a
-// record that does not exist too: the database's error is logged and never
-// shown.
-func (p *Panel) lookup(ctx context.Context, r *Resource, id string) (record map[string]any, key string, ok bool) {
+// No such record is 404, and so is an id the database refused to read as a
+// key ("abc" for an integer key on PostgreSQL), logged as a warning. Any
+// other error is the database failing, which is not a record that does not
+// exist: a 500, logged, without the database's words.
+func (p *Panel) load(w http.ResponseWriter, ctx context.Context, r *Resource, id string) (record map[string]any, key string, ok bool) {
 	record, err := p.find(ctx, r, id)
-	if err != nil {
-		slog.WarnContext(ctx, "admin: a record could not be read, answered as not found", "resource", r.slug(), "error", err)
+	switch {
+	case err != nil && unreadableKey(err):
+		slog.WarnContext(ctx, "admin: a key the database cannot read, answered as not found", "resource", r.slug(), "error", err)
+		p.deny(w, nil)
 		return nil, "", false
-	}
-	if record == nil {
+	case err != nil:
+		p.serverError(w, ctx, r, err)
+		return nil, "", false
+	case record == nil:
+		p.deny(w, nil)
 		return nil, "", false
 	}
 	key = id
@@ -252,6 +260,29 @@ func (p *Panel) lookup(ctx context.Context, r *Resource, id string) (record map[
 		key = display(v)
 	}
 	return record, key, true
+}
+
+// unreadableKey reports whether err is the database refusing the key
+// itself rather than failing: invalid input or a value out of range for the
+// key's type (SQLSTATE 22P02, 22003, 22007 and 22008, which PostgreSQL
+// raises). MySQL, MariaDB and SQLite compare any key without an error.
+func unreadableKey(err error) bool {
+	var coded interface{ SQLState() string }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	switch coded.SQLState() {
+	case "22P02", "22003", "22007", "22008":
+		return true
+	}
+	return false
+}
+
+// serverError answers a database that failed with a plain 500, and logs
+// the error, which can carry a query or a row's data and is never shown.
+func (p *Panel) serverError(w http.ResponseWriter, ctx context.Context, r *Resource, err error) {
+	slog.ErrorContext(ctx, "admin: the database failed", "resource", r.slug(), "error", err)
+	http.Error(w, "500 internal server error", http.StatusInternalServerError)
 }
 
 // scanRows turns a result set into maps, which is what a panel that does not

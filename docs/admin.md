@@ -333,8 +333,21 @@ record it uses the record's own key: the edit screen and its history, an
 update's and a delete's audit entry, an action's `Run`, its entry and its
 redirect, and a bulk's ids, where two spellings of one record are one id. A
 key the database cannot read as one (`abc` for an integer key on
-PostgreSQL) is a record that does not exist: 404, with the database's error
-logged and not shown.
+PostgreSQL: invalid input or out of range) is a record that does not exist:
+404, with the database's error logged as a warning. Any other database error
+is the database failing, not a missing record: a plain 500, logged, without
+the database's words.
+
+**A form that cannot be read is refused whole**: more fields than Go parses,
+or a body over the server's limit (`http.MaxBytesReader`), is 400 or 413 on
+create, update, the bulk form and a page's POST, logged and without Go's
+words. Read as far as it got, it would have been saved with fields missing.
+
+**`Status` is not checked against column permissions.** It is the
+application's own text, and the panel shows what it returns: a `Status` that
+reads a column some people may not read shows that column to them. Ask the
+authorizer inside it (`ctx` is the request's), or build it from columns
+everyone who may view the record may read.
 
 ### Relations
 

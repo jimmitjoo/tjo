@@ -182,9 +182,8 @@ func (p *Panel) handleForm(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		var found bool
-		record, id, found = p.lookup(ctx, resource, id)
+		record, id, found = p.load(w, ctx, resource, id)
 		if !found {
-			p.deny(w, nil)
 			return
 		}
 		if err := p.allow(ctx, Query{Action: ActionView, Resource: resource.slug(), Record: record}); err != nil {
@@ -245,6 +244,10 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 		p.deny(w, ErrForbidden)
 		return
 	}
+	if errors.As(err, new(*formError)) {
+		p.badForm(w, ctx, err)
+		return
+	}
 	if err != nil {
 		p.fail(w, err)
 		return
@@ -275,9 +278,8 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, id, found := p.lookup(ctx, resource, r.PathValue("id"))
+	existing, id, found := p.load(w, ctx, resource, r.PathValue("id"))
 	if !found {
-		p.deny(w, nil)
 		return
 	}
 	if resource.ReadOnly {
@@ -296,6 +298,10 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	values, problems, err := p.readForm(ctx, r, resource, existing)
 	if errors.Is(err, errFieldRefused) {
 		p.deny(w, ErrForbidden)
+		return
+	}
+	if errors.As(err, new(*formError)) {
+		p.badForm(w, ctx, err)
 		return
 	}
 	if err != nil {
@@ -331,9 +337,8 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, id, found := p.lookup(ctx, resource, r.PathValue("id"))
+	existing, id, found := p.load(w, ctx, resource, r.PathValue("id"))
 	if !found {
-		p.deny(w, nil)
 		return
 	}
 	if resource.ReadOnly {
@@ -453,7 +458,7 @@ func (p *Panel) handlePagePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := r.ParseForm(); err != nil {
-		p.fail(w, err)
+		p.badForm(w, ctx, err)
 		return
 	}
 
@@ -527,10 +532,15 @@ func (p *Panel) insert(ctx Context, resource *Resource, values map[string]any) (
 // value unchanged from the stored one is not checked again, so a record
 // linked to a row the person cannot see can still be saved.
 func (p *Panel) readForm(ctx Context, r *http.Request, resource *Resource, existing map[string]any) (map[string]any, map[string]string, error) {
-	if err := r.ParseMultipartForm(MaxUploadBytes); err != nil && !strings.Contains(err.Error(), "not multipart") {
-		if err := r.ParseForm(); err != nil {
-			return nil, nil, err
-		}
+	// A form that cannot be read is refused whole: read as far as it got,
+	// it would be saved as a form with fields missing. ParseForm first,
+	// because ParseMultipartForm drops its error for a form that is not
+	// multipart.
+	if err := r.ParseForm(); err != nil {
+		return nil, nil, &formError{err}
+	}
+	if err := r.ParseMultipartForm(MaxUploadBytes); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		return nil, nil, &formError{err}
 	}
 
 	action := ActionCreate
