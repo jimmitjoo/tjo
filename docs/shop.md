@@ -456,8 +456,9 @@ the variable empty, nobody gets in.
 
 - Products and variants can be created and edited; nobody can delete them
   (unpublish a product or deactivate a variant instead).
-- The panel has its own Content-Security-Policy, which allows its inline
-  styles; the storefront keeps the strict production policy.
+- The panel has its own Content-Security-Policy, stricter than the
+  storefront's and, like it, with no `'unsafe-inline'`: the panel serves its
+  own stylesheet and script from `/admin/_static/`.
 
 ## Configuration
 

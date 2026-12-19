@@ -1,13 +1,13 @@
 {{define "ops.html"}}
 
 {{if .Window}}
-<p class="count" style="margin:-8px 0 16px">{{.T "ops.window" "window" .Window}}</p>
+<p class="count subhead">{{.T "ops.window" "window" .Window}}</p>
 {{end}}
 
 {{if .Profiler}}
 {{/* Relative, so it resolves wherever the panel is mounted. The trailing
      slash is what makes the profiler's own relative links work. */}}
-<p class="count" style="margin:-8px 0 16px"><a href="pprof/">{{.T "ops.profiler"}}</a></p>
+<p class="count subhead"><a href="pprof/">{{.T "ops.profiler"}}</a></p>
 {{end}}
 
 {{if .Health}}
@@ -37,7 +37,7 @@
         <td>{{.Name}}</td>
         <td class="trunc">{{.Message}}</td>
         <td><strong>{{.Count}}</strong></td>
-        <td style="white-space:nowrap">{{$.Ago .Last}}</td>
+        <td class="nowrap">{{$.Ago .Last}}</td>
       </tr>
       {{end}}
     </tbody>
@@ -54,7 +54,7 @@
     <thead><tr><th>{{.T "ops.route"}}</th><th>{{.T "ops.duration"}}</th><th>{{.T "ops.when"}}</th></tr></thead>
     <tbody>
       {{range .Requests}}
-      <tr><td>{{.Name}}</td><td>{{duration .Duration}}</td><td style="white-space:nowrap">{{$.Ago .At}}</td></tr>
+      <tr><td>{{.Name}}</td><td>{{duration .Duration}}</td><td class="nowrap">{{$.Ago .At}}</td></tr>
       {{end}}
     </tbody>
   </table></div>
@@ -74,7 +74,7 @@
         <td>{{.Name}}</td>
         <td class="trunc">{{.Detail}}</td>
         <td>{{duration .Duration}}</td>
-        <td style="white-space:nowrap">{{$.Ago .At}}</td>
+        <td class="nowrap">{{$.Ago .At}}</td>
       </tr>
       {{end}}
     </tbody>
@@ -120,7 +120,7 @@
         <td><strong>{{.Status}}</strong></td>
         <td>{{.ProcessedJobs}} / {{.TotalJobs}} ({{.Progress}}%)</td>
         <td>{{if .FailedJobs}}<strong>{{.FailedJobs}}</strong>{{else}}0{{end}}</td>
-        <td style="white-space:nowrap">{{$.Ago .CreatedAt}}</td>
+        <td class="nowrap">{{$.Ago .CreatedAt}}</td>
       </tr>
       {{end}}
     </tbody>
@@ -142,7 +142,7 @@
         <td>{{if .ResponseStatus}}{{.ResponseStatus}}{{else}}-{{end}}</td>
         <td>{{.Attempts}}</td>
         <td class="trunc">{{if .LastError}}{{.LastError}}{{if .ResponseBody}} ({{.ResponseBody}}){{end}}{{else}}{{.ResponseBody}}{{end}}</td>
-        <td style="white-space:nowrap">{{$.Ago .CreatedAt}}</td>
+        <td class="nowrap">{{$.Ago .CreatedAt}}</td>
       </tr>
       {{end}}
     </tbody>
@@ -162,15 +162,15 @@
         <td>{{.Type}}</td>
         <td>{{.Attempts}}</td>
         <td class="trunc">{{.LastError}}</td>
-        <td style="white-space:nowrap">{{$.Ago .UpdatedAt}}</td>
+        <td class="nowrap">{{$.Ago .UpdatedAt}}</td>
         <td class="actions">
-          <form method="POST" style="display:inline">
+          <form method="POST" class="inline">
             {{with $.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
             <input type="hidden" name="queue" value="{{.Queue}}">
             <input type="hidden" name="job" value="{{.ID}}">
             <button class="btn btn-sm" type="submit" name="action" value="retry">{{$.T "ops.retry"}}</button>
           </form>
-          <form method="POST" style="display:inline" onsubmit="return confirm('{{$.T "ops.discard_confirm"}}')">
+          <form method="POST" class="inline" data-confirm="{{$.T "ops.discard_confirm"}}">
             {{with $.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
             <input type="hidden" name="queue" value="{{.Queue}}">
             <input type="hidden" name="job" value="{{.ID}}">
@@ -197,7 +197,7 @@
         <td>{{.Status}}</td>
         <td>{{.Attempts}}</td>
         <td class="trunc">{{.Error}}</td>
-        <td style="white-space:nowrap">{{$.Ago .Since}}</td>
+        <td class="nowrap">{{$.Ago .Since}}</td>
       </tr>
       {{end}}
     </tbody>
@@ -214,9 +214,9 @@
       {{range .Cron}}
       <tr>
         <td>{{.Name}}</td>
-        <td style="white-space:nowrap">{{if .Schedule}}<code>{{.Schedule}}</code>{{else}}-{{end}}</td>
-        <td style="white-space:nowrap">{{if .LastRun.IsZero}}{{$.T "ops.never"}}{{else}}{{stamp .LastRun}}{{end}}</td>
-        <td style="white-space:nowrap">{{if .NextRun.IsZero}}-{{else}}{{stamp .NextRun}}{{end}}</td>
+        <td class="nowrap">{{if .Schedule}}<code>{{.Schedule}}</code>{{else}}-{{end}}</td>
+        <td class="nowrap">{{if .LastRun.IsZero}}{{$.T "ops.never"}}{{else}}{{stamp .LastRun}}{{end}}</td>
+        <td class="nowrap">{{if .NextRun.IsZero}}-{{else}}{{stamp .NextRun}}{{end}}</td>
         <td>{{duration .Duration}}</td>
         <td>{{.Runs}}</td>
         <td>{{if .Failures}}<strong>{{.Failures}}</strong>{{else}}0{{end}}</td>
@@ -225,7 +225,7 @@
       {{end}}
     </tbody>
   </table></div>
-  <div class="empty" style="padding:12px 16px;text-align:left">
+  <div class="empty footnote">
     {{.T "ops.cron_note"}}
   </div>
   {{else}}

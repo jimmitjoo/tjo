@@ -37,9 +37,14 @@
 //
 // # No build step
 //
-// Server-rendered HTML with inline CSS, and the only JavaScript is a handful of
-// lines for the select-all checkbox. No npm, no bundler, no CDN -- which also
-// means no CSP exception and nothing to keep up to date.
+// Server-rendered HTML, one stylesheet and one small script, both embedded and
+// served by the panel itself under {mount}/_static/. The script does three
+// things: select-all, opening the column filters, and asking before a form
+// with data-confirm is sent. No npm, no bundler, no CDN, and no inline style,
+// script or handler, so the panel works under the framework's production CSP
+// (script-src 'self'; style-src 'self') without an exception. A custom page
+// is held to the same rule: style it with the panel's classes, and confirm
+// with data-confirm, which the panel's script handles on every screen.
 //
 // Rendering is html/template rather than the framework's Jet. Jet escapes, but
 // html/template escapes *contextually* -- differently inside an attribute, a
@@ -284,6 +289,7 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /{$}", p.handleDashboard)
+	mux.HandleFunc("GET /_static/{file}", p.handleStatic)
 	mux.HandleFunc("GET /r/{resource}", p.handleList)
 	mux.HandleFunc("GET /r/{resource}/new", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}", p.handleCreate)

@@ -22,7 +22,7 @@
           <div class="ro" id="{{$f.Name}}">{{display .Value}}</div>
 
         {{else if eq $f.Kind "bool"}}
-          <input id="{{$f.Name}}" type="checkbox" name="{{$f.Name}}" value="true" {{if isChecked .Value}}checked{{end}} style="width:auto">
+          <input id="{{$f.Name}}" type="checkbox" name="{{$f.Name}}" value="true" {{if isChecked .Value}}checked{{end}}>
 
         {{else if eq $f.Kind "longtext"}}
           <textarea id="{{$f.Name}}" name="{{$f.Name}}" {{if $f.Required}}required{{end}}>{{display .Value}}</textarea>
@@ -94,7 +94,7 @@
   <div class="scroll"><table class="history"><tbody>
     {{range .History}}
     <tr>
-      <td style="white-space:nowrap">{{display .At}}</td>
+      <td class="nowrap">{{display .At}}</td>
       <td>{{.Action}}</td>
       <td>{{if .Actor}}{{.Actor}}{{else}}—{{end}}</td>
       <td>{{.Summary}}</td>
@@ -105,7 +105,7 @@
 {{end}}
 
 {{if .CanDelete}}
-<form method="POST" action="{{.Action}}/delete" onsubmit="return confirm('{{.T "admin.delete_confirm" "resource" (.Singular .Resource)}}')">
+<form method="POST" action="{{.Action}}/delete" data-confirm="{{.T "admin.delete_confirm" "resource" (.Singular .Resource)}}">
 {{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
   <div class="card"><div class="bar">
     <button class="btn btn-danger" type="submit">{{.T "admin.delete_this" "resource" (.Singular .Resource)}}</button>

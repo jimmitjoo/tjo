@@ -124,8 +124,8 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 		mux.Post("/orders/{order}/fake-pay", h.FakePay)
 	}
 
-	// The panel's own policy allows its inline styles; the rest of the
-	// application keeps the strict one.
+	// The panel sets its own policy, stricter than the application's, and
+	// like it with no inline script or style.
 	mux.Mount(backoffice.MountPath, backoffice.Handler(panel))
 
 	return s, nil

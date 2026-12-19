@@ -27,12 +27,12 @@ import (
 // MountPath is where the panel is served.
 const MountPath = "/admin"
 
-// CSP is the policy for the panel's pages. The panel's templates style with
-// inline style attributes, which the application's own policy (style-src
-// 'self') refuses, so the panel gets this one: inline styles, and still no
-// inline script. The panel's few inline handlers (select all, confirm
-// delete) do not run under it; deletes are refused anyway, see Authorizer.
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+// CSP is the policy for the panel's pages, stricter than the application's:
+// images only from this origin, forms posted only here, and no <base>. No
+// 'unsafe-inline' anywhere: the panel serves its own stylesheet and script
+// under MountPath/_static/, and its confirmations are data-confirm
+// attributes that script handles, so nothing it renders is inline.
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
 	"img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; " +
 	"frame-ancestors 'none'; base-uri 'self'"
 
@@ -60,10 +60,8 @@ func Handler(panel *admin.Panel) http.Handler {
 // admin.ErrUnauthenticated, which the panel answers with 404; anybody else
 // is admin.ErrForbidden, 403.
 //
-// Deletes are refused for everyone. A product that was sold must stay for
-// its orders, and the panel's delete confirmation is an inline handler the
-// panel's CSP does not run. Unpublish a product, or deactivate a variant,
-// instead.
+// Deletes are refused for everyone: a product that was sold must stay for
+// its orders. Unpublish a product, or deactivate a variant, instead.
 func Authorizer(cfg shop.Config, userID func(ctx context.Context) int) admin.Authorizer {
 	return admin.AuthorizerFunc(func(ctx admin.Context, q admin.Query) error {
 		id := 0

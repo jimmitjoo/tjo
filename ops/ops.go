@@ -28,6 +28,11 @@
 // implements: a dashboard that leaks slow queries and error messages to the
 // internet is not a dashboard, it is a reconnaissance endpoint.
 //
+// It also inherits the panel's stylesheet and script, which the panel serves
+// itself: the page has no inline style, script or handler, and its discard
+// button asks first through the panel script's data-confirm, so it works
+// under the production CSP (script-src 'self'; style-src 'self').
+//
 // # What it does not do
 //
 // No ingestion, no alerting, no long-term storage, nothing with a bill

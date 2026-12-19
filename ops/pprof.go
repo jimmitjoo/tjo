@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
@@ -241,8 +242,13 @@ func profileIndex(w http.ResponseWriter, r *http.Request) {
 	// Relative hrefs, so the page works wherever the panel is mounted. The
 	// request has to end in a slash for them to resolve; the link on the ops
 	// dashboard includes one.
+	//
+	// The redirect is relative too, and written by hand: http.Redirect makes
+	// a relative target absolute from r.URL.Path, which under StripPrefix has
+	// lost the mount, so /admin/p/pprof went to /p/pprof/, outside the panel.
 	if !strings.HasSuffix(r.URL.Path, "/") {
-		http.Redirect(w, r, r.URL.Path+"/", http.StatusSeeOther)
+		w.Header().Set("Location", path.Base(r.URL.Path)+"/")
+		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
 
@@ -250,15 +256,15 @@ func profileIndex(w http.ResponseWriter, r *http.Request) {
 	profileIndexTemplate.Execute(w, entries)
 }
 
+// profileIndexTemplate links the panel's own stylesheet, relatively like
+// every other link here: the page is at {mount}/p/pprof/, so ../../ is the
+// mount. No <style> block, which the production CSP (style-src 'self')
+// refuses.
 var profileIndexTemplate = template.Must(template.New("pprof").Parse(`<!doctype html>
 <meta charset="utf-8">
 <title>Profiler</title>
-<style>
-  body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem; max-width: 46rem; }
-  table { border-collapse: collapse; width: 100%; }
-  td, th { text-align: start; padding: .35rem .75rem .35rem 0; border-block-end: 1px solid #ddd; }
-  code { background: #f4f4f5; padding: .1rem .3rem; border-radius: 3px; }
-</style>
+<link rel="stylesheet" href="../../_static/panel.css">
+<main class="main">
 <h1>Profiler</h1>
 <p>Fetch these with <code>go tool pprof</code> rather than reading them here:</p>
 <pre><code>go tool pprof &lt;this url&gt;heap</code></pre>
@@ -269,6 +275,7 @@ var profileIndexTemplate = template.Must(template.New("pprof").Parse(`<!doctype 
 </table>
 <p>A profile is a copy of what is in this process's memory. Treat a downloaded
 one the way you would treat the database.</p>
+</main>
 `))
 
 // profileSeconds reads ?seconds=, bounded twice.

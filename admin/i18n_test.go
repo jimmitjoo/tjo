@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -82,10 +83,16 @@ func TestTheAdminPanelMirrorsForRightToLeft(t *testing.T) {
 		}
 
 		// The stylesheet must use logical properties, or `dir` changes the
-		// text direction and leaves the chrome where it was.
-		for _, physical := range []string{"border-right:", "border-left:", "text-align: left", "text-align: right"} {
-			if strings.Contains(body, physical) {
-				t.Errorf("the layout still uses the physical property %q, so it does not mirror", physical)
+		// text direction and leaves the chrome where it was. It is served,
+		// not inlined, so it is read from where the page links it.
+		css := get(t, h, "/_static/panel.css").Body.String()
+		if !strings.Contains(css, "border-inline-start") {
+			t.Fatal("the stylesheet was not served")
+		}
+		physical := regexp.MustCompile(`(?i)(?:^|[^-\w])(?:(?:margin|padding|border)-(?:left|right)(?:-\w+)?\s*:|(?:left|right)\s*:|float\s*:\s*(?:left|right)|text-align\s*:\s*(?:left|right)|clear\s*:\s*(?:left|right))`)
+		for name, src := range map[string]string{"page": body, "stylesheet": css} {
+			for _, m := range physical.FindAllString(src, -1) {
+				t.Errorf("the %s still uses the physical property %q, so it does not mirror", name, strings.TrimSpace(m))
 			}
 		}
 	})
