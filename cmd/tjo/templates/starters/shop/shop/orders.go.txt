@@ -108,6 +108,7 @@ type Order struct {
 	ReceiptClaim     string    `db:"receipt_claim"`
 	ReceiptClaimedAt int64     `db:"receipt_claimed_at"`
 	ReceiptSentAt    int64     `db:"receipt_sent_at"`
+	PaymentToken     string    `db:"payment_token"`
 	ExpiresAt        int64     `db:"expires_at"` // Unix milliseconds
 	CreatedAt        time.Time `db:"created_at"`
 	UpdatedAt        time.Time `db:"updated_at"`
@@ -382,13 +383,23 @@ func (s *Shop) createIntent(ctx context.Context, o *Order) (*payments.Intent, er
 	if provider == "" {
 		provider = s.driver
 	}
-	return s.Payments.CreateIntent(ctx, provider, payments.CreateIntentRequest{
+	req := payments.CreateIntentRequest{
 		Amount:         o.Money(o.TotalMinor),
 		Reference:      OrderReference(o.PublicID),
 		Description:    fmt.Sprintf("Order %d", o.ID),
 		IdempotencyKey: paymentKey(o),
 		Metadata:       map[string]string{"order": o.PublicID},
-	})
+	}
+	if provider == "klarna" {
+		// Klarna shows the customer the lines, and the shop captures the
+		// order itself (see klarna.go).
+		lines, err := s.paymentLines(ctx, o)
+		if err != nil {
+			return nil, err
+		}
+		req.Lines, req.CaptureMode = lines, payments.CaptureManual
+	}
+	return s.Payments.CreateIntent(ctx, provider, req)
 }
 
 // attachIntent records the order's payment, once: a compare and set on the
@@ -717,6 +728,9 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 	if s.Payments == nil {
 		return ErrPaymentInFlight
 	}
+	if err := s.resumePlacement(ctx, o); err != nil {
+		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+	}
 	in, err := s.Payments.Reconcile(ctx, o.PaymentIntentID)
 	if errors.Is(err, payments.ErrNotFound) && s.driver == "fake" {
 		// The fake driver keeps its payments in memory and has lost this
@@ -726,11 +740,19 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 	}
+	if in, err = s.capture(ctx, in); err != nil {
+		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
+	}
 	if err := s.ApplyIntent(ctx, in); err != nil {
 		return err
 	}
 	if in.Status == payments.StatusSucceeded {
 		return ErrAlreadyPaid
+	}
+	if inKlarnaReview(in) {
+		// Klarna decides, and its notification says what. Cancelling it
+		// would turn away a customer who paid.
+		return ErrPaymentInFlight
 	}
 	if in.Status != payments.StatusCanceled {
 		// A refusal (the payment is being processed) keeps the order and

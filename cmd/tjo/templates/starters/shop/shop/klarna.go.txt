@@ -1,0 +1,235 @@
+package shop
+
+// Klarna. The shop opens a Klarna Payments session for the order
+// (StartPayment, as for Stripe), the Klarna widget on the pay page has the
+// customer authorize it and hands the page an authorization token, and the
+// page posts the token to the shop, which places the Klarna order with it
+// (ConfirmPayment).
+//
+// When is the order paid? When its Klarna order is captured, as a Stripe
+// order is when its payment succeeded: that is when money is owed to the
+// shop. The order is placed without auto capture and the shop captures it
+// itself, at once, as soon as Klarna has authorized it (capture): right
+// after placing it, on Klarna's notification when its fraud review accepts
+// it, or from the expiry sweep. The capture's idempotency key is the payment
+// and its amount, so any number of these make one capture. Placing without
+// auto capture means a Klarna order the shop lost track of is never charged:
+// it is never captured, and its authorization runs out.
+//
+// An order in Klarna's fraud review (fraud status PENDING) is in flight: the
+// sweep keeps its stock and cancels nothing, and the customer cannot cancel
+// it either. Klarna decides, and its notification (FRAUD_RISK_ACCEPTED,
+// _REJECTED or _STOPPED) brings the decision: an accepted order is
+// captured, a rejected or stopped one is cancelled at Klarna by the sweep
+// and its stock returned. An authorization that expires without a capture
+// (Klarna's order EXPIRED) cancels the order the same way.
+//
+// The authorization token is kept on the order (payment_token) until the
+// order is no longer pending: when the answer to placing the Klarna order
+// is lost, the sweep places it again with the same token and so the same
+// idempotency key, and Klarna answers with the order it placed the first
+// time. Without it the order could only wait for the customer to try again.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/tax"
+)
+
+// ConfirmPayment places the Klarna order for a pending order with the
+// authorization token the Klarna widget gave the customer, captures it, and
+// returns the order as it is after: paid, or still pending while Klarna
+// reviews it. It writes to Klarna, so only a POST calls it.
+//
+// A refusal (ErrPaymentRefused) leaves the order payable: the customer can
+// authorize again. An unclear answer (ErrPaymentUncertain) may have placed
+// the order: the same token sent again, by the customer or the sweep, finds
+// it. A paid order is returned as it is, so a second click changes nothing.
+func (s *Shop) ConfirmPayment(ctx context.Context, pid, token string) (*Order, error) {
+	if s.Payments == nil {
+		return nil, ErrCheckoutClosed
+	}
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > 255 {
+		return nil, fmt.Errorf("%w: no usable authorization token", ErrPaymentRefused)
+	}
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+	switch o.Status {
+	case OrderPending:
+	case OrderCancelled:
+		return o, ErrOrderState
+	default:
+		return o, nil // paid already: a second click
+	}
+	if o.PaymentIntentID == "" {
+		return o, ErrOrderState
+	}
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token = ?, updated_at = ? WHERE public_id = ? AND status = ?`),
+		token, s.now().UTC(), pid, string(OrderPending)); err != nil {
+		return o, err
+	}
+	if err := s.placeOrder(ctx, o, token); err != nil {
+		o, _ = s.OrderByPublicID(ctx, pid)
+		return o, err
+	}
+	return s.OrderByPublicID(ctx, pid)
+}
+
+// placeOrder places the provider order for o's payment with token, captures
+// it if it is authorized, and moves o as the payment says.
+func (s *Shop) placeOrder(ctx context.Context, o *Order, token string) error {
+	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
+	if err != nil {
+		return err
+	}
+	if in.Provider != "klarna" {
+		return ErrOrderState // a token is Klarna's; this payment is not
+	}
+	if in.ProviderReference != "" {
+		// Placed already, by an earlier click or the sweep: a new token
+		// has nothing to place. Capture it if that is what it waits for.
+		return s.settle(ctx, o, in)
+	}
+	lines, err := s.paymentLines(ctx, o)
+	if err != nil {
+		return err
+	}
+	in, err = s.Payments.Confirm(ctx, o.PaymentIntentID, payments.ConfirmRequest{AuthorizationToken: token, Lines: lines})
+	switch {
+	case err == nil:
+	case errors.Is(err, payments.ErrInvalidState):
+		// Placed already, by an earlier click or the sweep: judge the
+		// payment as it is.
+		if in, err = s.Payments.GetIntent(ctx, o.PaymentIntentID); err != nil {
+			return err
+		}
+	case permanent(err):
+		slog.WarnContext(ctx, "shop: the payment provider refused an order's authorization", "order", o.PublicID, "error", err)
+		// The token is spent: forget it, so the sweep does not send it again.
+		if _, cerr := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token = '' WHERE public_id = ? AND payment_token = ?`),
+			o.PublicID, token); cerr != nil {
+			return cerr
+		}
+		return ErrPaymentRefused
+	default:
+		slog.WarnContext(ctx, "shop: unclear answer placing an order's payment", "order", o.PublicID, "error", err)
+		return ErrPaymentUncertain
+	}
+	return s.settle(ctx, o, in)
+}
+
+// settle captures o's payment if it is authorized, and moves o as the
+// payment says.
+func (s *Shop) settle(ctx context.Context, o *Order, in *payments.Intent) error {
+	in, err := s.capture(ctx, in)
+	if err != nil {
+		// Authorized and not yet captured: the order stays pending, and
+		// the next click or the sweep captures it.
+		slog.WarnContext(ctx, "shop: could not capture an authorized payment", "order", o.PublicID, "error", err)
+		return nil
+	}
+	return s.ApplyIntent(ctx, in)
+}
+
+// capture captures a payment the provider has only authorized, for the
+// order's total, while its order waits for it. An authorization for an
+// order no longer pending (cancelled, its stock gone back) is cancelled
+// instead: its customer is never charged. Any other payment is returned as
+// it is.
+func (s *Shop) capture(ctx context.Context, in *payments.Intent) (*payments.Intent, error) {
+	if in.Status != payments.StatusAuthorized {
+		return in, nil
+	}
+	pid, ok := strings.CutPrefix(in.Reference, "order:")
+	if !ok {
+		return in, nil
+	}
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return in, err
+	}
+	if o.Status != OrderPending || o.PaymentIntentID != in.ID {
+		slog.WarnContext(ctx, "shop: an authorization for an order that does not wait for it; cancelling it", "order", pid, "status", o.Status, "intent", in.ID)
+		return s.Payments.Cancel(ctx, in.ID)
+	}
+	got, err := s.Payments.Capture(ctx, in.ID, nil)
+	if errors.Is(err, payments.ErrInvalidState) {
+		// Captured meanwhile, by another event for it.
+		return s.Payments.GetIntent(ctx, in.ID)
+	}
+	return got, err
+}
+
+// resumePlacement sends a kept authorization token again for a pending
+// order whose Klarna order may have been placed with an answer that was
+// lost: the same token is the same idempotency key, so Klarna answers with
+// that order. It is the sweep's, through CancelOrder.
+func (s *Shop) resumePlacement(ctx context.Context, o *Order) error {
+	if o.PaymentToken == "" {
+		return nil
+	}
+	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
+	if err != nil || in.ProviderReference != "" || in.Status != payments.StatusRequiresAction {
+		return err // placed and known, or not Klarna's to place
+	}
+	err = s.placeOrder(ctx, o, o.PaymentToken)
+	if errors.Is(err, ErrPaymentRefused) {
+		return nil // nothing was placed: the order can be cancelled
+	}
+	return err
+}
+
+// inKlarnaReview reports a Klarna order placed and in Klarna's fraud
+// review. The payments Manager never moves a payment back from
+// requires_action (the session) to pending, so such an order is either,
+// with its Klarna order recorded.
+func inKlarnaReview(in *payments.Intent) bool {
+	return in.Provider == "klarna" && in.ProviderReference != "" &&
+		(in.Status == payments.StatusPending || in.Status == payments.StatusRequiresAction)
+}
+
+// paymentLines are the order's lines for the provider, from the order's
+// own snapshot, with their VAT as the receipt shows it. Klarna shows them
+// to the customer and requires they add up to the order.
+func (s *Shop) paymentLines(ctx context.Context, o *Order) ([]payments.LineItem, error) {
+	lines, err := s.OrderLines(ctx, o.ID)
+	if err != nil {
+		return nil, err
+	}
+	taxLines := make([]tax.Line, len(lines))
+	for i, l := range lines {
+		taxLines[i] = tax.Line{Price: money.New(l.UnitPriceMinor, o.Currency), Quantity: l.Quantity, Rate: tax.Rate(l.VATRate)}
+	}
+	b, err := tax.Calculate(taxLines, tax.Options{Inclusive: true})
+	if err != nil {
+		return nil, err
+	}
+	if b.Gross.Amount != o.TotalMinor {
+		return nil, fmt.Errorf("shop: order %s's lines come to %d, not its total %d", o.PublicID, b.Gross.Amount, o.TotalMinor)
+	}
+	out := make([]payments.LineItem, len(lines))
+	for i, l := range lines {
+		name := l.ProductName
+		if l.VariantName != "" {
+			name += ", " + l.VariantName
+		}
+		out[i] = payments.LineItem{
+			Name:      name,
+			Quantity:  l.Quantity,
+			UnitPrice: money.New(l.UnitPriceMinor, o.Currency),
+			TaxRateBP: int64(l.VATRate),
+			TaxAmount: b.Lines[i].VAT,
+			Total:     b.Lines[i].Gross,
+		}
+	}
+	return out, nil
+}

@@ -70,6 +70,19 @@ major version is 0, breaking changes may land in a minor release.
   and without `DEBUG` an open checkout does not start without mail and the
   seller. CI's smoke test checks the receipt is mailed once and
   downloadable only by its session.
+- **Shop starter, part four (#177): Klarna.** `PAYMENTS_DRIVER=klarna` pays
+  with Klarna Payments: a session with the order's lines and VAT, the Klarna
+  widget on the pay page (`/public/js/shop-klarna.js`, under Klarna's
+  Content-Security-Policy on that page only), and the shop placing the
+  Klarna order with the widget's token and capturing it itself. The order is
+  paid when its Klarna order is captured; an order in Klarna's fraud review
+  keeps its stock until Klarna's notification decides, and an authorization
+  that expires uncaptured cancels the order. A lost placement answer is
+  resolved with the same token (kept on the order, so the sweep can do it
+  too), and an authorization for an order no longer pending is cancelled,
+  never captured. Notifications arrive at `/webhooks/klarna` with
+  `KLARNA_NOTIFICATION_TOKEN`. Tested against a Klarna fake with fault
+  injection on all four databases.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,
   so a stock form can show the number `SetStock` sets. Pre-filling such a form
   with `Available` and saving it unchanged dropped what checkouts held.

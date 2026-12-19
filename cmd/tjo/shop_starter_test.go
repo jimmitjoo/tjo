@@ -151,21 +151,25 @@ func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
 // policy and the production policy both allow: no secret key, and nothing
 // inline, reaches the browser.
 func TestShopPayScriptIsAFileWithoutSecrets(t *testing.T) {
-	js, err := templateFS.ReadFile("templates/starters/shop/public/js/shop-pay.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, bad := range []string{"sk_", "whsec_", "eval(", "innerHTML"} {
-		if strings.Contains(string(js), bad) {
-			t.Errorf("shop-pay.js contains %q", bad)
+	for _, name := range []string{"shop-pay.js", "shop-klarna.js"} {
+		js, err := templateFS.ReadFile("templates/starters/shop/public/js/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"sk_", "whsec_", "KLARNA_", "eval(", "innerHTML"} {
+			if strings.Contains(string(js), bad) {
+				t.Errorf("%s contains %q", name, bad)
+			}
 		}
 	}
 	view, err := templateFS.ReadFile("templates/starters/shop/views/shop/pay.html")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(view), `<script src="/public/js/shop-pay.js" defer></script>`) {
-		t.Error("pay.html does not load shop-pay.js")
+	for _, script := range []string{"shop-pay.js", "shop-klarna.js"} {
+		if !strings.Contains(string(view), `<script src="/public/js/`+script+`" defer></script>`) {
+			t.Errorf("pay.html does not load %s", script)
+		}
 	}
 }
 
@@ -213,6 +217,10 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestCheckoutWithoutMailOrSellerDoesNotStart",
 		"--- PASS: TestAdminSendsAReceiptThatHasNotGoneOut",
 		"--- PASS: TestAdminSaysWhyAReceiptWasNotSent",
+		"--- PASS: TestThePayPageLoadsTheKlarnaWidgetUnderKlarnasPolicyOnly",
+		"--- PASS: TestTheKlarnaTokenPaysTheOrder",
+		"--- PASS: TestARefusedKlarnaTokenChargesNothingAndOtherSessionsGet404",
+		"--- PASS: TestKlarnaNotificationsNeedTheirToken",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -518,6 +526,16 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestAMailOutageOfAnHourDoesNotLoseTheReceipt",
 				"--- PASS: TestAReceiptJobsLastFailureIsAnError",
 				"--- PASS: TestTheSweepEnqueuesAReceiptWhoseJobEnded",
+				"--- PASS: TestKlarnaPaysTheOrderWhenItsKlarnaOrderIsCaptured",
+				"--- PASS: TestKlarnaALostPlaceAnswerIsOneOrder",
+				"--- PASS: TestKlarnaFraudReviewKeepsTheOrderUntilKlarnaDecides",
+				"--- PASS: TestKlarnaAnAuthorizationIsCapturedOrExpires",
+				"--- PASS: TestKlarnaAnAuthorizationForACancelledOrderIsCancelled",
+				"--- PASS: TestKlarnaALostSessionAnswerIsOneSession",
+				"--- PASS: TestKlarnaARefusedAuthorizationLeavesTheOrderPayable",
+				"--- PASS: TestKlarnaACaptureThatDoesNotMatchGoesToReview",
+				"--- PASS: TestKlarnaCancelOnlyWhatKlarnaHasNotTaken",
+				"--- PASS: TestKlarnaARefusedRefundCanBeTriedAgain",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

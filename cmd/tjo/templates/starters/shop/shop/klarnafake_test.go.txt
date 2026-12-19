@@ -1,0 +1,381 @@
+package shop_test
+
+// A fault-injecting Klarna for the shop's tests. It speaks the parts of
+// Klarna Payments and Order Management the shop uses: a session, the order
+// placed from the widget's authorization token, fetching, capturing,
+// cancelling and refunding it. It answers a replayed Klarna-Idempotency-Key
+// with the first answer, and fails as a real provider fails: act and then
+// lose the answer, answer 5xx without acting, refuse, hold an order in fraud
+// review, or authorize without capturing.
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type klarnaLine struct {
+	Name           string `json:"name"`
+	Quantity       int64  `json:"quantity"`
+	UnitPrice      int64  `json:"unit_price"`
+	TaxRate        int64  `json:"tax_rate"`
+	TotalAmount    int64  `json:"total_amount"`
+	TotalTaxAmount int64  `json:"total_tax_amount"`
+}
+
+type klarnaSession struct {
+	ID       string
+	Amount   int64
+	Tax      int64
+	Currency string
+	Lines    []klarnaLine
+	Status   string // incomplete, complete
+	Token    string // the widget's authorization token, once authorized
+}
+
+type klarnaOrder struct {
+	ID          string `json:"order_id"`
+	Status      string `json:"status"`       // AUTHORIZED, CAPTURED, CANCELLED, EXPIRED
+	FraudStatus string `json:"fraud_status"` // ACCEPTED, PENDING, REJECTED
+	Amount      int64  `json:"order_amount"`
+	Captured    int64  `json:"captured_amount"`
+	Refunded    int64  `json:"refunded_amount"`
+	Refunds     []struct {
+		RefundID       string `json:"refund_id"`
+		RefundedAmount int64  `json:"refunded_amount"`
+	} `json:"refunds"`
+	autoCapture bool
+}
+
+type klarnaFake struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	seq      int
+	sessions map[string]*klarnaSession
+	tokens   map[string]string // authorization token -> session
+	orders   map[string]*klarnaOrder
+	keys     map[string]savedAnswer
+	calls    map[string]int
+
+	// Faults, each for the next n requests of its kind.
+	createLose   int  // act, then answer 500
+	createDown   int  // answer 503 without acting
+	placeLose    int  // place the order, then answer 504
+	placeRefuse  int  // answer 400 without acting
+	refundRefuse int  // answer 403 without acting
+	captureDown  bool // answer captures 503 without acting
+	// How the next orders are placed.
+	fraud string // ACCEPTED (default), PENDING or REJECTED
+}
+
+func newKlarnaFake(t *testing.T) *klarnaFake {
+	f := &klarnaFake{t: t, sessions: map[string]*klarnaSession{}, tokens: map[string]string{},
+		orders: map[string]*klarnaOrder{}, keys: map[string]savedAnswer{}, calls: map[string]int{}, fraud: "ACCEPTED"}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *klarnaFake) URL() string { return f.srv.URL }
+
+func (f *klarnaFake) set(fn func(*klarnaFake)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+func (f *klarnaFake) Calls() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]int{}
+	for k, v := range f.calls {
+		out[k] = v
+	}
+	return out
+}
+
+// authorize is what the Klarna widget does in the customer's browser: it
+// returns a new authorization token for the session.
+func (f *klarnaFake) authorize(sessionID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.sessions[sessionID]
+	if s == nil {
+		f.t.Fatalf("klarna fake: no session %s", sessionID)
+	}
+	f.seq++
+	s.Token = fmt.Sprintf("authtok_%d", f.seq)
+	f.tokens[s.Token] = s.ID
+	return s.Token
+}
+
+func (f *klarnaFake) order(id string) *klarnaOrder {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if o := f.orders[id]; o != nil {
+		c := *o
+		return &c
+	}
+	return nil
+}
+
+func (f *klarnaFake) orderCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.orders)
+}
+
+func (f *klarnaFake) sessionCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sessions)
+}
+
+func (f *klarnaFake) session(id string) *klarnaSession {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.sessions[id]; s != nil {
+		c := *s
+		return &c
+	}
+	return nil
+}
+
+// decide ends an order's fraud review as Klarna's risk team does: accepted
+// orders set to auto capture are captured then.
+func (f *klarnaFake) decide(id, fraud string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o := f.orders[id]
+	o.FraudStatus = fraud
+	if fraud == "ACCEPTED" && o.autoCapture {
+		o.Status, o.Captured = "CAPTURED", o.Amount
+	}
+}
+
+// captureInPortal is someone capturing part of an order in Klarna's
+// merchant portal.
+func (f *klarnaFake) captureInPortal(id string, amount int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o := f.orders[id]
+	o.Status, o.Captured = "PART_CAPTURED", amount
+}
+
+// expire lets an authorization run out without a capture.
+func (f *klarnaFake) expire(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.orders[id].Status = "EXPIRED"
+}
+
+func klarnaErr(code, msg string) map[string]any {
+	return map[string]any{"error_code": code, "error_messages": []string{msg}, "correlation_id": "corr"}
+}
+
+func (f *klarnaFake) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if u, p, ok := r.BasicAuth(); !ok || u != "PK_test" || p != "secret" {
+		writeJSON(w, 401, klarnaErr("UNAUTHORIZED", "bad credentials"))
+		return
+	}
+	path := r.URL.Path
+	var kind, id string
+	switch {
+	case r.Method == http.MethodPost && path == "/payments/v1/sessions":
+		kind = "create"
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/payments/v1/sessions/"):
+		kind, id = "session", strings.TrimPrefix(path, "/payments/v1/sessions/")
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/payments/v1/authorizations/") && strings.HasSuffix(path, "/order"):
+		kind, id = "place", strings.TrimSuffix(strings.TrimPrefix(path, "/payments/v1/authorizations/"), "/order")
+	case strings.HasPrefix(path, "/ordermanagement/v1/orders/"):
+		rest := strings.TrimPrefix(path, "/ordermanagement/v1/orders/")
+		id, kind, _ = strings.Cut(rest, "/")
+		switch {
+		case kind == "" && r.Method == http.MethodGet:
+			kind = "fetch"
+		case kind == "cancel", kind == "captures", kind == "refunds":
+		default:
+			kind = "?"
+		}
+	default:
+		kind = "?"
+	}
+	f.calls[kind]++
+
+	switch {
+	case kind == "create" && f.createDown > 0:
+		f.createDown--
+		writeJSON(w, 503, klarnaErr("SERVICE_UNAVAILABLE", "down"))
+		return
+	case kind == "place" && f.placeRefuse > 0:
+		f.placeRefuse--
+		writeJSON(w, 400, klarnaErr("INVALID_AUTHORIZATION_TOKEN", "the authorization token is not valid"))
+		return
+	case kind == "captures" && f.captureDown:
+		writeJSON(w, 503, klarnaErr("SERVICE_UNAVAILABLE", "down"))
+		return
+	case kind == "refunds" && f.refundRefuse > 0:
+		f.refundRefuse--
+		writeJSON(w, 403, klarnaErr("NOT_ALLOWED", "refund not allowed"))
+		return
+	}
+
+	key := r.Header.Get("Klarna-Idempotency-Key")
+	if key != "" && r.Method == http.MethodPost {
+		if a, ok := f.keys[key]; ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(a.status)
+			_, _ = w.Write(a.body)
+			return
+		}
+	}
+	answer := func(status int, v any) {
+		var body []byte
+		if v != nil {
+			body, _ = json.Marshal(v)
+		}
+		if key != "" && r.Method == http.MethodPost {
+			f.keys[key] = savedAnswer{status: status, body: body, at: time.Now()}
+		}
+		if v == nil {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}
+
+	// lost is an answer Klarna made and saved under the key, but that never
+	// reached the shop.
+	lost := func(status int, v any) {
+		if key != "" {
+			body, _ := json.Marshal(v)
+			f.keys[key] = savedAnswer{status: 200, body: body, at: time.Now()}
+		}
+		writeJSON(w, status, klarnaErr("TIMEOUT", "lost"))
+	}
+
+	var req struct {
+		Currency    string       `json:"purchase_currency"`
+		Amount      int64        `json:"order_amount"`
+		Tax         int64        `json:"order_tax_amount"`
+		Lines       []klarnaLine `json:"order_lines"`
+		AutoCapture bool         `json:"auto_capture"`
+		Captured    int64        `json:"captured_amount"`
+		Refunded    int64        `json:"refunded_amount"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	switch kind {
+	case "create":
+		var sum int64
+		for _, l := range req.Lines {
+			sum += l.TotalAmount
+		}
+		if sum != req.Amount || req.Amount <= 0 {
+			writeJSON(w, 400, klarnaErr("BAD_VALUE", "order lines do not add up to order_amount"))
+			return
+		}
+		f.seq++
+		s := &klarnaSession{ID: fmt.Sprintf("sess_%d", f.seq), Amount: req.Amount, Tax: req.Tax, Currency: req.Currency, Lines: req.Lines, Status: "incomplete"}
+		f.sessions[s.ID] = s
+		body := map[string]any{"session_id": s.ID, "client_token": "ct_" + s.ID}
+		if f.createLose > 0 {
+			f.createLose--
+			lost(500, body)
+			return
+		}
+		answer(200, body)
+	case "session":
+		s := f.sessions[id]
+		if s == nil {
+			writeJSON(w, 404, klarnaErr("NOT_FOUND", "no session"))
+			return
+		}
+		writeJSON(w, 200, map[string]any{"status": s.Status})
+	case "place":
+		sid, ok := f.tokens[id]
+		if !ok {
+			answer(400, klarnaErr("INVALID_AUTHORIZATION_TOKEN", "unknown token"))
+			return
+		}
+		s := f.sessions[sid]
+		if s.Status == "complete" {
+			answer(400, klarnaErr("ORDER_ALREADY_PLACED", "the session has an order"))
+			return
+		}
+		if req.Amount != s.Amount || req.Tax != s.Tax || fmt.Sprint(req.Lines) != fmt.Sprint(s.Lines) {
+			answer(400, klarnaErr("BAD_VALUE", "the order differs from the session that was authorized"))
+			return
+		}
+		f.seq++
+		o := &klarnaOrder{ID: fmt.Sprintf("ord_%d", f.seq), Status: "AUTHORIZED", FraudStatus: f.fraud, Amount: req.Amount, autoCapture: req.AutoCapture}
+		if o.FraudStatus == "ACCEPTED" && o.autoCapture {
+			o.Status, o.Captured = "CAPTURED", o.Amount
+		}
+		f.orders[o.ID] = o
+		s.Status = "complete"
+		delete(f.tokens, id)
+		placed := map[string]any{"order_id": o.ID, "fraud_status": o.FraudStatus}
+		if f.placeLose > 0 {
+			f.placeLose--
+			lost(504, placed)
+			return
+		}
+		answer(200, placed)
+	case "fetch":
+		o := f.orders[id]
+		if o == nil {
+			writeJSON(w, 404, klarnaErr("NO_SUCH_ORDER", "no order"))
+			return
+		}
+		writeJSON(w, 200, o)
+	case "cancel":
+		o := f.orders[id]
+		switch {
+		case o == nil:
+			answer(404, klarnaErr("NO_SUCH_ORDER", "no order"))
+		case o.Captured > 0:
+			answer(403, klarnaErr("CANCEL_NOT_ALLOWED", "the order is captured"))
+		default:
+			o.Status = "CANCELLED"
+			answer(204, nil)
+		}
+	case "captures":
+		o := f.orders[id]
+		switch {
+		case o == nil:
+			answer(404, klarnaErr("NO_SUCH_ORDER", "no order"))
+		case o.Status != "AUTHORIZED" || o.FraudStatus != "ACCEPTED":
+			answer(403, klarnaErr("CAPTURE_NOT_ALLOWED", "the order cannot be captured"))
+		default:
+			o.Status, o.Captured = "CAPTURED", req.Captured
+			answer(201, nil)
+		}
+	case "refunds":
+		o := f.orders[id]
+		if o == nil || o.Captured-o.Refunded < req.Refunded {
+			answer(403, klarnaErr("REFUND_NOT_ALLOWED", "more than captured"))
+			return
+		}
+		f.seq++
+		o.Refunded += req.Refunded
+		o.Refunds = append(o.Refunds, struct {
+			RefundID       string `json:"refund_id"`
+			RefundedAmount int64  `json:"refunded_amount"`
+		}{fmt.Sprintf("ref_%d", f.seq), req.Refunded})
+		answer(201, map[string]any{"refund_id": fmt.Sprintf("ref_%d", f.seq)})
+	default:
+		writeJSON(w, 404, klarnaErr("NOT_FOUND", r.Method+" "+path))
+	}
+}

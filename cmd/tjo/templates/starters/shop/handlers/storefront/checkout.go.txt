@@ -24,11 +24,12 @@ const (
 	checkoutKeyName = "checkout_key"
 )
 
-// PayCSP is the policy of the pay page alone: Stripe.js and its frames,
-// which the application's own policy refuses everywhere else. Its script is
-// in /public/js/shop-pay.js, so script-src still needs no 'unsafe-inline';
-// the Payment Element sets inline styles, which style-src allows here only.
-const PayCSP = "default-src 'self'; " +
+// StripePayCSP is the policy of the pay page alone when it shows Stripe's
+// Payment Element: Stripe.js and its frames, which the application's own
+// policy refuses everywhere else. Its script is in /public/js/shop-pay.js,
+// so script-src still needs no 'unsafe-inline'; the Payment Element sets
+// inline styles, which style-src allows here only.
+const StripePayCSP = "default-src 'self'; " +
 	"script-src 'self' https://js.stripe.com https://*.js.stripe.com; " +
 	"style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data: https:; " +
@@ -37,13 +38,21 @@ const PayCSP = "default-src 'self'; " +
 	"connect-src 'self' https://api.stripe.com; " +
 	"form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
 
-// WithPayCSP gives next the pay page's policy.
-func WithPayCSP(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", PayCSP)
-		next.ServeHTTP(w, r)
-	})
-}
+// KlarnaPayCSP is the pay page's policy when it shows the Klarna widget,
+// with the sources Klarna's documentation lists for Klarna Payments
+// (https://docs.klarna.com/klarna-payments/integrate-with-klarna-payments/step-2-check-out/22-get-authorization/):
+// its SDK from x.klarnacdn.net and js.klarna.com, its frames and API calls
+// on klarna.com, and its analytics on klarnaevt.com. Its script is in
+// /public/js/shop-klarna.js; the widget sets inline styles, which
+// style-src allows here only.
+const KlarnaPayCSP = "default-src 'self'; " +
+	"script-src 'self' https://x.klarnacdn.net https://js.klarna.com; " +
+	"style-src 'self' 'unsafe-inline' https://x.klarnacdn.net https://js.klarna.com; " +
+	"img-src 'self' data: https://x.klarnacdn.net https://*.klarnaevt.com; " +
+	"font-src 'self' https://x.klarnacdn.net; " +
+	"frame-src https://*.klarna.com https://x.klarnacdn.net; " +
+	"connect-src 'self' https://*.klarna.com https://*.klarnaevt.com https://x.klarnacdn.net; " +
+	"form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
 
 type checkoutPage struct {
 	Lines      []cartLine
@@ -72,11 +81,16 @@ type payPage struct {
 	// Uncertain is a payment the provider has not clearly created: the
 	// page offers to try again, which sends the same request.
 	Uncertain bool
-	// Stripe, or the fake driver's button.
+	// Stripe, Klarna, or the fake driver's button.
 	Driver         string
-	ClientSecret   string
+	ClientSecret   string // Stripe's client secret, or Klarna's client token
 	PublishableKey string
 	ReturnURL      string
+	// Error says why the last try did not pay the order.
+	Error string
+	// RetryToken is a Klarna authorization token whose order Klarna did not
+	// clearly place: the page sends it again instead of showing the widget.
+	RetryToken string
 }
 
 // Checkout shows what the order will be and asks for an email address.
@@ -197,6 +211,10 @@ func (h *Handlers) PayPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.renderPay(w, r, o, http.StatusOK, "", "")
+}
+
+func (h *Handlers) renderPay(w http.ResponseWriter, r *http.Request, o *shop.Order, status int, msg, retryToken string) {
 	if o.Status != shop.OrderPending {
 		http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
 		return
@@ -206,7 +224,7 @@ func (h *Handlers) PayPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
 		return
 	}
-	data := payPage{ID: o.PublicID, Total: h.Shop.Format(o.Money(o.TotalMinor)), Uncertain: o.PaymentIntentID == ""}
+	data := payPage{ID: o.PublicID, Total: h.Shop.Format(o.Money(o.TotalMinor)), Uncertain: o.PaymentIntentID == "", Error: msg}
 	if o.PaymentIntentID != "" {
 		in, err := h.Shop.Payments.GetIntent(r.Context(), o.PaymentIntentID)
 		if err != nil {
@@ -214,15 +232,58 @@ func (h *Handlers) PayPage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		data.Driver = in.Provider
-		if in.Provider == "stripe" {
+		switch in.Provider {
+		case "stripe":
 			data.ClientSecret = in.ClientSecret
 			data.PublishableKey = h.PublishableKey
 			data.ReturnURL = h.AppURL + "/orders/" + o.PublicID
+			w.Header().Set("Content-Security-Policy", StripePayCSP)
+		case "klarna":
+			data.RetryToken = retryToken
+			if retryToken == "" {
+				data.ClientSecret = in.ClientSecret
+				w.Header().Set("Content-Security-Policy", KlarnaPayCSP)
+			}
 		}
+	}
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
 	}
 	if err := h.App.HTTP.Render.Page(w, r, "shop/pay", data); err != nil {
 		h.App.Logging.Logger.Error("render shop/pay", map[string]any{"error": err.Error()})
-		h.App.Error500(w, r)
+		if status == http.StatusOK {
+			h.App.Error500(w, r)
+		}
+	}
+}
+
+// KlarnaConfirm places the Klarna order with the authorization token the
+// Klarna widget gave the pay page, captures it, and sends the customer to
+// the order: paid, or waiting while Klarna reviews it.
+func (h *Handlers) KlarnaConfirm(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	token := r.PostFormValue("authorization_token")
+	got, err := h.Shop.ConfirmPayment(r.Context(), o.PublicID, token)
+	if got != nil {
+		o = got
+	}
+	switch {
+	case err == nil, errors.Is(err, shop.ErrOrderState):
+		http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
+	case errors.Is(err, shop.ErrPaymentUncertain):
+		// Sending the same token again finds the order Klarna placed with
+		// it, if it placed one: it cannot charge twice.
+		h.renderPay(w, r, o, http.StatusServiceUnavailable, "Klarna did not answer clearly. Trying again cannot charge you twice.", token)
+	case errors.Is(err, shop.ErrPaymentRefused):
+		h.renderPay(w, r, o, http.StatusUnprocessableEntity, "Klarna did not accept the payment. Nothing was charged: you can try again.", "")
+	case errors.Is(err, shop.ErrCheckoutClosed):
+		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
+	default:
+		h.fail(w, r, err)
 	}
 }
 

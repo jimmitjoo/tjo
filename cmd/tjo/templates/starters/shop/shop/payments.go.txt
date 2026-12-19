@@ -39,7 +39,7 @@ func PaymentsFromEnv(getenv func(string) string, debug bool) (payments.Driver, P
 		}
 		return payments.NewFakeDriver(), cfg, nil
 	case "stripe":
-		appURL, err := checkAppURL(getenv("APP_URL"), debug)
+		appURL, err := checkAppURL("stripe", getenv("APP_URL"), debug)
 		if err != nil {
 			return nil, cfg, err
 		}
@@ -55,28 +55,64 @@ func PaymentsFromEnv(getenv func(string) string, debug bool) (payments.Driver, P
 			return nil, cfg, fmt.Errorf("shop: stripe: %w", err)
 		}
 		return d, cfg, nil
+	case "klarna":
+		appURL, err := checkAppURL("klarna", getenv("APP_URL"), debug)
+		if err != nil {
+			return nil, cfg, err
+		}
+		cfg.AppURL = appURL
+		user := strings.TrimSpace(getenv("KLARNA_USERNAME"))
+		pass := strings.TrimSpace(getenv("KLARNA_PASSWORD"))
+		token := strings.TrimSpace(getenv("KLARNA_NOTIFICATION_TOKEN"))
+		if user == "" || pass == "" || token == "" {
+			return nil, cfg, errors.New("shop: PAYMENTS_DRIVER=klarna needs KLARNA_USERNAME, KLARNA_PASSWORD and KLARNA_NOTIFICATION_TOKEN")
+		}
+		// Klarna does not sign its notifications: the token in their URL is
+		// all that tells them from anyone's, and the driver asks Klarna for
+		// the order's state before believing one.
+		if len(token) < 32 {
+			return nil, cfg, errors.New("shop: KLARNA_NOTIFICATION_TOKEN must be at least 32 random characters (openssl rand -hex 16)")
+		}
+		country := strings.TrimSpace(getenv("SHOP_COUNTRY"))
+		locale := strings.TrimSpace(getenv("SHOP_LOCALE"))
+		d, err := payments.NewKlarnaDriver(user, pass,
+			payments.WithKlarnaBaseURL(strings.TrimSpace(getenv("KLARNA_API_URL"))),
+			payments.WithKlarnaNotificationURL(KlarnaNotificationURL(appURL, token)),
+			payments.WithKlarnaNotificationToken(token),
+			payments.WithKlarnaCountryAndLocale(country, locale))
+		if err != nil {
+			return nil, cfg, fmt.Errorf("shop: klarna: %w", err)
+		}
+		return d, cfg, nil
 	default:
-		return nil, cfg, fmt.Errorf("shop: PAYMENTS_DRIVER %q is not one this shop knows: use stripe, or fake with DEBUG=true", cfg.Driver)
+		return nil, cfg, fmt.Errorf("shop: PAYMENTS_DRIVER %q is not one this shop knows: use stripe or klarna, or fake with DEBUG=true", cfg.Driver)
 	}
 }
 
-// checkAppURL is APP_URL for Stripe, which sends the customer back to it
-// after 3-D Secure, as the base of the order page's address: an absolute
+// checkAppURL is APP_URL for a provider that calls back: Stripe sends the
+// customer back to it after 3-D Secure, as the base of the order page's
+// address, and Klarna its notifications, to the webhook under it: an absolute
 // http(s) URL with a host and at most a path, https unless debug is true.
 // It is returned without a trailing slash.
-func checkAppURL(raw string, debug bool) (string, error) {
+func checkAppURL(driver, raw string, debug bool) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.Opaque != "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=stripe needs APP_URL, the shop's absolute address (https://...), for Stripe to send customers back to; it is %q", raw)
+		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=%s needs APP_URL, the shop's absolute address (https://...), for the provider to send customers and notifications back to; it is %q", driver, raw)
 	}
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
 		return "", fmt.Errorf("shop: APP_URL is the base of the order pages' addresses: a scheme, a host and at most a path, no user, query or fragment; it is %q", raw)
 	}
 	if u.Scheme != "https" && !debug {
-		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=stripe needs an https APP_URL outside development (DEBUG=true); it is %q", raw)
+		return "", fmt.Errorf("shop: PAYMENTS_DRIVER=%s needs an https APP_URL outside development (DEBUG=true); it is %q", driver, raw)
 	}
 	return strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/"), nil
+}
+
+// KlarnaNotificationURL is where Klarna posts its notifications: the
+// webhook, with the token that admits them.
+func KlarnaNotificationURL(appURL, token string) string {
+	return appURL + "/webhooks/klarna?token=" + url.QueryEscape(token)
 }
 
 // EnablePayments opens checkout with driver: it builds the payments Manager,
@@ -133,7 +169,18 @@ func (s *Shop) onPaymentEvent(ctx context.Context, ev payments.Event) {
 	if in == nil {
 		return
 	}
-	if err := s.ApplyIntent(context.WithoutCancel(ctx), in); err != nil {
+	ctx = context.WithoutCancel(ctx)
+	if in.Status == payments.StatusAuthorized {
+		// Klarna authorized it: capture, and the order is paid. On failure
+		// the order stays pending and the sweep captures it.
+		got, err := s.capture(ctx, in)
+		if err != nil {
+			slog.ErrorContext(ctx, "shop: capturing an authorized payment", "intent", in.ID, "reference", in.Reference, "error", err)
+			return
+		}
+		in = got
+	}
+	if err := s.ApplyIntent(ctx, in); err != nil {
 		slog.ErrorContext(ctx, "shop: applying a payment to its order", "intent", in.ID, "reference", in.Reference, "error", err)
 	}
 }

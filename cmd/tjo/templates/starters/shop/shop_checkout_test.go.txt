@@ -127,15 +127,21 @@ func TestASubmittedTwiceCheckoutPlacesOneOrder(t *testing.T) {
 	}
 }
 
-// Point 9: Stripe's policy is the pay page's alone, and the page has no
-// inline script under it.
+// Point 9: Stripe's policy is the pay page's alone, for a Stripe payment
+// only, and the page has no inline script under it.
 func TestOnlyThePayPageAllowsStripe(t *testing.T) {
-	app, _, f, _ := newCheckoutApp(t)
+	app, a, f, _ := newCheckoutApp(t)
 	pid := checkout(t, app, f)
-	for _, path := range []string{"/checkout", "/orders/" + pid, "/cart"} {
+	for _, path := range []string{"/checkout", "/orders/" + pid, "/cart", "/orders/" + pid + "/pay"} {
 		if csp := app.Get(path).Header().Get("Content-Security-Policy"); strings.Contains(csp, "stripe") || strings.Contains(csp, "unsafe-inline") {
 			t.Errorf("GET %s CSP = %q, want the strict policy", path, csp)
 		}
+	}
+	// The same order as if it were paid with Stripe: the pay page reads
+	// only the shop's records, so the record is all it takes.
+	o, _ := a.Shop.OrderByPublicID(context.Background(), pid)
+	if _, err := a.Shop.DB.Exec(`UPDATE tjo_payment_intents SET provider = 'stripe' WHERE id = ?`, o.PaymentIntentID); err != nil {
+		t.Fatal(err)
 	}
 	res := app.Get("/orders/" + pid + "/pay")
 	csp := res.Header().Get("Content-Security-Policy")

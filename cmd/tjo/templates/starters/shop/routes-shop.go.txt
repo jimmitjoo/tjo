@@ -112,11 +112,14 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	mux.Get("/checkout", h.Checkout)
 	mux.Post("/checkout", h.PlaceOrder)
 	mux.Get("/orders/{order}", h.Order)
-	// Only the pay page gets Stripe's policy.
-	mux.With(storefront.WithPayCSP).Get("/orders/{order}/pay", h.PayPage)
+	// Only the pay page gets the provider's policy, which it sets itself.
+	mux.Get("/orders/{order}/pay", h.PayPage)
 	mux.Post("/orders/{order}/pay", h.Pay)
 	mux.Post("/orders/{order}/cancel", h.CancelOrder)
 	mux.Get("/orders/{order}/receipt", h.Receipt)
+	if s.PaymentDriver() == "klarna" {
+		mux.Post("/orders/{order}/klarna", h.KlarnaConfirm)
+	}
 	if s.PaymentDriver() == "fake" {
 		mux.Post("/orders/{order}/fake-pay", h.FakePay)
 	}

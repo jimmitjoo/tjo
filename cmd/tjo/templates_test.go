@@ -1038,6 +1038,7 @@ func shopViewCases() []struct {
 		ID, Total                                       string
 		Uncertain                                       bool
 		Driver, ClientSecret, PublishableKey, ReturnURL string
+		Error, RetryToken                               string
 	}
 	blue := line{VariantID: 1, Slug: "mug", Name: "Stoneware mug", Variant: "Blue", UnitPrice: "229,00 kr", Total: "458,00 kr", Quantity: 2, Available: 3, InStock: true}
 	placed := order{ID: "0123456789abcdef0123456789abcdef", Status: "pending", Email: "kim@example.com", Total: "458,00 kr", VAT: "91,60 kr",
@@ -1075,6 +1076,9 @@ func shopViewCases() []struct {
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "stripe", ClientSecret: "pi_1_secret_2", PublishableKey: "pk_test_1", ReturnURL: "https://shop.example/orders/" + placed.ID}, `src="/public/js/shop-pay.js"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "fake"}, `action="/orders/0123456789abcdef0123456789abcdef/fake-pay"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Uncertain: true}, "Trying again cannot charge you twice"},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", ClientSecret: "ct_1"}, `data-client-token="ct_1"`},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", ClientSecret: "ct_1"}, `src="/public/js/shop-klarna.js"`},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", RetryToken: "tok_1", Error: "Klarna did not answer clearly."}, `name="authorization_token" value="tok_1"`},
 	}
 }
 

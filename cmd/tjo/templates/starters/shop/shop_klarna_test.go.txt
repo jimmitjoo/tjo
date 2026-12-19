@@ -1,0 +1,210 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+
+	"${APP_NAME}/shop"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/tjotest"
+)
+
+// Klarna through the application's own routes, against a Klarna that
+// places and captures every order. The Klarna domain itself, with its
+// faults, is tested in shop/klarna_test.go.
+
+type klarnaStub struct {
+	mu       sync.Mutex
+	srv      *httptest.Server
+	calls    []string
+	captured bool
+}
+
+func newKlarnaStub(t *testing.T) *klarnaStub {
+	k := &klarnaStub{}
+	k.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		k.calls = append(k.calls, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		var body any
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/payments/v1/sessions":
+			body = map[string]string{"session_id": "sess_1", "client_token": "ct_sess_1"}
+		case r.URL.Path == "/payments/v1/sessions/sess_1":
+			body = map[string]string{"status": "incomplete"}
+		case r.URL.Path == "/payments/v1/authorizations/tok_good/order":
+			body = map[string]string{"order_id": "ord_1", "fraud_status": "ACCEPTED"}
+		case strings.HasPrefix(r.URL.Path, "/payments/v1/authorizations/"):
+			w.WriteHeader(http.StatusBadRequest)
+			body = map[string]any{"error_code": "INVALID_AUTHORIZATION_TOKEN", "error_messages": []string{"bad token"}}
+		case r.URL.Path == "/ordermanagement/v1/orders/ord_1/captures":
+			k.captured = true
+			w.WriteHeader(http.StatusCreated)
+			return
+		case r.URL.Path == "/ordermanagement/v1/orders/ord_1":
+			status, captured := "AUTHORIZED", int64(0)
+			if k.captured {
+				status, captured = "CAPTURED", 25000
+			}
+			body = map[string]any{"order_id": "ord_1", "status": status, "fraud_status": "ACCEPTED", "captured_amount": captured}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			body = map[string]any{"error_code": "NOT_FOUND"}
+		}
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	t.Cleanup(k.srv.Close)
+	return k
+}
+
+func (k *klarnaStub) callCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.calls)
+}
+
+const testKlarnaToken = "0123456789abcdef0123456789abcdef"
+
+func newKlarnaApp(t *testing.T) (*tjotest.App, *application, fixture, *klarnaStub) {
+	t.Helper()
+	k := newKlarnaStub(t)
+	t.Setenv("KLARNA_USERNAME", "PK_test")
+	t.Setenv("KLARNA_PASSWORD", "secret")
+	t.Setenv("KLARNA_NOTIFICATION_TOKEN", testKlarnaToken)
+	t.Setenv("KLARNA_API_URL", k.srv.URL)
+	t.Setenv("APP_URL", "https://shop.example")
+	t.Setenv("SMTP_HOST", "smtp.example")
+	t.Setenv("SMTP_PORT", "587")
+	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
+	app, a := newShopAppWith(t, "klarna", false)
+	if a.Shop.PaymentDriver() != "klarna" {
+		t.Fatalf("the shop's driver is %q, want klarna", a.Shop.PaymentDriver())
+	}
+	return app, a, addFixture(t, a.Shop), k
+}
+
+// The pay page shows the Klarna widget under Klarna's policy, which no
+// other page has; it loads the widget from a file of the shop's, never
+// inline, and asks Klarna nothing.
+func TestThePayPageLoadsTheKlarnaWidgetUnderKlarnasPolicyOnly(t *testing.T) {
+	app, _, f, k := newKlarnaApp(t)
+	pid := checkout(t, app, f)
+	if res := app.Post("/orders/"+pid+"/pay", url.Values{}); res.Code != http.StatusSeeOther {
+		t.Fatalf("POST pay = %d", res.Code)
+	}
+	before := k.callCount()
+	res := app.Get("/orders/" + pid + "/pay")
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET pay = %d:\n%s", res.Code, res.Body.String())
+	}
+	if n := k.callCount(); n != before {
+		t.Errorf("the pay page made %d calls to Klarna", n-before)
+	}
+	csp := res.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"script-src 'self' https://x.klarnacdn.net https://js.klarna.com;",
+		"frame-src https://*.klarna.com https://x.klarnacdn.net;",
+		"connect-src 'self' https://*.klarna.com https://*.klarnaevt.com https://x.klarnacdn.net;",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("pay page CSP = %q, want %q", csp, want)
+		}
+	}
+	if strings.Contains(csp, "stripe") {
+		t.Errorf("the Klarna pay page allows Stripe: %q", csp)
+	}
+	body := res.Body.String()
+	for _, want := range []string{`data-client-token="ct_sess_1"`, `src="/public/js/shop-klarna.js"`, `src="https://x.klarnacdn.net/kp/lib/v1/api.js"`, `action="/orders/` + pid + `/klarna"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the pay page lacks %s", want)
+		}
+	}
+	if regexp.MustCompile(`<script(\s[^>]*)?>\s*[^<\s]`).MatchString(body) {
+		t.Error("the pay page has inline script")
+	}
+	for _, path := range []string{"/checkout", "/orders/" + pid, "/cart"} {
+		if csp := app.Get(path).Header().Get("Content-Security-Policy"); strings.Contains(csp, "klarna") {
+			t.Errorf("GET %s CSP = %q, want the strict policy", path, csp)
+		}
+	}
+}
+
+// A token Klarna refuses shows the pay page again, nothing charged, and
+// the order stays payable; another session's post is 404.
+func TestARefusedKlarnaTokenChargesNothingAndOtherSessionsGet404(t *testing.T) {
+	app, a, f, _ := newKlarnaApp(t)
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/pay", url.Values{})
+
+	res := app.Post("/orders/"+pid+"/klarna", url.Values{"authorization_token": {"tok_bad"}})
+	if res.Code != http.StatusUnprocessableEntity || !strings.Contains(res.Body.String(), "Klarna did not accept the payment") {
+		t.Fatalf("a refused token = %d:\n%s", res.Code, res.Body.String())
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPending {
+		t.Fatalf("after a refused token: %s, want pending", got)
+	}
+
+	if res := app.Post("/__test/forget-orders", url.Values{}); res.Code != http.StatusNoContent {
+		t.Fatal(res.Code)
+	}
+	if res := app.Post("/orders/"+pid+"/klarna", url.Values{"authorization_token": {"tok_good"}}); res.Code != http.StatusNotFound {
+		t.Fatalf("another session's token = %d, want 404", res.Code)
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPending {
+		t.Fatalf("another session moved the order to %s", got)
+	}
+}
+
+// The widget's token, posted by the pay page, places the Klarna order,
+// which the shop captures: the order is paid.
+func TestTheKlarnaTokenPaysTheOrder(t *testing.T) {
+	app, a, f, k := newKlarnaApp(t)
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/pay", url.Values{})
+	res := app.Post("/orders/"+pid+"/klarna", url.Values{"authorization_token": {"tok_good"}})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/orders/"+pid {
+		t.Fatalf("POST klarna = %d to %q:\n%s", res.Code, res.Header().Get("Location"), res.Body.String())
+	}
+	if got := orderStatus(t, a, pid); got != shop.OrderPaid {
+		t.Fatalf("after Klarna placed and captured the order: %s, want paid", got)
+	}
+	k.mu.Lock()
+	captured := k.captured
+	k.mu.Unlock()
+	if !captured {
+		t.Error("the shop did not capture the Klarna order")
+	}
+}
+
+// Klarna's notifications come to /webhooks/klarna with the token in the
+// URL the shop gave Klarna; without it they are refused. The route to
+// confirm a Klarna payment exists for Klarna only.
+func TestKlarnaNotificationsNeedTheirToken(t *testing.T) {
+	app, _, _, _ := newKlarnaApp(t)
+	body := `{"order_id":"ord_1","event_type":"FRAUD_RISK_ACCEPTED"}`
+	for _, path := range []string{"/webhooks/klarna", "/webhooks/klarna?token=wrong"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if res := app.Do(req); res.Code < 400 {
+			t.Errorf("POST %s = %d, want refused", path, res.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/klarna?token="+testKlarnaToken, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if res := app.Do(req); res.Code >= 300 {
+		t.Errorf("POST with the token = %d: %s", res.Code, res.Body.String())
+	}
+
+	fakeApp, _, _, _ := newCheckoutApp(t)
+	if fakeApp.Router().Match(chi.NewRouteContext(), http.MethodPost, "/orders/0123456789abcdef0123456789abcdef/klarna") {
+		t.Error("the Klarna confirm route is routed with the fake driver")
+	}
+}

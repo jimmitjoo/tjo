@@ -4,6 +4,9 @@
 -- lives in the inventory tables under the reference order:<public_id>.
 -- receipt_claim is the send of the order's receipt under way (a token),
 -- receipt_sent_at when it went out (Unix milliseconds): see shop/receipts.go.
+-- payment_token is Klarna's authorization token, kept until its order is
+-- placed, so a placement whose answer was lost can be asked again: see
+-- shop/klarna.go.
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     public_id TEXT NOT NULL UNIQUE,
@@ -21,6 +24,7 @@ CREATE TABLE IF NOT EXISTS orders (
     receipt_claim TEXT NOT NULL DEFAULT '',
     receipt_claimed_at INTEGER NOT NULL DEFAULT 0,
     receipt_sent_at INTEGER NOT NULL DEFAULT 0,
+    payment_token TEXT NOT NULL DEFAULT '',
     expires_at INTEGER NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
