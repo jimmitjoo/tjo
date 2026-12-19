@@ -86,6 +86,34 @@ same heading put the next PR in conflict and kept its CI from starting, so
 `make changelog` folds the fragments in at release instead. Format and rules:
 `changes/README.md`.
 
+## How we write code
+
+Do it well rather than fast. A change is done when you would defend every line
+of it, not when CI is green. The principles, after Linus Torvalds:
+
+- **Data structures first.** Get the types and the tables right and the code
+  follows. Code that needs many branches to work around its data is a sign the
+  data is wrong.
+- **Good taste: remove the special case.** Prefer a shape where the edge case is
+  the normal case over an extra `if` for it.
+- **Break deliberately, never by accident.** Before v1.0 we break the API when
+  that makes it right: v1.0 is when the API stops moving, and a wrong API kept
+  for compatibility is kept forever. A breaking change is marked `!` in the
+  commit (`feat(api)!:`), says what breaks and gives the upgrade steps in its
+  changelog fragment. Breaking an application by accident, or silently, is a
+  bug at any version. From v1.0, existing applications do not break.
+- **Fix the cause where everyone passes.** Grep every caller; one fix in the
+  shared function beats a guard in each caller.
+- **Small patches that do one thing.** Split a refactor from a behaviour change,
+  and keep each commit reviewable on its own.
+- **Short, flat functions.** Deep nesting means the design is wrong, not that
+  the function needs comments.
+- **Boring over clever.** No abstraction until a second user needs it; the
+  standard library before a dependency.
+- **Show it.** The test that fails first, the reproduction, the measurement.
+  Claims in a PR without evidence do not count.
+- **Be direct in review**, about the code and never about the person.
+
 ## Money, locks, state and third-party calls: design first
 
 The same classes of defect came back in review after review in v0.20 to v0.22
