@@ -150,7 +150,7 @@ func (m UserModel) findBy(ctx context.Context, column string, value any) (*User,
 	// Load active token if exists
 	token, err := database.One[Token](ctx, m.db.Table("tokens").
 		Where("user_id", "=", user.ID).
-		Where("expiry", ">", time.Now()).
+		Where("expiry", ">", time.Now().UTC()).
 		OrderBy("created_at", "DESC"))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("find user token: %w", err)
@@ -163,7 +163,7 @@ func (m UserModel) findBy(ctx context.Context, column string, value any) (*User,
 // Update updates an existing user. created_at is left alone, so a User built
 // from a form rather than loaded first does not erase when it was created.
 func (m UserModel) Update(ctx context.Context, user User) (*User, error) {
-	user.UpdatedAt = time.Now()
+	user.UpdatedAt = time.Now().UTC()
 
 	values := database.Values(user)
 	delete(values, "created_at")
@@ -191,7 +191,7 @@ func (m UserModel) Create(ctx context.Context, user User) (*User, error) {
 	}
 
 	user.Password = string(hashedPassword)
-	user.CreatedAt = time.Now()
+	user.CreatedAt = time.Now().UTC()
 	user.UpdatedAt = user.CreatedAt
 
 	id, err := m.table().InsertGetID(ctx, database.Values(user))
@@ -221,7 +221,7 @@ func (m UserModel) Delete(ctx context.Context, id int) error {
 func (m UserModel) SetPasswordHash(ctx context.Context, id int, hash []byte) error {
 	if _, err := m.table().Where("id", "=", id).Update(ctx, map[string]any{
 		"password":   string(hash),
-		"updated_at": time.Now(),
+		"updated_at": time.Now().UTC(),
 	}); err != nil {
 		return fmt.Errorf("SetPasswordHash: %w", err)
 	}
@@ -278,7 +278,7 @@ func (a Accounts) ByEmail(ctx context.Context, email string) (auth.Account, erro
 func (m UserModel) SetTOTPLastStep(ctx context.Context, id int, step int64) error {
 	_, err := m.table().Where("id", "=", id).Update(ctx, map[string]any{
 		"totp_last_step": step,
-		"updated_at":     time.Now(),
+		"updated_at":     time.Now().UTC(),
 	})
 	return err
 }
@@ -288,7 +288,7 @@ func (m UserModel) EnableTOTP(ctx context.Context, id int, secret string) error 
 	if _, err := m.table().Where("id", "=", id).Update(ctx, map[string]any{
 		"totp_secret":  secret,
 		"totp_enabled": true,
-		"updated_at":   time.Now(),
+		"updated_at":   time.Now().UTC(),
 	}); err != nil {
 		return fmt.Errorf("EnableTOTP: %w", err)
 	}
@@ -300,7 +300,7 @@ func (m UserModel) DisableTOTP(ctx context.Context, id int) error {
 	if _, err := m.table().Where("id", "=", id).Update(ctx, map[string]any{
 		"totp_secret":  "",
 		"totp_enabled": false,
-		"updated_at":   time.Now(),
+		"updated_at":   time.Now().UTC(),
 	}); err != nil {
 		return fmt.Errorf("DisableTOTP: %w", err)
 	}

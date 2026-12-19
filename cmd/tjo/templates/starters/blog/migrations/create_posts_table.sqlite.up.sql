@@ -4,8 +4,8 @@ CREATE TABLE IF NOT EXISTS posts (
     slug TEXT NOT NULL UNIQUE,
     content TEXT,
     published BOOLEAN DEFAULT FALSE,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00'),
+    updated_at DATETIME DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00')
 );
 
 CREATE INDEX IF NOT EXISTS idx_posts_slug ON posts(slug);

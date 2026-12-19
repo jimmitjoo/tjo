@@ -99,6 +99,22 @@ DATABASE_NAME=app.db
 
 SQLite databases are stored in the `data/` directory by default.
 
+`OpenDB` adds four settings to a SQLite DSN, each unless the DSN sets it
+itself:
+- a five-second `busy_timeout`;
+- `foreign_keys(1)`;
+- `_time_format=sqlite`;
+- `_timezone=UTC`.
+
+The last two matter because SQLite has no time type, so `WHERE expiry > ?` and
+`ORDER BY created_at` compare text. They make every `time.Time` stored as UTC
+text in one format, `database.SQLiteTimeFormat`
+(`2006-01-02 15:04:05.999999999+00:00`), whose text order is its time order,
+and times read back come back in UTC. The SQLite migration templates default
+`created_at` and `updated_at` to the same text. A database written before
+v0.24.0 holds its writers' local time text: rewrite it once with
+`database.RewriteSQLiteTimes` (see the v0.24.0 Upgrading notes, #389).
+
 ---
 
 ## Redis Settings

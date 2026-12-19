@@ -63,10 +63,11 @@ func (s *Shop) CustomerCount(ctx context.Context) (int64, error) {
 
 // timeArg is a time as a query on created_at binds it: UTC, and on SQLite
 // the text "2006-01-02 15:04:05", which compares as the time it is against
-// CURRENT_TIMESTAMP's text (what the column's default writes) and the
-// driver's; a time.Time would be bound as the driver's longer text, which
-// sorts after CURRENT_TIMESTAMP's. The admin panel's date filters bind it
-// the same way, so a card and the list it links to count the same rows.
+// every text SQLite holds one as: the column default's and the driver's
+// ("2006-01-02 15:04:05.999999999+00:00", #389), and CURRENT_TIMESTAMP's,
+// which a shop created before #389 still writes. The admin panel's date
+// filters bind it the same way, so a card and the list it links to count
+// the same rows.
 func (s *Shop) timeArg(t time.Time) any {
 	if s.jobsDialect == jobs.DialectSQLite {
 		return t.UTC().Format("2006-01-02 15:04:05")

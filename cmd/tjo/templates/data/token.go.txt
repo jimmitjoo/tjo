@@ -97,7 +97,7 @@ func (m TokenModel) Insert(ctx context.Context, token Token, user User) error {
 		return err
 	}
 
-	token.CreatedAt = time.Now()
+	token.CreatedAt = time.Now().UTC()
 	token.UpdatedAt = token.CreatedAt
 	token.FirstName = user.FirstName
 	token.Email = user.Email
@@ -124,8 +124,8 @@ func (m TokenModel) GenerateToken(userId int, ttl time.Duration) (*Token, error)
 		PlainText: minted.PlainText,
 		Hash:      minted.Hash,
 		ExpiresAt: minted.Expiry,
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 	}, nil
 }
 
@@ -150,7 +150,7 @@ func (m TokenModel) AuthenticateToken(r *http.Request) (*User, error) {
 		return nil, errors.New("no matching token found")
 	}
 
-	if tkn.ExpiresAt.Before(time.Now()) {
+	if tkn.ExpiresAt.Before(time.Now().UTC()) {
 		return nil, errors.New("token has expired")
 	}
 
@@ -173,7 +173,7 @@ func (m TokenModel) ValidateToken(ctx context.Context, token string) (bool, erro
 	}
 
 	tkn, err := m.GetByToken(ctx, token)
-	if err != nil || tkn.ExpiresAt.Before(time.Now()) {
+	if err != nil || tkn.ExpiresAt.Before(time.Now().UTC()) {
 		return false, auth.ErrInvalidToken
 	}
 

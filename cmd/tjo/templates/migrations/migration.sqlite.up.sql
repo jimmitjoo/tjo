@@ -1,7 +1,7 @@
 -- CREATE TABLE IF NOT EXISTS TABLENAME (
 --   id INTEGER PRIMARY KEY AUTOINCREMENT,
---   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
---   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+--   created_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00'),
+--   updated_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00'),
 --   deleted_at DATETIME
 -- );
 
@@ -10,5 +10,5 @@
 -- AFTER UPDATE ON TABLENAME
 -- FOR EACH ROW
 -- BEGIN
---   UPDATE TABLENAME SET updated_at = CURRENT_TIMESTAMP WHERE id = OLD.id;
+--   UPDATE TABLENAME SET updated_at = rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00' WHERE id = OLD.id;
 -- END;

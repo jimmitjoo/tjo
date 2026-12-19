@@ -10,8 +10,8 @@ CREATE TABLE IF NOT EXISTS products (
     image_key TEXT NOT NULL DEFAULT '',
     vat_category TEXT NOT NULL DEFAULT 'standard',
     published BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00'),
+    updated_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00')
 );
 
 -- price_minor is the price including VAT, in the currency's minor unit
@@ -23,8 +23,8 @@ CREATE TABLE IF NOT EXISTS product_variants (
     name TEXT NOT NULL,
     price_minor INTEGER NOT NULL CHECK (price_minor >= 0),
     active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00'),
+    updated_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00')
 );
 
 CREATE INDEX IF NOT EXISTS idx_products_published ON products(published);

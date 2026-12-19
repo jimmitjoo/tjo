@@ -27,8 +27,8 @@ CREATE TABLE IF NOT EXISTS orders (
     payment_token TEXT NOT NULL DEFAULT '',
     payment_token_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00'),
+    updated_at DATETIME NOT NULL DEFAULT (rtrim(rtrim(strftime('%Y-%m-%d %H:%M:%f', 'now'), '0'), '.') || '+00:00')
 );
 
 CREATE TABLE IF NOT EXISTS order_lines (
