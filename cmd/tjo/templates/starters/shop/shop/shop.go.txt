@@ -43,6 +43,11 @@ type Config struct {
 	AdminUserIDs []int
 	// MediaDir holds uploaded product images and their variants.
 	MediaDir string
+	// ReceiptsDir archives the receipts' PDFs.
+	ReceiptsDir string
+	// MailDir is where the development mailer writes mail (DEBUG=true
+	// without SMTP or a mail API).
+	MailDir string
 }
 
 // DefaultRates are Sweden's VAT rates for the categories products may have.
@@ -62,11 +67,13 @@ func DefaultRates() tax.Rates {
 // read as some other id would not be.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Currency: strings.ToUpper(strings.TrimSpace(getenv("SHOP_CURRENCY"))),
-		Country:  strings.ToUpper(strings.TrimSpace(getenv("SHOP_COUNTRY"))),
-		Locale:   strings.TrimSpace(getenv("SHOP_LOCALE")),
-		Rates:    DefaultRates(),
-		MediaDir: strings.TrimSpace(getenv("SHOP_MEDIA_DIR")),
+		Currency:    strings.ToUpper(strings.TrimSpace(getenv("SHOP_CURRENCY"))),
+		Country:     strings.ToUpper(strings.TrimSpace(getenv("SHOP_COUNTRY"))),
+		Locale:      strings.TrimSpace(getenv("SHOP_LOCALE")),
+		Rates:       DefaultRates(),
+		MediaDir:    strings.TrimSpace(getenv("SHOP_MEDIA_DIR")),
+		ReceiptsDir: strings.TrimSpace(getenv("SHOP_RECEIPTS_DIR")),
+		MailDir:     strings.TrimSpace(getenv("SHOP_MAIL_DIR")),
 	}
 	if cfg.Currency == "" {
 		cfg.Currency = "SEK"
@@ -79,6 +86,12 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	}
 	if cfg.MediaDir == "" {
 		cfg.MediaDir = "storage/media"
+	}
+	if cfg.ReceiptsDir == "" {
+		cfg.ReceiptsDir = "storage/receipts"
+	}
+	if cfg.MailDir == "" {
+		cfg.MailDir = "storage/mail"
 	}
 
 	for _, part := range strings.Split(getenv("SHOP_ADMIN_USER_IDS"), ",") {
@@ -193,6 +206,7 @@ type Shop struct {
 	orders      *statemachine.Machine[OrderStatus]
 	driver      string
 	payDriver   payments.Driver
+	receipts    *receipts
 	now         func() time.Time
 }
 
@@ -276,9 +290,13 @@ func (s *Shop) Prepare(ctx context.Context) error {
 	return nil
 }
 
-// Close releases the media directory.
+// Close releases the media and receipts directories.
 func (s *Shop) Close() error {
-	return s.Media.Close()
+	err := s.Media.Close()
+	if s.receipts != nil {
+		err = errors.Join(err, s.receipts.root.Close())
+	}
+	return err
 }
 
 // Table starts a query on one of the shop's tables.

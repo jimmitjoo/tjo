@@ -2,6 +2,8 @@
 -- price and VAT rate of that moment, so it never changes when the catalogue
 -- does. Amounts are minor units, VAT included. The stock an order holds
 -- lives in the inventory tables under the reference order:<public_id>.
+-- receipt_claim is the send of the order's receipt under way (a token),
+-- receipt_sent_at when it went out (Unix milliseconds): see shop/receipts.go.
 CREATE TABLE IF NOT EXISTS orders (
     id SERIAL PRIMARY KEY,
     public_id character varying(32) NOT NULL UNIQUE,
@@ -16,6 +18,9 @@ CREATE TABLE IF NOT EXISTS orders (
     refund_attempt INT NOT NULL DEFAULT 0,
     payment_intent_id character varying(64) NOT NULL DEFAULT '',
     review_reason character varying(255) NOT NULL DEFAULT '',
+    receipt_claim character varying(32) NOT NULL DEFAULT '',
+    receipt_claimed_at BIGINT NOT NULL DEFAULT 0,
+    receipt_sent_at BIGINT NOT NULL DEFAULT 0,
     expires_at BIGINT NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMP NOT NULL DEFAULT NOW()

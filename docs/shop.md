@@ -2,12 +2,13 @@
 
 `tjo new myshop -t shop -d postgres` generates a shop: a catalogue with
 search and product images, a cart, a checkout paid with Stripe, orders, and
-an admin panel for products, variants, stock and orders. It is built from
-the framework's own modules (`inventory`, `search`, `images`, `tax`,
-`money`, `payments`, `webhook`, `statemachine`, `scheduler`, `admin`) and is
-plain Go the application owns.
+receipts mailed as PDFs, and an admin panel for products, variants, stock
+and orders. It is built from the framework's own modules (`inventory`,
+`search`, `images`, `tax`, `money`, `payments`, `webhook`, `statemachine`,
+`scheduler`, `jobs`, `pdf`, `email`, `admin`) and is plain Go the
+application owns.
 
-Klarna and receipts come next.
+Klarna comes next.
 
 ## Getting started
 
@@ -22,7 +23,8 @@ DEBUG=true PAYMENTS_DRIVER=fake ./myshop   # http://localhost:4000
 
 `PAYMENTS_DRIVER=fake` pays an order at the press of a button on the pay
 page, so the whole checkout can be tried without a Stripe account. It moves
-no money, and the app refuses to start with it unless `DEBUG=true`.
+no money, and the app refuses to start with it unless `DEBUG=true`. Its
+receipt is written to `storage/mail` (see Receipts) rather than sent.
 
 `seed` creates only what is missing, matched by slug and SKU, and sets stock
 only for a variant it creates, so it is safe to run again.
@@ -31,10 +33,11 @@ only for a variant it creates, so it is safe to run again.
 
 | Path | What |
 |---|---|
-| `shop/` | The domain: products, variants, prices with VAT, stock, search, the cart, images, the seed, orders and their payments. Functions take their dependencies explicitly and are tested on SQLite through `tjotest`, or on PostgreSQL, MySQL or MariaDB (see Tests). |
+| `shop/` | The domain: products, variants, prices with VAT, stock, search, the cart, images, the seed, orders, their payments and receipts. Functions take their dependencies explicitly and are tested on SQLite through `tjotest`, or on PostgreSQL, MySQL or MariaDB (see Tests). |
 | `handlers/storefront/` | The public pages, the cart, checkout, orders and `/media`. |
 | `handlers/backoffice/` | The admin panel at `/admin`. |
-| `routes-shop.go` | Wires the three together, with the payment webhook and the expiry sweep. |
+| `routes-shop.go` | Wires the three together, with the payment webhook, the expiry sweep and receipts. |
+| `views/mail/` | The receipt mail, HTML and text, in the mail layout `tjo make auth` uses too. |
 | `migrations/` | `products`, `product_variants`, `orders` and `order_lines`. |
 
 ## Prices, VAT and stock
@@ -82,7 +85,8 @@ in-memory store, a restart forgets it, and so does a browser other than
 the one that placed the order (a bank's app opening a link after 3-D
 Secure, say). The order page then answers 404, but the payment still
 settles by webhook and the order is paid; use a database or Redis session
-store in production. Receipts by email come with the next part.
+store in production. The receipt is mailed (see Receipts) and links back to
+the order page.
 
 | Status | Means | Moves to |
 |---|---|---|
@@ -196,6 +200,83 @@ so concurrent clicks still make one refund. Refunded stock is not put back:
 set it on the Stock page if the goods come back. Orders are read only in the
 panel's Orders list: they change only through these actions.
 
+The page also shows each paid order's receipt (`none`, `sending`, `sent`
+or `unknown`, see Receipts) and offers Send receipt for one that has not
+gone out.
+
+### Receipts
+
+Every order that becomes paid gets a receipt: a mail with the receipt as a
+PDF (`pdf.RenderReceipt`), archived in `SHOP_RECEIPTS_DIR` (never
+overwritten, and mode 0600 in a 0700 directory: a receipt names the
+customer and what they bought) and attached to the mail (`pdf.Attach`).
+
+- **One job per paid order.** The job (`shop:send-receipt`) is enqueued with
+  `EnqueueTx` in the transaction that moves the order to paid, under the
+  unique key `shop:receipt:<public_id>`: there is no paid order without
+  its job and no job for a move that rolled back, and a success delivered
+  twice enqueues one. Every way into paid sends one, a late success
+  reviving a cancelled order included. An order that goes to
+  `needs_review` gets none: it was not paid as ordered, and a review ends
+  in a refund.
+- **What it says.** The seller's name, organisation number and VAT number
+  (`SHOP_SELLER_*`), the date paid, the order number, each line as it was
+  bought (the order's snapshot, never the catalogue as it is now), and VAT
+  per rate from `tax.Calculate` in the order's currency. Lines that do not
+  come to the order's total are an error, not a receipt. It holds nothing
+  but its own order. The PDF's fonts write Windows-1252 (the euro sign,
+  curly quotes and dashes included); in a product name anything else
+  becomes `?`. The seller's fields are checked at start (see Mail).
+- **Retries.** The job is tried 15 times (`shop.ReceiptJobAttempts`), the
+  queue backing off from 2 seconds to at most an hour between tries: about
+  four hours, so a mail server that is down or refusing for a while does
+  not lose the receipt. A job that uses its last try logs at error level.
+  Then the expiry sweep, every minute, gives each order paid in the last 7
+  days (`shop.ReceiptSweepFor`) whose receipt is neither sent nor claimed,
+  and whose job has ended or is gone, a new job under the same unique key,
+  and logs that at error level too. So a receipt is retried until it is
+  sent, for a week, and every round that ends without it is in the log. A
+  receipt that fails for good (lines that do not make the total, say) keeps
+  logging until it is fixed and sent from the panel, or the week is over.
+- **At most once.** The send is claimed with a compare and set on
+  `receipt_claim` and marked in `receipt_sent_at` once the mailer accepted
+  it. A mailer that refuses gives the claim back (its own claim only, even
+  when the job's time ran out), and the next try sends. A mail accepted but
+  never marked sent (the database went away, the
+  job's time ran out) keeps its claim: the retry cannot know whether the
+  mail went out, so it sends nothing and logs at error level. The panel
+  shows it as `sending` for 10 minutes and `unknown` after, when Send
+  receipt mails it again: a second mail is the admin's decision, never a
+  retry's, and the sweep leaves it alone too. Ask the customer first.
+- **Download.** The order page links to `/orders/<id>/receipt`, which
+  serves the archived PDF to the session that placed the order only (404
+  otherwise), uncached.
+
+### Mail
+
+`tjo new -t shop` registers the email module in `bootstrap.go`
+(`email.NewModule()`), as `tjo make auth` does, and receipts go out
+through it, from `MAIL_FROM_ADDRESS`:
+
+- **SMTP:** `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`,
+  `SMTP_ENCRYPTION`.
+- **An API** (`MAILER_API` is `mailgun`, `sendgrid` or `sparkpost`, lower
+  case as the module spells them): `MAILER_KEY`, `MAILER_URL`.
+  `MAILER_API=smtp` is SMTP as above. Any other value stops the app, with
+  or without `DEBUG`: the module would send nothing with it.
+- **Neither, with `DEBUG=true`:** nothing is sent. Each mail is written to
+  a directory of its own under `SHOP_MAIL_DIR` (`message.txt`,
+  `message.html` and the PDF), and logged.
+- **Neither, without `DEBUG`:** the app does not start with checkout open.
+  It fails closed rather than take payments whose receipts go nowhere; the
+  same goes for a missing `MAIL_FROM_ADDRESS`, SMTP host or port, API key
+  or URL, and a missing `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER` or
+  `SHOP_SELLER_VAT_NUMBER`. A seller field (the address too) with a
+  character the PDF cannot write, outside Windows-1252 (a non-breaking
+  hyphen pasted from a web page, say), stops the app and names the
+  variable; with `DEBUG=true` the character is written as `?`. With
+  checkout closed none of it is needed.
+
 ## Search
 
 The storefront searches a `search.SQLDriver` index of published products
@@ -241,8 +322,8 @@ the variable empty, nobody gets in.
 
 ## Configuration
 
-`tjo new` adds these to `.env` and `.env.example`, and `/storage/media/` to
-`.gitignore`:
+`tjo new` adds these to `.env` and `.env.example`, and `/storage/media/`,
+`/storage/receipts/` and `/storage/mail/` to `.gitignore`:
 
 | Variable | Default | |
 |---|---|---|
@@ -253,6 +334,11 @@ the variable empty, nobody gets in.
 | `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Outside `storage/media`, add it to `.gitignore` yourself. |
 | `PAYMENTS_DRIVER` | empty | `stripe`, or `fake` with `DEBUG=true`. Empty closes checkout. Anything else stops the app. |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` | empty | All three are needed with `PAYMENTS_DRIVER=stripe`, or the app stops. |
+| `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER`, `SHOP_SELLER_VAT_NUMBER` | empty | The seller on receipts. With checkout open and no `DEBUG`, all three are needed, in Windows-1252, or the app stops; with `DEBUG=true` a missing one is a placeholder. |
+| `SHOP_SELLER_ADDRESS` | empty | The seller's address on receipts, lines separated by `;`. |
+| `SHOP_RECEIPTS_DIR` | `storage/receipts` | The receipts' PDFs: an archive to back up. |
+| `SHOP_MAIL_DIR` | `storage/mail` | Where development mail is written (see Mail). |
+| `SMTP_*`, `MAILER_*`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME` | from `tjo new` | How receipts are sent (see Mail). With checkout open and no `DEBUG`, mail must be set or the app stops. |
 | `APP_URL` | from `tjo new` | With `PAYMENTS_DRIVER=stripe`: the shop's absolute address (a path is fine, no query, fragment or user), https unless `DEBUG=true`, or the app stops. Stripe sends customers back to it. |
 
 ## Tests

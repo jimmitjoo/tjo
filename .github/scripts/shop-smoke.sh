@@ -7,7 +7,10 @@
 # payment driver refuses to start without DEBUG, starts the app with it and
 # DEBUG=true, walks the storefront, adds a product to the cart through the
 # real form (CSRF token from the page, cookies in a jar), and checks out:
-# the order is placed, paid with the fake driver, and shown as paid.
+# the order is placed, paid with the fake driver, and shown as paid; its
+# receipt is mailed by the receipt job (with DEBUG and no mail configured,
+# the development mailer writes it to SHOP_MAIL_DIR) and downloadable by
+# the session that placed the order only.
 set -euo pipefail
 
 bin=$1
@@ -34,7 +37,7 @@ fi
 grep -q 'DEBUG' "$work/nodebug.log" || { cat "$work/nodebug.log"; fail "the refusal does not name DEBUG"; }
 echo "PAYMENTS_DRIVER=fake without DEBUG: refused"
 
-DEBUG=true PAYMENTS_DRIVER=fake PORT=$port "$bin" >"$log" 2>&1 &
+DEBUG=true PAYMENTS_DRIVER=fake PORT=$port SHOP_MAIL_DIR="$work/mail" SHOP_RECEIPTS_DIR="$work/receipts" "$bin" >"$log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
@@ -128,6 +131,25 @@ echo "POST /orders/$order/fake-pay -> $paid"
 get "/orders/$order" 'Paid. Thank you'
 grep -qF '458,00' "$work/page.html" || fail "the order does not total 2 x 229,00"
 get /cart 'Your cart is empty'
+
+# The receipt: mailed once by the job, with its PDF, to the customer.
+for _ in $(seq 1 30); do
+  ls "$work"/mail/*/"receipt-$order.pdf" >/dev/null 2>&1 && break
+  sleep 1
+done
+ls "$work"/mail/*/"receipt-$order.pdf" >/dev/null 2>&1 || fail "no receipt was mailed for order $order"
+mails=$(grep -l "To: smoke@example.com" "$work"/mail/*/message.txt | wc -l)
+[ "$mails" = 1 ] || fail "$mails receipt mails, want 1"
+grep -qF '458,00' "$work"/mail/*/message.txt || fail "the receipt mail does not total 2 x 229,00"
+head -c 5 "$work"/mail/*/"receipt-$order.pdf" | grep -qF '%PDF-' || fail "the mailed receipt is not a PDF"
+echo "receipt mailed for $order"
+get "/orders/$order" "/orders/$order/receipt"
+rcpt=$(curl -s -o "$work/receipt.pdf" -w '%{http_code} %{content_type}' -c "$jar" -b "$jar" "$base/orders/$order/receipt")
+echo "GET /orders/$order/receipt -> $rcpt"
+[ "$rcpt" = "200 application/pdf" ] || fail "the receipt download returned $rcpt"
+cmp -s "$work/receipt.pdf" "$work"/mail/*/"receipt-$order.pdf" || fail "the downloaded receipt is not the one mailed"
+theirs=$(curl -s -o /dev/null -w '%{http_code}' "$base/orders/$order/receipt")
+[ "$theirs" = 404 ] || fail "another session downloaded the receipt: $theirs"
 
 kill "$pid"
 wait "$pid" 2>/dev/null || true

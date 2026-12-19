@@ -340,16 +340,18 @@ will not pay: the payment is cancelled at the provider first, and the order
 is kept while the provider still processes it. Refund repays the order in
 full; a second click finds the first refund. The order is refunded once the
 provider has made the refund; a refund the provider refuses or fails can be
-tried again.</p>
+tried again. A paid order's receipt is mailed by itself, once. Send receipt
+mails it when it has not gone out: "unknown" is a send that may have gone
+out but was never confirmed, so ask the customer before sending it again.</p>
 <table>
-<thead><tr><th>Order</th><th>Status</th><th>Email</th><th>Total</th><th>Placed</th><th></th></tr></thead>
+<thead><tr><th>Order</th><th>Status</th><th>Email</th><th>Total</th><th>Placed</th><th>Receipt</th><th></th></tr></thead>
 <tbody>
 {{range .Orders}}<tr>
 <td><a href="{{$.Mount}}/r/orders/{{.ID}}">{{.PublicID}}</a></td><td>{{.Status}}{{if .RefundPending}}, refund pending{{end}}{{if .ReviewReason}}: {{.ReviewReason}}{{end}}</td><td>{{.Email}}</td>
-<td>{{.Total}}</td><td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
+<td>{{.Total}}</td><td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td><td>{{.Receipt}}</td>
 <td>{{range .Actions}}<form method="post" action="{{$.Action}}">{{$.CSRF}}<input type="hidden" name="order" value="{{.Order}}">
 <input type="hidden" name="do" value="{{.Do}}"><button type="submit">{{.Label}}</button></form>{{end}}</td>
-</tr>{{else}}<tr><td colspan="6">No orders yet.</td></tr>{{end}}
+</tr>{{else}}<tr><td colspan="7">No orders yet.</td></tr>{{end}}
 </tbody>
 </table>`))
 
@@ -366,7 +368,9 @@ type orderRow struct {
 	// keeps its status until it succeeds, and can be refunded again if it
 	// fails.
 	RefundPending bool
-	Actions       []orderAction
+	// Receipt is where the receipt is, for an order that was paid.
+	Receipt string
+	Actions []orderAction
 }
 
 func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
@@ -398,6 +402,16 @@ func ordersBody(s *shop.Shop) func(ctx admin.Context) (admin.Content, error) {
 					act("refund", "Refund")
 				}
 			}
+			switch o.Status {
+			case shop.OrderPaid, shop.OrderFulfilled, shop.OrderRefunded:
+				if s.ReceiptsEnabled() {
+					receipt := s.ReceiptStatus(o)
+					row.Receipt = string(receipt)
+					if receipt == shop.ReceiptNone || receipt == shop.ReceiptUnknown {
+						act("receipt", "Send receipt")
+					}
+				}
+			}
 			rows = append(rows, row)
 		}
 		var buf bytes.Buffer
@@ -418,14 +432,17 @@ func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 			return MountPath + "/p/order-actions?msg=" + url.QueryEscape(msg)
 		}
 		pid := ctx.Request.PostFormValue("order")
+		do := ctx.Request.PostFormValue("do")
 		var err error
-		switch ctx.Request.PostFormValue("do") {
+		switch do {
 		case "fulfil":
 			err = s.FulfilOrder(ctx, pid)
 		case "cancel":
 			err = s.CancelOrder(ctx, pid)
 		case "refund":
 			err = s.RefundOrder(ctx, pid)
+		case "receipt":
+			err = s.ResendReceipt(ctx, pid)
 		default:
 			return back("Choose an action."), nil
 		}
@@ -440,6 +457,13 @@ func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 			return back("The provider is still processing the payment, so the order is kept. Try again later."), nil
 		case errors.Is(err, shop.ErrAlreadyPaid):
 			return back("The payment went through: the order is paid."), nil
+		case errors.Is(err, shop.ErrReceiptInFlight):
+			return back("The receipt is being sent. Try again in a few minutes if it does not arrive."), nil
+		case errors.Is(err, shop.ErrReceiptsOff):
+			return back("Receipts are not enabled."), nil
+		}
+		if do == "receipt" {
+			return back("The receipt could not be sent: " + err.Error()), nil
 		}
 		return back("The provider did not confirm it: " + err.Error()), nil
 	}

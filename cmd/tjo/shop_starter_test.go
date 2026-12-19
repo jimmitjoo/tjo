@@ -100,7 +100,9 @@ func TestStarterEnvInjectAddsMissingVariablesOnce(t *testing.T) {
 // A shop view must work under the production policy, script-src 'self' and
 // style-src 'self': no inline script, no event handler attributes and no
 // inline styles, or the page silently loses them in production while it
-// works under the relaxed DEBUG policy.
+// works under the relaxed DEBUG policy. Mail views are read in a mail
+// client, not under the page's policy, and mail clients need inline styles:
+// there styles are allowed and scripts are not, of any kind.
 func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
 	inlineScript := regexp.MustCompile(`(?i)<script(\s[^>]*)?>`)
 	handler := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
@@ -117,13 +119,17 @@ func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
 		}
 		checked++
 		src := string(data)
+		mail := strings.HasPrefix(p, "templates/starters/shop/views/mail/")
 		for _, tag := range inlineScript.FindAllString(src, -1) {
-			if !strings.Contains(tag, "src=") {
+			if mail || !strings.Contains(tag, "src=") {
 				t.Errorf("%s has an inline script: %s", p, tag)
 			}
 		}
 		if m := handler.FindString(src); m != "" {
 			t.Errorf("%s has an event handler attribute: %q", p, m)
+		}
+		if mail {
+			return nil
 		}
 		if m := styleAttr.FindString(src); m != "" {
 			t.Errorf("%s has an inline style attribute: %q", p, m)
@@ -203,6 +209,10 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestMediaServesOnlyGeneratedVariants",
 		"--- PASS: TestAdminRefusesAnonymousOutsidersAndDeletes",
 		"--- PASS: TestAdminUploadsAnImageAndSetsStock",
+		"--- PASS: TestAPaidOrdersReceiptIsMailedAndOnlyItsSessionDownloadsIt",
+		"--- PASS: TestCheckoutWithoutMailOrSellerDoesNotStart",
+		"--- PASS: TestAdminSendsAReceiptThatHasNotGoneOut",
+		"--- PASS: TestAdminSaysWhyAReceiptWasNotSent",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -218,6 +228,24 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("demo %s failed: %v\n%s", sub, err, out)
 		}
+	}
+}
+
+// The shop mails receipts, so it registers the email module in bootstrap.go
+// as tjo make auth does; make auth run afterwards finds it there.
+func TestShopStarterRegistersTheEmailModule(t *testing.T) {
+	_, appDir := scaffoldStarterForTest(t, "shop", "sqlite")
+	raw, err := os.ReadFile(filepath.Join(appDir, "bootstrap.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := regexp.MustCompile(`app\.New\(path[^)]*email\.NewModule\(\)`)
+	if !call.Match(raw) || !strings.Contains(string(raw), `"github.com/jimmitjoo/tjo/email"`) {
+		t.Fatalf("bootstrap.go does not pass email.NewModule() to app.New:\n%s", raw)
+	}
+	again, err := registerEmailModule(raw)
+	if err != nil || string(again) != string(raw) {
+		t.Errorf("make auth after the shop would change bootstrap.go again: %v", err)
 	}
 }
 
@@ -241,14 +269,6 @@ func scaffoldStarterForTest(t *testing.T, template, dbType string) (work, appDir
 	if err != nil {
 		t.Fatal(err)
 	}
-	goDirective := "go 1.26.0"
-	for _, line := range strings.Split(string(rootGoMod), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "go ") {
-			goDirective = strings.TrimSpace(line)
-			break
-		}
-	}
-
 	work = t.TempDir()
 	appDir = filepath.Join(work, "demo")
 	if err := extractSkeleton(appDir); err != nil {
@@ -267,13 +287,12 @@ func scaffoldStarterForTest(t *testing.T, template, dbType string) (work, appDir
 		t.Fatal(err)
 	}
 
-	gomod := "module demo\n\n" + goDirective + "\n\n" +
-		"require (\n" +
-		"\tgithub.com/go-chi/chi/v5 v5.3.1\n" +
-		"\tgithub.com/jimmitjoo/tjo v0.0.0\n" +
-		"\tgithub.com/joho/godotenv v1.5.1\n" +
-		")\n\n" +
-		"replace github.com/jimmitjoo/tjo => " + framework + "\n"
+	// Reuse the framework's whole require block, as TestMakeAuthGeneratedTestsRun
+	// does, so every transitive requirement (the email module's goquery and
+	// its old x/net among them) matches CI's module cache under GOPROXY=off.
+	gomod := strings.Replace(string(rootGoMod), "module github.com/jimmitjoo/tjo", "module demo", 1) +
+		"\nrequire github.com/jimmitjoo/tjo v0.0.0\n" +
+		"\nreplace github.com/jimmitjoo/tjo => " + framework + "\n"
 	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte(gomod), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -430,6 +449,12 @@ func isolatedTestDB(t *testing.T, dialect, dsn string) string {
 // the project's root package use tjotest, which is SQLite only, so they
 // skip there; the domain code they call is what these runs cover.
 func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
+	// Every shop test makes and migrates its own database, which takes MySQL
+	// minutes: CI runs this in its own step, without -short, so the -short
+	// run of the whole module stays inside its timeout.
+	if testing.Short() {
+		t.Skip("slow on MySQL; CI runs it in its own step")
+	}
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go toolchain")
 	}
@@ -479,6 +504,20 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestStripeACancelInTheSameSecondAsTheLastWriteIsNotLost",
 				"--- PASS: TestStripeARefundThatFailsAfterSucceedingSendsTheOrderToReview",
 				"--- PASS: TestStripeASlowCreateRacingACancel",
+				"--- PASS: TestPayingAnOrderEnqueuesItsReceiptWithIt",
+				"--- PASS: TestAReceiptIsSentOnceWithItsPDF",
+				"--- PASS: TestAReceiptShowsTheSaleAsItWas",
+				"--- PASS: TestAReceiptSentButNotMarkedIsNeverSentTwiceByItself",
+				"--- PASS: TestConcurrentSendsOfAReceiptMailOnce",
+				"--- PASS: TestALateSuccessSendsOneReceipt",
+				"--- PASS: TestTheReceiptJobRunsFromTheQueue",
+				"--- PASS: TestAReceiptWhoseSendFailedAsTheJobEndedIsSentByTheRetry",
+				"--- PASS: TestAFailedSendGivesBackOnlyItsOwnClaim",
+				"--- PASS: TestTheAdminAndTheJobRacingSendOnce",
+				"--- PASS: TestAReceiptCountsVATPerRateToTheOre",
+				"--- PASS: TestAMailOutageOfAnHourDoesNotLoseTheReceipt",
+				"--- PASS: TestAReceiptJobsLastFailureIsAnError",
+				"--- PASS: TestTheSweepEnqueuesAReceiptWhoseJobEnded",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

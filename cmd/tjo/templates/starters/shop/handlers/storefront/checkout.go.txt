@@ -62,7 +62,9 @@ type orderPage struct {
 	Lines                         []orderLineView
 	Pending, Paid, Cancelled      bool
 	Review                        bool
-	Error                         string
+	// Receipt is an archived receipt the page links to.
+	Receipt bool
+	Error   string
 }
 
 type payPage struct {
@@ -281,6 +283,29 @@ func (h *Handlers) FakePay(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
 }
 
+// Receipt serves the order's archived receipt, to the session that placed
+// the order only: it names the customer and what they bought.
+func (h *Handlers) Receipt(w http.ResponseWriter, r *http.Request) {
+	o, ok := h.owned(w, r)
+	if !ok {
+		return
+	}
+	raw, err := h.Shop.ReceiptPDF(r.Context(), o.PublicID)
+	if errors.Is(err, shop.ErrNotFound) || errors.Is(err, shop.ErrReceiptsOff) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", `attachment; filename="receipt-`+o.PublicID+`.pdf"`)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(raw)
+}
+
 func (h *Handlers) renderOrder(w http.ResponseWriter, r *http.Request, o *shop.Order, status int, msg string) {
 	lines, err := h.Shop.OrderLines(r.Context(), o.ID)
 	if err != nil {
@@ -297,6 +322,7 @@ func (h *Handlers) renderOrder(w http.ResponseWriter, r *http.Request, o *shop.O
 		Paid:      o.Status == shop.OrderPaid || o.Status == shop.OrderFulfilled,
 		Cancelled: o.Status == shop.OrderCancelled,
 		Review:    o.Status == shop.OrderNeedsReview,
+		Receipt:   h.Shop.HasReceipt(o.PublicID),
 		Error:     msg,
 	}
 	for _, l := range lines {

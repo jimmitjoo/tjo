@@ -233,7 +233,7 @@ func applyStarterTemplate(template, appname string) error {
 		return err
 	}
 
-	return fs.WalkDir(templateFS, templateDir, func(path string, d fs.DirEntry, err error) error {
+	if err := fs.WalkDir(templateFS, templateDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -324,8 +324,33 @@ func applyStarterTemplate(template, appname string) error {
 
 		// Write file (overwrite if exists)
 		return os.WriteFile(targetPath, []byte(content), 0644)
-	})
+	}); err != nil {
+		return err
+	}
+
+	// A starter that sends mail registers the email module, as make auth
+	// does: the core sends none without it (#97).
+	if startersWithMail[template] {
+		raw, err := os.ReadFile("bootstrap.go")
+		if errors.Is(err, fs.ErrNotExist) {
+			color.Yellow("\t  Warning: no bootstrap.go, so the email module was not registered; pass email.NewModule() to app.New")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out, err := registerEmailModule(raw)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile("bootstrap.go", out, 0644)
+	}
+	return nil
 }
+
+// startersWithMail are the starters whose code sends mail: the shop's
+// receipts.
+var startersWithMail = map[string]bool{"shop": true}
 
 // injectEnv appends the variables in a starter's env.inject.txt to .env,
 // each with the comment lines directly above it, unless .env already sets
