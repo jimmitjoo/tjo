@@ -475,6 +475,17 @@ major version is 0, breaking changes may land in a minor release.
   digits and dashes), numbered when it is taken. Existing apps copy
   `handlers/dashboard`, `data/team.go`, `routes-saas.go` and
   `views/dashboard/new-team.html` from a new app.
+- **Stripe: refunds past the first page were missed (#258)**: `FetchIntent`
+  read only the refunds Stripe expands on the charge, the ten newest, and
+  ignored `has_more`. Reconcile never recorded an older refund, so a refund
+  of ours whose response was lost and whose idempotency key had expired
+  could be released and its retry refused, and a total-only
+  `charge.refunded` resolved through that list counted an older dashboard
+  refund only in part. When the expanded list has more, `FetchIntent` now
+  reads them all from `GET /v1/refunds?payment_intent=...` in pages of 100.
+  A walk that repeats a refund, gets an empty page that claims more, or runs
+  past 50 pages is an error, so Reconcile and the refund retry fail instead
+  of taking a short list as complete.
 - **`logging.RecoveryMiddleware` broke off nothing (#172)**: it recovered a
   handler's `panic(http.ErrAbortHandler)` and wrote a 500 into a body that
   had begun, so an admin export the database failed in the middle of ended

@@ -341,6 +341,17 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 			if cur == "" {
 				cur = pi.Currency
 			}
+			if ch.Refunds != nil && ch.Refunds.HasMore {
+				// The expanded list is one page, the newest refunds only. Reconcile
+				// and the total-only webhook path treat this list as the provider's
+				// whole truth, so an older refund left off it was never recorded and
+				// its share of a reported total was lost (#258).
+				all, err := d.listStripeRefunds(ctx, providerIntentID)
+				if err != nil {
+					return ProviderIntent{}, err
+				}
+				ch.Refunds.Data = all
+			}
 			if ch.Refunds != nil && len(ch.Refunds.Data) > 0 {
 				for _, sr := range ch.Refunds.Data {
 					rc := sr.Currency
@@ -363,6 +374,56 @@ func (d *StripeDriver) FetchIntent(ctx context.Context, providerIntentID string)
 		}
 	}
 	return out, nil
+}
+
+// maxStripeRefundPages bounds the walk in listStripeRefunds: 50 pages of 100
+// is 5000 refunds on one PaymentIntent.
+const maxStripeRefundPages = 50
+
+// errStripeRefundListIncomplete reports a refund walk that could not prove it
+// reached the end. It is deliberately not a permanent provider error: a caller
+// must not fall back to treating what it has as the whole list.
+var errStripeRefundListIncomplete = errors.New("payments/stripe: refund list incomplete")
+
+// listStripeRefunds reads every refund of a PaymentIntent, newest first, from
+// GET /v1/refunds?payment_intent=...&limit=100, following starting_after until
+// has_more is false. A page that repeats a refund, comes back empty while
+// claiming more, or a walk past maxStripeRefundPages is an error, never a
+// complete list.
+func (d *StripeDriver) listStripeRefunds(ctx context.Context, providerIntentID string) ([]stripeRefund, error) {
+	var all []stripeRefund
+	seen := make(map[string]bool)
+	startingAfter := ""
+	for page := 0; page < maxStripeRefundPages; page++ {
+		q := url.Values{}
+		q.Set("payment_intent", providerIntentID)
+		q.Set("limit", "100")
+		if startingAfter != "" {
+			q.Set("starting_after", startingAfter)
+		}
+		var list stripeRefundList
+		if err := d.doForm(ctx, http.MethodGet, "/v1/refunds?"+q.Encode(), nil, "", &list); err != nil {
+			return nil, fmt.Errorf("payments/stripe: list refunds of %s: %w", providerIntentID, err)
+		}
+		for _, sr := range list.Data {
+			if sr.ID == "" {
+				return nil, fmt.Errorf("%w: refund without id for %s", errStripeRefundListIncomplete, providerIntentID)
+			}
+			if seen[sr.ID] {
+				return nil, fmt.Errorf("%w: page after %q repeats refund %s for %s", errStripeRefundListIncomplete, startingAfter, sr.ID, providerIntentID)
+			}
+			seen[sr.ID] = true
+			all = append(all, sr)
+		}
+		if !list.HasMore {
+			return all, nil
+		}
+		if len(list.Data) == 0 {
+			return nil, fmt.Errorf("%w: empty page with has_more after %q for %s", errStripeRefundListIncomplete, startingAfter, providerIntentID)
+		}
+		startingAfter = list.Data[len(list.Data)-1].ID
+	}
+	return nil, fmt.Errorf("%w: more than %d pages of refunds for %s", errStripeRefundListIncomplete, maxStripeRefundPages, providerIntentID)
 }
 
 // FindPendingIntent performs a strictly read-only lookup for an unresolved
@@ -538,13 +599,18 @@ type stripeWebhookEnvelope struct {
 	} `json:"data"`
 }
 
+// stripeRefundList is a Stripe list object of refunds, both the one expanded
+// on a charge and a page of GET /v1/refunds.
+type stripeRefundList struct {
+	Data    []stripeRefund `json:"data"`
+	HasMore bool           `json:"has_more"`
+}
+
 type stripeChargeObject struct {
-	PaymentIntent  string `json:"payment_intent"`
-	Currency       string `json:"currency"`
-	AmountRefunded int64  `json:"amount_refunded"`
-	Refunds        *struct {
-		Data []stripeRefund `json:"data"`
-	} `json:"refunds"`
+	PaymentIntent  string            `json:"payment_intent"`
+	Currency       string            `json:"currency"`
+	AmountRefunded int64             `json:"amount_refunded"`
+	Refunds        *stripeRefundList `json:"refunds"`
 }
 
 func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent) (WebhookUpdate, error) {
