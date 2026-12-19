@@ -242,7 +242,16 @@ func (n *Notifier) deliverJob(ctx context.Context, job *jobs.Job) error {
 	// The job's id survives its retries, in the memory queue and in SQLQueue,
 	// so a receiver sees the same key on each attempt of one delivery.
 	ch := str("channel")
-	err := n.deliver(ctx, ch, to, ptr.Elem().Interface().(Notification), job.ID+":"+ch)
+	key := job.ID + ":" + ch
+	if job.ID == "" {
+		// Not ":webhook" for every job without an id: a receiver would drop
+		// all but the first.
+		var err error
+		if key, err = randomKey(); err != nil {
+			return err
+		}
+	}
+	err := n.deliver(ctx, ch, to, ptr.Elem().Interface().(Notification), key)
 	if ch == SMS && errors.Is(err, sms.ErrOutcomeUnknown) {
 		// The provider may have sent it, and has no idempotency key: a retry
 		// may send the customer the same text twice. Not the number or the
