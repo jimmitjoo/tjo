@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"sort"
@@ -12,11 +13,28 @@ import (
 // SecurityHeadersMiddleware (falling back to ProductionSecurityConfig when no
 // Content-Security-Policy header is present).
 //
-// Using ExtendCSP lets payment, checkout, or admin routes add only the sources
-// they require instead of copying the full framework policy string, so changes
-// to the application's base CSP still reach those routes.
+// Mount ExtendCSP after SecurityHeadersMiddleware (for example on a route
+// group inside chi); mounting it before SecurityHeadersMiddleware lets the
+// base middleware overwrite the extension.
+//
+// ExtendCSP panics if directives tries to add unsafe script-execution sources
+// ('unsafe-inline', 'unsafe-eval', 'unsafe-hashes', '*', or scheme-only
+// sources such as https:, http:, data:, blob:) to script-src, script-src-elem,
+// script-src-attr, object-src, or default-src, so that mistake is caught at
+// startup rather than in production.
 func ExtendCSP(directives map[string][]string) func(http.Handler) http.Handler {
 	cloned := cloneCSPDirectives(directives)
+	for rawName, srcs := range cloned {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if !isScriptGuardedDirective(name) {
+			continue
+		}
+		for _, src := range srcs {
+			if isUnsafeScriptSource(src) {
+				panic(fmt.Sprintf("security.ExtendCSP: unsafe source %q is not allowed in directive %q", src, name))
+			}
+		}
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ApplyCSPExtension(w, cloned)
@@ -27,8 +45,9 @@ func ExtendCSP(directives map[string][]string) func(http.Handler) http.Handler {
 
 // ApplyCSPExtension merges directives into the response's current
 // Content-Security-Policy header (or ProductionSecurityConfig's policy when
-// none is set yet). Use this inside handlers whose required CSP depends on the
-// request (for example choosing Stripe vs Klarna sources per order).
+// none is set yet). Call it inside handlers running behind
+// SecurityHeadersMiddleware when the required CSP depends on the request (for
+// example choosing Stripe vs Klarna sources per order).
 func ApplyCSPExtension(w http.ResponseWriter, directives map[string][]string) {
 	base := w.Header().Get("Content-Security-Policy")
 	w.Header().Set("Content-Security-Policy", MergeCSP(base, directives))
@@ -38,12 +57,21 @@ func ApplyCSPExtension(w http.ResponseWriter, directives map[string][]string) {
 // When base is empty, ProductionSecurityConfig().ContentSecurityPolicy is used
 // so routes fail closed with a complete policy.
 //
+// When extending a fetch directive that is absent from base, MergeCSP seeds it
+// from its CSP3 fallback chain (for example child-src -> default-src for
+// frame-src, script-src -> default-src for script-src-elem, and default-src
+// for script-src or connect-src) so extending never narrows the effective
+// policy. Non-fetch directives (such as form-action or base-uri) have no
+// fallback and are added as given.
+//
 // Existing directive order is preserved and new directives are appended in
 // sorted order for deterministic output. Duplicate sources are skipped, making
-// repeated application idempotent. When an existing directive's only source is
-// "'none'" and non-"'none'" sources are added, "'none'" is replaced so the
-// resulting directive remains valid under CSP3. Directive names and source
-// tokens containing header-injection or separator characters are ignored.
+// repeated application idempotent. When an existing or inherited directive's
+// only source is "'none'" and non-"'none'" sources are added, "'none'" is
+// replaced so the resulting directive remains valid under CSP3. Directive
+// names and source tokens containing header-injection or separator characters,
+// as well as unsafe script-execution tokens in script-src, script-src-elem,
+// script-src-attr, object-src, and default-src, are ignored.
 func MergeCSP(base string, directives map[string][]string) string {
 	if strings.TrimSpace(base) == "" {
 		base = ProductionSecurityConfig().ContentSecurityPolicy
@@ -80,6 +108,13 @@ func MergeCSP(base string, directives map[string][]string) string {
 		ordered = append(ordered, directive{name: name, sources: sources})
 	}
 
+	// Snapshot the parsed base sources before applying extensions so fallback
+	// lookups do not depend on the iteration order of directives.
+	baseSources := make(map[string][]string, len(ordered))
+	for _, d := range ordered {
+		baseSources[d.name] = slices.Clone(d.sources)
+	}
+
 	if len(directives) > 0 {
 		names := make([]string, 0, len(directives))
 		for rawName := range directives {
@@ -92,29 +127,37 @@ func MergeCSP(base string, directives map[string][]string) string {
 			if !validCSPDirectiveName(name) {
 				continue
 			}
+			rawSources := directives[rawName]
+			guarded := isScriptGuardedDirective(name)
+
 			var additions []string
-			for _, src := range directives[rawName] {
-				if validCSPSourceToken(src) && !slices.Contains(additions, src) {
+			for _, src := range rawSources {
+				if !validCSPSourceToken(src) {
+					continue
+				}
+				if guarded && isUnsafeScriptSource(src) {
+					continue
+				}
+				if !slices.Contains(additions, src) {
 					additions = append(additions, src)
 				}
 			}
 
-			if pos, exists := index[name]; exists {
-				existing := ordered[pos].sources
-				if len(additions) > 0 && len(existing) == 1 && strings.EqualFold(existing[0], "'none'") && !strings.EqualFold(additions[0], "'none'") {
-					ordered[pos].sources = additions
-					continue
-				}
-				for _, src := range additions {
-					if !slices.Contains(ordered[pos].sources, src) {
-						ordered[pos].sources = append(ordered[pos].sources, src)
-					}
-				}
+			// If the caller supplied tokens and every single one was rejected
+			// as invalid or unsafe, leave the policy untouched.
+			if len(rawSources) > 0 && len(additions) == 0 {
 				continue
 			}
 
+			if pos, exists := index[name]; exists {
+				ordered[pos].sources = mergeDirectiveSources(ordered[pos].sources, additions)
+				continue
+			}
+
+			seeded := cspFallbackSources(name, baseSources)
+			merged := mergeDirectiveSources(seeded, additions)
 			index[name] = len(ordered)
-			ordered = append(ordered, directive{name: name, sources: additions})
+			ordered = append(ordered, directive{name: name, sources: merged})
 		}
 	}
 
@@ -127,6 +170,82 @@ func MergeCSP(base string, directives map[string][]string) string {
 		out = append(out, d.name+" "+strings.Join(d.sources, " "))
 	}
 	return strings.Join(out, "; ")
+}
+
+func mergeDirectiveSources(existing, additions []string) []string {
+	if len(additions) == 0 {
+		return slices.Clone(existing)
+	}
+	if len(existing) == 1 && strings.EqualFold(existing[0], "'none'") && !strings.EqualFold(additions[0], "'none'") {
+		return slices.Clone(additions)
+	}
+	out := slices.Clone(existing)
+	for _, src := range additions {
+		if !slices.Contains(out, src) {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+// cspFallbackChain mirrors CSP3 §6.8.3 ("Get the effective directive") for
+// fetch directives. Non-fetch directives (form-action, base-uri,
+// frame-ancestors, sandbox, etc.) have no fallback and return nil.
+func cspFallbackChain(name string) []string {
+	switch name {
+	case "script-src-elem", "script-src-attr":
+		return []string{"script-src", "default-src"}
+	case "style-src-elem", "style-src-attr":
+		return []string{"style-src", "default-src"}
+	case "frame-src", "worker-src":
+		return []string{"child-src", "default-src"}
+	case "child-src", "connect-src", "font-src", "img-src", "manifest-src",
+		"media-src", "object-src", "prefetch-src", "script-src", "style-src":
+		return []string{"default-src"}
+	default:
+		return nil
+	}
+}
+
+func cspFallbackSources(name string, baseSources map[string][]string) []string {
+	for _, fb := range cspFallbackChain(name) {
+		if srcs, ok := baseSources[fb]; ok {
+			return slices.Clone(srcs)
+		}
+	}
+	return nil
+}
+
+func isScriptGuardedDirective(name string) bool {
+	switch name {
+	case "script-src", "script-src-elem", "script-src-attr", "object-src", "default-src":
+		return true
+	default:
+		return false
+	}
+}
+
+func isUnsafeScriptSource(tok string) bool {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	switch t {
+	case "'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "*":
+		return true
+	}
+	return isSchemeOnlySource(t)
+}
+
+func isSchemeOnlySource(t string) bool {
+	if !strings.HasSuffix(t, ":") || len(t) < 2 {
+		return false
+	}
+	for i := 0; i < len(t)-1; i++ {
+		c := t[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func cloneCSPDirectives(src map[string][]string) map[string][]string {

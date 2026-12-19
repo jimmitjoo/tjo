@@ -22,7 +22,7 @@ func TestMergeCSP(t *testing.T) {
 			"object-src 'none'",
 			"report-to csp-endpoint",
 			"form-action 'self'",
-			"frame-src https://js.stripe.com https://hooks.stripe.com",
+			"frame-src 'self' https://js.stripe.com https://hooks.stripe.com",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("MergeCSP = %q, missing %q", got, want)
@@ -84,6 +84,88 @@ func TestMergeCSP(t *testing.T) {
 			t.Errorf("MergeCSP dropped valid source: %q", got)
 		}
 	})
+
+	t.Run("seeds absent fetch directives from their CSP3 fallback so extending never narrows", func(t *testing.T) {
+		got := MergeCSP("default-src 'self'", map[string][]string{
+			"script-src":  {"https://js.stripe.com"},
+			"connect-src": {"https://api.stripe.com"},
+			"form-action": {"https://pay.example"},
+		})
+		for _, want := range []string{
+			"default-src 'self'",
+			"connect-src 'self' https://api.stripe.com",
+			"script-src 'self' https://js.stripe.com",
+			"form-action https://pay.example",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("MergeCSP = %q, missing %q", got, want)
+			}
+		}
+		if strings.Contains(got, "form-action 'self'") {
+			t.Errorf("non-fetch directive form-action must not inherit default-src: %q", got)
+		}
+
+		// frame-src falls back to child-src before default-src.
+		frameGot := MergeCSP("default-src 'self'; child-src 'self' https://embed.example", map[string][]string{
+			"frame-src": {"https://js.stripe.com"},
+		})
+		if !strings.Contains(frameGot, "frame-src 'self' https://embed.example https://js.stripe.com") {
+			t.Errorf("frame-src fallback to child-src failed: %q", frameGot)
+		}
+
+		// script-src-elem falls back to script-src before default-src.
+		elemGot := MergeCSP("default-src 'self'; script-src 'self' https://cdn.example", map[string][]string{
+			"script-src-elem": {"https://js.stripe.com"},
+		})
+		if !strings.Contains(elemGot, "script-src-elem 'self' https://cdn.example https://js.stripe.com") {
+			t.Errorf("script-src-elem fallback to script-src failed: %q", elemGot)
+		}
+	})
+
+	t.Run("ignores unsafe sources in script, object, and default directives", func(t *testing.T) {
+		base := "default-src 'self'; script-src 'self'"
+		unsafe := []string{"'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "*", "https:", "http:", "data:", "blob:"}
+		for _, dir := range []string{"script-src", "script-src-elem", "script-src-attr", "object-src", "default-src"} {
+			got := MergeCSP(base, map[string][]string{dir: unsafe})
+			if got != base {
+				t.Errorf("MergeCSP(%q, {%q: unsafe}) = %q, want unchanged base", base, dir, got)
+			}
+		}
+
+		// Legitimate non-script extensions still work.
+		okGot := MergeCSP("default-src 'self'; style-src 'self'; font-src 'self'", map[string][]string{
+			"style-src": {"'unsafe-inline'"},
+			"font-src":  {"data:"},
+		})
+		if !strings.Contains(okGot, "style-src 'self' 'unsafe-inline'") || !strings.Contains(okGot, "font-src 'self' data:") {
+			t.Errorf("MergeCSP blocked legitimate style/font extensions: %q", okGot)
+		}
+	})
+}
+
+func TestExtendCSPPanicsOnUnsafeScriptSources(t *testing.T) {
+	cases := []struct {
+		name       string
+		directives map[string][]string
+	}{
+		{"unsafe-inline in script-src", map[string][]string{"script-src": {"'unsafe-inline'"}}},
+		{"wildcard in script-src", map[string][]string{"script-src": {"*"}}},
+		{"unsafe-eval in script-src-elem", map[string][]string{"script-src-elem": {"'unsafe-eval'"}}},
+		{"unsafe-hashes in script-src-attr", map[string][]string{"script-src-attr": {"'unsafe-hashes'"}}},
+		{"scheme-only data: in object-src", map[string][]string{"object-src": {"data:"}}},
+		{"scheme-only https: in default-src", map[string][]string{"default-src": {"https:"}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("ExtendCSP(%v) did not panic, want panic", tc.directives)
+				}
+			}()
+			_ = ExtendCSP(tc.directives)
+		})
+	}
 }
 
 func TestExtendCSPMiddlewareThroughRouter(t *testing.T) {
@@ -127,7 +209,7 @@ func TestExtendCSPMiddlewareThroughRouter(t *testing.T) {
 		"script-src 'self' https://js.stripe.com",
 		"object-src 'none'",
 		"report-to csp-endpoint",
-		"frame-src https://js.stripe.com https://hooks.stripe.com",
+		"frame-src 'self' https://js.stripe.com https://hooks.stripe.com",
 	} {
 		if !strings.Contains(checkoutCSP, want) {
 			t.Errorf("GET /checkout CSP = %q, missing %q", checkoutCSP, want)

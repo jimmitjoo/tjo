@@ -118,7 +118,7 @@ func TestThePayPageLoadsTheKlarnaWidgetUnderKlarnasPolicyOnly(t *testing.T) {
 		"object-src 'none'",
 		"report-to csp-endpoint",
 		"script-src 'self' https://x.klarnacdn.net https://js.klarna.com;",
-		"frame-src https://*.klarna.com https://x.klarnacdn.net",
+		"frame-src 'self' https://*.klarna.com https://x.klarnacdn.net",
 		"connect-src 'self' https://*.klarna.com https://*.klarnaevt.com https://x.klarnacdn.net;",
 	} {
 		if !strings.Contains(csp, want) {

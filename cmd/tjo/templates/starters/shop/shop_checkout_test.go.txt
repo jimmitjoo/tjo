@@ -145,7 +145,7 @@ func TestOnlyThePayPageAllowsStripe(t *testing.T) {
 	}
 	res := app.Get("/orders/" + pid + "/pay")
 	csp := res.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "script-src 'self' https://js.stripe.com") || !strings.Contains(csp, "frame-src https://js.stripe.com") {
+	if !strings.Contains(csp, "script-src 'self' https://js.stripe.com") || !strings.Contains(csp, "frame-src 'self' https://js.stripe.com") {
 		t.Errorf("pay page CSP = %q, want Stripe's", csp)
 	}
 	if script, _, _ := strings.Cut(csp[strings.Index(csp, "script-src"):], ";"); strings.Contains(script, "unsafe") {
@@ -175,7 +175,7 @@ func TestPayPageAndAdminCSPExtendFrameworkPolicy(t *testing.T) {
 		"object-src 'none'",
 		"report-to csp-endpoint",
 		"script-src 'self' https://js.stripe.com",
-		"frame-src https://js.stripe.com",
+		"frame-src 'self' https://js.stripe.com",
 	} {
 		if !strings.Contains(payCSP, want) {
 			t.Errorf("pay page CSP = %q, want %q preserved alongside Stripe sources", payCSP, want)
