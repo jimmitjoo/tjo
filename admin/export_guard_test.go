@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,7 +87,13 @@ func boundedExport(t *testing.T, h http.Handler, resource string) (rec *httptest
 // as it is stored.
 func TestASQLiteTimeKeyExportsEveryRowOnce(t *testing.T) {
 	db := rfc3339Keys(t, 1203)
-	p := New(Config{DB: db, Driver: "sqlite", Authorizer: AllowAll})
+	var leaked atomic.Bool
+	p := New(Config{DB: db, Driver: "sqlite", Authorizer: AuthorizerFunc(func(_ Context, q Query) error {
+		if _, ok := q.Record[exportRowID]; ok {
+			leaked.Store(true)
+		}
+		return nil
+	})})
 	p.Register(Resource{Model: TimeKeyed{}, Table: "time_keyed", PrimaryKey: "at"})
 	if err := p.Err(); err != nil {
 		t.Fatal(err)
@@ -108,6 +116,9 @@ func TestASQLiteTimeKeyExportsEveryRowOnce(t *testing.T) {
 	if len(seen) != 1203 {
 		t.Errorf("%d rows exported of 1203", len(seen))
 	}
+	if leaked.Load() {
+		t.Error("the rowid the export pages by is in the record the authorizer is asked about")
+	}
 }
 
 // Whatever a driver does to a key, an export whose page does not get past
@@ -126,8 +137,53 @@ func TestAnExportWhosePagesDoNotAdvanceIsBrokenOff(t *testing.T) {
 	if !aborted {
 		t.Errorf("the export ended as if complete")
 	}
-	if rows := bytes.Count(rec.Body.Bytes(), []byte("\n")) - 1; rows > 600+exportPageSize {
-		t.Errorf("%d rows written for a 600-row table", rows)
+	// Broken off at the page that ends where the last one did, before it
+	// is written: no row twice.
+	if rows := bytes.Count(rec.Body.Bytes(), []byte("\n")) - 1; rows > exportPageSize {
+		t.Errorf("%d rows written for a 600-row table whose second page repeats the first", rows)
+	}
+}
+
+// Rows written while an export runs are in it while they fit: more than a
+// page past what was counted is broken off rather than read on, which is
+// what a key that advances and never ends looks like too.
+func TestAnExportThatOutgrowsItsCountIsBrokenOff(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
+	fxTable(t, db, "sqlite")
+	insert := func(from, to int) {
+		tx, _ := db.Begin()
+		for i := from; i <= to; i++ {
+			tx.Exec(`INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, i, "c@x.example")
+		}
+		tx.Commit()
+	}
+	insert(1, 600)
+	next := 601
+	for _, c := range []struct {
+		name    string
+		more    int
+		aborted bool
+	}{
+		{"a page more than counted", exportPageSize, false},
+		{"two pages more", 2 * exportPageSize, true},
+	} {
+		var once sync.Once
+		p := fxPanel(db, "sqlite", AuthorizerFunc(func(_ Context, q Query) error {
+			if q.Action == ActionView && q.Record != nil {
+				once.Do(func() { insert(next, next+c.more-1) })
+			}
+			return nil
+		}), nil, func(r *Resource) { r.ExportLimit = 100000; r.ExportColumns = []string{"id"} })
+		rec, aborted := boundedExport(t, p.Handler("/admin"), "fx_orders")
+		if aborted != c.aborted {
+			t.Errorf("%s: aborted %v, want %v (%d bytes)", c.name, aborted, c.aborted, rec.Body.Len())
+		}
+		next += c.more
 	}
 }
 
@@ -309,8 +365,8 @@ func TestARefusedExportIsAPanelPageWithAWayBack(t *testing.T) {
 		body := c.out.Body.String()
 		// The headers as sent, not as the handler left the map.
 		sent := c.out.Result().Header
-		if c.out.Code != c.code || sent.Get("Content-Type") != "text/html; charset=utf-8" || sent.Get("X-Frame-Options") != "DENY" {
-			t.Errorf("%s: %d %q, X-Frame-Options %q", name, c.out.Code, sent.Get("Content-Type"), sent.Get("X-Frame-Options"))
+		if c.out.Code != c.code || sent.Get("Content-Type") != "text/html; charset=utf-8" || sent.Get("X-Frame-Options") != "DENY" || sent.Get("Referrer-Policy") != "same-origin" || sent.Get("X-Robots-Tag") == "" {
+			t.Errorf("%s: %d %q, sent headers %v", name, c.out.Code, sent.Get("Content-Type"), sent)
 		}
 		if !strings.Contains(body, `<link rel="stylesheet"`) || !strings.Contains(body, `role="alert"`) || !strings.Contains(body, c.says) || !strings.Contains(body, c.back) {
 			t.Errorf("%s: not a panel page with the reason and the way back:\n%s", name, body)

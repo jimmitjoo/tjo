@@ -716,6 +716,9 @@ func TestOverlongTextFiltersAndSearchesAreIgnored(t *testing.T) {
 			if ignored && strings.Contains(body, strings.Repeat("a", 300)) {
 				t.Errorf("?%.40s...: the ignored value is drawn back", q)
 			}
+			if ignored && strings.HasPrefix(q, "q=") && !strings.Contains(body, "was ignored: Search.") {
+				t.Errorf("?%.40s...: the notice does not name the search", q)
+			}
 			if ex := postExport(t, h, "fx_orders", q); ex.Code != http.StatusOK {
 				t.Errorf("export ?%.40s...: %d", q, ex.Code)
 			}
