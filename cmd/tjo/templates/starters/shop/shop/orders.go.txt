@@ -842,6 +842,8 @@ func (s *Shop) claimRefundAttempt(ctx context.Context, o *Order) (*Order, error)
 // SweepResult is what one run of SweepOrders did.
 type SweepResult struct {
 	Paid, Cancelled, Renewed, Released int
+	// Receipts is how many receipt jobs were enqueued again.
+	Receipts int
 }
 
 // sweepBatch bounds one sweep; the next minute takes the rest.
@@ -887,6 +889,10 @@ func (s *Shop) SweepOrders(ctx context.Context) (SweepResult, error) {
 	res.Released = n
 	if err != nil {
 		errs = append(errs, err)
+	}
+	res.Receipts, err = s.sweepReceipts(ctx)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("receipts: %w", err))
 	}
 	return res, errors.Join(errs...)
 }

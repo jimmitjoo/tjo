@@ -432,8 +432,9 @@ func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 			return MountPath + "/p/order-actions?msg=" + url.QueryEscape(msg)
 		}
 		pid := ctx.Request.PostFormValue("order")
+		do := ctx.Request.PostFormValue("do")
 		var err error
-		switch ctx.Request.PostFormValue("do") {
+		switch do {
 		case "fulfil":
 			err = s.FulfilOrder(ctx, pid)
 		case "cancel":
@@ -460,6 +461,9 @@ func ordersPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 			return back("The receipt is being sent. Try again in a few minutes if it does not arrive."), nil
 		case errors.Is(err, shop.ErrReceiptsOff):
 			return back("Receipts are not enabled."), nil
+		}
+		if do == "receipt" {
+			return back("The receipt could not be sent: " + err.Error()), nil
 		}
 		return back("The provider did not confirm it: " + err.Error()), nil
 	}

@@ -18,8 +18,11 @@ import (
 // settings as the email module registered in bootstrap.go:
 //
 //   - SMTP_HOST (with SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD) or MAILER_API
-//     (with MAILER_KEY and MAILER_URL) set: appMailer, the module, sending
-//     from MAIL_FROM_ADDRESS, which is then required;
+//     set: appMailer, the module, sending from MAIL_FROM_ADDRESS, which is
+//     then required. MAILER_API is one the module has (mailgun, sparkpost,
+//     sendgrid, with MAILER_KEY and MAILER_URL; or smtp, with SMTP_HOST and
+//     SMTP_PORT): the module would fall back to SMTP, or fail every mail,
+//     on anything else;
 //   - neither, with debug true: a LogMailer writing each mail to devDir;
 //   - neither, without debug: an error. The shop takes payments only if it
 //     can send their receipts, so an application without mail does not
@@ -39,11 +42,15 @@ func MailFromEnv(getenv func(string) string, debug bool, appMailer tjo.Mailer, d
 			missing = append(missing, key)
 		}
 	}
-	if api != "" {
+	switch api {
+	case "mailgun", "sparkpost", "sendgrid":
 		need("MAILER_KEY")
 		need("MAILER_URL")
-	} else {
+	case "", "smtp":
+		need("SMTP_HOST")
 		need("SMTP_PORT")
+	default:
+		return nil, fmt.Errorf("shop: MAILER_API=%q is not a mail API the email module has: use mailgun, sparkpost, sendgrid or smtp", api)
 	}
 	need("MAIL_FROM_ADDRESS")
 	if len(missing) > 0 {
@@ -56,7 +63,7 @@ func MailFromEnv(getenv func(string) string, debug bool, appMailer tjo.Mailer, d
 }
 
 // fromMailer sets the sender, which the email module's SMTP path does not
-// fill in by itself.
+// fill in by itself (#272).
 type fromMailer struct {
 	next       tjo.Mailer
 	from, name string

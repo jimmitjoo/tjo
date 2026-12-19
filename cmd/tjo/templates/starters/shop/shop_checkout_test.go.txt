@@ -486,6 +486,9 @@ func TestAPaidOrdersReceiptIsMailedAndOnlyItsSessionDownloadsIt(t *testing.T) {
 	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
 	app, a, f, _ := newCheckoutApp(t)
 	pid := checkout(t, app, f)
+	if page := app.Get("/orders/" + pid).Body.String(); strings.Contains(page, "/receipt") {
+		t.Errorf("an unpaid order's page links to a receipt:\n%s", page)
+	}
 	if res := app.Post("/orders/"+pid+"/fake-pay", url.Values{}); res.Code != http.StatusSeeOther {
 		t.Fatalf("fake-pay = %d", res.Code)
 	}
@@ -575,9 +578,13 @@ func TestAdminSendsAReceiptThatHasNotGoneOut(t *testing.T) {
 		}
 	}
 	receiptMail(t, app, a, pid)
+	// An order not paid has no receipt to send.
+	if _, err := a.Shop.PlaceOrder(context.Background(), shop.Cart{f.mugBlue: 1}, "pending@example.com", "key-pending"); err != nil {
+		t.Fatal(err)
+	}
 	page := app.Get("/admin/p/order-actions").Body.String()
 	if !strings.Contains(page, ">sent<") || strings.Contains(page, `value="receipt"`) {
-		t.Errorf("a sent receipt is not shown as sent, or offers Send receipt:\n%s", page)
+		t.Errorf("a sent receipt is not shown as sent, or Send receipt is offered for a sent or unpaid order:\n%s", page)
 	}
 	n := 0
 	for _, m := range app.Mails() {
@@ -587,5 +594,29 @@ func TestAdminSendsAReceiptThatHasNotGoneOut(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("%d receipts mailed, want 1", n)
+	}
+}
+
+// A receipt the admin could not send says so as what it is, not as a
+// provider's refusal.
+func TestAdminSaysWhyAReceiptWasNotSent(t *testing.T) {
+	t.Setenv("SMTP_HOST", "smtp.example")
+	t.Setenv("SMTP_PORT", "587")
+	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
+	app, a, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/fake-pay", url.Values{})
+	// Lines that no longer make the total: no receipt can be made.
+	if _, err := a.Shop.DB.Exec(`UPDATE orders SET total_minor = total_minor + 100 WHERE public_id = ?`, pid); err != nil {
+		t.Fatal(err)
+	}
+	login(t, app, testAdminID)
+	res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"receipt"}, "csrf_token": {app.CSRFToken()}})
+	loc, err := url.Parse(res.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg := loc.Query().Get("msg"); !strings.HasPrefix(msg, "The receipt could not be sent: ") {
+		t.Errorf("the admin was told %q", msg)
 	}
 }

@@ -207,8 +207,9 @@ gone out.
 ### Receipts
 
 Every order that becomes paid gets a receipt: a mail with the receipt as a
-PDF (`pdf.RenderReceipt`), archived in `SHOP_RECEIPTS_DIR`
-(`pdf.Store`, never overwritten) and attached to the mail (`pdf.Attach`).
+PDF (`pdf.RenderReceipt`), archived in `SHOP_RECEIPTS_DIR` (never
+overwritten, and mode 0600 in a 0700 directory: a receipt names the
+customer and what they bought) and attached to the mail (`pdf.Attach`).
 
 - **One job per paid order.** The job (`shop:send-receipt`) is enqueued with
   `EnqueueTx` in the transaction that moves the order to paid, under the
@@ -223,16 +224,30 @@ PDF (`pdf.RenderReceipt`), archived in `SHOP_RECEIPTS_DIR`
   bought (the order's snapshot, never the catalogue as it is now), and VAT
   per rate from `tax.Calculate` in the order's currency. Lines that do not
   come to the order's total are an error, not a receipt. It holds nothing
-  but its own order. Characters the PDF's fonts cannot write become `?`.
+  but its own order. The PDF's fonts write Windows-1252 (the euro sign,
+  curly quotes and dashes included); in a product name anything else
+  becomes `?`. The seller's fields are checked at start (see Mail).
+- **Retries.** The job is tried 15 times (`shop.ReceiptJobAttempts`), the
+  queue backing off from 2 seconds to at most an hour between tries: about
+  four hours, so a mail server that is down or refusing for a while does
+  not lose the receipt. A job that uses its last try logs at error level.
+  Then the expiry sweep, every minute, gives each order paid in the last 7
+  days (`shop.ReceiptSweepFor`) whose receipt is neither sent nor claimed,
+  and whose job has ended or is gone, a new job under the same unique key,
+  and logs that at error level too. So a receipt is retried until it is
+  sent, for a week, and every round that ends without it is in the log. A
+  receipt that fails for good (lines that do not make the total, say) keeps
+  logging until it is fixed and sent from the panel, or the week is over.
 - **At most once.** The send is claimed with a compare and set on
   `receipt_claim` and marked in `receipt_sent_at` once the mailer accepted
-  it. A mailer that refuses gives the claim back, and the job's retry
-  sends. A mail accepted but never marked sent (the database went away, the
+  it. A mailer that refuses gives the claim back (its own claim only, even
+  when the job's time ran out), and the next try sends. A mail accepted but
+  never marked sent (the database went away, the
   job's time ran out) keeps its claim: the retry cannot know whether the
   mail went out, so it sends nothing and logs at error level. The panel
   shows it as `sending` for 10 minutes and `unknown` after, when Send
   receipt mails it again: a second mail is the admin's decision, never a
-  retry's. Ask the customer first.
+  retry's, and the sweep leaves it alone too. Ask the customer first.
 - **Download.** The order page links to `/orders/<id>/receipt`, which
   serves the archived PDF to the session that placed the order only (404
   otherwise), uncached.
@@ -245,16 +260,22 @@ through it, from `MAIL_FROM_ADDRESS`:
 
 - **SMTP:** `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`,
   `SMTP_ENCRYPTION`.
-- **An API** (`mailgun`, `sendgrid` or `sparkpost`): `MAILER_API`,
-  `MAILER_KEY`, `MAILER_URL`.
+- **An API** (`MAILER_API` is `mailgun`, `sendgrid` or `sparkpost`, lower
+  case as the module spells them): `MAILER_KEY`, `MAILER_URL`.
+  `MAILER_API=smtp` is SMTP as above. Any other value stops the app, with
+  or without `DEBUG`: the module would send nothing with it.
 - **Neither, with `DEBUG=true`:** nothing is sent. Each mail is written to
   a directory of its own under `SHOP_MAIL_DIR` (`message.txt`,
   `message.html` and the PDF), and logged.
 - **Neither, without `DEBUG`:** the app does not start with checkout open.
   It fails closed rather than take payments whose receipts go nowhere; the
-  same goes for a missing `MAIL_FROM_ADDRESS`, port, API key or URL, and a
-  missing `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER` or
-  `SHOP_SELLER_VAT_NUMBER`. With checkout closed none of it is needed.
+  same goes for a missing `MAIL_FROM_ADDRESS`, SMTP host or port, API key
+  or URL, and a missing `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER` or
+  `SHOP_SELLER_VAT_NUMBER`. A seller field (the address too) with a
+  character the PDF cannot write, outside Windows-1252 (a non-breaking
+  hyphen pasted from a web page, say), stops the app and names the
+  variable; with `DEBUG=true` the character is written as `?`. With
+  checkout closed none of it is needed.
 
 ## Search
 
@@ -313,7 +334,7 @@ the variable empty, nobody gets in.
 | `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Outside `storage/media`, add it to `.gitignore` yourself. |
 | `PAYMENTS_DRIVER` | empty | `stripe`, or `fake` with `DEBUG=true`. Empty closes checkout. Anything else stops the app. |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` | empty | All three are needed with `PAYMENTS_DRIVER=stripe`, or the app stops. |
-| `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER`, `SHOP_SELLER_VAT_NUMBER` | empty | The seller on receipts. With checkout open and no `DEBUG`, all three are needed or the app stops; with `DEBUG=true` a missing one is a placeholder. |
+| `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER`, `SHOP_SELLER_VAT_NUMBER` | empty | The seller on receipts. With checkout open and no `DEBUG`, all three are needed, in Windows-1252, or the app stops; with `DEBUG=true` a missing one is a placeholder. |
 | `SHOP_SELLER_ADDRESS` | empty | The seller's address on receipts, lines separated by `;`. |
 | `SHOP_RECEIPTS_DIR` | `storage/receipts` | The receipts' PDFs: an archive to back up. |
 | `SHOP_MAIL_DIR` | `storage/mail` | Where development mail is written (see Mail). |

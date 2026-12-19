@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/pdf"
 	"github.com/jimmitjoo/tjo/search"
@@ -81,11 +83,19 @@ type receiptFixture struct {
 	*checkoutFixture
 	mail *mailbox
 	jm   *jobs.JobManager
+	dir  string // the archive
 }
 
 // newReceipts is a checkout with receipts on, its jobs in the test
 // database's tjo_jobs, as an application with a database has them.
 func newReceipts(t *testing.T) *receiptFixture {
+	t.Helper()
+	return newReceiptsWith(t, testSeller, nil)
+}
+
+// newReceiptsWith is newReceipts with the seller given, and send as the
+// mailer instead of the mailbox when it is not nil.
+func newReceiptsWith(t *testing.T, seller pdf.Party, send func(context.Context, tjo.MailMessage) error) *receiptFixture {
 	t.Helper()
 	f := newCheckout(t)
 	ctx := context.Background()
@@ -112,16 +122,20 @@ func newReceipts(t *testing.T) *receiptFixture {
 	jm := jobs.NewJobManager(cfg)
 	t.Cleanup(func() { _ = jm.Stop() })
 	mail := &mailbox{}
+	if send == nil {
+		send = mail.send
+	}
+	dir := t.TempDir()
 	err := f.s.EnableReceipts(ctx, shop.ReceiptsConfig{
-		Seller: testSeller,
-		Dir:    t.TempDir(),
+		Seller: seller,
+		Dir:    dir,
 		Jobs:   jm,
-		Send:   mail.send,
+		Send:   send,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &receiptFixture{checkoutFixture: f, mail: mail, jm: jm}
+	return &receiptFixture{checkoutFixture: f, mail: mail, jm: jm, dir: dir}
 }
 
 // paid is an order paid by webhook.
@@ -182,6 +196,16 @@ func pdfText(t *testing.T, raw []byte) string {
 			for j++; j < len(plain) && plain[j] != ')'; j++ {
 				if plain[j] == '\\' {
 					j++
+					// \ddd is a byte in octal: Windows-1252 above 0x7e.
+					if n := octalRun(plain[j:]); n > 0 {
+						var c byte
+						for _, d := range plain[j : j+n] {
+							c = c*8 + d - '0'
+						}
+						out.WriteByte(c)
+						j += n - 1
+						continue
+					}
 				}
 				out.WriteByte(plain[j])
 			}
@@ -189,6 +213,21 @@ func pdfText(t *testing.T, raw []byte) string {
 		}
 	}
 	return out.String()
+}
+
+// octalRun is how many octal digits, at most three, b starts with.
+func octalRun(b []byte) int {
+	n := 0
+	for n < 3 && n < len(b) && b[n] >= '0' && b[n] <= '7' {
+		n++
+	}
+	return n
+}
+
+// showsRun reports whether the PDF's text has the lines of want, one after
+// the other and each whole: "50,00 kr" is not found in "250,00 kr".
+func showsRun(text string, want ...string) bool {
+	return strings.Contains("\n"+text, "\n"+strings.Join(want, "\n")+"\n")
 }
 
 // Paying an order enqueues its receipt in the transaction that pays it: one
@@ -262,17 +301,36 @@ func TestAReceiptShowsTheSaleAsItWas(t *testing.T) {
 	if err := f.s.SendReceipt(ctx, o.PublicID); err != nil {
 		t.Fatal(err)
 	}
-	text := pdfText(t, f.mail.mails()[0].attachments["receipt-"+o.PublicID+".pdf"])
-	for _, want := range []string{
-		"Kopp och Honung AB", "556677-8899", "SE556677889901",
-		o.PublicID, "2026-12-18",
-		"125,00", "112,00", "362,00", // 2 mugs and a jar of honey, the order's total
-		"25%", "50,00", // the mugs' VAT
-		"12%", "12,00", // the honey's
+	m := f.mail.mails()[0]
+	text := pdfText(t, m.attachments["receipt-"+o.PublicID+".pdf"])
+	for _, want := range [][]string{
+		{"Kopp och Honung AB"},
+		{"Org.nr: 556677-8899 | Momsreg.nr: SE556677889901"},
+		{"KUND", "kim@example.com"},
+		{"Kvittonummer", o.PublicID},
+		{"Ordernummer", o.PublicID},
+		{"Betaldatum", "2026-12-18"},
+		// The lines as sold: product and variant, quantity, unit price
+		// with VAT, rate, line total.
+		{"Mug, MUG-BLUE", "2 st", "125,00 kr", "25%", "250,00 kr"},
+		{"Honey, HONEY", "1 st", "112,00 kr", "12%", "112,00 kr"},
+		// VAT per rate: rate, net, VAT, gross.
+		{"25%", "200,00 kr", "50,00 kr", "250,00 kr"},
+		{"12%", "100,00 kr", "12,00 kr", "112,00 kr"},
+		{"Summa exkl. moms", "300,00 kr"},
+		{"Moms totalt", "62,00 kr"},
+		{"Betalt belopp", "362,00 kr"},
 	} {
-		if !strings.Contains(text, want) {
+		if !showsRun(text, want...) {
 			t.Errorf("the receipt does not show %q:\n%s", want, text)
 		}
+	}
+	// The mail says the same.
+	data := m.msg.Data.(shop.ReceiptMail)
+	kr := func(minor int64) string { return f.s.Format(money.New(minor, "SEK")) }
+	if data.Total != kr(36200) || data.VAT != kr(6200) || data.Seller != "Kopp och Honung AB" || data.OrderID != o.PublicID ||
+		len(data.Lines) != 2 || data.Lines[0].Variant != "MUG-BLUE" || data.Lines[0].Total != kr(25000) {
+		t.Errorf("the mail's data %#v", data)
 	}
 	for _, not := range []string{"Renamed", "999,00"} {
 		if strings.Contains(text, not) {
@@ -327,6 +385,126 @@ func TestAReceiptWhoseMailFailedIsSentByTheRetry(t *testing.T) {
 	}
 	if n := len(f.mail.mails()); n != 1 {
 		t.Errorf("%d mails, want 1", n)
+	}
+}
+
+// A send that fails as the job's own time runs out still gives its claim
+// back: the retry sends.
+func TestAReceiptWhoseSendFailedAsTheJobEndedIsSentByTheRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	calls := 0
+	f := newReceiptsWith(t, testSeller, func(_ context.Context, msg tjo.MailMessage) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			cancel() // the job's deadline, as the mail server times out
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	o := f.paid(t)
+	if err := f.s.SendReceipt(ctx, o.PublicID); err == nil {
+		t.Fatal("a failed send reported success")
+	}
+	if got := f.order(t, o.PublicID); got.ReceiptClaim != "" {
+		t.Fatalf("the claim was kept (%q): no retry will send the receipt", got.ReceiptClaim)
+	}
+	if err := f.s.SendReceipt(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.s.ReceiptStatus(f.order(t, o.PublicID)); st != shop.ReceiptSent || calls != 2 {
+		t.Errorf("after the retry: %s with %d sends, want sent with 2", st, calls)
+	}
+}
+
+// A send that fails gives back its own claim only. Here it failed after
+// hanging past ReceiptClaimTimeout, while the admin's send, which took the
+// receipt over, was under way: the admin's send must stay the one that
+// marks the receipt sent, or the receipt would show none and be sent again.
+func TestAFailedSendGivesBackOnlyItsOwnClaim(t *testing.T) {
+	jobIn, jobGo, adminDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	calls, sent := 0, 0
+	var f *receiptFixture
+	f = newReceiptsWith(t, testSeller, func(_ context.Context, msg tjo.MailMessage) error {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 { // the job's send hangs, then fails
+			close(jobIn)
+			waitFor(t, jobGo, "the admin's send")
+			return errors.New("smtp: connection reset")
+		}
+		// The admin's send: the job's failure comes back while it is under way.
+		if n == 2 {
+			close(jobGo)
+			waitFor(t, adminDone, "the job's failure")
+		}
+		mu.Lock()
+		sent++
+		mu.Unlock()
+		return nil
+	})
+	o := f.paid(t)
+	jobErr := make(chan error, 1)
+	go func() { jobErr <- f.s.SendReceipt(context.Background(), o.PublicID) }()
+	waitFor(t, jobIn, "the job's send")
+	f.clock.Travel(shop.ReceiptClaimTimeout + time.Second)
+	adminErr := make(chan error, 1)
+	go func() { adminErr <- f.s.ResendReceipt(context.Background(), o.PublicID) }()
+	if err := receive(t, jobErr, "the job's send"); err == nil {
+		t.Fatal("the job's failed send reported success")
+	}
+	close(adminDone)
+	if err := receive(t, adminErr, "the admin's send"); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.s.ReceiptStatus(f.order(t, o.PublicID)); st != shop.ReceiptSent {
+		t.Fatalf("after the admin's send: %s, want sent", st)
+	}
+	if err := f.s.SendReceipt(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sent != 1 {
+		t.Errorf("%d receipts went out, want 1", sent)
+	}
+}
+
+// waitFor waits for ch to close, failing the test after ten seconds rather
+// than hanging it. From a mailer, a timeout lets the send fail instead.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Errorf("waited 10s for %s", what)
+	}
+}
+
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("waited 10s for %s", what)
+	}
+	panic("unreachable")
+}
+
+// The admin cannot send a receipt for an order that was never paid.
+func TestAReceiptIsOnlyForAPaidOrder(t *testing.T) {
+	f := newReceipts(t)
+	o := f.place(t)
+	if err := f.s.ResendReceipt(context.Background(), o.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Errorf("resending the receipt of a pending order: %v, want ErrOrderState", err)
+	}
+	if n := len(f.mail.mails()); n != 0 {
+		t.Errorf("%d mails, want none", n)
 	}
 }
 
@@ -390,6 +568,42 @@ func TestConcurrentSendsOfAReceiptMailOnce(t *testing.T) {
 	wg.Wait()
 	if n := len(f.mail.mails()); n != 1 {
 		t.Errorf("%d mails, want 1", n)
+	}
+}
+
+// The admin's send racing the job's, many times over: one mail per order.
+func TestTheAdminAndTheJobRacingSendOnce(t *testing.T) {
+	f := newReceipts(t)
+	ctx := context.Background()
+	f.cart = shop.Cart{f.honey: 1}
+	const n = 8
+	var pids []string
+	for range n {
+		pids = append(pids, f.paid(t).PublicID)
+	}
+	for _, pid := range pids {
+		var wg sync.WaitGroup
+		for k := range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if k%2 == 0 {
+					_ = f.s.SendReceipt(ctx, pid)
+				} else {
+					_ = f.s.ResendReceipt(ctx, pid)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	per := map[string]int{}
+	for _, m := range f.mail.mails() {
+		per[m.msg.Data.(shop.ReceiptMail).OrderID]++
+	}
+	for _, pid := range pids {
+		if per[pid] != 1 {
+			t.Errorf("order %s: %d mails, want 1", pid, per[pid])
+		}
 	}
 }
 
@@ -458,19 +672,107 @@ func TestTheReceiptJobRunsFromTheQueue(t *testing.T) {
 }
 
 // A product name the PDF's fonts cannot write is written as near as they
-// can, rather than leaving the receipt unsendable for good.
+// can, rather than leaving the receipt unsendable for good. What Windows-1252
+// has (the euro sign, curly quotes, dashes) is written as it is.
 func TestAReceiptForANameThePDFCannotWriteIsStillSent(t *testing.T) {
 	f := newReceipts(t)
 	ctx := context.Background()
-	if _, err := f.s.DB.ExecContext(ctx, rebindFor(f.s.DBType, `UPDATE products SET name = ? WHERE slug = ?`), "Mugg ☕ 杯", "mug"); err != nil {
+	if _, err := f.s.DB.ExecContext(ctx, rebindFor(f.s.DBType, `UPDATE products SET name = ? WHERE slug = ?`), "Mugg \u2013 \u201cstor\u201d \u20ac \u2615 \u676f", "mug"); err != nil {
 		t.Fatal(err)
 	}
 	o := f.paid(t)
 	if err := f.s.SendReceipt(ctx, o.PublicID); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f.mail.mails()); n != 1 {
-		t.Errorf("%d mails, want 1", n)
+	mails := f.mail.mails()
+	if len(mails) != 1 {
+		t.Fatalf("%d mails, want 1", len(mails))
+	}
+	// Windows-1252: en dash 0x96, quotes 0x93 and 0x94, euro 0x80.
+	text := pdfText(t, mails[0].attachments["receipt-"+o.PublicID+".pdf"])
+	if want := "Mugg \x96 \x93stor\x94 \x80 ? ?, MUG-BLUE"; !showsRun(text, want) {
+		t.Errorf("the receipt does not show %q:\n%q", want, text)
+	}
+}
+
+// A seller set in code with what the fonts cannot write (SellerFromEnv
+// refuses it, see below) still gets its receipts out.
+func TestASellerThePDFCannotWriteStillGetsReceiptsOut(t *testing.T) {
+	seller := pdf.Party{
+		Name:      "Kopp \u2615 AB",
+		OrgNumber: "556677\u20118899",
+		VATNumber: "SE556677889901",
+		Address:   []string{"Storgatan \u2460"},
+	}
+	f := newReceiptsWith(t, seller, nil)
+	o := f.paid(t)
+	if err := f.s.SendReceipt(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	text := pdfText(t, f.mail.mails()[0].attachments["receipt-"+o.PublicID+".pdf"])
+	if !showsRun(text, "Kopp ? AB") || !strings.Contains(text, "556677?8899") {
+		t.Errorf("the seller is not written as near as the fonts can:\n%s", text)
+	}
+}
+
+// VAT per rate with odd öre and three rates, against a count by hand (per
+// line, rounded half away from zero, as tax.Calculate does).
+func TestAReceiptCountsVATPerRateToTheOre(t *testing.T) {
+	f := newReceipts(t)
+	ctx := context.Background()
+	book := addProduct(t, f.s, "book", "books", true)
+	b := addVariant(t, f.s, book, "BOOK", 19999, 10, true)
+	m2 := addVariant(t, f.s, productOf(t, f.checkoutFixture, f.mug), "MUG-ODD", 3333, 10, true)
+	h2 := addVariant(t, f.s, productOf(t, f.checkoutFixture, f.honey), "HONEY-ODD", 1001, 10, true)
+	f.cart = shop.Cart{m2: 3, h2: 7, b: 1}
+	o := f.paid(t)
+	if o.TotalMinor != 37005 || o.VATMinor != 3883 {
+		t.Errorf("order total %d VAT %d, want 37005 and 3883", o.TotalMinor, o.VATMinor)
+	}
+	if err := f.s.SendReceipt(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	text := pdfText(t, f.mail.mails()[0].attachments["receipt-"+o.PublicID+".pdf"])
+	for _, want := range [][]string{
+		// 3 x 33,33 = 99,99 at 25 %: VAT 99,99 x 25/125 = 19,998, so 20,00
+		{"25%", "79,99 kr", "20,00 kr", "99,99 kr"},
+		// 7 x 10,01 = 70,07 at 12 %: 70,07 x 12/112 = 7,5075, so 7,51
+		{"12%", "62,56 kr", "7,51 kr", "70,07 kr"},
+		// 199,99 at 6 %: 199,99 x 6/106 = 11,3202, so 11,32
+		{"6%", "188,67 kr", "11,32 kr", "199,99 kr"},
+		{"Summa exkl. moms", "331,22 kr"},
+		{"Moms totalt", "38,83 kr"},
+		{"Betalt belopp", "370,05 kr"},
+	} {
+		if !showsRun(text, want...) {
+			t.Errorf("the receipt does not show %q:\n%s", want, text)
+		}
+	}
+}
+
+func productOf(t *testing.T, f *checkoutFixture, variant int64) int64 {
+	t.Helper()
+	var id int64
+	if err := f.s.DB.QueryRow(rebindFor(f.s.DBType, `SELECT product_id FROM product_variants WHERE id = ?`), variant).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// The archive holds customers' emails and what they bought: its files are
+// the application's alone.
+func TestAnArchivedReceiptIsTheApplicationsAlone(t *testing.T) {
+	f := newReceipts(t)
+	o := f.paid(t)
+	if err := f.s.SendReceipt(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(f.dir, "receipt-"+o.PublicID+".pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Errorf("the archived receipt is %o, want 600", perm)
 	}
 }
 
@@ -506,6 +808,59 @@ func TestSellerFromEnvFailsClosed(t *testing.T) {
 		if s, err := shop.SellerFromEnv(get(env), true); err != nil || s.Name == "" || s.OrgNumber == "" || s.VATNumber == "" {
 			t.Errorf("without %s in DEBUG: %+v, %v; want placeholders", missing, s, err)
 		}
+	}
+	// What the receipt prints must be writable in Windows-1252, the PDF
+	// fonts' encoding, or every receipt would fail: a non-breaking hyphen
+	// pasted from a web page, say. Without DEBUG the field is named; with
+	// it, the character is replaced as on the receipt.
+	for key, bad := range map[string]string{
+		"SHOP_SELLER_NAME":       "Kopp \u2615 AB",
+		"SHOP_SELLER_ORG_NUMBER": "556677\u20118899",
+		"SHOP_SELLER_VAT_NUMBER": "SE556677\u2009889901",
+		"SHOP_SELLER_ADDRESS":    "Storgatan 1; \u2460 Stockholm",
+	} {
+		env := map[string]string{}
+		for k, v := range full {
+			env[k] = v
+		}
+		env[key] = bad
+		if _, err := shop.SellerFromEnv(get(env), false); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("%s=%q: %v, want an error naming it", key, bad, err)
+		}
+		s, err := shop.SellerFromEnv(get(env), true)
+		if err != nil {
+			t.Errorf("%s=%q in DEBUG: %v", key, bad, err)
+			continue
+		}
+		all := s.Name + s.OrgNumber + s.VATNumber + strings.Join(s.Address, "")
+		if !strings.Contains(all, "?") {
+			t.Errorf("%s=%q in DEBUG: %+v, want it replaced", key, bad, s)
+		}
+	}
+	// What Windows-1252 has is fine.
+	env := map[string]string{}
+	for k, v := range full {
+		env[k] = v
+	}
+	env["SHOP_SELLER_NAME"] = "\u201cKopp\u201d \u2013 Honung \u20ac AB"
+	if s, err := shop.SellerFromEnv(get(env), false); err != nil || s.Name != env["SHOP_SELLER_NAME"] {
+		t.Errorf("a name in Windows-1252: %+v, %v", s, err)
+	}
+}
+
+// With DEBUG, a seller the fonts cannot write still gets its receipts out:
+// SellerFromEnv replaced what they cannot.
+func TestADebugSellerWithOddCharactersGetsItsReceipts(t *testing.T) {
+	seller, err := shop.SellerFromEnv(func(k string) string {
+		return map[string]string{"SHOP_SELLER_ORG_NUMBER": "556677\u20118899"}[k]
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newReceiptsWith(t, seller, nil)
+	o := f.paid(t)
+	if err := f.s.SendReceipt(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -564,9 +919,14 @@ func TestMailFromEnvFailsClosed(t *testing.T) {
 		t.Errorf("development's mailer is %T, want *shop.LogMailer", dev)
 	}
 	for _, env := range []map[string]string{
-		{"SMTP_HOST": "smtp.example", "SMTP_PORT": "587"},                        // no sender
-		{"SMTP_HOST": "smtp.example", "MAIL_FROM_ADDRESS": "shop@example.com"},   // no port
-		{"MAILER_API": "mailgun", "MAILER_KEY": "k", "MAIL_FROM_ADDRESS": "s@x"}, // no URL
+		{"SMTP_HOST": "smtp.example", "SMTP_PORT": "587"},                                                            // no sender
+		{"SMTP_HOST": "smtp.example", "MAIL_FROM_ADDRESS": "shop@example.com"},                                       // no port
+		{"MAILER_API": "mailgun", "MAILER_KEY": "k", "MAIL_FROM_ADDRESS": "s@x"},                                     // no URL
+		{"MAILER_API": "mailgun", "MAILER_URL": "https://api.mailgun.net", "MAIL_FROM_ADDRESS": "s@x"},               // no key
+		{"MAILER_API": "nosuch", "MAILER_KEY": "k", "MAILER_URL": "https://x.example", "MAIL_FROM_ADDRESS": "s@x"},   // not an API the module has
+		{"MAILER_API": "SendGrid", "MAILER_KEY": "k", "MAILER_URL": "https://x.example", "MAIL_FROM_ADDRESS": "s@x"}, // the module's names are lower case
+		{"MAILER_API": "smtp", "SMTP_PORT": "587", "MAIL_FROM_ADDRESS": "s@x"},                                       // SMTP without a host
+		{"MAILER_API": "smtp", "SMTP_HOST": "smtp.example", "MAIL_FROM_ADDRESS": "s@x"},                              // SMTP without a port
 	} {
 		for _, debug := range []bool{false, true} {
 			if _, err := shop.MailFromEnv(get(env), debug, appMailer, dir); err == nil {
@@ -576,6 +936,15 @@ func TestMailFromEnvFailsClosed(t *testing.T) {
 	}
 	if _, err := shop.MailFromEnv(get(map[string]string{"SMTP_HOST": "smtp.example", "SMTP_PORT": "587", "MAIL_FROM_ADDRESS": "shop@example.com"}), false, nil, dir); err == nil {
 		t.Error("mail configured without a mailer registered: no error")
+	}
+	for _, env := range []map[string]string{
+		{"MAILER_API": "sendgrid", "MAILER_KEY": "k", "MAILER_URL": "https://api.sendgrid.com", "MAIL_FROM_ADDRESS": "s@x"},
+		{"MAILER_API": "sparkpost", "MAILER_KEY": "k", "MAILER_URL": "https://api.sparkpost.com", "MAIL_FROM_ADDRESS": "s@x"},
+		{"MAILER_API": "smtp", "SMTP_HOST": "smtp.example", "SMTP_PORT": "587", "MAIL_FROM_ADDRESS": "s@x"},
+	} {
+		if _, err := shop.MailFromEnv(get(env), false, appMailer, dir); err != nil {
+			t.Errorf("%v: %v", env, err)
+		}
 	}
 	m, err := shop.MailFromEnv(get(map[string]string{
 		"SMTP_HOST": "smtp.example", "SMTP_PORT": "587", "MAIL_FROM_ADDRESS": "shop@example.com", "MAIL_FROM_NAME": "Kopp och Honung",
@@ -616,3 +985,206 @@ func TestTheLogMailerWritesTheMailAndItsAttachments(t *testing.T) {
 type mailerFunc func(context.Context, tjo.MailMessage) error
 
 func (f mailerFunc) Send(ctx context.Context, msg tjo.MailMessage) error { return f(ctx, msg) }
+
+type receiptJobRow struct {
+	status                string
+	attempts, maxAttempts int
+}
+
+// receiptJob is the order's newest receipt job.
+func (f *receiptFixture) receiptJob(t *testing.T, pid string) receiptJobRow {
+	t.Helper()
+	var j receiptJobRow
+	err := f.s.DB.QueryRow(rebindFor(f.s.DBType, `SELECT status, attempts, max_attempts FROM tjo_jobs
+		WHERE type = ? AND unique_key_orig = ? ORDER BY created_at DESC, id DESC`),
+		shop.ReceiptJob, shop.ReceiptJobKey(pid)).Scan(&j.status, &j.attempts, &j.maxAttempts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+// endReceiptJobs ends the order's receipt jobs as the queue does after the
+// last try: failed, the unique key free again.
+func (f *receiptFixture) endReceiptJobs(t *testing.T, pid string) {
+	t.Helper()
+	if _, err := f.s.DB.Exec(rebindFor(f.s.DBType, `UPDATE tjo_jobs SET status = 'failed', unique_key = NULL WHERE type = ? AND unique_key_orig = ?`),
+		shop.ReceiptJob, shop.ReceiptJobKey(pid)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// syncBuffer is a log destination for several goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLogs sends slog's default logger to a buffer for the test.
+func captureLogs(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return buf
+}
+
+// A mail server down for an hour (421 at every try) does not lose the
+// receipt: the job is tried for hours, backing off, and sends once the
+// server is back.
+func TestAMailOutageOfAnHourDoesNotLoseTheReceipt(t *testing.T) {
+	var mu sync.Mutex
+	down, sent := true, 0
+	f := newReceiptsWith(t, testSeller, func(context.Context, tjo.MailMessage) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if down {
+			return errors.New("smtp: 421 service not available, try again later")
+		}
+		sent++
+		return nil
+	})
+	if err := f.jm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	o := f.paid(t)
+	if j := f.receiptJob(t, o.PublicID); j.maxAttempts != shop.ReceiptJobAttempts {
+		t.Errorf("the receipt job has %d attempts, want %d", j.maxAttempts, shop.ReceiptJobAttempts)
+	}
+	for start := f.clock.Now(); f.clock.Now().Sub(start) < time.Hour; {
+		time.Sleep(50 * time.Millisecond)
+		f.clock.Travel(30 * time.Second)
+	}
+	if j := f.receiptJob(t, o.PublicID); j.status == "failed" {
+		t.Fatalf("an hour's mail outage ended the receipt job after %d tries", j.attempts)
+	}
+	mu.Lock()
+	down = false
+	mu.Unlock()
+	f.clock.Travel(time.Hour)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && f.s.ReceiptStatus(f.order(t, o.PublicID)) != shop.ReceiptSent {
+		time.Sleep(100 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if st := f.s.ReceiptStatus(f.order(t, o.PublicID)); st != shop.ReceiptSent || sent != 1 {
+		t.Errorf("after the outage: receipt %s, %d sent; want sent, 1 (job %+v)", st, sent, f.receiptJob(t, o.PublicID))
+	}
+}
+
+// A receipt job whose last try fails says so at error level: the customer
+// has no receipt, and someone must know.
+func TestAReceiptJobsLastFailureIsAnError(t *testing.T) {
+	f := newReceiptsWith(t, testSeller, func(context.Context, tjo.MailMessage) error {
+		return errors.New("smtp: 554 transaction failed")
+	})
+	logs := captureLogs(t)
+	o := f.paid(t)
+	// The order's job, with one try left.
+	if _, err := f.s.DB.Exec(rebindFor(f.s.DBType, `UPDATE tjo_jobs SET max_attempts = 1 WHERE type = ? AND unique_key_orig = ?`),
+		shop.ReceiptJob, shop.ReceiptJobKey(o.PublicID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.jm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && f.receiptJob(t, o.PublicID).status != "failed" {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if j := f.receiptJob(t, o.PublicID); j.status != "failed" {
+		t.Fatalf("job %+v, want failed", j)
+	}
+	found := false
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "level=ERROR") && strings.Contains(line, o.PublicID) && strings.Contains(line, "receipt") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no error-level log for the receipt that was not sent:\n%s", logs.String())
+	}
+}
+
+// The sweep gives a paid order whose receipt is not sent, and whose job has
+// ended or is gone, a new job: once, under the job's unique key, and never
+// for a receipt that was sent or may have been.
+func TestTheSweepEnqueuesAReceiptWhoseJobEnded(t *testing.T) {
+	f := newReceipts(t)
+	logs := captureLogs(t)
+	ctx := context.Background()
+	sweep := func() int {
+		t.Helper()
+		res, err := f.s.SweepOrders(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Receipts
+	}
+	o := f.paid(t)
+	if n := sweep(); n != 0 || f.receiptJobs(t, o.PublicID) != 1 {
+		t.Fatalf("with its job pending: %d enqueued, %d jobs; want 0 and 1", n, f.receiptJobs(t, o.PublicID))
+	}
+
+	f.endReceiptJobs(t, o.PublicID)
+	if n := sweep(); n != 1 || f.receiptJobs(t, o.PublicID) != 2 || f.receiptJob(t, o.PublicID).status != "pending" {
+		t.Fatalf("with its job failed: %d enqueued, %d jobs; want 1 and 2", n, f.receiptJobs(t, o.PublicID))
+	}
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), o.PublicID) {
+		t.Errorf("no error-level log for the receipt job that ended:\n%s", logs.String())
+	}
+	if n := sweep(); n != 0 || f.receiptJobs(t, o.PublicID) != 2 {
+		t.Errorf("sweeping again: %d enqueued, %d jobs; want 0 and 2", n, f.receiptJobs(t, o.PublicID))
+	}
+	if _, err := f.s.DB.Exec(rebindFor(f.s.DBType, `DELETE FROM tjo_jobs WHERE type = ? AND unique_key_orig = ?`),
+		shop.ReceiptJob, shop.ReceiptJobKey(o.PublicID)); err != nil {
+		t.Fatal(err)
+	}
+	if n := sweep(); n != 1 {
+		t.Errorf("with its jobs gone: %d enqueued, want 1", n)
+	}
+	if err := f.s.SendReceipt(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	f.endReceiptJobs(t, o.PublicID)
+	if n := sweep(); n != 0 {
+		t.Errorf("a sent receipt: %d enqueued, want 0", n)
+	}
+
+	// One that may have gone out (claimed, never marked) is the admin's.
+	f.cart = shop.Cart{f.honey: 1}
+	p := f.paid(t)
+	if _, err := f.s.DB.Exec(rebindFor(f.s.DBType, `UPDATE orders SET receipt_claim = ?, receipt_claimed_at = ? WHERE public_id = ?`),
+		"deadbeefdeadbeefdeadbeefdeadbeef", f.clock.Now().UnixMilli(), p.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	f.endReceiptJobs(t, p.PublicID)
+	if n := sweep(); n != 0 {
+		t.Errorf("a receipt that may have been sent: %d enqueued, want 0", n)
+	}
+
+	// A week after its payment an order is no longer the sweep's.
+	q := f.paid(t)
+	f.endReceiptJobs(t, q.PublicID)
+	f.clock.Travel(shop.ReceiptSweepFor + time.Hour)
+	if n := sweep(); n != 0 {
+		t.Errorf("an order paid %s ago: %d enqueued, want 0", shop.ReceiptSweepFor, n)
+	}
+	if n := len(f.mail.mails()); n != 1 {
+		t.Errorf("%d mails, want 1", n)
+	}
+}

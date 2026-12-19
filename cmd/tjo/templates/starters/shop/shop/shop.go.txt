@@ -294,7 +294,7 @@ func (s *Shop) Prepare(ctx context.Context) error {
 func (s *Shop) Close() error {
 	err := s.Media.Close()
 	if s.receipts != nil {
-		err = errors.Join(err, s.receipts.disk.Close(), s.receipts.root.Close())
+		err = errors.Join(err, s.receipts.root.Close())
 	}
 	return err
 }

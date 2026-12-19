@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo"
-	"github.com/jimmitjoo/tjo/filesystems/localfs"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/pdf"
@@ -26,6 +25,15 @@ import (
 // The job is enqueued in the transaction that moves the order to paid (an
 // outbox: no paid order without its job, no job for a payment rolled back),
 // under a unique key, so a success delivered twice enqueues one.
+//
+// The job is tried ReceiptJobAttempts times, backing off from 2 seconds to
+// an hour between tries: about four hours in all, so a mail server that is
+// down for a while does not lose the receipt. A job that runs out of tries
+// logs an error, and the expiry sweep, every minute, gives a paid order
+// whose receipt is not sent and whose job has ended (or is gone) a new job
+// under the same unique key, for ReceiptSweepFor after the payment. The
+// sweep never touches a receipt that is sent or claimed (see below), so it
+// cannot make a second mail either.
 //
 // A receipt is sent at most once by the job. The send is claimed first with
 // a compare and set on receipt_claim, and marked done in receipt_sent_at
@@ -40,8 +48,9 @@ import (
 //     can send it again by hand once ReceiptClaimTimeout has passed. A
 //     second mail is the admin's decision, never a retry's.
 //
-// The PDF is archived under ReceiptsConfig.Dir before the claim, and never
-// overwritten: the mail carries the archived copy.
+// The PDF is archived under ReceiptsConfig.Dir before the claim, readable by
+// the application alone (0600: it names the customer and what they bought),
+// and never overwritten: the mail carries the archived copy.
 
 // ReceiptJob is the job type that sends a receipt.
 const ReceiptJob = "shop:send-receipt"
@@ -50,6 +59,15 @@ const ReceiptJob = "shop:send-receipt"
 // it, a receipt claimed and not marked sent is unknown, and the admin may
 // send it again.
 const ReceiptClaimTimeout = 10 * time.Minute
+
+// ReceiptJobAttempts is how many times a receipt job is tried. The queue
+// backs off 2, 4, 8 seconds and so on, at most an hour, between tries: 15
+// tries span about four hours.
+const ReceiptJobAttempts = 15
+
+// ReceiptSweepFor is how long after its payment the sweep gives an
+// order's unsent receipt a new job.
+const ReceiptSweepFor = 7 * 24 * time.Hour
 
 // ReceiptJobKey is the unique key of an order's receipt job.
 func ReceiptJobKey(pid string) string { return "shop:receipt:" + pid }
@@ -95,7 +113,6 @@ type ReceiptsConfig struct {
 
 type receipts struct {
 	cfg  ReceiptsConfig
-	disk *localfs.Disk
 	root *os.Root
 }
 
@@ -120,6 +137,11 @@ type ReceiptMailLine struct {
 // (lines separated by ";"). A Swedish receipt names the seller and its
 // organisation and VAT numbers, so all three are required; with debug true
 // a missing one is a placeholder, so development needs none of them.
+//
+// The receipt's PDF writes text in Windows-1252, so a character outside it
+// (a non-breaking hyphen pasted from a web page, say) would fail every
+// receipt. Without debug such a value is an error naming its variable; with
+// debug the character is replaced, as on the receipt.
 func SellerFromEnv(getenv func(string) string, debug bool) (pdf.Party, error) {
 	p := pdf.Party{
 		Name:      strings.TrimSpace(getenv("SHOP_SELLER_NAME")),
@@ -153,6 +175,26 @@ func SellerFromEnv(getenv func(string) string, debug bool) (pdf.Party, error) {
 	if len(missing) > 0 {
 		return pdf.Party{}, fmt.Errorf("shop: receipts need %s: a receipt names the seller and its organisation and VAT numbers", strings.Join(missing, ", "))
 	}
+	check := func(name string, v *string) error {
+		for _, r := range *v {
+			if !winAnsi(r) {
+				if debug {
+					*v = latin1(*v)
+					return nil
+				}
+				return fmt.Errorf("shop: %s has %q (U+%04X), which a receipt's PDF cannot write: use characters in Windows-1252", name, string(r), r)
+			}
+		}
+		return nil
+	}
+	var errs []error
+	errs = append(errs, check("SHOP_SELLER_NAME", &p.Name), check("SHOP_SELLER_ORG_NUMBER", &p.OrgNumber), check("SHOP_SELLER_VAT_NUMBER", &p.VATNumber))
+	for i := range p.Address {
+		errs = append(errs, check("SHOP_SELLER_ADDRESS", &p.Address[i]))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return pdf.Party{}, err
+	}
 	return p, nil
 }
 
@@ -171,23 +213,26 @@ func (s *Shop) EnableReceipts(ctx context.Context, cfg ReceiptsConfig) error {
 	if strings.TrimSpace(cfg.Dir) == "" {
 		return errors.New("shop: receipts need a directory to archive them in")
 	}
-	disk, err := localfs.New(cfg.Dir)
-	if err != nil {
+	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return fmt.Errorf("shop: receipts directory %q: %w", cfg.Dir, err)
 	}
 	root, err := os.OpenRoot(cfg.Dir)
 	if err != nil {
-		_ = disk.Close()
 		return fmt.Errorf("shop: receipts directory %q: %w", cfg.Dir, err)
 	}
-	s.receipts = &receipts{cfg: cfg, disk: disk, root: root}
+	s.receipts = &receipts{cfg: cfg, root: root}
 
 	cfg.Jobs.RegisterHandlerFunc(ReceiptJob, func(ctx context.Context, job *jobs.Job) error {
 		pid, _ := job.Payload["order"].(string)
 		if pid == "" {
 			return errors.New("shop: a receipt job without an order")
 		}
-		return s.SendReceipt(ctx, pid)
+		err := s.SendReceipt(ctx, pid)
+		if err != nil && job.Attempts >= job.MaxAttempts {
+			slog.ErrorContext(ctx, "shop: a paid order's receipt was not sent, and its job has used its last try; the expiry sweep gives it a new one",
+				"order", pid, "attempts", job.Attempts, "error", err)
+		}
+		return err
 	})
 	// Every way into paid: a payment, a late payment reviving a cancelled
 	// order. The job commits or rolls back with the move.
@@ -195,10 +240,95 @@ func (s *Shop) EnableReceipts(ctx context.Context, cfg ReceiptsConfig) error {
 		if t.To != OrderPaid {
 			return nil
 		}
-		job := jobs.NewJob(ReceiptJob, "", map[string]any{"order": t.ID}).WithUniqueKey(ReceiptJobKey(t.ID))
-		return cfg.Jobs.EnqueueTx(ctx, tx, job)
+		return cfg.Jobs.EnqueueTx(ctx, tx, receiptJob(t.ID))
 	})
 	return nil
+}
+
+func receiptJob(pid string) *jobs.Job {
+	return jobs.NewJob(ReceiptJob, "", map[string]any{"order": pid}).
+		WithUniqueKey(ReceiptJobKey(pid)).
+		WithMaxAttempts(ReceiptJobAttempts)
+}
+
+// sweepReceipts gives each order paid in the last ReceiptSweepFor whose
+// receipt is neither sent nor claimed, and has no receipt job waiting or
+// running, a new job. It is the expiry sweep's (SweepOrders). The job's
+// unique key keeps it to one even against a job enqueued meanwhile, and the
+// job's own claim keeps it to one mail.
+func (s *Shop) sweepReceipts(ctx context.Context) (int, error) {
+	if s.receipts == nil {
+		return 0, nil
+	}
+	pids, err := s.unsentReceipts(ctx)
+	if err != nil || len(pids) == 0 {
+		return 0, err
+	}
+	active, err := s.activeReceiptJobs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, pid := range pids {
+		if active[ReceiptJobKey(pid)] {
+			continue
+		}
+		if n == sweepBatch {
+			break // the next minute takes the rest
+		}
+		job := receiptJob(pid)
+		if err := s.inTx(ctx, func(tx *sql.Tx) error { return s.receipts.cfg.Jobs.EnqueueTx(ctx, tx, job) }); err != nil {
+			return n, err
+		}
+		if job.Deduplicated {
+			continue // enqueued meanwhile
+		}
+		n++
+		slog.ErrorContext(ctx, "shop: a paid order's receipt was not sent and its job had ended; enqueued it again", "order", pid)
+	}
+	return n, nil
+}
+
+// unsentReceipts are the orders paid in the last ReceiptSweepFor whose
+// receipt is neither sent nor claimed.
+func (s *Shop) unsentReceipts(ctx context.Context) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT o.public_id FROM orders o
+		WHERE o.receipt_sent_at = 0 AND o.receipt_claim = ''
+		AND EXISTS (SELECT 1 FROM tjo_state_history h
+			WHERE h.entity = 'order' AND h.entity_id = o.public_id AND h.to_state = ? AND h.created_at >= ?)
+		ORDER BY o.id`), string(OrderPaid), s.now().Add(-ReceiptSweepFor).UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var pid string
+		if err := rows.Scan(&pid); err != nil {
+			return nil, err
+		}
+		out = append(out, pid)
+	}
+	return out, rows.Err()
+}
+
+// activeReceiptJobs are the unique keys of receipt jobs waiting or running.
+func (s *Shop) activeReceiptJobs(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT unique_key_orig FROM tjo_jobs
+		WHERE type = ? AND status IN ('pending', 'running', 'retrying', 'scheduled')`), ReceiptJob)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var key sql.NullString
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out[key.String] = true
+	}
+	return out, rows.Err()
 }
 
 // ReceiptsEnabled reports whether EnableReceipts has run.
@@ -340,7 +470,8 @@ func (s *Shop) sendReceipt(ctx context.Context, o *Order, paidAt time.Time) (boo
 }
 
 // releaseReceipt gives a claim back after a send that did not happen, so
-// the job's retry sends. If that fails too, the receipt shows as unknown.
+// the job's retry sends: its own claim only, and even when the job's time
+// has run out. If that fails too, the receipt shows as unknown.
 func (s *Shop) releaseReceipt(ctx context.Context, pid, token string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -376,13 +507,38 @@ func (s *Shop) archiveReceipt(ctx context.Context, o *Order, paidAt time.Time) (
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pdf.Store(ctx, s.receipts.disk, "", receiptFile(o.PublicID), raw); err != nil {
-		if !errors.Is(err, pdf.ErrAlreadyExists) {
+	if err := s.storeReceipt(receiptFile(o.PublicID), raw); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
 			return nil, err
 		}
 		return s.ReceiptPDF(ctx, o.PublicID) // stored meanwhile by another worker
 	}
 	return raw, nil
+}
+
+// storeReceipt writes raw as name, readable by the application alone, and
+// never over a file that is there: written whole to a file of its own
+// first, then linked in, so a reader never sees half a receipt.
+func (s *Shop) storeReceipt(name string, raw []byte) error {
+	root := s.receipts.root
+	tmp := ".tmp-" + newClaimToken()
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return root.Link(tmp, name)
 }
 
 // RenderReceipt renders the order's receipt from what the order holds: its
@@ -420,6 +576,8 @@ func (s *Shop) RenderReceipt(ctx context.Context, o *Order, paidAt time.Time) ([
 	// job running at once.
 	seller := s.receipts.cfg.Seller
 	seller.Name = latin1(seller.Name)
+	seller.OrgNumber = latin1(seller.OrgNumber)
+	seller.VATNumber = latin1(seller.VATNumber)
 	seller.Address = make([]string, len(s.receipts.cfg.Seller.Address))
 	for i, a := range s.receipts.cfg.Seller.Address {
 		seller.Address[i] = latin1(a)
@@ -501,9 +659,20 @@ func paymentMethodName(driver string) string {
 // receipt with an odd character beats one that is never sent.
 func latin1(s string) string {
 	return strings.Map(func(r rune) rune {
-		if (r >= 0x20 && r <= 0x7e) || (r >= 0xa0 && r <= 0xff) {
+		if winAnsi(r) {
 			return r
 		}
 		return '?'
 	}, s)
+}
+
+// winAnsiExtra are the characters Windows-1252 has at 0x80 to 0x9f: the
+// euro sign, curly quotes, dashes and the like.
+const winAnsiExtra = "\u20ac\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u017d" +
+	"\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u017e\u0178"
+
+// winAnsi reports whether the receipt's PDF can write r: printable
+// Windows-1252.
+func winAnsi(r rune) bool {
+	return (r >= 0x20 && r <= 0x7e) || (r >= 0xa0 && r <= 0xff) || strings.ContainsRune(winAnsiExtra, r)
 }

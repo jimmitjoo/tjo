@@ -211,6 +211,8 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestAdminUploadsAnImageAndSetsStock",
 		"--- PASS: TestAPaidOrdersReceiptIsMailedAndOnlyItsSessionDownloadsIt",
 		"--- PASS: TestCheckoutWithoutMailOrSellerDoesNotStart",
+		"--- PASS: TestAdminSendsAReceiptThatHasNotGoneOut",
+		"--- PASS: TestAdminSaysWhyAReceiptWasNotSent",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -512,6 +514,13 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestConcurrentSendsOfAReceiptMailOnce",
 				"--- PASS: TestALateSuccessSendsOneReceipt",
 				"--- PASS: TestTheReceiptJobRunsFromTheQueue",
+				"--- PASS: TestAReceiptWhoseSendFailedAsTheJobEndedIsSentByTheRetry",
+				"--- PASS: TestAFailedSendGivesBackOnlyItsOwnClaim",
+				"--- PASS: TestTheAdminAndTheJobRacingSendOnce",
+				"--- PASS: TestAReceiptCountsVATPerRateToTheOre",
+				"--- PASS: TestAMailOutageOfAnHourDoesNotLoseTheReceipt",
+				"--- PASS: TestAReceiptJobsLastFailureIsAnError",
+				"--- PASS: TestTheSweepEnqueuesAReceiptWhoseJobEnded",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

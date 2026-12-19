@@ -53,14 +53,17 @@ major version is 0, breaking changes may land in a minor release.
   CI's smoke test pays an order with the fake driver.
 - **Shop starter, part three (#177): receipts and mail.** Every order that
   becomes paid gets a receipt mailed with its PDF (`pdf.RenderReceipt`,
-  archived with `pdf.Store` and attached with `pdf.Attach`) by a job
+  archived once and never overwritten, and attached with `pdf.Attach`) by a job
   enqueued with `EnqueueTx` in the transaction that pays it, under a unique
   key. The receipt is the order's own snapshot with VAT per rate, the
-  seller's name, organisation and VAT numbers (`SHOP_SELLER_*`), the date
-  and the order number. It is sent at most once: the send is claimed by a
-  compare and set and marked after the mailer accepted it, a refused send
-  is retried, and one accepted but never marked is not sent again by the
-  job but shown as unknown in the admin panel, which can send it by hand.
+  seller's name, organisation and VAT numbers (`SHOP_SELLER_*`, checked to
+  be writable in the PDF at start), the date and the order number. It is
+  sent at most once: the send is claimed by a compare and set and marked
+  after the mailer accepted it, a refused send is retried (15 tries over
+  about four hours, then the minute sweep enqueues it again for a week,
+  logging each round that ends unsent at error level), and one accepted
+  but never marked is not sent again by the job but shown as unknown in the
+  admin panel, which can send it by hand. Archived PDFs are 0600.
   The order page links to the PDF for the session that placed the order.
   `tjo new -t shop` registers the email module in `bootstrap.go`; with
   `DEBUG=true` and no SMTP or mail API, mail is written to `storage/mail`,
