@@ -44,6 +44,7 @@ duplicate POSTs through.
 | Handler returns `401`, `403`, `408`, `409`, `429`, `5xx`, or panics | Not cached; lock released so the client can safely retry with the same key |
 | Response exceeds `MaxResponseBody` (default 1 MiB) | Streamed in full to the first caller; a small non-replayable sentinel is stored so repeats get `409 Conflict` instead of re-executing the handler |
 | Cache write fails after handler finishes | Lock is retained until `LockTTL` expires so immediate retries get `409 Conflict` instead of running twice |
+| Lock renewal gives up while the handler runs (see *Lock expiry caveat*) | Handler's context is cancelled; the lock is never released, whatever the handler returns or if it panics, so retries get `409 Conflict` until `LockTTL` expires; a cacheable response is still stored if the store takes it, so retries replay it |
 | First client disconnects right as handler finishes | Response is still persisted using a detached save context so the retry replays it |
 | Missing caller identity (unauthenticated or mounted before auth) | Fails closed with `400 Bad Request` (`IDEMPOTENCY_CALLER_REQUIRED`); keys never share an anonymous scope |
 | Missing `Idempotency-Key` | Passes through by default; returns `400 Bad Request` when `WithIdempotencyRequireKey()` is enabled |
@@ -71,12 +72,19 @@ key never collide, leak responses or poison each other's keys:
 
 While a handler runs, the middleware automatically extends the distributed lock
 before `LockTTL` expires. If the lock store becomes unreachable for nearly
-`LockTTL` minus the safety margin, the handler's context is cancelled with
-`cache.ErrLockNotHeld` and the stale handler will not write to the cache. Once
-the lock expires on the store, another instance can accept a retry of that key,
-so downstream side effects should still be guarded (for example with database
-unique constraints) when strong exactly-once guarantees are required across
-store partitions.
+`LockTTL` minus the safety margin (a sixth of `LockTTL`, at most 5s), or the
+lock is found to be gone, the handler's context is cancelled with
+`cache.ErrLockNotHeld`.
+
+A cancelled handler may already have committed its side effect, so the
+middleware then keeps the lock until it expires instead of releasing it, on
+every outcome: a success, an error status or a panic. A retry inside that time
+gets `409 Conflict`. If the handler's response is cacheable and the store
+accepts it, it is stored (unless another request has already stored one under
+the key), and retries replay it. If nothing could be stored, a retry after the
+lock has expired runs the handler again, so downstream side effects should
+still be guarded (for example with database unique constraints) when strong
+exactly-once guarantees are required across store outages and partitions.
 
 ## Options
 

@@ -755,8 +755,11 @@ func TestIdempotencyExpiresAfterTTL(t *testing.T) {
 }
 
 // If the distributed lock is forcibly lost mid-handler, the handler's context
-// is cancelled with cache.ErrLockNotHeld and the stale handler does not cache.
-func TestIdempotencyLostLockCancelsHandlerAndSkipsCache(t *testing.T) {
+// is cancelled with cache.ErrLockNotHeld. A handler that finishes anyway may
+// have done its work, so its response is stored and a retry replays it rather
+// than running the handler again (#247). Before, the response was dropped and
+// the retry repeated the side effect.
+func TestIdempotencyLostLockCancelsHandlerAndStoresItsResponse(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addr := mr.Addr()
 	pool := &redis.Pool{
@@ -767,14 +770,20 @@ func TestIdempotencyLostLockCancelsHandlerAndSkipsCache(t *testing.T) {
 
 	entered := make(chan struct{})
 	var ctxCause atomic.Value
+	var calls atomic.Int32
 
 	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) > 1 {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"run":"again"}`))
+			return
+		}
 		close(entered)
 		<-r.Context().Done()
 		ctxCause.Store(context.Cause(r.Context()))
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"stale":true}`))
-	}, WithIdempotencyLockTTL(90*time.Millisecond))
+		_, _ = w.Write([]byte(`{"run":"first"}`))
+	}, WithIdempotencyLockTTL(time.Second), WithIdempotencyConcurrentWait(0))
 
 	done := make(chan struct{})
 	go func() {
@@ -790,7 +799,7 @@ func TestIdempotencyLostLockCancelsHandlerAndSkipsCache(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("handler was not cancelled when its lock was lost")
 	}
 
@@ -798,10 +807,318 @@ func TestIdempotencyLostLockCancelsHandlerAndSkipsCache(t *testing.T) {
 		t.Fatalf("context cause = %v, want ErrLockNotHeld", ctxCause.Load())
 	}
 
-	// Because the lock was lost, nothing must have been cached.
-	resKey, _ := idempotencyCacheKeys("actor:alice", "lost-1")
-	if _, err := store.Get(context.Background(), resKey); !errors.Is(err, cache.ErrNotFound) {
-		t.Fatalf("stale handler cached a response after losing lock: err=%v", err)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, authPost("/orders", `{}`, "lost-1", "alice"))
+	if rec.Body.String() != `{"run":"first"}` || rec.Header().Get(IdempotencyReplayedHeader) != "true" || calls.Load() != 1 {
+		t.Fatalf("retry after lost lock = (%d, %q, replayed=%q, calls=%d), want the first response replayed and 1 call",
+			rec.Code, rec.Body.String(), rec.Header().Get(IdempotencyReplayedHeader), calls.Load())
+	}
+}
+
+// A handler that lost its lock does not overwrite the response of a request
+// that took the lock after it and finished first: that one is what its own
+// client and any retry are shown.
+func TestIdempotencyLostLockDoesNotOverwriteANewerResponse(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	pool := &redis.Pool{
+		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) },
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "lost2:"}
+
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	proceed := make(chan struct{})
+	var calls atomic.Int32
+
+	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) > 1 {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"run":"second"}`))
+			return
+		}
+		close(entered)
+		<-r.Context().Done()
+		close(cancelled)
+		<-proceed
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"run":"first"}`))
+	}, WithIdempotencyLockTTL(time.Second), WithIdempotencyConcurrentWait(0))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.ServeHTTP(httptest.NewRecorder(), authPost("/orders", `{}`, "lost-2", "alice"))
+	}()
+
+	<-entered
+	mr.FlushAll()
+	select {
+	case <-cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler was not cancelled when its lock was lost")
+	}
+
+	// The lock is gone, so a second request takes it and completes.
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, authPost("/orders", `{}`, "lost-2", "alice"))
+	if rec2.Body.String() != `{"run":"second"}` {
+		t.Fatalf("second request = (%d, %q), want a fresh run", rec2.Code, rec2.Body.String())
+	}
+
+	close(proceed)
+	<-done
+
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, authPost("/orders", `{}`, "lost-2", "alice"))
+	if rec3.Body.String() != `{"run":"second"}` || rec3.Header().Get(IdempotencyReplayedHeader) != "true" {
+		t.Fatalf("retry = (%d, %q, replayed=%q), want the second response replayed",
+			rec3.Code, rec3.Body.String(), rec3.Header().Get(IdempotencyReplayedHeader))
+	}
+}
+
+// outageBackend is a store whose reachability and clock the test controls.
+// Its clock moves only when advance is called, on miniredis and on SQL alike,
+// so "inside the lock TTL" does not depend on how fast the test runs.
+type outageBackend struct {
+	store   *flakySetStore
+	locker  cache.Locker
+	down    func() // the store stops answering
+	up      func() // the store answers again
+	advance func(time.Duration)
+}
+
+// flakySetStore fails writes on demand while reads and the locker keep working,
+// as a store that is back for locks but still refuses the response does.
+type flakySetStore struct {
+	cache.Cache
+	failSet atomic.Bool
+}
+
+func (s *flakySetStore) Set(ctx context.Context, key string, val any, ttl ...int) error {
+	if s.failSet.Load() {
+		return errors.New("simulated store write failure")
+	}
+	return s.Cache.Set(ctx, key, val, ttl...)
+}
+
+func eachIdempotencyOutageBackend(t *testing.T, fn func(t *testing.T, b *outageBackend)) {
+	t.Helper()
+
+	t.Run("redis", func(t *testing.T) {
+		// The issue's reproduction: miniredis answers every command with an
+		// error while the store is down.
+		mr := miniredis.RunT(t)
+		pool := &redis.Pool{Dial: func() (redis.Conn, error) { return redis.Dial("tcp", mr.Addr()) }}
+		t.Cleanup(func() { _ = pool.Close() })
+		rc := &cache.RedisCache{Conn: pool, Prefix: "outage:"}
+		fn(t, &outageBackend{
+			store:   &flakySetStore{Cache: rc},
+			locker:  rc,
+			down:    func() { mr.SetError("LOADING simulated outage") },
+			up:      func() { mr.SetError("") },
+			advance: mr.FastForward,
+		})
+	})
+
+	sqlBackend := func(t *testing.T, driver, dsn string, dialect cache.Dialect, prefix string) {
+		db, err := sql.Open(driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// One connection, so holding it makes the store unreachable to the
+		// middleware: its calls wait until their deadline, as on a hung link.
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() {
+			if driver != "sqlite" {
+				_, _ = db.Exec("DELETE FROM tjo_cache WHERE cache_key LIKE 'outage:%'")
+				_, _ = db.Exec("DELETE FROM tjo_cache_locks WHERE lock_key LIKE 'outage:%'")
+			}
+			_ = db.Close()
+		})
+		sc := cache.NewSQLCache(db, dialect, prefix)
+		base := time.Now()
+		var offset atomic.Int64
+		sc.SetClock(func() time.Time { return base.Add(time.Duration(offset.Load())) })
+		if err := sc.Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var held *sql.Conn
+		fn(t, &outageBackend{
+			store:  &flakySetStore{Cache: sc},
+			locker: sc,
+			down: func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if held != nil {
+					return
+				}
+				c, err := db.Conn(context.Background())
+				if err != nil {
+					t.Errorf("hold connection: %v", err)
+					return
+				}
+				held = c
+			},
+			up: func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if held != nil {
+					_ = held.Close()
+					held = nil
+				}
+			},
+			advance: func(d time.Duration) { offset.Add(int64(d)) },
+		})
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		dsn := "file:" + filepath.Join(t.TempDir(), "idemp.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		sqlBackend(t, "sqlite", dsn, cache.DialectSQLite, "outage:")
+	})
+	for _, env := range []struct{ name, driver, env string }{
+		{"postgres", "pgx", "TJO_TEST_POSTGRES_DSN"},
+		{"mysql", "mysql", "TJO_TEST_MYSQL_DSN"},
+		{"mariadb", "mysql", "TJO_TEST_MARIADB_DSN"},
+	} {
+		dsn := os.Getenv(env.env)
+		if dsn == "" {
+			continue
+		}
+		dialect := cache.DialectMySQL
+		if env.driver == "pgx" {
+			dialect = cache.DialectPostgres
+		}
+		t.Run(env.name, func(t *testing.T) {
+			sqlBackend(t, env.driver, dsn, dialect, fmt.Sprintf("outage:%d:", time.Now().UnixNano()))
+		})
+	}
+}
+
+// When the store is unreachable for long enough that the lock renewer gives
+// up, the handler's context is cancelled, but a handler may already have
+// committed its side effect (a payment charged) and finish anyway. Releasing
+// the lock then let a retry take it, find nothing stored and run the handler a
+// second time: first=201 retry=201 replayed="" calls=2 (#247). Whatever the
+// handler does after the renewer gave up, the lock is kept until it expires,
+// and a response the store accepts is stored, so a retry inside the lock TTL
+// is replayed or refused and never runs the handler again.
+func TestIdempotencyKeepsLockAfterRenewerGivesUp(t *testing.T) {
+	const lockTTL = time.Second
+
+	for _, tc := range []struct {
+		name string
+		// finish ends the first, cancelled run after its side effect.
+		finish func(w http.ResponseWriter, b *outageBackend)
+		// replayed: the retry inside the TTL replays the first response.
+		// Otherwise it gets 409 and, once the lock has expired, runs fresh.
+		replayed bool
+	}{
+		{
+			name: "store recovers and stores the response",
+			finish: func(w http.ResponseWriter, b *outageBackend) {
+				b.up()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"charged":1}`))
+			},
+			replayed: true,
+		},
+		{
+			name: "store still refuses the response",
+			finish: func(w http.ResponseWriter, b *outageBackend) {
+				b.store.failSet.Store(true)
+				b.up()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"charged":1}`))
+			},
+		},
+		{
+			name: "handler reports the cancellation as an error",
+			finish: func(w http.ResponseWriter, b *outageBackend) {
+				b.up()
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"context canceled"}`))
+			},
+		},
+		{
+			name: "handler panics",
+			finish: func(w http.ResponseWriter, b *outageBackend) {
+				b.up()
+				panic("charged, then dereferenced nil")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachIdempotencyOutageBackend(t, func(t *testing.T, b *outageBackend) {
+				var calls atomic.Int32
+				r := chi.NewRouter()
+				r.Use(ErrorHandler(false))
+				r.Use(Idempotency(b.store,
+					WithIdempotencyLocker(b.locker),
+					WithIdempotencyCaller(func(*http.Request) string { return "alice" }),
+					WithIdempotencyLockTTL(lockTTL),
+					WithIdempotencyConcurrentWait(0)))
+				r.Post("/orders", func(w http.ResponseWriter, r *http.Request) {
+					n := calls.Add(1)
+					if n > 1 {
+						w.WriteHeader(http.StatusCreated)
+						fmt.Fprintf(w, `{"charged":%d}`, n)
+						return
+					}
+					b.down()
+					// The side effect is committed here, then the renewer gives up.
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+						t.Error("renewer did not give up while the store was down")
+					}
+					tc.finish(w, b)
+				})
+
+				do := func() *httptest.ResponseRecorder {
+					req := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{"amount":100}`))
+					req.Header.Set(IdempotencyKeyHeader, "pay-247")
+					rec := httptest.NewRecorder()
+					r.ServeHTTP(rec, req)
+					return rec
+				}
+
+				first := do()
+				retry := do()
+				if tc.replayed {
+					if retry.Code != http.StatusCreated || retry.Header().Get(IdempotencyReplayedHeader) != "true" ||
+						retry.Body.String() != first.Body.String() {
+						t.Fatalf("first=%d retry=%d replayed=%q calls=%d, want the first response replayed",
+							first.Code, retry.Code, retry.Header().Get(IdempotencyReplayedHeader), calls.Load())
+					}
+				} else if retry.Code != http.StatusConflict {
+					t.Fatalf("first=%d retry=%d replayed=%q calls=%d, want 409 while the lock is kept",
+						first.Code, retry.Code, retry.Header().Get(IdempotencyReplayedHeader), calls.Load())
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("handler ran %d times inside the lock TTL, want 1", got)
+				}
+
+				// After the lock TTL: a stored response is still replayed; with
+				// nothing stored the key runs again, as documented.
+				b.store.failSet.Store(false)
+				b.advance(2 * lockTTL)
+				after := do()
+				if tc.replayed {
+					if after.Header().Get(IdempotencyReplayedHeader) != "true" || calls.Load() != 1 {
+						t.Fatalf("after TTL = (%d, replayed=%q, calls=%d), want a replay",
+							after.Code, after.Header().Get(IdempotencyReplayedHeader), calls.Load())
+					}
+					return
+				}
+				if after.Code != http.StatusCreated || after.Header().Get(IdempotencyReplayedHeader) != "" || calls.Load() != 2 {
+					t.Fatalf("after TTL = (%d, replayed=%q, calls=%d), want a fresh 201",
+						after.Code, after.Header().Get(IdempotencyReplayedHeader), calls.Load())
+				}
+			})
+		})
 	}
 }
 

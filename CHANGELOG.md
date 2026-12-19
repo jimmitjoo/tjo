@@ -127,6 +127,17 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Idempotency: a retry no longer repeats a side effect after the lock
+  renewer gives up (#247)**: when the store was unreachable for about half the
+  lock TTL (15s at the default 30s), the renewer gave up and cancelled the
+  handler's context, but a handler that had already committed (a payment
+  charged) could still return 201. `api.Idempotency` then
+  stored nothing and released the lock, so a retry with the same key took it,
+  found nothing and ran the handler again. Once the renewer has given up, the
+  lock is now kept until it expires, whether the handler succeeds, fails or
+  panics, so a retry inside the TTL gets 409. A cacheable response is still
+  stored when the store takes it, and is then replayed, but never over a
+  response that a later request had already stored.
 - **Admin panel and ops dashboard under the production CSP (#253)**: with
   `DEBUG=false` the framework sends `script-src 'self'; style-src 'self'`,
   which refused the panel's inline `<style>`, so it rendered unstyled, and

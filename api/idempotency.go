@@ -473,15 +473,15 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		return
 	}
 
-	// Run the handler while keeping the distributed lock extended. If the lock
-	// is lost mid-flight, cancel the handler's context and do not overwrite the
-	// cache entry.
+	// Run the handler while keeping the distributed lock extended. If the
+	// renewer gives up, because the lock was lost or the store could not renew
+	// it in time, the handler's context is cancelled.
 	handlerCtx, cancelHandler := context.WithCancelCause(r.Context())
 	defer cancelHandler(nil)
 
-	var lockLost atomic.Bool
+	var renewalFailed atomic.Bool
 	stopExtender := startIdempotencyLockExtender(lk, takenAt, c.lockTTL, func(cause error) {
-		lockLost.Store(true)
+		renewalFailed.Store(true)
 		cancelHandler(cause)
 	})
 
@@ -489,8 +489,9 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	completed := false
 	defer func() {
 		stopExtender()
-		if !completed {
-			// Handler panicked; release the lock without storing a response.
+		// A handler that panicked is released so the client can retry, unless
+		// the renewer gave up first: see gaveUp below.
+		if !completed && !renewalFailed.Load() {
 			c.releaseLock(lk)
 		}
 	}()
@@ -504,6 +505,18 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		status = http.StatusOK
 	}
 
+	// A cancelled handler may still have committed its side effect before it
+	// saw the cancellation, whatever it returns. Releasing the lock then let a
+	// retry take it, find nothing stored and run the handler again, charging a
+	// payment twice (#247). So once the renewer has given up, the lock is never
+	// released: it expires on its own, and until then a retry gets 409. The
+	// response is still stored when the store takes it, so a retry replays it.
+	gaveUp := renewalFailed.Load()
+	if gaveUp {
+		slog.Warn("api: idempotency lock renewal failed while the handler ran; retaining lock until TTL",
+			"path", r.URL.Path, "status", status)
+	}
+
 	// Persist deterministic responses BEFORE releasing the lock so any waiting
 	// duplicate sees the stored record immediately upon wake-up. Use a detached
 	// context so a client disconnect after the side effect does not drop it.
@@ -512,8 +525,8 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	// sentinel so retries get 409 instead of running the side effect again.
 	// If storing fails after a cacheable side effect, keep the lock held until
 	// lockTTL expires rather than releasing it immediately.
-	keepLock := false
-	if isCacheableIdempotencyStatus(status) && !lockLost.Load() {
+	keepLock := gaveUp
+	if isCacheableIdempotencyStatus(status) {
 		var record *idempotencyRecord
 		if buf.overflow {
 			slog.Warn("api: idempotency response exceeded MaxResponseBody; storing non-replayable marker",
@@ -530,9 +543,11 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 				Body:        buf.body.Bytes(),
 			}
 		}
-		if err := c.saveRecord(resKey, record); err != nil {
-			slog.Error("api: could not store idempotency response; retaining lock until TTL", "error", err)
-			keepLock = true
+		if !gaveUp || c.noRecordYet(resKey) {
+			if err := c.saveRecord(resKey, record); err != nil {
+				slog.Error("api: could not store idempotency response; retaining lock until TTL", "error", err)
+				keepLock = true
+			}
 		}
 	}
 
@@ -543,6 +558,22 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	if !buf.overflow {
 		buf.flushTo(w)
 	}
+}
+
+// noRecordYet reports whether resKey holds no stored response. It is asked
+// only after the lock may have been lost: another request may then have taken
+// the lock and finished, and its response, the one its own client was shown,
+// is not overwritten. A failed read answers false, since a store that cannot
+// be read will not take the write either, and the lock is kept regardless.
+func (c *idempotencyConfig) noRecordYet(resKey string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), idempotencySaveTimeout)
+	defer cancel()
+	_, ok, err := c.loadRecord(ctx, resKey)
+	if err != nil {
+		slog.Error("api: could not read idempotency response after lock renewal failed; not storing", "error", err)
+		return false
+	}
+	return !ok
 }
 
 // acquireOrWait also returns when the lock was asked for: its TTL runs from
