@@ -50,6 +50,12 @@ changing the template, not the output.
 - No test may call a live third-party API. Two did, asserted only that
   something failed — equally true with no network — and were replaced with
   `httptest`.
+- Generated views run under the framework's production CSP (`script-src
+  'self'`, `style-src 'self'`): no inline `<script>`, no `on*=` attributes, no
+  `javascript:` URLs, no `style=`. curl and httptest cannot see a violation, so
+  `scripts/browser-e2e/run.sh <template>` drives each starter plus `make auth`
+  in headless Chromium with `DEBUG=false`, and the `browser` CI job fails on any
+  CSP violation, console error, or 4xx/5xx page, asset or link (#246, #250).
 
 ## Security-sensitive areas
 

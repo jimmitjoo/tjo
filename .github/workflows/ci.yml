@@ -440,3 +440,53 @@ jobs:
           done
           if grep -qF 'hunter2' <<<"$page"; then echo "::error::the password was sent back into the page"; exit 1; fi
           echo "registration errors and old input: ok"
+
+  # The scaffold job checks generated apps with curl, which runs no JavaScript
+  # and enforces no Content-Security-Policy. That is how #246 shipped in every
+  # release from v0.15.0: under the production CSP the make auth forms could
+  # not be submitted, so nobody could sign in, and every check was green.
+  #
+  # This drives each starter plus make auth in headless Chromium with
+  # DEBUG=false, through registration, activation by mail, login, logout and a
+  # password reset by mail, and fails on any CSP violation, console error or
+  # 4xx/5xx for a page, an asset or a link on a starter's main page.
+  # Playwright comes through npx here only; neither the framework nor the
+  # generated apps depend on it. Run the same thing locally with
+  # scripts/browser-e2e/run.sh <template>.
+  browser:
+    name: browser ${{ matrix.template }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [default, blog, saas, api, shop]
+
+    env:
+      PLAYWRIGHT_VERSION: 1.66.1
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install headless Chromium
+        run: npx -y "playwright@$PLAYWRIGHT_VERSION" install --with-deps chromium
+
+      - name: Drive the generated app in a browser
+        env:
+          E2E_WORKDIR: ${{ runner.temp }}/e2e
+        run: scripts/browser-e2e/run.sh ${{ matrix.template }}
+
+      - name: Keep the screenshot and logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-${{ matrix.template }}
+          path: |
+            ${{ runner.temp }}/e2e/artifacts
+            ${{ runner.temp }}/e2e/*.log
+          if-no-files-found: ignore
