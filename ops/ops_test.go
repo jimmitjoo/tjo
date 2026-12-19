@@ -559,3 +559,44 @@ func TestFailedJobFormsCarryTheCSRFToken(t *testing.T) {
 		}
 	}
 }
+
+// Regression (#369): handlePost routes through the named queue, so a job id
+// from another queue (here "billing", which the dashboard was never given)
+// must not be retried or discarded via "default".
+func TestJobFromAnotherQueueCannotBeTouched(t *testing.T) {
+	for _, action := range []string{"retry", "discard"} {
+		t.Run(action, func(t *testing.T) {
+			db := testDB(t)
+			ctx := context.Background()
+			def := testQueue(t, db)
+			billing := jobs.NewSQLQueue(db, "billing", jobs.DialectSQLite)
+
+			job := jobs.NewJob("charge", "billing", nil)
+			job.MaxAttempts = 1
+			if err := billing.Push(job); err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := billing.TryPop(ctx, "w")
+			if err != nil || claimed == nil {
+				t.Fatalf("pop: %v", err)
+			}
+			if err := billing.Fail(ctx, claimed, errors.New("card declined")); err != nil {
+				t.Fatal(err)
+			}
+
+			h := mount(t, Config{Queues: []*jobs.SQLQueue{def}}, admin.AllowAll)
+			res := post(t, h, "/p/ops", url.Values{
+				"queue":  {"default"},
+				"job":    {job.ID},
+				"action": {action},
+			})
+
+			if res.Code == http.StatusSeeOther {
+				t.Errorf("POST queue=default action=%s on billing job succeeded with 303 redirect", action)
+			}
+			if got := billing.CountByStatus(jobs.JobStatusFailed); got != 1 {
+				t.Fatalf("POST queue=default action=%s modified billing's failed job (status %d); failed jobs left on billing: %d", action, res.Code, got)
+			}
+		})
+	}
+}

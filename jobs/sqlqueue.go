@@ -1470,7 +1470,7 @@ func (q *SQLQueue) Retry(ctx context.Context, jobID string) error {
 	}
 	defer tx.Rollback()
 
-	selectQuery := `SELECT status, batch_id FROM tjo_jobs WHERE id = ?`
+	selectQuery := `SELECT status, batch_id FROM tjo_jobs WHERE id = ? AND queue = ?`
 	if q.dialect != DialectSQLite {
 		selectQuery += ` FOR UPDATE`
 	}
@@ -1478,7 +1478,7 @@ func (q *SQLQueue) Retry(ctx context.Context, jobID string) error {
 		status  string
 		batchID sql.NullString
 	)
-	if err := tx.QueryRowContext(ctx, q.rebind(selectQuery), jobID).Scan(&status, &batchID); err != nil {
+	if err := tx.QueryRowContext(ctx, q.rebind(selectQuery), jobID, q.name).Scan(&status, &batchID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("jobs: %s is not a failed job", jobID)
 		}
@@ -1510,22 +1510,32 @@ func (q *SQLQueue) Retry(ctx context.Context, jobID string) error {
 		`UPDATE tjo_jobs
 		 SET status = 'pending', attempts = 0, unique_key = unique_key_orig,
 		     scheduled_at = ?, locked_at = NULL, locked_by = NULL, updated_at = ?
-		 WHERE id = ? AND status = 'failed'`),
-		now, now, jobID)
+		 WHERE id = ? AND queue = ? AND status = 'failed'`),
+		now, now, jobID, q.name)
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
 		return fmt.Errorf("jobs: %s is not a failed job", jobID)
 	}
 	return tx.Commit()
 }
 
-// Discard deletes a failed job.
+// Discard deletes a failed job belonging to this queue.
 func (q *SQLQueue) Discard(ctx context.Context, jobID string) error {
-	_, err := q.db.ExecContext(ctx, q.rebind(
-		`DELETE FROM tjo_jobs WHERE id = ? AND status = 'failed'`), jobID)
-	return err
+	res, err := q.db.ExecContext(ctx, q.rebind(
+		`DELETE FROM tjo_jobs WHERE id = ? AND queue = ? AND status = 'failed'`), jobID, q.name)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("jobs: %s is not a failed job", jobID)
+	}
+	return nil
 }
 
 // Oldest returns how long the oldest waiting job has been waiting.
