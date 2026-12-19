@@ -1,14 +1,13 @@
 # Shop starter
 
 `tjo new myshop -t shop -d postgres` generates a shop: a catalogue with
-search and product images, a cart, a checkout paid with Stripe, orders, and
+search and product images, a cart, a checkout paid with Stripe or Klarna,
+orders, and
 receipts mailed as PDFs, and an admin panel for products, variants, stock
 and orders. It is built from the framework's own modules (`inventory`,
 `search`, `images`, `tax`, `money`, `payments`, `webhook`, `statemachine`,
 `scheduler`, `jobs`, `pdf`, `email`, `admin`) and is plain Go the
 application owns.
-
-Klarna comes next.
 
 ## Getting started
 
@@ -103,8 +102,8 @@ order.
 
 ### Payments
 
-`PAYMENTS_DRIVER` picks the driver: `stripe`, `fake` (needs `DEBUG=true`), or
-empty, which closes checkout (503) and leaves the catalogue and cart as they
+`PAYMENTS_DRIVER` picks the driver: `stripe`, `klarna` (see Klarna below),
+`fake` (needs `DEBUG=true`), or empty, which closes checkout (503) and leaves the catalogue and cart as they
 are. Payments go through the framework's `payments.Manager`; the order's
 reference there is `order:<public_id>`.
 
@@ -171,14 +170,154 @@ reference there is `order:<public_id>`.
 - **The fake driver** keeps its payments in memory. After a restart it knows
   none of them: cancelling such an order cancels it (nothing can pay it any
   more), and its pay button fails. Place a new order.
-- **The pay page** alone gets Stripe's Content-Security-Policy (`js.stripe.com`
+- **The pay page** alone gets its provider's Content-Security-Policy, and
+  only for an order paid with that provider. For Stripe: `js.stripe.com`
   scripts and frames, `api.stripe.com`, inline styles for the Payment
-  Element). Its script is `/public/js/shop-pay.js`, so `script-src` has no
+  Element. Its script is `/public/js/shop-pay.js`, so `script-src` has no
   `unsafe-inline` even there. Stripe returns the customer to the order page,
   whose `return_url` is built from `APP_URL`: with the Stripe driver the app
   does not start unless `APP_URL` is an absolute URL with at most a path
   (no user, query or fragment), and https without `DEBUG=true`. With checkout closed after orders were placed, their pay
   page answers 503 and their order page still works.
+
+### Klarna
+
+`PAYMENTS_DRIVER=klarna` pays with Klarna Payments. Klarna has no saved
+cards or off-session payments, and the shop needs none.
+
+- **The flow.** Placing the order opens a Klarna Payments session for it,
+  with the order's lines and their VAT (from the order's own snapshot, as
+  on the receipt). The pay page loads Klarna's widget, which has the
+  customer choose and authorize a way to pay and hands the page an
+  authorization token; the page posts it to `/orders/<id>/klarna` (a form
+  post with the CSRF token), and the shop places the Klarna order with it
+  and captures it.
+- **The order is paid when its Klarna order is captured.** The shop places
+  the Klarna order without auto capture and captures it itself, for the
+  order's total, as soon as Klarna has authorized it: right after placing
+  it, on Klarna's notification when a fraud review accepts it, on the
+  customer's next click, or from the sweep. The capture's idempotency key
+  is the payment and its amount, so all of these together make one capture.
+  An authorization the shop never captures (it lost track of the order) is
+  never charged, and runs out.
+- **Fraud review.** Klarna may hold an order in review (fraud status
+  `PENDING`). The order stays pending with its stock and the order page
+  says the payment is being confirmed (the pay page says Klarna is
+  reviewing it, and offers no widget); the sweep renews its hold and
+  cancels nothing, and the customer cannot cancel it either. Klarna's
+  notification brings the decision: accepted is captured and paid,
+  rejected or stopped is cancelled at Klarna by the sweep and its stock
+  returned. A notification that comes early (before Klarna decided) or
+  twice changes nothing: the shop asks Klarna for the order's state before
+  acting on one.
+- **A stop after the capture.** Klarna may tell the shop not to ship an
+  order it already accepted (`FRAUD_RISK_STOPPED`), and Klarna's terms
+  hold the merchant to a stop given within 24 hours of the capture. The
+  shop captures as soon as Klarna accepts, so a stop can come after it:
+  the order, paid or marked sent, goes to `needs_review` ("Klarna stopped
+  the order: do not ship it") and cannot be marked sent. The notification
+  itself is the instruction: the payment is captured and done, and Klarna
+  may not show the stop as the order's fraud status. Refund it from the
+  panel once Klarna says so. A stop that comes before the capture (Klarna
+  accepted the order, and the shop's capture failed or never ran) cancels
+  the authorization at Klarna, never capturing it, and cancels the order
+  with its stock back. Klarna sends the notification once, so if Klarna
+  does not take the cancel, the notification fails and the webhook tries
+  it again. Because the webhook answers as soon as a notification is stored,
+  Klarna never sends it again: the job tries it `WebhookJobAttempts` (36)
+  times, backing off to an hour, for about a day, so a stop outlasts an
+  outage of Klarna's Order Management that long.
+- **An authorization that expires** without a capture (Klarna's order
+  `EXPIRED`, for instance while captures kept failing) cancels the order and
+  returns its stock at the next sweep.
+- **Unclear answers.** A session create whose answer is lost is sent again
+  with the same key, as for Stripe. A placement whose answer is lost may
+  have made a Klarna order: the pay page offers to try again, which sends
+  the same token with the same body, and Klarna answers with the order it
+  placed. Klarna does not document an idempotency key for placing an order
+  (the driver sends one anyway): it is the token and an identical body
+  that make the replay find the first order, and a different body is
+  refused (409 `BAD_VALUE`). The body is the order's own lines, from its
+  snapshot, so it is the same every time.
+- **One token per order.** The first token is kept on the order
+  (`payment_token`) with a compare and set, and never replaced while it
+  may have placed an order. A second token (another tab, a double submit,
+  another server) is turned away for a minute (`shop.KlarnaReplayAfter`)
+  while the first may be under way ("already being placed"), and after
+  that the kept token is sent again instead of it. So one order makes one
+  Klarna order. A new token is taken only once the kept one is known to
+  have placed nothing.
+- **The kept token is sent again soon.** Klarna honours a token for an
+  hour after it was authorized. The customer's next click sends it, and a
+  minute after it was kept, Klarna's notification for an order the shop has
+  not recorded sends it, and so does the sweep, long before the order's
+  hold runs out. Within that minute the first send may still be under way,
+  so neither sends it (a notification then fails, and the webhook tries it
+  again).
+- **A refusal is judged by the session.** A token Klarna refuses placed
+  nothing if the session says so (`incomplete`): the customer is told no
+  Klarna order was placed, and can authorize again. Only the token's own
+  first send knows that at once: a later send of it refused within its
+  first minute may have been refused while the first was still under way,
+  which may yet place an order, so the token is kept and judged later.
+  Any other session status (`complete`, or one that does not say) means an
+  order may have been placed that the shop never heard of, and the kept
+  token was the shop's only way to it: the order goes to `needs_review`
+  with its stock back ("Klarna placed an order we could not confirm: check
+  the Klarna portal for session <id>"), and is not tried again. So does a
+  pending order whose session says so with no kept token at all, at the end
+  of its hold, instead of holding its stock for good. That Klarna order is
+  never captured, so the customer is not charged; cancel it in the portal,
+  or let its authorization run out.
+- **Cancelling** an order whose Klarna session has no order yet asks Klarna
+  nothing (a session moves no money). A Klarna order is cancelled at Klarna
+  only once Klarna has rejected it; one that is authorized is captured
+  instead, and the order is paid. An authorization for an order that is no
+  longer pending (cancelled, its stock gone back) is cancelled at Klarna,
+  never captured.
+- **Refunds** work as for Stripe (above and under Admin): the refund's key
+  is the order's refund attempt, and a refund Klarna refuses can be tried
+  again.
+- **A capture that does not match** the order's total (made in Klarna's
+  merchant portal, say) moves the order to `needs_review`, as with Stripe.
+
+Klarna's notifications go to
+`APP_URL/webhooks/klarna?token=<KLARNA_NOTIFICATION_TOKEN>`. The shop sends
+that URL with every order it places (`merchant_urls.notification`), so there
+is nothing to set up in Klarna's portal: set `APP_URL` (https without
+`DEBUG=true`) and the token, at least 32 random characters
+(`openssl rand -hex 16`). Klarna sends them for orders it held in review,
+with the events `FRAUD_RISK_ACCEPTED`, `FRAUD_RISK_REJECTED` and
+`FRAUD_RISK_STOPPED`. The token travels in the URL's query string, and
+until the framework's issue #273 is fixed, tracing (`OTEL_ENABLED=true`)
+records each request's query as `http.query`: the token reaches your trace
+collector with every notification. Treat those spans as secret, or keep
+tracing off for now. The notifications carry no signature: the token admits
+them, and
+the shop acts on Klarna's order state, fetched from Klarna, never on the
+notification's body.
+
+The pay page's policy for Klarna, from Klarna's
+[Content Security Policy guidance](https://docs.klarna.com/klarna-payments/integrate-with-klarna-payments/step-2-check-out/22-get-authorization/),
+is set on the pay page alone and only for a Klarna order:
+
+| Directive | Klarna's sources |
+|---|---|
+| `script-src` | `https://x.klarnacdn.net https://js.klarna.com` |
+| `style-src` | `'unsafe-inline' https://x.klarnacdn.net https://js.klarna.com` |
+| `img-src` | `data: https://x.klarnacdn.net https://*.klarnaevt.com` |
+| `font-src` | `https://x.klarnacdn.net` |
+| `frame-src` | `https://*.klarna.com https://x.klarnacdn.net` |
+| `connect-src` | `https://*.klarna.com https://*.klarnaevt.com https://x.klarnacdn.net` |
+
+The widget's script is `/public/js/shop-klarna.js`, with Klarna's SDK
+(`https://x.klarnacdn.net/kp/lib/v1/api.js`), so `script-src` has no
+`unsafe-inline`. `*.klarna.com` covers the playground's hosts too.
+
+To try it, use playground credentials from Klarna's merchant portal with
+`KLARNA_API_URL=https://api.playground.klarna.com`; the playground's test
+customers are in Klarna's documentation. Credentials for North America or
+Oceania need that region's API URL.
 
 ### Admin
 
@@ -332,14 +471,17 @@ the variable empty, nobody gets in.
 | `SHOP_COUNTRY` | `SE` | Whose VAT rates apply. Only `SE` has rates so far. |
 | `SHOP_LOCALE` | `sv-SE` | How amounts are written. |
 | `SHOP_MEDIA_DIR` | `storage/media` | Uploaded images and their variants. Outside `storage/media`, add it to `.gitignore` yourself. |
-| `PAYMENTS_DRIVER` | empty | `stripe`, or `fake` with `DEBUG=true`. Empty closes checkout. Anything else stops the app. |
+| `PAYMENTS_DRIVER` | empty | `stripe`, `klarna`, or `fake` with `DEBUG=true`. Empty closes checkout. Anything else stops the app. |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` | empty | All three are needed with `PAYMENTS_DRIVER=stripe`, or the app stops. |
+| `KLARNA_USERNAME`, `KLARNA_PASSWORD` | empty | Klarna's API credentials, needed with `PAYMENTS_DRIVER=klarna`, or the app stops. |
+| `KLARNA_NOTIFICATION_TOKEN` | empty | Admits Klarna's notifications (see Klarna). At least 32 characters with `PAYMENTS_DRIVER=klarna`, or the app stops. |
+| `KLARNA_API_URL` | empty | Klarna's API. Empty is the live European one; `https://api.playground.klarna.com` is the playground. |
 | `SHOP_SELLER_NAME`, `SHOP_SELLER_ORG_NUMBER`, `SHOP_SELLER_VAT_NUMBER` | empty | The seller on receipts. With checkout open and no `DEBUG`, all three are needed, in Windows-1252, or the app stops; with `DEBUG=true` a missing one is a placeholder. |
 | `SHOP_SELLER_ADDRESS` | empty | The seller's address on receipts, lines separated by `;`. |
 | `SHOP_RECEIPTS_DIR` | `storage/receipts` | The receipts' PDFs: an archive to back up. |
 | `SHOP_MAIL_DIR` | `storage/mail` | Where development mail is written (see Mail). |
 | `SMTP_*`, `MAILER_*`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME` | from `tjo new` | How receipts are sent (see Mail). With checkout open and no `DEBUG`, mail must be set or the app stops. |
-| `APP_URL` | from `tjo new` | With `PAYMENTS_DRIVER=stripe`: the shop's absolute address (a path is fine, no query, fragment or user), https unless `DEBUG=true`, or the app stops. Stripe sends customers back to it. |
+| `APP_URL` | from `tjo new` | With `PAYMENTS_DRIVER=stripe` or `klarna`: the shop's absolute address (a path is fine, no query, fragment or user), https unless `DEBUG=true`, or the app stops. Stripe sends customers back to it, Klarna its notifications. |
 
 ## Tests
 

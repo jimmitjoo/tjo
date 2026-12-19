@@ -491,8 +491,9 @@ func (d *KlarnaDriver) fetchSessionStatus(ctx context.Context, sessionID string)
 // a Klarna order_id in ProviderReference, it queries Klarna Payments
 // GET /payments/v1/sessions/{session_id} instead of 404ing on Order Management.
 // An "incomplete" session proves no order was placed and clears confirmAttempted
-// so the session can be canceled locally; a "complete" session returns
-// ErrInvalidState instructing the caller to retry Confirm to record order_id.
+// so the session can be canceled locally; any other status ("complete", none,
+// or one Klarna does not document) returns ErrInvalidState instructing the
+// caller to retry Confirm to record order_id.
 func (d *KlarnaDriver) FetchIntentState(ctx context.Context, intent *Intent) (ProviderIntent, error) {
 	if intent != nil && intent.Status == StatusRequiresAction && intent.ProviderReference == "" {
 		st, err := d.fetchSessionStatus(ctx, intent.ProviderID)
@@ -509,10 +510,10 @@ func (d *KlarnaDriver) FetchIntentState(ctx context.Context, intent *Intent) (Pr
 		case "complete":
 			return ProviderIntent{}, fmt.Errorf("%w: Klarna session %s is complete (order already placed); retry Confirm with the same AuthorizationToken to record order_id", ErrInvalidState, intent.ProviderID)
 		default:
-			return ProviderIntent{
-				ProviderID: intent.ProviderID,
-				Status:     StatusRequiresAction,
-			}, nil
+			// Only "incomplete" proves no order was placed. Any other status
+			// (none, or one Klarna does not document) may hide one: fail
+			// closed, as CancelIntent does.
+			return ProviderIntent{}, fmt.Errorf("%w: Klarna session %s has status %q, which does not say whether an order was placed; retry Confirm with the same AuthorizationToken to record order_id", ErrInvalidState, intent.ProviderID, st)
 		}
 	}
 	return d.FetchIntent(ctx, intent.ProviderID)

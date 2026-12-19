@@ -117,7 +117,8 @@ order=$(grep -oE '/orders/[0-9a-f]{32}/pay$' <<<"$loc" | cut -d/ -f3 || true)
 get "/orders/$order/pay" "/orders/$order/fake-pay"
 token=$(grep -o 'name="csrf_token" value="[^"]*"' "$work/page.html" | head -1 | cut -d'"' -f4)
 csp=$(curl -s -D - -o /dev/null -c "$jar" -b "$jar" "$base/orders/$order/pay" | tr -d '\r' | grep -i '^content-security-policy:' || true)
-grep -qF 'https://js.stripe.com' <<<"$csp" || fail "the pay page does not get Stripe's policy: $csp"
+# A provider's policy is for its own pay page: the fake driver's gets none.
+grep -qiE 'stripe|klarna' <<<"$csp" && fail "the fake driver's pay page allows a provider: $csp"
 
 other=$(curl -s -o /dev/null -w '%{http_code}' "$base/orders/$order")
 [ "$other" = 404 ] || fail "another session saw the order: $other"

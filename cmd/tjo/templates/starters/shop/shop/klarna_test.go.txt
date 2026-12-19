@@ -1,0 +1,1008 @@
+package shop_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"${APP_NAME}/shop"
+
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/search"
+	"github.com/jimmitjoo/tjo/webhook"
+)
+
+// Klarna's checkout: the shop opens a Klarna Payments session for the
+// order, the widget in the customer's browser authorizes it and hands back
+// an authorization token, and the shop places the Klarna order with it, to
+// be captured at once. The order is paid when the Klarna order is captured.
+
+type klarnaCheckout struct {
+	s     *shop.Shop
+	k     *klarnaFake
+	clock *testClock
+	mug   int64 // 125,00 incl 25 % VAT, 10 in stock
+	honey int64 // 112,00 incl 12 % VAT, 10 in stock
+	seq   int
+}
+
+func newKlarnaCheckout(t *testing.T) *klarnaCheckout {
+	t.Helper()
+	clock := &testClock{t: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	s := newShopAt(t, clock.Now)
+	k := newKlarnaFake(t)
+	// A plain client: one 5xx is one unclear answer, not retried away.
+	d, err := payments.NewKlarnaDriver("PK_test", "secret",
+		payments.WithKlarnaBaseURL(k.URL()),
+		payments.WithKlarnaHTTPClient(&http.Client{Timeout: 5 * time.Second}),
+		payments.WithKlarnaNotificationToken("ntok"),
+		payments.WithKlarnaCountryAndLocale("SE", "sv-SE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnablePayments(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	c := &klarnaCheckout{s: s, k: k, clock: clock}
+	c.mug = addVariant(t, s, addProduct(t, s, "mug", "standard", true), "MUG", 12500, 10, true)
+	c.honey = addVariant(t, s, addProduct(t, s, "honey", "food", true), "HONEY", 11200, 10, true)
+	return c
+}
+
+// started is an order of two mugs and a jar of honey with its Klarna
+// session open.
+func (c *klarnaCheckout) started(t *testing.T) *shop.Order {
+	t.Helper()
+	c.seq++
+	o, err := c.s.PlaceOrder(context.Background(), shop.Cart{c.mug: 2, c.honey: 1}, "kim@example.com", "k-"+string(rune('a'+c.seq)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o, err = c.s.StartPayment(context.Background(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func (c *klarnaCheckout) get(t *testing.T, pid string) *shop.Order {
+	t.Helper()
+	o, err := c.s.OrderByPublicID(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func (c *klarnaCheckout) intent(t *testing.T, o *shop.Order) *payments.Intent {
+	t.Helper()
+	in, err := c.s.Payments.GetIntent(context.Background(), c.get(t, o.PublicID).PaymentIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in
+}
+
+// authorize is the customer in the Klarna widget: a new token.
+func (c *klarnaCheckout) authorize(t *testing.T, o *shop.Order) string {
+	t.Helper()
+	return c.k.authorize(c.sessionID(t, o))
+}
+
+func (c *klarnaCheckout) sessionID(t *testing.T, o *shop.Order) string {
+	t.Helper()
+	in := c.intent(t, o)
+	if in.ProviderReference != "" {
+		t.Fatalf("the order's payment is Klarna order %s, not a session", in.ProviderReference)
+	}
+	return in.ProviderID
+}
+
+func (c *klarnaCheckout) klarnaOrderID(t *testing.T, o *shop.Order) string {
+	t.Helper()
+	in := c.intent(t, o)
+	if in.ProviderReference == "" {
+		t.Fatal("no Klarna order recorded")
+	}
+	return in.ProviderReference
+}
+
+// notify is Klarna's notification for a Klarna order, as the shop's
+// webhook applies it once stored.
+func (c *klarnaCheckout) notify(t *testing.T, orderID, event string) error {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"order_id": orderID, "event_type": event})
+	return c.s.ApplyWebhook(context.Background(),
+		&webhook.InboundEvent{Provider: "klarna", EventType: event, Payload: body})
+}
+
+func (c *klarnaCheckout) wantStatus(t *testing.T, o *shop.Order, want shop.OrderStatus) {
+	t.Helper()
+	if got := c.get(t, o.PublicID); got.Status != want {
+		t.Fatalf("order %s (%q), want %s", got.Status, got.ReviewReason, want)
+	}
+}
+
+func (c *klarnaCheckout) available(t *testing.T) int64 {
+	t.Helper()
+	n, err := c.s.Available(context.Background(), c.mug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The whole of it: a session with the order's lines and VAT, the widget's
+// token placing one Klarna order, captured at once, and the order paid with
+// its stock sold.
+func TestKlarnaPaysTheOrderWhenItsKlarnaOrderIsCaptured(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	o := c.started(t)
+	in := c.intent(t, o)
+	if in.ClientSecret == "" {
+		t.Fatal("no client token for the Klarna widget")
+	}
+	sess := c.k.session(in.ProviderID)
+	if sess.Amount != 36200 || sess.Tax != 5000+1200 || len(sess.Lines) != 2 || sess.Currency != "SEK" {
+		t.Fatalf("session %+v, want the order's two lines, 362,00 with 62,00 VAT", sess)
+	}
+	got, err := c.s.ConfirmPayment(context.Background(), o.PublicID, c.authorize(t, o))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != shop.OrderPaid {
+		t.Fatalf("after the Klarna order was placed: %s, want paid", got.Status)
+	}
+	ko := c.k.order(c.klarnaOrderID(t, o))
+	if ko.Status != "CAPTURED" || ko.Captured != 36200 {
+		t.Errorf("Klarna order %+v, want captured in full", ko)
+	}
+	if n, _ := c.s.Inventory.OnHand(context.Background(), shop.StockKey(c.mug)); n != 8 {
+		t.Errorf("mugs on hand %d, want 10 - 2 sold", n)
+	}
+	if again, err := c.s.ConfirmPayment(context.Background(), o.PublicID, "authtok_other"); err != nil || again.Status != shop.OrderPaid {
+		t.Errorf("confirming a paid order again: %v, %v", again, err)
+	}
+	if n := c.k.orderCount(); n != 1 {
+		t.Errorf("%d Klarna orders, want 1", n)
+	}
+}
+
+// An unclear answer to the session's create is retried as the same request:
+// one session.
+func TestKlarnaALostSessionAnswerIsOneSession(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	c.seq++
+	o, err := c.s.PlaceOrder(ctx, shop.Cart{c.mug: 1}, "kim@example.com", "k-lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.k.set(func(f *klarnaFake) { f.createLose = 1 })
+	if _, err := c.s.StartPayment(ctx, o.PublicID); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v, want ErrPaymentUncertain", err)
+	}
+	if _, err := c.s.StartPayment(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.k.sessionCount(); n != 1 {
+		t.Errorf("%d Klarna sessions, want 1", n)
+	}
+}
+
+// The order placed at Klarna but its answer lost: the customer's retry
+// with the same token is the same request and finds the same Klarna order.
+// Without a retry, the sweep sends the token the order kept, and pays it.
+func TestKlarnaALostPlaceAnswerIsOneOrder(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o, p := c.started(t), c.started(t)
+	oTok, pTok := c.authorize(t, o), c.authorize(t, p)
+	c.k.set(func(f *klarnaFake) { f.placeLose = 2 })
+	for _, x := range []struct {
+		o   *shop.Order
+		tok string
+	}{{o, oTok}, {p, pTok}} {
+		if _, err := c.s.ConfirmPayment(ctx, x.o.PublicID, x.tok); !errors.Is(err, shop.ErrPaymentUncertain) {
+			t.Fatalf("lost answer: %v, want ErrPaymentUncertain", err)
+		}
+		c.wantStatus(t, x.o, shop.OrderPending)
+	}
+	if got, err := c.s.ConfirmPayment(ctx, o.PublicID, oTok); err != nil || got.Status != shop.OrderPaid {
+		t.Fatalf("the customer's retry: %v, %v, want paid", got, err)
+	}
+	c.clock.Travel(shop.HoldFor + time.Second)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, p, shop.OrderPaid)
+	if n := c.k.orderCount(); n != 2 {
+		t.Errorf("%d Klarna orders for two orders, want 2", n)
+	}
+	if calls := c.k.Calls(); calls["cancel"] != 0 || calls["captures"] != 2 {
+		t.Errorf("calls %v, want two captures and no cancel", calls)
+	}
+}
+
+// Klarna refusing the authorization places nothing: the order stays
+// payable, and a new authorization pays it. Left alone, the sweep cancels
+// it without sending the refused token again, and without asking Klarna
+// to cancel a session that moves no money.
+func TestKlarnaARefusedAuthorizationLeavesTheOrderPayable(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o, p := c.started(t), c.started(t)
+	c.k.set(func(f *klarnaFake) { f.placeRefuse = 2 })
+	for _, x := range []*shop.Order{o, p} {
+		if _, err := c.s.ConfirmPayment(ctx, x.PublicID, c.authorize(t, x)); !errors.Is(err, shop.ErrPaymentRefused) {
+			t.Fatalf("refused: %v, want ErrPaymentRefused", err)
+		}
+		c.wantStatus(t, x, shop.OrderPending)
+	}
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+
+	places := c.k.Calls()["place"]
+	c.clock.Travel(shop.HoldFor + time.Second)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, p, shop.OrderCancelled)
+	if calls := c.k.Calls(); calls["place"] != places || calls["cancel"] != 0 {
+		t.Errorf("the sweep sent %d placements and %d cancels, want none", calls["place"]-places, calls["cancel"])
+	}
+}
+
+// An order in Klarna's fraud review is in flight: the sweep keeps its
+// stock and cancels nothing at Klarna. A notification that comes early
+// (Klarna not decided yet) changes nothing, one that comes twice pays once.
+// A rejection ends it: the order is cancelled and its stock goes back.
+func TestKlarnaFraudReviewKeepsTheOrderUntilKlarnaDecides(t *testing.T) {
+	for _, decision := range []string{"ACCEPTED", "REJECTED"} {
+		c := newKlarnaCheckout(t)
+		ctx := context.Background()
+		c.k.set(func(f *klarnaFake) { f.fraud = "PENDING" })
+		o := c.started(t)
+		got, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != shop.OrderPending {
+			t.Fatalf("in fraud review: %s, want pending", got.Status)
+		}
+		id := c.klarnaOrderID(t, o)
+		if err := c.notify(t, id, "FRAUD_RISK_ACCEPTED"); err != nil { // early: Klarna has not decided
+			t.Fatal(err)
+		}
+		c.wantStatus(t, o, shop.OrderPending)
+		c.clock.Travel(shop.HoldFor + time.Second)
+		if _, err := c.s.SweepOrders(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c.wantStatus(t, o, shop.OrderPending)
+		if n := c.k.Calls()["cancel"]; n != 0 {
+			t.Fatalf("the sweep cancelled an order in fraud review at Klarna (%d)", n)
+		}
+		c.k.decide(id, decision)
+		for range 2 {
+			if err := c.notify(t, id, "FRAUD_RISK_"+decision); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if decision == "ACCEPTED" {
+			c.wantStatus(t, o, shop.OrderPaid)
+			continue
+		}
+		c.clock.Travel(shop.HoldFor + time.Second)
+		if _, err := c.s.SweepOrders(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c.wantStatus(t, o, shop.OrderCancelled)
+		if n := c.available(t); n != 10 {
+			t.Errorf("available %d after the rejection, want 10", n)
+		}
+	}
+}
+
+// A Klarna order captured for another amount than the order's (here, in
+// Klarna's merchant portal while Klarna reviewed it) goes to review, as
+// with Stripe.
+func TestKlarnaACaptureThatDoesNotMatchGoesToReview(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	c.k.set(func(f *klarnaFake) { f.fraud = "PENDING" })
+	o := c.started(t)
+	if _, err := c.s.ConfirmPayment(context.Background(), o.PublicID, c.authorize(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	id := c.klarnaOrderID(t, o)
+	c.k.decide(id, "ACCEPTED")
+	c.k.captureInPortal(id, 10000)
+	if err := c.notify(t, id, "FRAUD_RISK_ACCEPTED"); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.get(t, o.PublicID); got.Status != shop.OrderNeedsReview || got.ReviewReason == "" {
+		t.Errorf("order %s (%q), want needs_review saying why", got.Status, got.ReviewReason)
+	}
+}
+
+// Cancelling before a Klarna order exists asks nothing of Klarna (a session
+// moves no money); once the Klarna order is captured, the order is paid.
+func TestKlarnaCancelOnlyWhatKlarnaHasNotTaken(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	if err := c.s.CancelOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderCancelled)
+	if n := c.k.Calls()["cancel"]; n != 0 {
+		t.Errorf("%d cancels sent to Klarna for a session", n)
+	}
+	p := c.started(t)
+	if _, err := c.s.ConfirmPayment(ctx, p.PublicID, c.authorize(t, p)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.s.CancelOrder(ctx, p.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Errorf("cancelling a paid order: %v, want ErrOrderState", err)
+	}
+	c.wantStatus(t, p, shop.OrderPaid)
+}
+
+// A refund Klarna refuses can be tried again; the refund made is one.
+func TestKlarnaARefusedRefundCanBeTriedAgain(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	c.k.set(func(f *klarnaFake) { f.refundRefuse = 1 })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err == nil {
+		t.Fatal("a refused refund reported success")
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	for range 2 {
+		if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+	if ko := c.k.order(c.klarnaOrderID(t, o)); ko.Refunded != 36200 || len(ko.Refunds) != 1 {
+		t.Errorf("Klarna order %+v, want one refund of 362,00", ko)
+	}
+}
+
+// Paid means captured: the shop places the Klarna order without auto
+// capture and captures it itself, once. An authorization that expires
+// uncaptured cancels the order and gives its stock back.
+func TestKlarnaAnAuthorizationIsCapturedOrExpires(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	got, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != shop.OrderPaid {
+		t.Fatalf("an authorized Klarna order: %s, want captured and paid", got.Status)
+	}
+	if ko := c.k.order(c.klarnaOrderID(t, o)); ko.Status != "CAPTURED" || ko.Captured != 36200 || ko.autoCapture {
+		t.Errorf("Klarna order %+v, want placed without auto capture and captured", ko)
+	}
+	if n := c.k.Calls()["captures"]; n != 1 {
+		t.Errorf("%d captures, want 1", n)
+	}
+
+	// A capture Klarna does not take keeps the order pending with its
+	// stock; the sweep captures it later. An authorization that runs out
+	// uncaptured meanwhile cancels the order and returns its stock.
+	c.k.set(func(f *klarnaFake) { f.captureDown = true })
+	p, q := c.started(t), c.started(t)
+	for _, x := range []*shop.Order{p, q} {
+		if got, err := c.s.ConfirmPayment(ctx, x.PublicID, c.authorize(t, x)); err != nil || got.Status != shop.OrderPending {
+			t.Fatalf("capture refused: %v, %v, want pending", got, err)
+		}
+	}
+	c.k.expire(c.klarnaOrderID(t, q))
+	c.k.set(func(f *klarnaFake) { f.captureDown = false })
+	// The customer's next click captures it at once.
+	if got, err := c.s.ConfirmPayment(ctx, p.PublicID, "authtok_spent"); err != nil || got.Status != shop.OrderPaid {
+		t.Fatalf("clicking again once Klarna takes captures: %v, %v, want paid", got, err)
+	}
+	c.clock.Travel(shop.HoldFor + time.Second)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, q, shop.OrderCancelled)
+	if n := c.available(t); n != 6 {
+		t.Errorf("available %d, want 10 - 2 - 2 sold, the expired order's back (6)", n)
+	}
+	if ko := c.k.order(c.klarnaOrderID(t, q)); ko.Captured != 0 {
+		t.Errorf("the expired order was captured: %+v", ko)
+	}
+}
+
+// Klarna in the configuration: credentials, the notification token and an
+// APP_URL to send notifications to, https outside development.
+func TestPaymentsFromEnvKlarna(t *testing.T) {
+	full := map[string]string{
+		"PAYMENTS_DRIVER":           "klarna",
+		"KLARNA_USERNAME":           "PK_test",
+		"KLARNA_PASSWORD":           "secret",
+		"KLARNA_NOTIFICATION_TOKEN": "0123456789abcdef0123456789abcdef",
+		"APP_URL":                   "https://shop.example",
+	}
+	get := func(env map[string]string) func(string) string { return func(k string) string { return env[k] } }
+	d, cfg, err := shop.PaymentsFromEnv(get(full), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name() != "klarna" || cfg.AppURL != "https://shop.example" {
+		t.Errorf("driver %s, app URL %q", d.Name(), cfg.AppURL)
+	}
+	for _, missing := range []string{"KLARNA_USERNAME", "KLARNA_PASSWORD", "KLARNA_NOTIFICATION_TOKEN", "APP_URL"} {
+		env := map[string]string{}
+		for k, v := range full {
+			if k != missing {
+				env[k] = v
+			}
+		}
+		if _, _, err := shop.PaymentsFromEnv(get(env), true); err == nil {
+			t.Errorf("without %s: no error", missing)
+		}
+	}
+	short := map[string]string{}
+	for k, v := range full {
+		short[k] = v
+	}
+	short["KLARNA_NOTIFICATION_TOKEN"] = "short"
+	if _, _, err := shop.PaymentsFromEnv(get(short), false); err == nil {
+		t.Error("a guessable notification token: no error")
+	}
+	full["APP_URL"] = "http://shop.example"
+	if _, _, err := shop.PaymentsFromEnv(get(full), false); err == nil {
+		t.Error("an http APP_URL without DEBUG: no error")
+	}
+}
+
+// An authorization for an order that no longer waits for it (here, one
+// cancelled while Klarna reviewed it, as a race between two servers can
+// leave it) is cancelled at Klarna, never captured: nobody is charged for
+// an order whose stock has gone back.
+func TestKlarnaAnAuthorizationForACancelledOrderIsCancelled(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	c.k.set(func(f *klarnaFake) { f.fraud = "PENDING" })
+	o := c.started(t)
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	id := c.klarnaOrderID(t, o)
+	if _, err := c.s.DB.ExecContext(ctx, rebindFor(c.s.DBType, `UPDATE orders SET status = 'cancelled' WHERE public_id = ?`), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.k.decide(id, "ACCEPTED")
+	if err := c.notify(t, id, "FRAUD_RISK_ACCEPTED"); err != nil {
+		t.Fatal(err)
+	}
+	ko := c.k.order(id)
+	if ko.Captured != 0 || ko.Status != "CANCELLED" {
+		t.Errorf("Klarna order %+v, want cancelled and not captured", ko)
+	}
+	c.wantStatus(t, o, shop.OrderCancelled)
+}
+
+// Klarna stopping an order after it was captured (FRAUD_RISK_STOPPED: the
+// goods must not be shipped) sends the order to review, and it cannot be
+// marked sent. Klarna's terms hold the shop to a stop that comes within a
+// day of the capture. One sent already goes to review too.
+func TestKlarnaAStopAfterTheCaptureIsNotShipped(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o, p := c.started(t), c.started(t)
+	for _, x := range []*shop.Order{o, p} {
+		if got, err := c.s.ConfirmPayment(ctx, x.PublicID, c.authorize(t, x)); err != nil || got.Status != shop.OrderPaid {
+			t.Fatalf("pay: %v, %v", got, err)
+		}
+	}
+	if err := c.s.FulfilOrder(ctx, p.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []*shop.Order{o, p} {
+		id := c.klarnaOrderID(t, x)
+		c.k.decide(id, "STOPPED")
+		for range 2 {
+			if err := c.notify(t, id, "FRAUD_RISK_STOPPED"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := c.get(t, x.PublicID)
+		if got.Status != shop.OrderNeedsReview || !strings.Contains(got.ReviewReason, "Klarna stopped the order") {
+			t.Errorf("after Klarna stopped it: %s (%q), want needs_review saying Klarna stopped it", got.Status, got.ReviewReason)
+		}
+	}
+	if err := c.s.FulfilOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Errorf("fulfilling a stopped order: %v, want ErrOrderState", err)
+	}
+}
+
+// A placement whose answer was lost keeps its token, and the token is sent
+// again before any other: a second token (the customer reloaded and
+// authorized again) is refused while the first may be under way, and
+// after that finds the order the first one placed. The second token is
+// never sent. Without a click, the next sweep sends it, long before the
+// order's hold runs out and well inside the hour Klarna honours it.
+func TestKlarnaALostPlacementIsFoundBeforeAnotherToken(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o, p := c.started(t), c.started(t)
+	oTok, pTok := c.authorize(t, o), c.authorize(t, p)
+	c.k.set(func(f *klarnaFake) { f.placeLose = 2 })
+	for _, x := range []struct {
+		o   *shop.Order
+		tok string
+	}{{o, oTok}, {p, pTok}} {
+		if _, err := c.s.ConfirmPayment(ctx, x.o.PublicID, x.tok); !errors.Is(err, shop.ErrPaymentUncertain) {
+			t.Fatalf("lost answer: %v, want ErrPaymentUncertain", err)
+		}
+	}
+	places := c.k.Calls()["place"]
+	// The sweep leaves a token kept less than a minute alone: its first
+	// send may still be under way.
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.k.Calls()["place"]; n != places {
+		t.Fatalf("the sweep sent tokens kept just now (%d)", n-places)
+	}
+	second := c.authorize(t, o)
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, second); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Fatalf("a second token while the first may be under way: %v, want ErrPaymentInFlight", err)
+	}
+	if got := c.get(t, o.PublicID); got.PaymentToken != oTok || c.k.Calls()["place"] != places {
+		t.Fatalf("the second token replaced the first (%q) or was sent", got.PaymentToken)
+	}
+	c.clock.Travel(shop.KlarnaReplayAfter)
+	if got, err := c.s.ConfirmPayment(ctx, o.PublicID, second); err != nil || got.Status != shop.OrderPaid {
+		t.Fatalf("the second token, later: %v, %v, want paid by the first token's order", got, err)
+	}
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, p, shop.OrderPaid)
+	if got := c.get(t, p.PublicID); time.UnixMilli(got.ExpiresAt).Before(c.clock.Now()) {
+		t.Fatal("the test swept past the hold")
+	}
+	if n, calls := c.k.orderCount(), c.k.Calls(); n != 2 || calls["place"] != places+2 || calls["captures"] != 2 {
+		t.Errorf("%d Klarna orders, calls %v; want 2 orders, the two kept tokens sent again, 2 captures", n, calls)
+	}
+}
+
+// A kept token that Klarna no longer honours (an hour after it was
+// authorized, or the key forgotten), refused while the session says an
+// order was placed, is an order the shop cannot confirm: it goes to review
+// with its stock back and says where to look, and is not tried again. A
+// refusal on a session without an order is a refusal: nothing charged.
+func TestKlarnaAPlacementThatCannotBeConfirmedGoesToReview(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	tok, sess := c.authorize(t, o), c.sessionID(t, o)
+	c.k.set(func(f *klarnaFake) { f.placeLose = 1 })
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v", err)
+	}
+	// A refusal of the kept token at once may be the first send still
+	// under way: it is not judged yet.
+	c.k.set(func(f *klarnaFake) { f.keys = map[string]savedAnswer{} })
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("a refusal right after the lost answer: %v, want ErrPaymentUncertain", err)
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+	c.clock.Travel(shop.KlarnaReplayAfter)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := c.get(t, o.PublicID)
+	if got.Status != shop.OrderNeedsReview || !strings.Contains(got.ReviewReason, sess) || !strings.Contains(got.ReviewReason, "Klarna") {
+		t.Fatalf("order %s (%q), want needs_review naming Klarna session %s", got.Status, got.ReviewReason, sess)
+	}
+	if n := c.available(t); n != 10 {
+		t.Errorf("available %d, want the stock back (10)", n)
+	}
+	places := c.k.Calls()["place"]
+	for range 3 {
+		c.clock.Travel(shop.HoldFor + time.Second)
+		if _, err := c.s.SweepOrders(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := c.k.Calls()["place"]; n != places {
+		t.Errorf("the sweep sent the token %d more times", n-places)
+	}
+	if ko := c.k.onlyOrder(); ko.Captured != 0 {
+		t.Errorf("the unconfirmed Klarna order was captured: %+v", ko)
+	}
+}
+
+// Klarna's notification for an order the shop has not recorded (its
+// placement's answer was lost) sends the kept token again, which records
+// it: here Klarna's review accepted it, so it is captured and paid. A
+// token kept less than a minute is left alone (its first send may still be
+// under way): the notification fails, and the webhook tries it again.
+func TestKlarnaANotificationFindsALostPlacement(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	c.k.set(func(f *klarnaFake) { f.fraud, f.placeLose = "PENDING", 1 })
+	o := c.started(t)
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v", err)
+	}
+	ko := c.k.onlyOrder()
+	c.k.decide(ko.ID, "ACCEPTED")
+	places := c.k.Calls()["place"]
+	if err := c.notify(t, ko.ID, "FRAUD_RISK_ACCEPTED"); err == nil {
+		t.Fatal("a notification for an order not recorded, its token kept just now: no error, so the webhook would not try it again")
+	}
+	if n := c.k.Calls()["place"]; n != places {
+		t.Fatalf("the notification sent a token kept just now (%d)", n-places)
+	}
+	c.clock.Travel(shop.KlarnaReplayAfter)
+	if err := c.notify(t, ko.ID, "FRAUD_RISK_ACCEPTED"); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	if ko := c.k.order(ko.ID); ko.Captured != 36200 {
+		t.Errorf("Klarna order %+v, want captured", ko)
+	}
+}
+
+// Two tokens for one order at once (two tabs, a double submit, two
+// servers): the first is placed, the second is refused as already being
+// placed and never sent. One Klarna order, captured, and it is the
+// payment's: its refund reaches it.
+func TestKlarnaTwoTokensForOneOrderPlaceOne(t *testing.T) {
+	for _, servers := range []string{"one server", "two servers"} {
+		t.Run(servers, func(t *testing.T) {
+			c := newKlarnaCheckout(t)
+			ctx := context.Background()
+			o := c.started(t)
+			second := c.s
+			if servers == "two servers" {
+				second = c.secondServer(t)
+			}
+			tokA, tokB := c.authorize(t, o), c.authorize(t, o)
+			gate := make(chan struct{})
+			c.k.set(func(f *klarnaFake) { f.placeGate = gate })
+			errA := make(chan error, 1)
+			go func() { _, err := c.s.ConfirmPayment(ctx, o.PublicID, tokA); errA <- err }()
+			waitUntil(t, func() bool { return c.get(t, o.PublicID).PaymentToken == tokA })
+			_, errB := second.ConfirmPayment(ctx, o.PublicID, tokB)
+			close(gate)
+			if err := <-errA; err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(errB, shop.ErrPaymentInFlight) {
+				t.Errorf("the second token: %v, want ErrPaymentInFlight", errB)
+			}
+			c.wantStatus(t, o, shop.OrderPaid)
+			if n, calls := c.k.orderCount(), c.k.Calls(); n != 1 || calls["place"] != 1 {
+				t.Fatalf("%d Klarna orders, %d placements; want 1 and 1", n, calls["place"])
+			}
+			if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+				t.Fatal(err)
+			}
+			if ko := c.k.order(c.klarnaOrderID(t, o)); ko.Captured != 36200 || ko.Refunded != 36200 {
+				t.Errorf("Klarna order %+v, want captured and refunded", ko)
+			}
+		})
+	}
+}
+
+// secondServer is another instance of the shop on the same database and
+// Klarna: its own payments Manager.
+func (c *klarnaCheckout) secondServer(t *testing.T) *shop.Shop {
+	t.Helper()
+	s2, err := shop.New(c.s.DB, c.s.DBType, testConfig(t), nil, c.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := payments.NewKlarnaDriver("PK_test", "secret", payments.WithKlarnaBaseURL(c.k.URL()),
+		payments.WithKlarnaHTTPClient(&http.Client{Timeout: 5 * time.Second}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.EnablePayments(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	return s2
+}
+
+func waitUntil(t *testing.T, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("waited 10s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A capture that failed when the order was placed is made by the sweep
+// once the hold runs out, and the order is paid.
+func TestKlarnaTheSweepCapturesWhatThePlacementCouldNot(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	c.k.set(func(f *klarnaFake) { f.captureDown = true })
+	if got, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil || got.Status != shop.OrderPending {
+		t.Fatalf("captures down: %v, %v, want pending", got, err)
+	}
+	c.k.set(func(f *klarnaFake) { f.captureDown = false })
+	c.clock.Travel(shop.HoldFor + time.Second)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	if ko := c.k.order(c.klarnaOrderID(t, o)); ko.Captured != 36200 {
+		t.Errorf("Klarna order %+v, want captured", ko)
+	}
+}
+
+// An authorization that is not the order's payment (another payment made
+// for the same order, here accepted after Klarna's review) is cancelled,
+// never captured, even while the order waits for its own.
+func TestKlarnaAnAuthorizationThatIsNotTheOrdersPaymentIsCancelled(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	lines := []payments.LineItem{
+		{Name: "Mug", Quantity: 2, UnitPrice: money.New(12500, "SEK"), TaxRateBP: 2500, TaxAmount: money.New(5000, "SEK"), Total: money.New(25000, "SEK")},
+		{Name: "Honey", Quantity: 1, UnitPrice: money.New(11200, "SEK"), TaxRateBP: 1200, TaxAmount: money.New(1200, "SEK"), Total: money.New(11200, "SEK")},
+	}
+	other, err := c.s.Payments.CreateIntent(ctx, "klarna", payments.CreateIntentRequest{
+		Amount:         money.New(36200, "SEK"),
+		Reference:      shop.OrderReference(o.PublicID),
+		IdempotencyKey: "another-payment",
+		CaptureMode:    payments.CaptureManual,
+		Lines:          lines,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Klarna reviews it, and accepts it.
+	c.k.set(func(f *klarnaFake) { f.fraud = "PENDING" })
+	got, err := c.s.Payments.Confirm(ctx, other.ID, payments.ConfirmRequest{AuthorizationToken: c.k.authorize(other.ProviderID), Lines: lines})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.k.decide(got.ProviderReference, "ACCEPTED")
+	if err := c.notify(t, got.ProviderReference, "FRAUD_RISK_ACCEPTED"); err != nil {
+		t.Fatal(err)
+	}
+	if ko := c.k.order(got.ProviderReference); ko.Captured != 0 || ko.Status != "CANCELLED" {
+		t.Errorf("the other payment's Klarna order %+v, want cancelled and not captured", ko)
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+
+	// The order paid with its own, a stop for the other is not the order's.
+	c.k.set(func(f *klarnaFake) { f.fraud = "ACCEPTED" })
+	if paid, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil || paid.Status != shop.OrderPaid {
+		t.Fatalf("pay: %v, %v", paid, err)
+	}
+	c.k.decide(got.ProviderReference, "STOPPED")
+	if err := c.notify(t, got.ProviderReference, "FRAUD_RISK_STOPPED"); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+}
+
+// Cancelling an order whose placement's answer was lost sends the kept
+// token first: here it placed the order, which is paid, not cancelled.
+func TestKlarnaACancelAfterALostPlacementFindsThePayment(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	c.k.set(func(f *klarnaFake) { f.placeLose = 1 })
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v", err)
+	}
+	if err := c.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrAlreadyPaid) {
+		t.Errorf("cancel: %v, want ErrAlreadyPaid", err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+}
+
+// Klarna stopping an order it accepted before the shop captured it (the
+// capture failed, or the process died between placing and capturing):
+// the authorization is cancelled at Klarna, never captured, and the order
+// is cancelled with its stock back. A cancel Klarna does not take fails
+// the notification, so the webhook tries it again: Klarna sends it once.
+func TestKlarnaAStopBeforeTheCaptureCancelsTheOrder(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	c.k.set(func(f *klarnaFake) { f.captureDown = true })
+	if got, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil || got.Status != shop.OrderPending {
+		t.Fatalf("captures down: %v, %v, want pending", got, err)
+	}
+	id := c.klarnaOrderID(t, o)
+	c.k.decide(id, "STOPPED")
+	c.k.set(func(f *klarnaFake) { f.captureDown, f.cancelDown = false, 1 })
+	if err := c.notify(t, id, "FRAUD_RISK_STOPPED"); err == nil {
+		t.Fatal("a stop whose cancel Klarna did not take: no error, so the webhook would not try it again")
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+	if err := c.notify(t, id, "FRAUD_RISK_STOPPED"); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderCancelled)
+	if n := c.available(t); n != 10 {
+		t.Errorf("available %d, want the stock back (10)", n)
+	}
+	for range 2 {
+		c.clock.Travel(shop.HoldFor + time.Second)
+		if _, err := c.s.SweepOrders(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ko := c.k.order(id); ko.Status != "CANCELLED" || ko.Captured != 0 {
+		t.Errorf("Klarna order %+v, want cancelled and never captured", ko)
+	}
+	if err := c.s.FulfilOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Errorf("fulfilling a stopped order: %v, want ErrOrderState", err)
+	}
+}
+
+// A second send of a token while its first is still under way (a double
+// submit on another server) that Klarna refuses does not forget the token:
+// only the token's own first send knows a refusal placed nothing. The
+// first send then places the order with its answer lost, and the kept
+// token, sent again later, finds it.
+func TestKlarnaARefusedSecondSendWhileTheFirstIsUnderWayKeepsTheToken(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	tok := c.authorize(t, o)
+	s2 := c.secondServer(t)
+	inner := c.k.srv.Config.Handler
+	arrived, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	sends := 0
+	c.k.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/authorizations/"+tok+"/order") {
+			mu.Lock()
+			sends++
+			n := sends
+			mu.Unlock()
+			switch n {
+			case 1: // the first send: placed, its answer lost
+				c.k.set(func(f *klarnaFake) { f.placeLose = 1 })
+				close(arrived)
+				waitFor(t, release, "the double submit")
+			case 2: // the double submit, refused while the first is under way
+				writeJSON(w, http.StatusBadRequest, klarnaErr("BAD_VALUE", "the authorization is being processed"))
+				return
+			}
+		}
+		inner.ServeHTTP(w, r)
+	})
+	first := make(chan error, 1)
+	go func() { _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); first <- err }()
+	waitFor(t, arrived, "the first send")
+	if _, err := s2.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Errorf("the refused double submit: %v, want ErrPaymentUncertain", err)
+	}
+	if got := c.get(t, o.PublicID); got.PaymentToken != tok {
+		t.Fatalf("the refused double submit forgot the token (%q)", got.PaymentToken)
+	}
+	close(release)
+	if err := receive(t, first, "the first send"); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("the first send, its answer lost: %v", err)
+	}
+	c.clock.Travel(shop.KlarnaReplayAfter)
+	if _, err := c.s.SweepOrders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	if n := c.k.orderCount(); n != 1 {
+		t.Errorf("%d Klarna orders, want 1", n)
+	}
+}
+
+// A pending order whose Klarna session has an order the shop never
+// recorded, and no kept token to find it with (lost some other way), goes
+// to review at its hold's end instead of holding its stock for good.
+func TestKlarnaASessionWithAnOrderAndNoTokenGoesToReview(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	sess := c.sessionID(t, o)
+	c.k.set(func(f *klarnaFake) { f.placeLose = 1 })
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v", err)
+	}
+	if _, err := c.s.DB.ExecContext(ctx, rebindFor(c.s.DBType, `UPDATE orders SET payment_token = '', payment_token_at = 0 WHERE public_id = ?`), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		c.clock.Travel(shop.HoldFor + time.Second)
+		if _, err := c.s.SweepOrders(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := c.get(t, o.PublicID)
+	if got.Status != shop.OrderNeedsReview || !strings.Contains(got.ReviewReason, sess) {
+		t.Fatalf("order %s (%q), want needs_review naming session %s", got.Status, got.ReviewReason, sess)
+	}
+	if n := c.available(t); n != 10 {
+		t.Errorf("available %d, want the stock back (10)", n)
+	}
+}
+
+// Klarna's notifications are stored and answered at once, so Klarna never
+// sends one again: the job is all the retrying there is. A stop is the one
+// notification nothing else can rebuild (asking Klarna about the order does
+// not say it was stopped), so its job must outlast an outage of Klarna's
+// Order Management for as long as Klarna itself would have kept trying, a
+// day, and not give up after webhook.Inbound's default of a minute.
+func TestKlarnaANotificationIsTriedForADay(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	cfg := jobs.DefaultManagerConfig()
+	cfg.MaxQueueSize = 0
+	cfg.NewQueue = func(name string) jobs.Queue {
+		q := jobs.NewSQLQueue(c.s.DB, name, search.DialectForType(c.s.DBType))
+		if err := q.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	jm := jobs.NewJobManager(cfg)
+	t.Cleanup(func() { _ = jm.Stop() })
+	inbound, err := webhook.NewInbound(c.s.DB, search.DialectForType(c.s.DBType), jm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbound.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hook, err := c.s.WebhookHandler(inbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/klarna",
+		strings.NewReader(`{"order_id":"ko-1","event_type":"FRAUD_RISK_STOPPED"}`))
+	req.Header.Set(payments.KlarnaNotificationTokenHeader, "ntok")
+	rec := httptest.NewRecorder()
+	hook.ServeHTTP(rec, req)
+	if rec.Code >= 300 {
+		t.Fatalf("the notification was answered %d: %s", rec.Code, rec.Body)
+	}
+
+	var attempts int
+	if err := c.s.DB.QueryRow(rebindFor(c.s.DBType, `SELECT max_attempts FROM tjo_jobs WHERE type = ?`),
+		"webhook.inbound.klarna").Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	// The SQL queue waits 2^n seconds after the nth failed try, an hour at
+	// most.
+	var span time.Duration
+	for n := 1; n < attempts; n++ {
+		span += min(time.Duration(1<<min(n, 12))*time.Second, time.Hour)
+	}
+	if span < 24*time.Hour {
+		t.Errorf("a notification is tried %d times, over %s: a Klarna outage longer than that loses a stop", attempts, span)
+	}
+}
