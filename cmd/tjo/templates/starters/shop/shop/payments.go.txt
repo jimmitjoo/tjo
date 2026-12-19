@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/webhook"
 )
 
 // PaymentsConfig is how the shop takes payments, read from the environment
@@ -139,6 +141,20 @@ func (s *Shop) EnablePayments(ctx context.Context, driver payments.Driver) error
 	s.driver = driver.Name()
 	s.payDriver = driver
 	return nil
+}
+
+// WebhookHandler is the provider's webhook: inbound stores each
+// notification once its signature or token is verified, and a job applies
+// it with ApplyWebhook, retrying one that fails.
+func (s *Shop) WebhookHandler(inbound *webhook.Inbound) (http.Handler, error) {
+	if s.payDriver == nil || inbound == nil {
+		return nil, errors.New("shop: a webhook needs payments enabled and the inbound store")
+	}
+	v := s.payDriver.WebhookVerifier()
+	if v == nil {
+		return nil, fmt.Errorf("shop: payment driver %q verifies no webhooks", s.driver)
+	}
+	return inbound.Handler(s.driver, v, s.ApplyWebhook)
 }
 
 // PaymentDriver is the name of the driver new orders are paid with, or ""

@@ -71,6 +71,9 @@ type klarnaFake struct {
 	placeRefuse  int  // answer 400 without acting
 	refundRefuse int  // answer 403 without acting
 	captureDown  bool // answer captures 503 without acting
+	// placeGate, when set, holds every placement until it is closed (at
+	// most 10 seconds), so that two can be under way at once.
+	placeGate chan struct{}
 	// How the next orders are placed.
 	fraud string // ACCEPTED (default), PENDING or REJECTED
 }
@@ -132,6 +135,21 @@ func (f *klarnaFake) orderCount() int {
 	return len(f.orders)
 }
 
+// onlyOrder is the one Klarna order there is, placed whether or not the
+// shop heard of it.
+func (f *klarnaFake) onlyOrder() *klarnaOrder {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.orders) != 1 {
+		f.t.Fatalf("klarna fake: %d orders, want 1", len(f.orders))
+	}
+	for _, o := range f.orders {
+		c := *o
+		return &c
+	}
+	return nil
+}
+
 func (f *klarnaFake) sessionCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -181,6 +199,17 @@ func klarnaErr(code, msg string) map[string]any {
 }
 
 func (f *klarnaFake) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/order") {
+		f.mu.Lock()
+		gate := f.placeGate
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if u, p, ok := r.BasicAuth(); !ok || u != "PK_test" || p != "secret" {

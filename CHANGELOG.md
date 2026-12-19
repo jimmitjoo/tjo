@@ -77,10 +77,15 @@ major version is 0, breaking changes may land in a minor release.
   Klarna order with the widget's token and capturing it itself. The order is
   paid when its Klarna order is captured; an order in Klarna's fraud review
   keeps its stock until Klarna's notification decides, and an authorization
-  that expires uncaptured cancels the order. A lost placement answer is
-  resolved with the same token (kept on the order, so the sweep can do it
-  too), and an authorization for an order no longer pending is cancelled,
-  never captured. Notifications arrive at `/webhooks/klarna` with
+  that expires uncaptured cancels the order. One token per order is kept
+  with a compare and set, so one order makes one Klarna order; a lost
+  placement answer is resolved with that token, sent again by the
+  customer's click, a notification or the next sweep, and one Klarna
+  refuses while its session shows an order goes to review instead of
+  wedging. A stop after the capture (`FRAUD_RISK_STOPPED`) sends the order
+  to review so it is not shipped, and an authorization for an order no
+  longer pending, or not the order's payment, is cancelled, never
+  captured. Notifications arrive at `/webhooks/klarna` with
   `KLARNA_NOTIFICATION_TOKEN`. Tested against a Klarna fake with fault
   injection on all four databases.
 - **`inventory.Store.OnHand`**: the count on hand, reserved stock included,

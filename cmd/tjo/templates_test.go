@@ -1036,7 +1036,7 @@ func shopViewCases() []struct {
 	}
 	type pay struct {
 		ID, Total                                       string
-		Uncertain                                       bool
+		Uncertain, Review                               bool
 		Driver, ClientSecret, PublishableKey, ReturnURL string
 		Error, RetryToken                               string
 	}
@@ -1079,6 +1079,7 @@ func shopViewCases() []struct {
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", ClientSecret: "ct_1"}, `data-client-token="ct_1"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", ClientSecret: "ct_1"}, `src="/public/js/shop-klarna.js"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", RetryToken: "tok_1", Error: "Klarna did not answer clearly."}, `name="authorization_token" value="tok_1"`},
+		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "klarna", Review: true}, "Klarna is reviewing the payment"},
 	}
 }
 

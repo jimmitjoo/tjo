@@ -24,33 +24,147 @@ package shop
 // and its stock returned. An authorization that expires without a capture
 // (Klarna's order EXPIRED) cancels the order the same way.
 //
-// The authorization token is kept on the order (payment_token) until the
-// order is no longer pending: when the answer to placing the Klarna order
-// is lost, the sweep places it again with the same token and so the same
-// idempotency key, and Klarna answers with the order it placed the first
-// time. Without it the order could only wait for the customer to try again.
+// The authorization token is kept on the order (payment_token) while its
+// Klarna order may be placed: when the answer to placing it is lost, the
+// same token sent again, with the same body (the order's own lines, which
+// never change), is the same request, and Klarna answers with the order it
+// placed the first time. Klarna does not document an idempotency key for
+// placing an order: it is the token and an identical body that make a
+// replay find the first order (a different body is refused, 409
+// BAD_VALUE). A token is honoured for an hour after it was authorized, so
+// the kept one is sent again soon: by the customer's next click, by
+// Klarna's notification for an order the shop has not recorded, and by
+// the next run of the expiry sweep once it was kept KlarnaReplayAfter.
+//
+// One token per order: the first is kept with a compare and set, and a
+// second (two tabs, a double submit, two servers) is refused while the
+// first may be under way, and after that sends the kept one again instead
+// of itself. So one order has one Klarna order. A new token is accepted
+// only once the kept one is known to have placed nothing.
+//
+// A kept token Klarna refuses has placed nothing if the session says so
+// (incomplete): it is forgotten, and the order can be paid again. If the
+// session says an order was placed (complete) that the shop never heard
+// of, the shop cannot reach it: the token was its only way. The order goes
+// to review with its stock back, naming the session, for a person to find
+// the Klarna order in Klarna's portal. It is never captured, so the
+// customer is not charged for it; its authorization runs out.
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
+	"github.com/jimmitjoo/tjo/database"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/statemachine"
 	"github.com/jimmitjoo/tjo/tax"
+	"github.com/jimmitjoo/tjo/webhook"
 )
+
+// KlarnaReplayAfter is how long a kept authorization token is left alone
+// before it is sent again or judged: past it, its first send has long
+// ended (a placement is bounded by the HTTP client's 30 seconds and the
+// Manager's 10 of bookkeeping), so a refusal is about the token, not a
+// request still under way.
+const KlarnaReplayAfter = time.Minute
+
+// ApplyWebhook applies a provider's notification, stored and verified by
+// the webhook (see EnablePayments and routes-shop.go), to its payment and
+// its order. For Klarna it also does what the payments Manager cannot:
+//
+//   - A notification for a Klarna order the shop has not recorded is one
+//     whose placement's answer was lost. The kept tokens are sent again at
+//     once (resumePlacements), which records it, and the notification is
+//     applied again. If it still finds nothing, it fails, and the webhook
+//     tries it again later.
+//   - FRAUD_RISK_STOPPED for a paid or sent order: Klarna tells the shop
+//     not to ship it. The payment is captured and done, so the Manager has
+//     nothing to move, and Klarna may not show the stop as the order's
+//     fraud status: the notification itself is the instruction. The order
+//     goes to review and cannot be marked sent (see stopOrder).
+func (s *Shop) ApplyWebhook(ctx context.Context, ev *webhook.InboundEvent) error {
+	if s.Payments == nil {
+		return ErrCheckoutClosed
+	}
+	err := s.Payments.ApplyWebhook(ctx, s.driver, ev)
+	if s.driver != "klarna" {
+		return err
+	}
+	if errors.Is(err, payments.ErrNotFound) {
+		if _, rerr := s.resumePlacements(ctx, s.now()); rerr != nil {
+			slog.WarnContext(ctx, "shop: sending kept Klarna tokens again for a notification", "error", rerr)
+		}
+		err = s.Payments.ApplyWebhook(ctx, s.driver, ev)
+	}
+	if err != nil {
+		return err
+	}
+	var n struct {
+		EventType string `json:"event_type"`
+		OrderID   string `json:"order_id"`
+	}
+	if json.Unmarshal(ev.Payload, &n) != nil || !strings.EqualFold(strings.TrimSpace(n.EventType), "FRAUD_RISK_STOPPED") {
+		return nil
+	}
+	return s.stopOrder(ctx, strings.TrimSpace(n.OrderID))
+}
+
+// stopOrder sends a paid or sent order whose Klarna order Klarna stopped
+// to review: the goods must not go out. Its stock is left as it is, as for
+// any refund. An order still pending is not touched: its payment failed,
+// and the sweep cancels it at Klarna.
+func (s *Shop) stopOrder(ctx context.Context, klarnaOrderID string) error {
+	in, err := s.Payments.GetIntentByProviderID(ctx, s.driver, klarnaOrderID)
+	if err != nil {
+		return err
+	}
+	pid, ok := strings.CutPrefix(in.Reference, "order:")
+	if !ok {
+		return nil
+	}
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil || o.PaymentIntentID != in.ID {
+		return err
+	}
+	if o.Status != OrderPaid && o.Status != OrderFulfilled {
+		return nil
+	}
+	reason := "Klarna stopped the order: do not ship it"
+	if o.Status == OrderFulfilled {
+		reason = "Klarna stopped the order after it was marked sent: contact Klarna"
+	}
+	slog.ErrorContext(ctx, "shop: Klarna stopped a paid order", "order", pid, "klarna_order", klarnaOrderID, "status", o.Status)
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.orders.Transition(ctx, tx, pid, o.Status, OrderNeedsReview); err != nil {
+			return err
+		}
+		return s.setPayment(ctx, tx, pid, in.ID, reason)
+	})
+	if errors.Is(err, statemachine.ErrStale) {
+		return nil // moved meanwhile; the notification is applied again if it comes again
+	}
+	return err
+}
 
 // ConfirmPayment places the Klarna order for a pending order with the
 // authorization token the Klarna widget gave the customer, captures it, and
-// returns the order as it is after: paid, or still pending while Klarna
-// reviews it. It writes to Klarna, so only a POST calls it.
+// returns the order as it is after: paid, still pending while Klarna
+// reviews it, or in review when the order Klarna placed cannot be
+// confirmed. It writes to Klarna, so only a POST calls it.
 //
-// A refusal (ErrPaymentRefused) leaves the order payable: the customer can
-// authorize again. An unclear answer (ErrPaymentUncertain) may have placed
-// the order: the same token sent again, by the customer or the sweep, finds
-// it. A paid order is returned as it is, so a second click changes nothing.
+// A refusal (ErrPaymentRefused) placed nothing: the customer can authorize
+// again. An unclear answer (ErrPaymentUncertain) may have placed the
+// order: the same token sent again, by the customer or the sweep, finds
+// it. Another token while one is kept is refused while the kept one may be
+// under way (ErrPaymentInFlight), and after that sends the kept one. A
+// paid order is returned as it is, so a second click changes nothing.
 func (s *Shop) ConfirmPayment(ctx context.Context, pid, token string) (*Order, error) {
 	if s.Payments == nil {
 		return nil, ErrCheckoutClosed
@@ -59,45 +173,90 @@ func (s *Shop) ConfirmPayment(ctx context.Context, pid, token string) (*Order, e
 	if token == "" || len(token) > 255 {
 		return nil, fmt.Errorf("%w: no usable authorization token", ErrPaymentRefused)
 	}
+	for range 2 {
+		o, err := s.OrderByPublicID(ctx, pid)
+		if err != nil {
+			return nil, err
+		}
+		switch o.Status {
+		case OrderPending:
+		case OrderCancelled:
+			return o, ErrOrderState
+		default:
+			return o, nil // paid already: a second click
+		}
+		if o.PaymentIntentID == "" {
+			return o, ErrOrderState
+		}
+		in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
+		if err != nil {
+			return o, err
+		}
+		if in.Provider != "klarna" {
+			return o, ErrOrderState // a token is Klarna's; this payment is not
+		}
+		if in.ProviderReference != "" {
+			// Placed already, by an earlier click or the sweep: a token
+			// has nothing to place. Capture it if that is what it waits for.
+			return s.afterPlacing(ctx, pid, s.settle(ctx, o, in))
+		}
+		if o, err = s.keepToken(ctx, o, token); err != nil {
+			return o, err
+		}
+		if o.PaymentToken == token {
+			return s.afterPlacing(ctx, pid, s.placeOrder(ctx, o, token))
+		}
+		// Another token is kept. It may still be under way: this one waits.
+		if s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)) {
+			return o, fmt.Errorf("%w: another Klarna authorization for the order is being placed", ErrPaymentInFlight)
+		}
+		// Send the kept one again first. Only if it placed nothing is this
+		// one kept, and sent, in the next round.
+		if err := s.placeOrder(ctx, o, o.PaymentToken); !errors.Is(err, ErrPaymentRefused) {
+			return s.afterPlacing(ctx, pid, err)
+		}
+	}
 	o, err := s.OrderByPublicID(ctx, pid)
-	if err != nil {
-		return nil, err
-	}
-	switch o.Status {
-	case OrderPending:
-	case OrderCancelled:
-		return o, ErrOrderState
-	default:
-		return o, nil // paid already: a second click
-	}
-	if o.PaymentIntentID == "" {
-		return o, ErrOrderState
-	}
-	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token = ?, updated_at = ? WHERE public_id = ? AND status = ?`),
-		token, s.now().UTC(), pid, string(OrderPending)); err != nil {
-		return o, err
-	}
-	if err := s.placeOrder(ctx, o, token); err != nil {
-		o, _ = s.OrderByPublicID(ctx, pid)
-		return o, err
-	}
-	return s.OrderByPublicID(ctx, pid)
+	return o, errors.Join(err, ErrPaymentUncertain)
 }
 
-// placeOrder places the provider order for o's payment with token, captures
-// it if it is authorized, and moves o as the payment says.
+func (s *Shop) afterPlacing(ctx context.Context, pid string, err error) (*Order, error) {
+	o, gerr := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return o, err
+	}
+	return o, gerr
+}
+
+// keepToken keeps token on o, if o keeps none: the compare and set that
+// makes one token the order's. It returns o as it is after, judged by the
+// token it keeps, never by affected rows.
+func (s *Shop) keepToken(ctx context.Context, o *Order, token string) (*Order, error) {
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token = ?, payment_token_at = ?, updated_at = ?
+		WHERE public_id = ? AND status = ? AND payment_token = ''`),
+		token, s.now().UnixMilli(), s.now().UTC(), o.PublicID, string(OrderPending)); err != nil {
+		return o, err
+	}
+	got, err := s.OrderByPublicID(ctx, o.PublicID)
+	if err != nil {
+		return o, err
+	}
+	if got.Status != OrderPending || got.PaymentToken == "" {
+		return got, ErrOrderState
+	}
+	return got, nil
+}
+
+// placeOrder places the provider order for o's payment with token, o's
+// kept token, captures it if it is authorized, and moves o as the payment
+// says.
 func (s *Shop) placeOrder(ctx context.Context, o *Order, token string) error {
 	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
 	if err != nil {
 		return err
 	}
-	if in.Provider != "klarna" {
-		return ErrOrderState // a token is Klarna's; this payment is not
-	}
 	if in.ProviderReference != "" {
-		// Placed already, by an earlier click or the sweep: a new token
-		// has nothing to place. Capture it if that is what it waits for.
-		return s.settle(ctx, o, in)
+		return s.settle(ctx, o, in) // placed meanwhile
 	}
 	lines, err := s.paymentLines(ctx, o)
 	if err != nil {
@@ -113,18 +272,52 @@ func (s *Shop) placeOrder(ctx context.Context, o *Order, token string) error {
 			return err
 		}
 	case permanent(err):
-		slog.WarnContext(ctx, "shop: the payment provider refused an order's authorization", "order", o.PublicID, "error", err)
-		// The token is spent: forget it, so the sweep does not send it again.
-		if _, cerr := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token = '' WHERE public_id = ? AND payment_token = ?`),
-			o.PublicID, token); cerr != nil {
-			return cerr
-		}
-		return ErrPaymentRefused
+		return s.refused(ctx, o, token, err)
 	default:
 		slog.WarnContext(ctx, "shop: unclear answer placing an order's payment", "order", o.PublicID, "error", err)
 		return ErrPaymentUncertain
 	}
 	return s.settle(ctx, o, in)
+}
+
+// refused judges a token Klarna refused by what the session says: placed
+// nothing (incomplete), and the token is forgotten; or placed an order the
+// shop never heard of (complete), and the order goes to review. Until the
+// token was kept KlarnaReplayAfter, a complete session may be its own
+// first send still under way, so it is not judged yet.
+func (s *Shop) refused(ctx context.Context, o *Order, token string, cause error) error {
+	in, err := s.Payments.Reconcile(ctx, o.PaymentIntentID)
+	switch {
+	case err == nil && in.ProviderReference != "":
+		return s.settle(ctx, o, in) // recorded meanwhile, by another send
+	case err == nil:
+		slog.WarnContext(ctx, "shop: the payment provider refused an order's authorization", "order", o.PublicID, "error", cause)
+		// The token placed nothing: forget it, so it is not sent again.
+		if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token = '', payment_token_at = 0 WHERE public_id = ? AND payment_token = ?`),
+			o.PublicID, token); err != nil {
+			return err
+		}
+		return ErrPaymentRefused
+	case !errors.Is(err, payments.ErrInvalidState):
+		slog.WarnContext(ctx, "shop: could not ask Klarna about a refused authorization", "order", o.PublicID, "error", err)
+		return ErrPaymentUncertain
+	case s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)):
+		return ErrPaymentUncertain
+	}
+	cur, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
+	if err != nil {
+		return err
+	}
+	if cur.ProviderReference != "" {
+		return s.settle(ctx, o, cur)
+	}
+	reason := "Klarna placed an order we could not confirm: check the Klarna portal for session " + cur.ProviderID
+	slog.ErrorContext(ctx, "shop: a Klarna order was placed for an order and cannot be confirmed", "order", o.PublicID, "session", cur.ProviderID, "error", cause)
+	err = s.toReview(ctx, o, OrderPending, reason, cur.ID)
+	if errors.Is(err, statemachine.ErrStale) {
+		return nil // moved meanwhile
+	}
+	return err
 }
 
 // settle captures o's payment if it is authorized, and moves o as the
@@ -142,9 +335,9 @@ func (s *Shop) settle(ctx context.Context, o *Order, in *payments.Intent) error 
 
 // capture captures a payment the provider has only authorized, for the
 // order's total, while its order waits for it. An authorization for an
-// order no longer pending (cancelled, its stock gone back) is cancelled
-// instead: its customer is never charged. Any other payment is returned as
-// it is.
+// order no longer pending (cancelled, its stock gone back), or that is not
+// the order's payment, is cancelled instead: its customer is never
+// charged. Any other payment is returned as it is.
 func (s *Shop) capture(ctx context.Context, in *payments.Intent) (*payments.Intent, error) {
 	if in.Status != payments.StatusAuthorized {
 		return in, nil
@@ -169,24 +362,62 @@ func (s *Shop) capture(ctx context.Context, in *payments.Intent) (*payments.Inte
 	return got, err
 }
 
-// resumePlacement sends a kept authorization token again for a pending
-// order whose Klarna order may have been placed with an answer that was
-// lost: the same token is the same idempotency key, so Klarna answers with
-// that order. It is the sweep's, through CancelOrder.
+// resumePlacement sends a pending order's kept authorization token again,
+// while its Klarna order may have been placed with an answer that was
+// lost: the same token and body find that order. A refusal that placed
+// nothing is no error: the order can be cancelled.
 func (s *Shop) resumePlacement(ctx context.Context, o *Order) error {
-	if o.PaymentToken == "" {
+	if o.PaymentToken == "" || o.PaymentIntentID == "" || s.Payments == nil {
 		return nil
 	}
 	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
-	if err != nil || in.ProviderReference != "" || in.Status != payments.StatusRequiresAction {
+	if err != nil || in.Provider != "klarna" || in.ProviderReference != "" || in.Status != payments.StatusRequiresAction {
 		return err // placed and known, or not Klarna's to place
 	}
 	err = s.placeOrder(ctx, o, o.PaymentToken)
 	if errors.Is(err, ErrPaymentRefused) {
-		return nil // nothing was placed: the order can be cancelled
+		return nil
 	}
 	return err
 }
+
+// resumePlacements sends again the kept tokens of pending orders kept at
+// or before keptBy, whose Klarna orders are not recorded. It is the
+// sweep's, every minute, and a notification's for an order not recorded.
+// An unclear answer is left for the next run.
+func (s *Shop) resumePlacements(ctx context.Context, keptBy time.Time) (int, error) {
+	kept, err := database.All[*Order](ctx, s.Table("orders").
+		Where("status", "=", string(OrderPending)).
+		Where("payment_token", "<>", "").
+		Where("payment_token_at", "<=", keptBy.UnixMilli()).
+		OrderBy("payment_token_at", "ASC").
+		Limit(sweepBatch))
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	var errs []error
+	for _, o := range kept {
+		in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if in.ProviderReference != "" || in.Status != payments.StatusRequiresAction {
+			continue // placed and known
+		}
+		n++
+		if err := s.resumePlacement(ctx, o); err != nil && !errors.Is(err, ErrPaymentUncertain) {
+			errs = append(errs, fmt.Errorf("order %s: %w", o.PublicID, err))
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
+// InPaymentReview reports a payment the provider is reviewing (Klarna's
+// fraud review): the order waits for the decision, and there is nothing
+// for the customer to pay.
+func InPaymentReview(in *payments.Intent) bool { return inKlarnaReview(in) }
 
 // inKlarnaReview reports a Klarna order placed and in Klarna's fraud
 // review. The payments Manager never moves a payment back from

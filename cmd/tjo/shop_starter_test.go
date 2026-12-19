@@ -221,6 +221,8 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestTheKlarnaTokenPaysTheOrder",
 		"--- PASS: TestARefusedKlarnaTokenChargesNothingAndOtherSessionsGet404",
 		"--- PASS: TestKlarnaNotificationsNeedTheirToken",
+		"--- PASS: TestThePayPageOfAnOrderInKlarnasReviewOffersNoWidget",
+		"--- PASS: TestASecondKlarnaTokenWhileOneIsPlacedWaits",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -536,6 +538,14 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestKlarnaACaptureThatDoesNotMatchGoesToReview",
 				"--- PASS: TestKlarnaCancelOnlyWhatKlarnaHasNotTaken",
 				"--- PASS: TestKlarnaARefusedRefundCanBeTriedAgain",
+				"--- PASS: TestKlarnaAStopAfterTheCaptureIsNotShipped",
+				"--- PASS: TestKlarnaALostPlacementIsFoundBeforeAnotherToken",
+				"--- PASS: TestKlarnaAPlacementThatCannotBeConfirmedGoesToReview",
+				"--- PASS: TestKlarnaANotificationFindsALostPlacement",
+				"--- PASS: TestKlarnaTwoTokensForOneOrderPlaceOne",
+				"--- PASS: TestKlarnaTheSweepCapturesWhatThePlacementCouldNot",
+				"--- PASS: TestKlarnaAnAuthorizationThatIsNotTheOrdersPaymentIsCancelled",
+				"--- PASS: TestKlarnaACancelAfterALostPlacementFindsThePayment",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

@@ -202,24 +202,57 @@ cards or off-session payments, and the shop needs none.
   never charged, and runs out.
 - **Fraud review.** Klarna may hold an order in review (fraud status
   `PENDING`). The order stays pending with its stock and the order page
-  says the payment is being confirmed; the sweep renews its hold and
+  says the payment is being confirmed (the pay page says Klarna is
+  reviewing it, and offers no widget); the sweep renews its hold and
   cancels nothing, and the customer cannot cancel it either. Klarna's
   notification brings the decision: accepted is captured and paid,
   rejected or stopped is cancelled at Klarna by the sweep and its stock
   returned. A notification that comes early (before Klarna decided) or
   twice changes nothing: the shop asks Klarna for the order's state before
   acting on one.
+- **A stop after the capture.** Klarna may tell the shop not to ship an
+  order it already accepted (`FRAUD_RISK_STOPPED`), and Klarna's terms
+  hold the merchant to a stop given within 24 hours of the capture. The
+  shop captures as soon as Klarna accepts, so a stop can come after it:
+  the order, paid or marked sent, goes to `needs_review` ("Klarna stopped
+  the order: do not ship it") and cannot be marked sent. The notification
+  itself is the instruction: the payment is captured and done, and Klarna
+  may not show the stop as the order's fraud status. Refund it from the
+  panel once Klarna says so.
 - **An authorization that expires** without a capture (Klarna's order
   `EXPIRED`, for instance while captures kept failing) cancels the order and
   returns its stock at the next sweep.
 - **Unclear answers.** A session create whose answer is lost is sent again
   with the same key, as for Stripe. A placement whose answer is lost may
   have made a Klarna order: the pay page offers to try again, which sends
-  the same token and so the same idempotency key, and Klarna answers with
-  the order it placed. The token is kept on the order (`payment_token`)
-  until then, so if the customer leaves, the sweep sends it again and pays
-  the order. A refused authorization charges nothing, and the customer can
-  authorize again.
+  the same token with the same body, and Klarna answers with the order it
+  placed. Klarna does not document an idempotency key for placing an order
+  (the driver sends one anyway): it is the token and an identical body
+  that make the replay find the first order, and a different body is
+  refused (409 `BAD_VALUE`). The body is the order's own lines, from its
+  snapshot, so it is the same every time.
+- **One token per order.** The first token is kept on the order
+  (`payment_token`) with a compare and set, and never replaced while it
+  may have placed an order. A second token (another tab, a double submit,
+  another server) is turned away for a minute (`shop.KlarnaReplayAfter`)
+  while the first may be under way ("already being placed"), and after
+  that the kept token is sent again instead of it. So one order makes one
+  Klarna order. A new token is taken only once the kept one is known to
+  have placed nothing.
+- **The kept token is sent again soon.** Klarna honours a token for an
+  hour after it was authorized. The customer's next click sends it, Klarna's
+  notification for an order the shop has not recorded sends it at once,
+  and otherwise the sweep sends it a minute after it was kept, long before
+  the order's hold runs out.
+- **A refusal is judged by the session.** A token Klarna refuses placed
+  nothing if the session says so (`incomplete`): the customer is told no
+  Klarna order was placed, and can authorize again. If the session says an
+  order was placed (`complete`) that the shop never heard of, the kept
+  token was the shop's only way to it: the order goes to `needs_review`
+  with its stock back ("Klarna placed an order we could not confirm: check
+  the Klarna portal for session <id>"), and is not tried again. That Klarna
+  order is never captured, so the customer is not charged; cancel it in
+  the portal, or let its authorization run out.
 - **Cancelling** an order whose Klarna session has no order yet asks Klarna
   nothing (a session moves no money). A Klarna order is cancelled at Klarna
   only once Klarna has rejected it; one that is authorized is captured
@@ -239,7 +272,12 @@ is nothing to set up in Klarna's portal: set `APP_URL` (https without
 `DEBUG=true`) and the token, at least 32 random characters
 (`openssl rand -hex 16`). Klarna sends them for orders it held in review,
 with the events `FRAUD_RISK_ACCEPTED`, `FRAUD_RISK_REJECTED` and
-`FRAUD_RISK_STOPPED`. They carry no signature: the token admits them, and
+`FRAUD_RISK_STOPPED`. The token travels in the URL's query string, and
+until the framework's issue #273 is fixed, tracing (`OTEL_ENABLED=true`)
+records each request's query as `http.query`: the token reaches your trace
+collector with every notification. Treat those spans as secret, or keep
+tracing off for now. The notifications carry no signature: the token admits
+them, and
 the shop acts on Klarna's order state, fetched from Klarna, never on the
 notification's body.
 

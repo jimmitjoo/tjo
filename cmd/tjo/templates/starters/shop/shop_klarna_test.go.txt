@@ -42,6 +42,10 @@ func newKlarnaStub(t *testing.T) *klarnaStub {
 			body = map[string]string{"status": "incomplete"}
 		case r.URL.Path == "/payments/v1/authorizations/tok_good/order":
 			body = map[string]string{"order_id": "ord_1", "fraud_status": "ACCEPTED"}
+		case r.URL.Path == "/payments/v1/authorizations/tok_review/order":
+			body = map[string]string{"order_id": "ord_2", "fraud_status": "PENDING"}
+		case r.URL.Path == "/ordermanagement/v1/orders/ord_2":
+			body = map[string]any{"order_id": "ord_2", "status": "AUTHORIZED", "fraud_status": "PENDING"}
 		case strings.HasPrefix(r.URL.Path, "/payments/v1/authorizations/"):
 			w.WriteHeader(http.StatusBadRequest)
 			body = map[string]any{"error_code": "INVALID_AUTHORIZATION_TOKEN", "error_messages": []string{"bad token"}}
@@ -206,5 +210,49 @@ func TestKlarnaNotificationsNeedTheirToken(t *testing.T) {
 	fakeApp, _, _, _ := newCheckoutApp(t)
 	if fakeApp.Router().Match(chi.NewRouteContext(), http.MethodPost, "/orders/0123456789abcdef0123456789abcdef/klarna") {
 		t.Error("the Klarna confirm route is routed with the fake driver")
+	}
+}
+
+// While Klarna reviews the order the pay page says so, instead of offering
+// the widget again: there is nothing for the customer to authorize.
+func TestThePayPageOfAnOrderInKlarnasReviewOffersNoWidget(t *testing.T) {
+	app, _, f, _ := newKlarnaApp(t)
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/pay", url.Values{})
+	if res := app.Post("/orders/"+pid+"/klarna", url.Values{"authorization_token": {"tok_review"}}); res.Code != http.StatusSeeOther {
+		t.Fatalf("placing an order Klarna reviews = %d:\n%s", res.Code, res.Body.String())
+	}
+	res := app.Get("/orders/" + pid + "/pay")
+	body := res.Body.String()
+	if res.Code != http.StatusOK || !strings.Contains(body, "Klarna is reviewing the payment") {
+		t.Fatalf("GET pay = %d, want the review's status line:\n%s", res.Code, body)
+	}
+	if strings.Contains(body, "data-client-token") || strings.Contains(body, "shop-klarna.js") || strings.Contains(res.Header().Get("Content-Security-Policy"), "klarna") {
+		t.Errorf("the pay page of an order in review offers the widget:\n%s", body)
+	}
+}
+
+// A second authorization while another is being placed (another tab, a
+// double click) sends the customer to the order, saying so: it is not
+// sent to Klarna.
+func TestASecondKlarnaTokenWhileOneIsPlacedWaits(t *testing.T) {
+	app, a, f, k := newKlarnaApp(t)
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/pay", url.Values{})
+	// Another tab's token, kept as it is being placed (its time far ahead,
+	// so it is under way whatever the clock says).
+	if _, err := a.Shop.DB.Exec(`UPDATE orders SET payment_token = 'tok_other', payment_token_at = 9000000000000 WHERE public_id = ?`, pid); err != nil {
+		t.Fatal(err)
+	}
+	before := k.callCount()
+	res := app.Post("/orders/"+pid+"/klarna", url.Values{"authorization_token": {"tok_good"}})
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/orders/"+pid {
+		t.Fatalf("a second token = %d %q, want 303 to the order", res.Code, res.Header().Get("Location"))
+	}
+	if n := k.callCount(); n != before {
+		t.Errorf("the second token made %d calls to Klarna", n-before)
+	}
+	if page := app.Get("/orders/" + pid).Body.String(); !strings.Contains(page, "already being placed") {
+		t.Errorf("the order page does not say the payment is being placed:\n%s", page)
 	}
 }

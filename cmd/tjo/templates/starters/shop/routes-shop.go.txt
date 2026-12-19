@@ -175,7 +175,7 @@ func enablePayments(ctx context.Context, app *tjo.Tjo, mux *chi.Mux, s *shop.Sho
 	if err := inbound.Migrate(ctx); err != nil {
 		return fmt.Errorf("webhook tables: %w", err)
 	}
-	hook, err := s.Payments.WebhookHandler(driver.Name(), inbound)
+	hook, err := s.WebhookHandler(inbound)
 	if err != nil {
 		return err
 	}

@@ -91,6 +91,9 @@ type payPage struct {
 	// RetryToken is a Klarna authorization token whose order Klarna did not
 	// clearly place: the page sends it again instead of showing the widget.
 	RetryToken string
+	// Review is a payment the provider is reviewing (Klarna's fraud
+	// review): the page says so and offers nothing to pay with.
+	Review bool
 }
 
 // Checkout shows what the order will be and asks for an email address.
@@ -240,7 +243,8 @@ func (h *Handlers) renderPay(w http.ResponseWriter, r *http.Request, o *shop.Ord
 			w.Header().Set("Content-Security-Policy", StripePayCSP)
 		case "klarna":
 			data.RetryToken = retryToken
-			if retryToken == "" {
+			data.Review = shop.InPaymentReview(in)
+			if retryToken == "" && !data.Review {
 				data.ClientSecret = in.ClientSecret
 				w.Header().Set("Content-Security-Policy", KlarnaPayCSP)
 			}
@@ -279,7 +283,13 @@ func (h *Handlers) KlarnaConfirm(w http.ResponseWriter, r *http.Request) {
 		// it, if it placed one: it cannot charge twice.
 		h.renderPay(w, r, o, http.StatusServiceUnavailable, "Klarna did not answer clearly. Trying again cannot charge you twice.", token)
 	case errors.Is(err, shop.ErrPaymentRefused):
-		h.renderPay(w, r, o, http.StatusUnprocessableEntity, "Klarna did not accept the payment. Nothing was charged: you can try again.", "")
+		// Refused, and Klarna's session says no order was placed with it.
+		h.renderPay(w, r, o, http.StatusUnprocessableEntity, "Klarna did not accept the payment, and no Klarna order was placed: you can try again.", "")
+	case errors.Is(err, shop.ErrPaymentInFlight):
+		// Another authorization for the order is being placed (another
+		// tab, or a double click): the order page shows how it ends.
+		h.App.HTTP.Session.Put(r.Context(), "error", "Your payment is already being placed with Klarna. Wait a moment: this page shows when it is done.")
+		http.Redirect(w, r, "/orders/"+o.PublicID, http.StatusSeeOther)
 	case errors.Is(err, shop.ErrCheckoutClosed):
 		http.Error(w, "Payments are not available right now. Your order is kept: try again later.", http.StatusServiceUnavailable)
 	default:

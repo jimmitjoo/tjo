@@ -20,6 +20,8 @@
         <p id="shop-payment-error" class="shop-warning" role="alert" hidden></p>
         <button id="shop-payment-submit" type="submit">Pay {{.Total}}</button>
     </form>
+    {{else if .Review}}
+    <p>Klarna is reviewing the payment. Your order is kept, and its page shows Klarna's decision once it is made: there is nothing more to do here.</p>
     {{else if and (eq .Driver "klarna") .RetryToken}}
     <form method="post" action="/orders/{{.ID}}/klarna">
         <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
@@ -49,7 +51,7 @@
 {{define "js"}}{{if eq .Data.Driver "stripe"}}
 <script src="https://js.stripe.com/v3/"></script>
 <script src="/public/js/shop-pay.js" defer></script>
-{{else if and (eq .Data.Driver "klarna") (not .Data.RetryToken) (not .Data.Uncertain)}}
+{{else if and (eq .Data.Driver "klarna") (not .Data.RetryToken) (not .Data.Uncertain) (not .Data.Review)}}
 <script src="/public/js/shop-klarna.js" defer></script>
 <script src="https://x.klarnacdn.net/kp/lib/v1/api.js" async></script>
 {{end}}{{end}}
