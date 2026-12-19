@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -742,50 +740,15 @@ func claimAnsweredLate(t *testing.T) {
 }
 
 // eachSQLQueueInBubble is eachSQLQueue, with each queue opened and used inside
-// a synctest bubble. A server's database is made outside it, so that what the
-// first connection initialises for the whole process (the resolver's state)
-// belongs to no bubble.
+// a synctest bubble. The database is made outside it, so that what the first
+// connection initialises for the whole process (the resolver's state) belongs
+// to no bubble.
 func eachSQLQueueInBubble(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
 	t.Helper()
-	inBubble := func(t *testing.T, driver, dsn string, dialect Dialect, server bool) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		dsn := e.DSN(t)
 		synctest.Test(t, func(t *testing.T) {
-			db, err := sql.Open(driver, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if driver == "sqlite" {
-				db.SetMaxOpenConns(1) // as sqliteQueue
-			}
-			if server {
-				ownDSN.Store(db, dsn)
-			}
-			t.Cleanup(func() {
-				ownDSN.Delete(db)
-				db.Close()
-			})
-			q := NewSQLQueue(db, "default", dialect)
-			if err := q.Migrate(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			fn(t, q)
+			fn(t, newQueue(t, e.Driver, dsn, jobsDialect(e.Kind)))
 		})
-	}
-	t.Run("sqlite", func(t *testing.T) {
-		inBubble(t, "sqlite", filepath.Join(t.TempDir(), "jobs.db"), DialectSQLite, false)
 	})
-	for _, srv := range []struct {
-		name, env, driver string
-		dialect           Dialect
-	}{
-		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", DialectPostgres},
-		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", DialectMySQL},
-	} {
-		t.Run(srv.name, func(t *testing.T) {
-			dsn := os.Getenv(srv.env)
-			if dsn == "" {
-				t.Skipf("%s is not set", srv.env)
-			}
-			inBubble(t, srv.driver, testdb.Isolate(t, srv.driver, dsn), srv.dialect, true)
-		})
-	}
 }

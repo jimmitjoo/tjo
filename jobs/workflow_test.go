@@ -9,9 +9,7 @@ import (
 	"time"
 )
 
-// eachQueue runs fn against SQLite, PostgreSQL and MySQL, each with its
-// workflow tables. The two servers skip unless their DSN is set; CI sets
-// TJO_TEST_POSTGRES_DSN only.
+// eachQueue is eachSQLQueue, each queue with its workflow tables.
 func eachQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue, ws *Workflows)) {
 	t.Helper()
 

@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,128 +16,73 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func sqliteQueue(t *testing.T) *SQLQueue {
+// newQueue opens a migrated queue on dsn, and records the DSN for the tests
+// that open a second connection to it. On SQLite the pool is one writer, as
+// SQLite wants; a symmetric pool serialises badly and the claim relies on
+// write serialisation for its exclusivity.
+func newQueue(t testing.TB, driver, dsn string, dialect Dialect) *SQLQueue {
 	t.Helper()
-
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "jobs.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// One writer, as SQLite wants; a symmetric pool serialises badly and the
-	// claim below relies on write serialisation for its exclusivity.
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
-
-	q := NewSQLQueue(db, "default", DialectSQLite)
-	if err := q.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return q
-}
-
-func postgresQueue(t *testing.T) *SQLQueue {
-	t.Helper()
-
-	dsn := os.Getenv("TJO_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
-	}
-
-	q := NewSQLQueue(serverDB(t, "pgx", dsn), "default", DialectPostgres)
-	if err := q.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return q
-}
-
-// mysqlQueue is postgresQueue for MySQL. It runs where TJO_TEST_MYSQL_DSN is
-// set, which CI does for the root module, for example
-//
-//	TJO_TEST_MYSQL_DSN='root:secret@tcp(127.0.0.1:3306)/tjotest?parseTime=true&loc=UTC'
-//
-// parseTime and loc=UTC are what the framework's own DSN sets.
-func mysqlQueue(t *testing.T) *SQLQueue {
-	t.Helper()
-	return mysqlQueueOn(t, "TJO_TEST_MYSQL_DSN", false)
-}
-
-// mysqlQueueOn opens a queue on the MySQL or MariaDB server env names. With
-// foundRows the DSN gets clientFoundRows=true, under which MySQL counts a row
-// an upsert found but did not change as affected: a decision taken from a row
-// count holds in one mode and not the other (#439, AGENTS.md item 2).
-func mysqlQueueOn(t *testing.T, env string, foundRows bool) *SQLQueue {
-	t.Helper()
-
-	dsn := os.Getenv(env)
-	if dsn == "" {
-		t.Skip(env + " is not set")
-	}
-	if foundRows {
-		dsn = withFoundRows(dsn)
-	}
-
-	q := NewSQLQueue(serverDB(t, "mysql", dsn), "default", DialectMySQL)
-	if err := q.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return q
-}
-
-// withFoundRows adds clientFoundRows=true to a go-sql-driver DSN.
-func withFoundRows(dsn string) string {
-	if strings.Contains(dsn, "?") {
-		return dsn + "&clientFoundRows=true"
-	}
-	return dsn + "?clientFoundRows=true"
-}
-
-// serverDB opens a database of the test's own on the server dsn names, and
-// records its DSN for the tests that open a second connection to it.
-//
-// The package's tests used to create and drop tjo_jobs in the DSN's own
-// database, and so did webhook's and payments': two runs against one server,
-// or two packages at once, dropped each other's table mid-test (#255).
-func serverDB(t testing.TB, driver, dsn string) *sql.DB {
-	t.Helper()
-	dsn = testdb.Isolate(t, driver, dsn)
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Ping(); err != nil {
-		t.Fatalf("ping: %v", err)
+	if dialect == DialectSQLite {
+		db.SetMaxOpenConns(1)
 	}
 	ownDSN.Store(db, dsn)
 	t.Cleanup(func() {
 		ownDSN.Delete(db)
 		db.Close()
 	})
-	return db
+	q := NewSQLQueue(db, "default", dialect)
+	if err := q.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return q
 }
 
-// ownDSN maps each handle serverDB opened to the DSN it opened it with.
+func sqliteQueue(t *testing.T) *SQLQueue {
+	t.Helper()
+	return newQueue(t, "sqlite", filepath.Join(t.TempDir(), "jobs.db"), DialectSQLite)
+}
+
+// ownDSN maps each handle newQueue opened to the DSN it opened it with.
 var ownDSN sync.Map
 
-// dsnOf is the DSN db was opened with by serverDB.
+// dsnOf is the DSN db was opened with by newQueue.
 func dsnOf(t testing.TB, db *sql.DB) string {
 	t.Helper()
 	dsn, ok := ownDSN.Load(db)
 	if !ok {
-		t.Fatal("not a handle from serverDB")
+		t.Fatal("not a handle from newQueue")
 	}
 	return dsn.(string)
 }
 
-// eachSQLQueue runs fn against SQLite, PostgreSQL and MySQL. The two servers
-// skip unless their DSN is set. A guarantee about claiming or settling that is
-// only tested on SQLite is tested on the one database that gets it from a
-// single writer instead of from row locks.
+func jobsDialect(k testdb.Kind) Dialect {
+	switch k {
+	case testdb.KindPostgres:
+		return DialectPostgres
+	case testdb.KindMySQL:
+		return DialectMySQL
+	}
+	return DialectSQLite
+}
+
+// eachSQLQueue runs fn on a queue in a database of its own on every engine
+// testdb.ForEach gives. A guarantee about claiming or settling that is only
+// tested on SQLite is tested on the one database that gets it from a single
+// writer instead of from row locks, and one tested without clientFoundRows
+// holds in one mode of MySQL's row counts only (#439, AGENTS.md item 2).
+//
+// The package's tests used to create and drop tjo_jobs in the DSN's own
+// database, and so did webhook's and payments': two runs against one server,
+// or two packages at once, dropped each other's table mid-test (#255).
 func eachSQLQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
 	t.Helper()
-	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteQueue(t)) })
-	t.Run("postgres", func(t *testing.T) { fn(t, postgresQueue(t)) })
-	t.Run("mysql", func(t *testing.T) { fn(t, mysqlQueue(t)) })
-	t.Run("mysql-foundrows", func(t *testing.T) { fn(t, mysqlQueueOn(t, "TJO_TEST_MYSQL_DSN", true)) })
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		fn(t, newQueue(t, e.Driver, e.DSN(t), jobsDialect(e.Kind)))
+	})
 }
 
 // TestPushTxRollbackDoesNotEnqueue is the whole reason this queue exists.
@@ -149,29 +92,30 @@ func eachSQLQueue(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
 // behind: the user was never created and the welcome email sends anyway. This
 // asserts the insert dies with the transaction.
 func TestPushTxRollbackDoesNotEnqueue(t *testing.T) {
-	q := sqliteQueue(t)
-	ctx := context.Background()
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
 
-	tx, err := q.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+		tx, err := q.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	job := NewJob("welcome-email", "default", map[string]any{"user": 1})
-	if err := q.PushTx(ctx, tx, job); err != nil {
-		t.Fatal(err)
-	}
+		job := NewJob("welcome-email", "default", map[string]any{"user": 1})
+		if err := q.PushTx(ctx, tx, job); err != nil {
+			t.Fatal(err)
+		}
 
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
 
-	if n := q.Size(); n != 0 {
-		t.Fatalf("%d jobs survived a rolled-back transaction", n)
-	}
-	if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
-		t.Fatalf("TryPop returned %v, want ErrNoJob", err)
-	}
+		if n := q.Size(); n != 0 {
+			t.Fatalf("%d jobs survived a rolled-back transaction", n)
+		}
+		if _, err := q.TryPop(ctx, "w1"); !errors.Is(err, ErrNoJob) {
+			t.Fatalf("TryPop returned %v, want ErrNoJob", err)
+		}
+	})
 }
 
 func TestPushTxCommitEnqueues(t *testing.T) {
@@ -204,53 +148,55 @@ func TestPushTxCommitEnqueues(t *testing.T) {
 
 // Two workers must never receive the same job. On SQLite this rests on the
 // claim being a single UPDATE serialised by the write lock rather than a SELECT
-// followed by an UPDATE, which would let both see the row as claimable.
+// followed by an UPDATE, which would let both see the row as claimable; on
+// the servers, on row locks.
 func TestConcurrentClaimsAreExclusive(t *testing.T) {
-	q := sqliteQueue(t)
-	ctx := context.Background()
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
+		ctx := context.Background()
 
-	const jobs = 40
-	for i := 0; i < jobs; i++ {
-		if err := q.Push(NewJob("work", "default", map[string]any{"n": i})); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var (
-		mu     sync.Mutex
-		claims = map[string]int{}
-		wg     sync.WaitGroup
-	)
-
-	for w := 0; w < 8; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for {
-				job, err := q.TryPop(ctx, fmt.Sprintf("w%d", w))
-				if errors.Is(err, ErrNoJob) {
-					return
-				}
-				if err != nil {
-					t.Errorf("TryPop: %v", err)
-					return
-				}
-				mu.Lock()
-				claims[job.ID]++
-				mu.Unlock()
+		const jobs = 40
+		for i := 0; i < jobs; i++ {
+			if err := q.Push(NewJob("work", "default", map[string]any{"n": i})); err != nil {
+				t.Fatal(err)
 			}
-		}(w)
-	}
-	wg.Wait()
-
-	if len(claims) != jobs {
-		t.Errorf("claimed %d distinct jobs, want %d", len(claims), jobs)
-	}
-	for id, n := range claims {
-		if n > 1 {
-			t.Errorf("job %s was claimed %d times", id, n)
 		}
-	}
+
+		var (
+			mu     sync.Mutex
+			claims = map[string]int{}
+			wg     sync.WaitGroup
+		)
+
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for {
+					job, err := q.TryPop(ctx, fmt.Sprintf("w%d", w))
+					if errors.Is(err, ErrNoJob) {
+						return
+					}
+					if err != nil {
+						t.Errorf("TryPop: %v", err)
+						return
+					}
+					mu.Lock()
+					claims[job.ID]++
+					mu.Unlock()
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		if len(claims) != jobs {
+			t.Errorf("claimed %d distinct jobs, want %d", len(claims), jobs)
+		}
+		for id, n := range claims {
+			if n > 1 {
+				t.Errorf("job %s was claimed %d times", id, n)
+			}
+		}
+	})
 }
 
 // A worker that dies mid-job must not strand it. The lock timeout is what
@@ -453,76 +399,6 @@ var (
 	_ Queue      = (*SQLQueue)(nil)
 	_ TxEnqueuer = (*SQLQueue)(nil)
 )
-
-// The same guarantees on PostgreSQL, where exclusivity comes from
-// FOR UPDATE SKIP LOCKED rather than from SQLite's single writer. Skips unless
-// TJO_TEST_POSTGRES_DSN is set; CI sets it.
-func TestPostgresClaimsAreExclusive(t *testing.T) {
-	q := postgresQueue(t)
-	ctx := context.Background()
-
-	const jobs = 40
-	for i := 0; i < jobs; i++ {
-		if err := q.Push(NewJob("work", "default", map[string]any{"n": i})); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var (
-		mu     sync.Mutex
-		claims = map[string]int{}
-		wg     sync.WaitGroup
-	)
-	for w := 0; w < 8; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for {
-				job, err := q.TryPop(ctx, fmt.Sprintf("w%d", w))
-				if errors.Is(err, ErrNoJob) {
-					return
-				}
-				if err != nil {
-					t.Errorf("TryPop: %v", err)
-					return
-				}
-				mu.Lock()
-				claims[job.ID]++
-				mu.Unlock()
-			}
-		}(w)
-	}
-	wg.Wait()
-
-	if len(claims) != jobs {
-		t.Errorf("claimed %d distinct jobs, want %d", len(claims), jobs)
-	}
-	for id, n := range claims {
-		if n > 1 {
-			t.Errorf("job %s was claimed %d times", id, n)
-		}
-	}
-}
-
-func TestPostgresPushTxRollbackDoesNotEnqueue(t *testing.T) {
-	q := postgresQueue(t)
-	ctx := context.Background()
-
-	tx, err := q.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := q.PushTx(ctx, tx, NewJob("welcome-email", "default", nil)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-
-	if n := q.Size(); n != 0 {
-		t.Fatalf("%d jobs survived a rolled-back transaction", n)
-	}
-}
 
 // TestConcurrentPopsAreExclusive is TestConcurrentClaimsAreExclusive through
 // Pop, the path Worker takes. Pop claimed under one fixed name, "pop", and the

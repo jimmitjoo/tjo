@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,21 +11,11 @@ import (
 	"time"
 )
 
-func eachSQLQueueWithMariaDB(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
-	t.Helper()
-	eachSQLQueue(t, fn)
-
-	if os.Getenv("TJO_TEST_MARIADB_DSN") != "" {
-		t.Run("mariadb", func(t *testing.T) { fn(t, mysqlQueueOn(t, "TJO_TEST_MARIADB_DSN", false)) })
-		t.Run("mariadb-foundrows", func(t *testing.T) { fn(t, mysqlQueueOn(t, "TJO_TEST_MARIADB_DSN", true)) })
-	}
-}
-
 // A job enqueued via JobManager.EnqueueTx inside a rolled-back transaction must
 // never run; one enqueued inside a committed transaction runs once, on every
 // SQL database.
 func TestEnqueueTxCommitsAndRollsBackAtomically(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		cfg := DefaultManagerConfig()
 		cfg.DefaultWorkers = 2
@@ -115,7 +104,7 @@ func TestEnqueueTxFailsClosedOnMemoryQueue(t *testing.T) {
 // not abort a caller's transaction, and allows a fresh enqueue once the first
 // job completes or fails permanently.
 func TestUniqueJobDeduplicatesWhileActiveAndAllowsReenqueueAfterTerminal(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 
 		j1 := NewJob("reindex", "default", map[string]any{"product": 42}).WithUniqueKey("reindex:42")
@@ -203,7 +192,7 @@ func TestUniqueJobDeduplicatesWhileActiveAndAllowsReenqueueAfterTerminal(t *test
 // accurately and fires Then and Finally (both in-process callbacks and durable
 // callback jobs) exactly once.
 func TestBatchFiresThenAndFinallyExactlyOnceUnderConcurrency(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -308,7 +297,7 @@ func TestBatchFiresThenAndFinallyExactlyOnceUnderConcurrency(t *testing.T) {
 // When multiple jobs in a batch fail permanently, Catch fires once on the first
 // failure, Then never fires, and Finally fires once when all jobs settle.
 func TestBatchFiresCatchOnceAndSkipsThenOnFailure(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -383,7 +372,7 @@ func TestBatchFiresCatchOnceAndSkipsThenOnFailure(t *testing.T) {
 // batch_id columns) via Migrate adds all columns and indexes without losing
 // existing rows, on SQLite, Postgres, MySQL and MariaDB.
 func TestMigrateUpgradesLegacyJobsTableWithUniqueKeyAndBatchID(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 
 		// Replace tjo_jobs with the v0.18 schema (no unique_key or batch_id).
@@ -480,7 +469,7 @@ func TestMigrateUpgradesLegacyJobsTableWithUniqueKeyAndBatchID(t *testing.T) {
 // A slow in-process Catch callback (longer than the caller's settle ctx) must
 // run with its own context and must never leave pending_jobs stuck >= 1.
 func TestBatchSlowCatchDoesNotCancelOrStickBatch(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -546,7 +535,7 @@ func TestBatchSlowCatchDoesNotCancelOrStickBatch(t *testing.T) {
 // so the batch does not finish early; retrying a job whose batch has already
 // finished must be refused.
 func TestRetryRestoresUniqueKeyAndUpdatesBatchCounters(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -674,7 +663,7 @@ func TestRetryRestoresUniqueKeyAndUpdatesBatchCounters(t *testing.T) {
 // must still succeed (immediately via partial unique index on Postgres/SQLite,
 // and after sweep on MySQL/MariaDB).
 func TestRollingDeployOldBinaryTerminalUniqueKeyIsCleared(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 
 		j1 := NewJob("sync", "default", nil).WithUniqueKey("rolling:1")
@@ -704,7 +693,7 @@ func TestRollingDeployOldBinaryTerminalUniqueKeyIsCleared(t *testing.T) {
 // DispatchTx must respect each job's Queue, leave zero rows on rollback, and
 // refuse in-process callbacks so rolled-back transactions never leak hooks.
 func TestBatchDispatchTxRespectsJobQueueAndRollback(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -783,7 +772,7 @@ func TestBatchDispatchTxRespectsJobQueueAndRollback(t *testing.T) {
 // collide on MySQL/MariaDB, and a duplicate primary key ID must return an error
 // rather than reporting Deduplicated.
 func TestUniqueJobLongKeysAndDuplicatePK(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		prefix := string(make([]byte, 200))
 		b := make([]byte, 200)
 		for i := range b {
@@ -840,7 +829,7 @@ func TestUniqueJobLongKeysAndDuplicatePK(t *testing.T) {
 // when tx1 commits, tx2 deduplicates without aborting; when tx1 rolls back,
 // tx2 inserts its row.
 func TestUniqueJobTwoOpenTransactionsRacing(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 
 		// Case 1: tx1 commits -> tx2 sees Deduplicated = true and commits cleanly.
@@ -935,7 +924,7 @@ func TestUniqueJobTwoOpenTransactionsRacing(t *testing.T) {
 // A batch job abandoned on its last attempt and recovered by sweep must fail
 // permanently, update batch counters, and fire Catch and Finally.
 func TestBatchAbandonedJobSweptUpdatesBatchAndFiresCatch(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -1005,7 +994,7 @@ func TestBatchAbandonedJobSweptUpdatesBatchAndFiresCatch(t *testing.T) {
 // retry to observe ErrLeaseLost without decrementing pending_jobs a second time
 // or finishing the batch early.
 func TestBatchLostAckDuringSettleDoesNotDoubleCount(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {
@@ -1080,7 +1069,7 @@ func TestBatchLostAckDuringSettleDoesNotDoubleCount(t *testing.T) {
 // instead of committing finished_at without the callback, and a retry commits
 // both atomically.
 func TestBatchDurableCallbackPushedAtomicallyWithClaim(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 		batches := NewBatches(q.db, q.dialect, q)
 		if err := batches.Migrate(ctx); err != nil {

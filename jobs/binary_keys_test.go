@@ -17,7 +17,7 @@ import (
 // was deduplicated against the first, a queue claimed another queue's jobs,
 // and a step or an event got another one's checkpoint back.
 func TestKeysCompareExactlyOnEveryDatabase(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 
 		t.Run("unique keys", func(t *testing.T) {
@@ -240,7 +240,7 @@ func migrateSaying(t *testing.T, db *sql.DB, dialect Dialect) (map[string]string
 // application starts as before, a role that may not change the schema
 // included. The statement converts the table and keeps its rows.
 func TestMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		if q.dialect != DialectMySQL {
 			t.Skip("collations are a MySQL and MariaDB matter")
 		}
@@ -308,7 +308,7 @@ func TestMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 // nothing. MariaDB's default collation is PAD SPACE as well, so such a table
 // cannot exist there.
 func TestTheAdvisedConversionFailsWhenTwoOldKeysBecomeOne(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		if q.dialect != DialectMySQL {
 			t.Skip("collations are a MySQL and MariaDB matter")
 		}
