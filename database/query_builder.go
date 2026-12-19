@@ -82,6 +82,7 @@ type QueryBuilder struct {
 	table          string
 	selectCols     []string
 	whereConds     []whereCondition
+	requiredConds  []whereCondition // Require: ANDed outside whereConds
 	orderBy        []string
 	orderByParams  []interface{}
 	groupBy        []string
@@ -240,6 +241,17 @@ func newQueryBuilderWithDB(db DB, rawDB *sql.DB) *QueryBuilder {
 	}
 }
 
+// clone returns a copy of the builder whose condition and ordering slices
+// are its own, so appending to the copy cannot write into qb's.
+func (qb *QueryBuilder) clone() *QueryBuilder {
+	c := *qb
+	c.whereConds = append([]whereCondition(nil), qb.whereConds...)
+	c.requiredConds = append([]whereCondition(nil), qb.requiredConds...)
+	c.orderBy = append([]string(nil), qb.orderBy...)
+	c.orderByParams = append([]interface{}(nil), qb.orderByParams...)
+	return &c
+}
+
 // WithDialect sets the placeholder syntax for this builder and returns it.
 func (qb *QueryBuilder) WithDialect(dialect Dialect) *QueryBuilder {
 	qb.dialect = dialect
@@ -367,6 +379,52 @@ func (qb *QueryBuilder) OrWhere(column, operator string, value interface{}) *Que
 	return qb
 }
 
+// Require adds a condition that every row the statement touches must meet,
+// whatever else the query says. It is what a tenancy scope is made of
+// (auth.ScopeTo uses it), and what Where cannot be, because the builder's
+// other conditions are one flat chain: after an OrWhere,
+// "org = ? AND a = ? OR b = ?" is "(org = ? AND a = ?) OR b = ?", and the
+// rows of every org with b come back, or are updated, or deleted.
+//
+// So the required conditions are rendered first, ANDed, and the rest of the
+// WHERE goes after them in parentheses:
+//
+//	qb.Table("invoices").Require("org", "=", org).
+//	    Where("status", "=", "draft").OrWhere("status", "=", "unpaid")
+//	// ... WHERE org = ? AND (status = ? OR status = ?)
+//
+// The same holds for every statement the builder renders a WHERE for: the
+// selects behind Get, All, One, Count, Exists, Chunk and ChunkByID, and
+// Update, Delete, SoftDelete and Restore. Where in the chain it is called
+// does not matter, and several are all ANDed. Without any, the WHERE is
+// rendered exactly as before.
+//
+// The value is always a bound parameter, so IN, NOT IN and BETWEEN, whose
+// right-hand side Where takes as SQL text, are refused here, as are IS NULL
+// and IS NOT NULL, which take none.
+func (qb *QueryBuilder) Require(column, operator string, value interface{}) *QueryBuilder {
+	if !isValidIdentifier(column) {
+		qb.err = fmt.Errorf("invalid column name in Require: %q", column)
+		return qb
+	}
+	if !isValidOperator(operator) {
+		qb.err = fmt.Errorf("invalid operator in Require: %q", operator)
+		return qb
+	}
+	switch strings.ToUpper(operator) {
+	case "IN", "NOT IN", "BETWEEN", "IS NULL", "IS NOT NULL":
+		qb.err = fmt.Errorf("Require takes a comparison against one bound value, not %q", operator)
+		return qb
+	}
+	qb.requiredConds = append(qb.requiredConds, whereCondition{
+		column:   column,
+		operator: operator,
+		value:    value,
+		logic:    "AND",
+	})
+	return qb
+}
+
 // WhereIn adds a WHERE IN condition
 func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuilder {
 	if !isValidIdentifier(column) {
@@ -397,7 +455,8 @@ func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuild
 // OrWhere the group binds to the last condition only: Where(x).OrWhere(y).
 // WhereContainsAny(...) is "x OR (y AND group)", and x's rows come back
 // whatever the needle. The builder has no grouping for OrWhere, so a query
-// that needs "(x OR y) AND group" is not built from OrWhere.
+// that needs "(x OR y) AND group" is not built from OrWhere. (Require is
+// the exception: it is ANDed outside the whole chain.)
 //
 // That flat chain is also why this exists: a search built from Where and
 // OrWhere is "filter AND a LIKE ? OR b LIKE ?", which drops the filter for
@@ -657,34 +716,9 @@ func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
 	}
 
 	// WHERE clauses
-	if len(qb.whereConds) > 0 {
-		query.WriteString(" WHERE ")
-		for i, cond := range qb.whereConds {
-			if i > 0 {
-				query.WriteString(fmt.Sprintf(" %s ", cond.logic))
-			}
-
-			if cond.raw != "" {
-				query.WriteString(cond.raw)
-				params = append(params, cond.params...)
-				continue
-			}
-
-			switch cond.operator {
-			case "IS NULL", "IS NOT NULL":
-				query.WriteString(fmt.Sprintf("%s %s", cond.column, cond.operator))
-			case "IN", "BETWEEN":
-				query.WriteString(fmt.Sprintf("%s %s %s", cond.column, cond.operator, cond.value))
-				// Add parameters for IN and BETWEEN clauses
-				if cond.params != nil {
-					params = append(params, cond.params...)
-				}
-			default:
-				query.WriteString(fmt.Sprintf("%s %s ?", cond.column, cond.operator))
-				params = append(params, cond.value)
-			}
-		}
-	}
+	where, whereParams := qb.whereSQL()
+	query.WriteString(where)
+	params = append(params, whereParams...)
 
 	// GROUP BY clause
 	if len(qb.groupBy) > 0 {
@@ -740,6 +774,66 @@ func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
 	}
 
 	return qb.dialect.rebind(query.String()), params, nil
+}
+
+// whereSQL renders the WHERE clause, with its leading space, and its
+// parameters in the order of their placeholders. It is the one place a
+// statement's conditions become SQL: the select of ToSQL, Update and Delete
+// all use it, so none of them can render Require differently.
+//
+// Without a required condition it is the flat chain the builder has always
+// written. With one, it is "r1 AND r2 AND (chain)": the chain's own AND and
+// OR stay inside the parentheses and cannot widen the required ones.
+func (qb *QueryBuilder) whereSQL() (string, []interface{}) {
+	if len(qb.whereConds) == 0 && len(qb.requiredConds) == 0 {
+		return "", nil
+	}
+
+	var b strings.Builder
+	var params []interface{}
+	b.WriteString(" WHERE ")
+	for i, cond := range qb.requiredConds {
+		if i > 0 {
+			b.WriteString(" AND ")
+		}
+		params = writeCondition(&b, cond, params)
+	}
+	if len(qb.whereConds) > 0 {
+		grouped := len(qb.requiredConds) > 0
+		if grouped {
+			b.WriteString(" AND (")
+		}
+		for i, cond := range qb.whereConds {
+			if i > 0 {
+				b.WriteString(" " + cond.logic + " ")
+			}
+			params = writeCondition(&b, cond, params)
+		}
+		if grouped {
+			b.WriteString(")")
+		}
+	}
+	return b.String(), params
+}
+
+// writeCondition writes one condition and appends its parameters.
+func writeCondition(b *strings.Builder, cond whereCondition, params []interface{}) []interface{} {
+	if cond.raw != "" {
+		b.WriteString(cond.raw)
+		return append(params, cond.params...)
+	}
+
+	switch cond.operator {
+	case "IS NULL", "IS NOT NULL":
+		fmt.Fprintf(b, "%s %s", cond.column, cond.operator)
+	case "IN", "BETWEEN":
+		fmt.Fprintf(b, "%s %s %s", cond.column, cond.operator, cond.value)
+		params = append(params, cond.params...)
+	default:
+		fmt.Fprintf(b, "%s %s ?", cond.column, cond.operator)
+		params = append(params, cond.value)
+	}
+	return params
 }
 
 // Get executes the query and returns the rows unscanned. Most callers want
@@ -921,34 +1015,9 @@ func (qb *QueryBuilder) Update(ctx context.Context, data map[string]interface{})
 
 	query := fmt.Sprintf("UPDATE %s SET %s", qb.table, strings.Join(setParts, ", "))
 
-	// Add WHERE conditions
-	if len(qb.whereConds) > 0 {
-		query += " WHERE "
-		for i, cond := range qb.whereConds {
-			if i > 0 {
-				query += fmt.Sprintf(" %s ", cond.logic)
-			}
-
-			if cond.raw != "" {
-				query += cond.raw
-				params = append(params, cond.params...)
-				continue
-			}
-
-			switch cond.operator {
-			case "IS NULL", "IS NOT NULL":
-				query += fmt.Sprintf("%s %s", cond.column, cond.operator)
-			case "IN", "BETWEEN":
-				query += fmt.Sprintf("%s %s %s", cond.column, cond.operator, cond.value)
-				if cond.params != nil {
-					params = append(params, cond.params...)
-				}
-			default:
-				query += fmt.Sprintf("%s %s ?", cond.column, cond.operator)
-				params = append(params, cond.value)
-			}
-		}
-	}
+	where, whereParams := qb.whereSQL()
+	query += where
+	params = append(params, whereParams...)
 
 	return qb.exec(ctx, qb.dialect.rebind(query), params...)
 }
@@ -965,34 +1034,9 @@ func (qb *QueryBuilder) Delete(ctx context.Context) (sql.Result, error) {
 	query := fmt.Sprintf("DELETE FROM %s", qb.table)
 	var params []interface{}
 
-	// Add WHERE conditions
-	if len(qb.whereConds) > 0 {
-		query += " WHERE "
-		for i, cond := range qb.whereConds {
-			if i > 0 {
-				query += fmt.Sprintf(" %s ", cond.logic)
-			}
-
-			if cond.raw != "" {
-				query += cond.raw
-				params = append(params, cond.params...)
-				continue
-			}
-
-			switch cond.operator {
-			case "IS NULL", "IS NOT NULL":
-				query += fmt.Sprintf("%s %s", cond.column, cond.operator)
-			case "IN", "BETWEEN":
-				query += fmt.Sprintf("%s %s %s", cond.column, cond.operator, cond.value)
-				if cond.params != nil {
-					params = append(params, cond.params...)
-				}
-			default:
-				query += fmt.Sprintf("%s %s ?", cond.column, cond.operator)
-				params = append(params, cond.value)
-			}
-		}
-	}
+	where, whereParams := qb.whereSQL()
+	query += where
+	params = append(params, whereParams...)
 
 	return qb.exec(ctx, qb.dialect.rebind(query), params...)
 }
@@ -1107,21 +1151,12 @@ func (qb *QueryBuilder) Chunk(ctx context.Context, size int, fn func(rows *sql.R
 
 	offset := 0
 	for {
-		// Create a copy of the query builder for this chunk
-		chunkQB := &QueryBuilder{
-			db:             qb.db,
-			rawDB:          qb.rawDB,
-			table:          qb.table,
-			selectCols:     qb.selectCols,
-			whereConds:     qb.whereConds,
-			orderBy:        qb.orderBy,
-			groupBy:        qb.groupBy,
-			having:         qb.having,
-			joins:          qb.joins,
-			limitCount:     size,
-			offsetCount:    offset,
-			includeTrashed: qb.includeTrashed,
-		}
+		// A copy of the whole builder for this chunk, so nothing it was
+		// given is dropped: a field-by-field copy here used to lose the
+		// dialect, and would have lost Require.
+		chunkQB := qb.clone()
+		chunkQB.limitCount = size
+		chunkQB.offsetCount = offset
 
 		rows, err := chunkQB.Get(ctx)
 		if err != nil {
@@ -1174,20 +1209,14 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 	var lastID interface{} = 0
 
 	for {
-		// Create a query for this chunk
-		chunkQB := &QueryBuilder{
-			db:             qb.db,
-			rawDB:          qb.rawDB,
-			table:          qb.table,
-			selectCols:     qb.selectCols,
-			whereConds:     append(qb.whereConds, whereCondition{column: column, operator: ">", value: lastID, logic: "AND"}),
-			orderBy:        []string{column + " ASC"},
-			groupBy:        qb.groupBy,
-			having:         qb.having,
-			joins:          qb.joins,
-			limitCount:     size,
-			includeTrashed: qb.includeTrashed,
-		}
+		// A query for this chunk. The id bound is required rather than
+		// one more Where, so an OrWhere in qb cannot step around it.
+		chunkQB := qb.clone()
+		chunkQB.requiredConds = append(chunkQB.requiredConds, whereCondition{column: column, operator: ">", value: lastID, logic: "AND"})
+		chunkQB.orderBy = []string{column + " ASC"}
+		chunkQB.orderByParams = nil
+		chunkQB.limitCount = size
+		chunkQB.offsetCount = 0
 
 		rows, err := chunkQB.Get(ctx)
 		if err != nil {

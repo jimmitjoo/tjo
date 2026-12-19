@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/database"
 	_ "modernc.org/sqlite"
@@ -38,18 +39,12 @@ func TestOrganizationFromContext(t *testing.T) {
 // against a real database. A mock that records the call proves the helper was
 // invoked, not that the rows are actually separated.
 func TestScopeToSeparatesTenantsInSQL(t *testing.T) {
-	run := func(t *testing.T, db *sql.DB, dialect database.Dialect) {
+	run := func(t *testing.T, db *sql.DB, dialect database.Dialect, name string) {
 		t.Helper()
 		ctx := context.Background()
 
 		db.Exec(`DROP TABLE IF EXISTS invoices`)
-		// SQLite gives INTEGER PRIMARY KEY an implicit rowid; PostgreSQL does
-		// not, so it needs an explicit sequence.
-		idType := "INTEGER PRIMARY KEY"
-		if dialect == database.DialectDollar {
-			idType = "SERIAL PRIMARY KEY"
-		}
-		if _, err := db.Exec(`CREATE TABLE invoices (id ` + idType + `, organization_id TEXT NOT NULL, amount INT NOT NULL)`); err != nil {
+		if _, err := db.Exec(`CREATE TABLE invoices (id ` + scopeIDType(name) + `, organization_id VARCHAR(50) NOT NULL, amount INT NOT NULL)`); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS invoices`) })
@@ -101,26 +96,106 @@ func TestScopeToSeparatesTenantsInSQL(t *testing.T) {
 		}
 	}
 
-	t.Run("sqlite", func(t *testing.T) {
-		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "scope.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		run(t, db, database.DialectQuestion)
-	})
+	scopeDatabases(t, run)
+}
 
-	t.Run("postgres", func(t *testing.T) {
-		dsn := os.Getenv("TJO_TEST_POSTGRES_DSN")
-		if dsn == "" {
-			t.Skip("TJO_TEST_POSTGRES_DSN is not set")
-		}
-		db, err := sql.Open("pgx", dsn)
-		if err != nil {
+// The scope is the tenancy boundary, so nothing chained after it may widen
+// it. An OrWhere used to: the builder joined its conditions flat, and
+// "organization_id = ? AND status = ? OR status = ?" is read as
+// "(organization_id = ? AND status = ?) OR status = ?", so org-a's query
+// returned org-b's unpaid invoices and org-a's delete and update reached
+// org-b's rows (#315).
+func TestScopeToSurvivesOrWhere(t *testing.T) {
+	scopeDatabases(t, func(t *testing.T, db *sql.DB, dialect database.Dialect, name string) {
+		db.Exec(`DROP TABLE IF EXISTS scope_invoices`)
+		if _, err := db.Exec(`CREATE TABLE scope_invoices (id ` + scopeIDType(name) + `, organization_id VARCHAR(50) NOT NULL, status VARCHAR(20) NOT NULL, note VARCHAR(20))`); err != nil {
 			t.Fatal(err)
 		}
-		defer db.Close()
-		run(t, db, database.DialectDollar)
+		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS scope_invoices`) })
+		seed := func(t *testing.T) {
+			t.Helper()
+			db.Exec(`DELETE FROM scope_invoices`)
+			for _, r := range [][2]string{{"org-a", "draft"}, {"org-a", "unpaid"}, {"org-b", "unpaid"}, {"org-b", "draft"}, {"org-b", "paid"}} {
+				if _, err := db.Exec(rebindFor(dialect, `INSERT INTO scope_invoices (organization_id, status) VALUES (?, ?)`), r[0], r[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		ctx := WithOrganization(context.Background(), "org-a")
+		scoped := func(t *testing.T) *database.QueryBuilder {
+			t.Helper()
+			qb, err := ScopeTo(ctx, database.NewQueryBuilder(db).WithDialect(dialect).Table("scope_invoices"), "organization_id")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return qb
+		}
+		orgB := func(t *testing.T, where string) int {
+			t.Helper()
+			var n int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM scope_invoices WHERE organization_id = 'org-b' AND ` + where).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		type invoice struct {
+			ID     int    `db:"id"`
+			Org    string `db:"organization_id"`
+			Status string `db:"status"`
+		}
+
+		t.Run("All", func(t *testing.T) {
+			seed(t)
+			rows, err := database.All[invoice](ctx, scoped(t).Where("status", "=", "draft").OrWhere("status", "=", "unpaid"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.Org != "org-a" {
+					t.Errorf("a query scoped to org-a returned invoice %d of %s", r.ID, r.Org)
+				}
+			}
+			if len(rows) != 2 {
+				t.Errorf("got %d of org-a's 2 invoices", len(rows))
+			}
+		})
+
+		t.Run("Count", func(t *testing.T) {
+			seed(t)
+			n, err := scoped(t).Where("status", "=", "draft").OrWhere("status", "=", "unpaid").OrWhere("status", "=", "paid").Count(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != 2 {
+				t.Errorf("a count scoped to org-a counted %d rows, want 2", n)
+			}
+		})
+
+		t.Run("Update", func(t *testing.T) {
+			seed(t)
+			if _, err := scoped(t).Where("status", "=", "draft").OrWhere("status", "=", "unpaid").
+				Update(ctx, map[string]interface{}{"note": "touched"}); err != nil {
+				t.Fatal(err)
+			}
+			if n := orgB(t, `note = 'touched'`); n != 0 {
+				t.Errorf("an update scoped to org-a changed %d of org-b's invoices", n)
+			}
+		})
+
+		t.Run("Delete", func(t *testing.T) {
+			seed(t)
+			if _, err := scoped(t).Where("status", "=", "draft").OrWhere("status", "=", "unpaid").Delete(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n := orgB(t, `1 = 1`); n != 3 {
+				t.Errorf("a delete scoped to org-a removed %d of org-b's 3 invoices", 3-n)
+			}
+			var left int
+			db.QueryRow(`SELECT COUNT(*) FROM scope_invoices WHERE organization_id = 'org-a'`).Scan(&left)
+			if left != 0 {
+				t.Errorf("the delete left %d of org-a's 2 invoices", left)
+			}
+		})
 	})
 }
 
@@ -159,4 +234,46 @@ func TestMustBelongRejectsNonMembers(t *testing.T) {
 	if _, err := MustBelong(context.Background(), store, "member"); !errors.Is(err, ErrNoActiveOrganization) {
 		t.Errorf("no active organization returned %v", err)
 	}
+}
+
+// scopeDatabases runs fn on SQLite and, when their DSNs are set, on
+// PostgreSQL, MySQL and MariaDB. Scoping is SQL the four parse alike, which is
+// exactly what has to be shown rather than assumed.
+func scopeDatabases(t *testing.T, fn func(t *testing.T, db *sql.DB, dialect database.Dialect, name string)) {
+	t.Helper()
+	for _, c := range []struct{ name, env, driver string }{
+		{"sqlite", "", "sqlite"},
+		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx"},
+		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql"},
+		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "scope.db")
+			if c.env != "" {
+				if dsn = os.Getenv(c.env); dsn == "" {
+					t.Skip(c.env + " is not set")
+				}
+			}
+			db, err := sql.Open(c.driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Ping(); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+			t.Cleanup(func() { db.Close() })
+			fn(t, db, database.DialectFor(c.name), c.name)
+		})
+	}
+}
+
+// scopeIDType is an auto-numbered primary key in each database's spelling.
+func scopeIDType(name string) string {
+	switch name {
+	case "postgres":
+		return "SERIAL PRIMARY KEY"
+	case "mysql", "mariadb":
+		return "INT AUTO_INCREMENT PRIMARY KEY"
+	}
+	return "INTEGER PRIMARY KEY"
 }
