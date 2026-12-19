@@ -4,82 +4,48 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/internal/testdb"
-	_ "modernc.org/sqlite"
 )
 
 // authDB is one of the databases the stores in this package run on.
 type authDB struct {
-	name    string
+	testdb.Engine
 	dialect Dialect
-	driver  string
-	dsn     string
 }
 
-// eachAuthDatabase runs fn on SQLite and, when their DSNs are set, on
-// PostgreSQL, MySQL and MariaDB. The stores' Migrate used to run on the
-// first two only, which is how three of them came to fail on MySQL, which
-// has no CREATE INDEX IF NOT EXISTS (#317).
-//
-// A server's run is in a database of its own, made by internal/testdb and
-// dropped when the run ends, so the tables are new and no other run on the
-// same server, or other package, can drop them meanwhile (#255).
+// eachAuthDatabase runs fn on every engine testdb.ForEach gives. The stores'
+// Migrate used to run on SQLite and PostgreSQL only, which is how three of
+// them came to fail on MySQL, which has no CREATE INDEX IF NOT EXISTS (#317).
 func eachAuthDatabase(t *testing.T, fn func(t *testing.T, d authDB)) {
 	t.Helper()
-	for _, c := range []struct {
-		name, env, driver string
-		dialect           Dialect
-	}{
-		{"sqlite", "", "sqlite", DialectSQLite},
-		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", DialectPostgres},
-		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", DialectMySQL},
-		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql", DialectMySQL},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			d := authDB{name: c.name, dialect: c.dialect, driver: c.driver}
-			if c.env != "" {
-				dsn := os.Getenv(c.env)
-				if dsn == "" {
-					t.Skip(c.env + " is not set")
-				}
-				d.dsn = testdb.Isolate(t, c.driver, dsn)
-			} else {
-				d.dsn = filepath.Join(t.TempDir(), "auth.db")
-			}
-			fn(t, d)
-		})
-	}
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		fn(t, authDB{e, authDialect(e.Kind)})
+	})
 }
 
-// open returns a connection pool to the database, closed when t ends. On
-// a server every call is a pool on the run's one database; on SQLite each
-// call is a database file of its own, and maxOpen, when above
-// zero, limits its pool: one writer is what SQLite wants and what the reset
-// store's transaction in Consume relies on for exclusivity.
+func authDialect(k testdb.Kind) Dialect {
+	switch k {
+	case testdb.KindPostgres:
+		return DialectPostgres
+	case testdb.KindMySQL:
+		return DialectMySQL
+	}
+	return DialectSQLite
+}
+
+// open returns a database of its own, closed and dropped when t ends. On
+// SQLite maxOpen, when above zero, limits its pool: one writer is what SQLite
+// wants and what the reset store's transaction in Consume relies on for
+// exclusivity.
 func (d authDB) open(t *testing.T, maxOpen int) *sql.DB {
 	t.Helper()
-	dsn := d.dsn
-	if d.name == "sqlite" {
-		dsn = filepath.Join(t.TempDir(), "store.db")
-	}
-	db, err := sql.Open(d.driver, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if d.name == "sqlite" && maxOpen > 0 {
+	db := d.Open(t)
+	if d.Kind == testdb.KindSQLite && maxOpen > 0 {
 		db.SetMaxOpenConns(maxOpen)
-	}
-	if err := db.Ping(); err != nil {
-		t.Fatalf("ping %s: %v", d.name, err)
 	}
 	return db
 }
@@ -124,10 +90,10 @@ func (d authDB) passkeys(t *testing.T) *SQLPasskeyStore {
 func (d authDB) hasIndex(t *testing.T, db *sql.DB, table, index string) bool {
 	t.Helper()
 	var query string
-	switch d.name {
-	case "postgres":
+	switch d.Kind {
+	case testdb.KindPostgres:
 		query = `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2`
-	case "mysql", "mariadb":
+	case testdb.KindMySQL:
 		query = `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`
 	default:
 		query = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name = ?`
@@ -211,23 +177,16 @@ func TestStoresMigrateConcurrently(t *testing.T) {
 	eachAuthDatabase(t, func(t *testing.T, d authDB) {
 		ctx := context.Background()
 		const starts = 4
+		// One database shared by every start, each with its own pool.
+		dsn := d.DSN(t)
 		dbs := make([]*sql.DB, starts)
 		for i := range dbs {
-			if d.name == "sqlite" {
-				// One file shared by every start, each with its own pool, and
-				// a busy timeout as an application on SQLite has.
-				if i == 0 {
-					d.dsn = filepath.Join(t.TempDir(), "concurrent.db") + "?_pragma=busy_timeout(5000)"
-				}
-				db, err := sql.Open("sqlite", d.dsn)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { db.Close() })
-				dbs[i] = db
-				continue
+			db, err := sql.Open(d.Driver, dsn)
+			if err != nil {
+				t.Fatal(err)
 			}
-			dbs[i] = d.open(t, 0)
+			t.Cleanup(func() { db.Close() })
+			dbs[i] = db
 		}
 		for round := 0; round < 3; round++ {
 			suffix := fmt.Sprintf("_c%d", round)
