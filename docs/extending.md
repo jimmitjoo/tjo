@@ -59,7 +59,10 @@ func (c *MyCache) Flush(ctx context.Context) error {
 
 **Usage:**
 ```go
-app := tjo.New()
+app := &tjo.Tjo{}
+if err := app.New(rootPath); err != nil {
+    return err
+}
 app.Data.Cache = &mycache.MyCache{}
 ```
 
@@ -101,7 +104,10 @@ func (s *MyStorage) Delete(ctx context.Context, items []string) error {
 
 **Usage:**
 ```go
-app := tjo.New()
+app := &tjo.Tjo{}
+if err := app.New(rootPath); err != nil {
+    return err
+}
 app.Data.Files.Register("mystorage", &mystorage.MyStorage{})
 
 // Access later
@@ -128,7 +134,10 @@ func (p *MyProvider) Send(to string, message string, unicode bool) error {
 
 **Usage:**
 ```go
-app := tjo.New()
+app := &tjo.Tjo{}
+if err := app.New(rootPath); err != nil {
+    return err
+}
 app.Background.SMS = &mysms.MyProvider{
     APIKey: os.Getenv("MY_SMS_API_KEY"),
 }
@@ -164,7 +173,10 @@ func (h *EmailHandler) Handle(ctx context.Context, job *jobs.Job) error {
 
 **Usage:**
 ```go
-app := tjo.New()
+app := &tjo.Tjo{}
+if err := app.New(rootPath); err != nil {
+    return err
+}
 app.Background.Jobs.RegisterHandler("send_email", &myjobs.EmailHandler{})
 
 // Or use a function:

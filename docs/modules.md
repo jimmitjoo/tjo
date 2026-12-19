@@ -44,7 +44,6 @@ import (
     "github.com/jimmitjoo/tjo/email"
     "github.com/jimmitjoo/tjo/websocket"
     "github.com/jimmitjoo/tjo/otel"
-    "github.com/jimmitjoo/tjo/llm"
 )
 
 func main() {
@@ -106,7 +105,9 @@ app.New(rootPath, sms.NewModule(
 // Send SMS
 if m := app.GetModule("sms"); m != nil {
     smsModule := m.(*sms.Module)
-    err := smsModule.Send("+46701234567", "Hello from Tjo!", false)
+    if err := smsModule.Send("+46701234567", "Hello from Tjo!", false); err != nil {
+        return err
+    }
 }
 ```
 
@@ -203,10 +204,13 @@ if m := app.GetModule("email"); m != nil {
 
 ### Email Templates
 
-Create templates in your email directory:
+When sending directly through `app.Background.Mail.Send` with `Template` set,
+the email module parses `<Templates>/<name>.html.tmpl` and
+`<Templates>/<name>.plain.tmpl` and executes the named `"body"` template:
 
 **email/welcome.html.tmpl:**
 ```html
+{{define "body"}}
 <!DOCTYPE html>
 <html>
 <body>
@@ -214,14 +218,20 @@ Create templates in your email directory:
     <p>Thanks for signing up.</p>
 </body>
 </html>
+{{end}}
 ```
 
 **email/welcome.plain.tmpl:**
 ```
-Welcome, {{.name}}!
+{{define "body"}}Welcome, {{.name}}!
 
-Thanks for signing up.
+Thanks for signing up.{{end}}
 ```
+
+Generated Tjo applications instead keep mail templates in `views/mail/`
+(`views/mail/<name>.html` and an optional `views/mail/<name>.txt`) and send
+them through `app.SendMail(ctx, msg)`, which renders the views into `msg.HTML`
+and `msg.Text` before handing the message to `app.Background.Mail.Send`.
 
 ---
 
@@ -240,8 +250,7 @@ app.New(rootPath, websocket.NewModule())
 // With options
 app.New(rootPath, websocket.NewModule(
     websocket.WithAllowedOrigins([]string{"https://example.com"}),
-    websocket.WithReadBufferSize(1024),
-    websocket.WithWriteBufferSize(1024),
+    websocket.WithBufferSizes(256, 256, 256),
     websocket.WithAuthenticateConnection(func(r *http.Request) (string, error) {
         token := r.Header.Get("Authorization")
         userID, err := validateToken(token)
@@ -268,6 +277,7 @@ if m := app.GetModule("websocket"); m != nil {
 // Get client count
 if m := app.GetModule("websocket"); m != nil {
     count := m.(*websocket.Module).GetClientCount()
+    log.Println("connected clients:", count)
 }
 ```
 
@@ -278,7 +288,7 @@ const ws = new WebSocket('wss://example.com/ws');
 
 ws.onopen = () => {
     // Join a room
-    ws.send(JSON.stringify({action: 'join', room: 'chat:123'}));
+    ws.send(JSON.stringify({type: 'join_room', data: 'chat:123'}));
 };
 
 ws.onmessage = (event) => {
@@ -288,13 +298,13 @@ ws.onmessage = (event) => {
 
 // Send message to room
 ws.send(JSON.stringify({
-    action: 'message',
+    type: 'room_message',
     room: 'chat:123',
     data: {text: 'Hello!'}
 }));
 
 // Leave room
-ws.send(JSON.stringify({action: 'leave', room: 'chat:123'}));
+ws.send(JSON.stringify({type: 'leave_room', data: 'chat:123'}));
 ```
 
 ---
@@ -383,7 +393,7 @@ func (h *Handler) ProcessOrder(w http.ResponseWriter, r *http.Request) {
 tracedDB := otel.WrapDB(db, "postgres", "mydb")
 
 // All queries are automatically traced
-rows, err := tracedDB.QueryContext(ctx, "SELECT * FROM users WHERE id = $1", userID)
+rows, err := tracedDB.Query(ctx, "SELECT * FROM users WHERE id = $1", userID)
 ```
 
 ### Local Development

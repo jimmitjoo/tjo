@@ -172,7 +172,7 @@ and report every finding in the first round, not only the blockers.
 |---|---|
 | `tjo.go`, `routes.go`, `middleware.go` | framework wiring |
 | `api/` | REST helpers, versioning, rate limiting |
-| `cache/`, `session/` | Redis and Badger backends |
+| `cache/`, `session/` | cache (Redis, SQL, Badger) and session (cookie, Redis, SQL) backends |
 | `cmd/tjo/` | the CLI, its templates, and the MCP server |
 | `core/` | minimal helpers usable without the framework |
 | `database/` | query builder, migrations, seeding |

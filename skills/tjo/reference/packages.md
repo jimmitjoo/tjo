@@ -10,7 +10,7 @@ Root module, importable individually.
 | `ops` | self-hosted dashboard: errors, slow requests, slow queries, queues, cron, health |
 | `jobs` | database-backed queue, workers, and durable checkpointed workflows |
 | `database` | query builder, migrations, seeding, health checks |
-| `session` | session stores: Redis, Badger, SQL |
+| `session` | session stores: cookie, Redis, SQL |
 | `cache` | Redis and Badger caches |
 | `sse` | server-sent events, and topic broadcast to subscribed streams |
 | `security` | throttling, security headers, validation, CSRF configuration |
