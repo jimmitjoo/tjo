@@ -364,19 +364,25 @@ major version is 0, breaking changes may land in a minor release.
   per-invocation key (`"cancel:"+intent.ID+":"+newID("cn")`, still reused across
   HTTP transport retries inside that call) and reconciles read-only on error so
   an intent already canceled by a lost earlier response succeeds idempotently.
-- **Shop: two refunds at once no longer send a refunded order to review
-  (#297)**: every payment event judges the order's refunds and then moves the
-  order. A call that judged while the refund was still pending at the
-  provider, or not yet asked for, read "not refunded in full" as "a refund
-  that had succeeded failed afterwards", and when another call had made the
-  order refunded in between, it moved the order to `needs_review` with
-  "12500 of 12500 SEK is refunded". Two admins, a double click on Refund, or
-  a webhook arriving during a refund could do it, with Stripe and with
-  Klarna. The order now goes to review only on a judgement made after it was
-  read as refunded, and only when a refund has failed or been cancelled at
-  the provider: a refund that is merely pending leaves it as it is, and the
-  event that settles that refund judges it again. A refund that succeeded
-  and failed afterwards still sends the order to review.
+- **Shop: an order's status no longer contradicts its refunds after two
+  payment events race (#297)**: every payment event judges the order's
+  refunds and then moves the order, and a judgement could be older than the
+  order it moved. A call that judged while the refund was still pending at
+  the provider, or not yet asked for, read "not refunded in full" as "a
+  refund that had succeeded failed afterwards", and when another call had
+  made the order refunded in between, it moved the order to `needs_review`
+  with "12500 of 12500 SEK is refunded". Two admins, a double click on
+  Refund, or a webhook arriving during a refund could do it, with Stripe and
+  with Klarna. The other way round, a judgement that saw a refund succeed
+  could move the order after that refund had failed: an order still paid
+  became refunded with its only refund failed, which nothing picked up
+  again, and an order the failure had sent to review went back to refunded.
+  The order now goes to review only on a judgement made after it was read
+  as refunded, and every move to refunded is followed by such a judgement,
+  so a refund that has failed sends the order to review whichever event
+  comes last. A refund that succeeded and failed afterwards still sends the
+  order to review, and an earlier refund that failed does not, once the
+  refunds that succeeded cover the payment.
 - **Admin audit trail at concurrent starts, again**: when several instances
   started at once, a `CREATE INDEX` on MySQL could lose a deadlock (1213) to
   another instance's DDL before that index was visible, and `Audit.Migrate`
