@@ -247,6 +247,9 @@ func registerTools(server *mcp.Server) {
 		Name:        "tjo_run_migrations",
 		Description: "Run pending database migrations",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args StepsArg) (*mcp.CallToolResult, any, error) {
+		if args.Steps < 0 {
+			return errorResult(fmt.Sprintf("invalid migration steps %d: must be a positive integer", args.Steps)), nil, nil
+		}
 		steps := ""
 		if args.Steps > 0 {
 			steps = fmt.Sprintf("%d", args.Steps)
@@ -262,6 +265,9 @@ func registerTools(server *mcp.Server) {
 		Name:        "tjo_rollback",
 		Description: "Rollback database migrations",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args StepsArg) (*mcp.CallToolResult, any, error) {
+		if args.Steps < 0 {
+			return errorResult(fmt.Sprintf("invalid migration steps %d: must be a positive integer", args.Steps)), nil, nil
+		}
 		steps := "1"
 		if args.Steps > 0 {
 			steps = fmt.Sprintf("%d", args.Steps)
@@ -350,8 +356,8 @@ func registerTools(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "tjo_routes_list",
-		Description: "List the HTTP routes this application registers, with method, pattern, handler and line number. " +
-			"Parses routes.go statically, so it works while the project does not compile.",
+		Description: "List the HTTP routes this application registers, with method, pattern, handler, file and line number. " +
+			"Parses routes*.go statically, so it works while the project does not compile.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args EmptyArgs) (*mcp.CallToolResult, any, error) {
 		root, err := os.Getwd()
 		if err != nil {
@@ -362,12 +368,12 @@ func registerTools(server *mcp.Server) {
 			return errorResult(err.Error()), nil, nil
 		}
 		if len(routes) == 0 {
-			return textResult("No routes registered in routes.go."), nil, nil
+			return textResult("No routes registered in routes*.go."), nil, nil
 		}
 
 		var b strings.Builder
 		for _, r := range routes {
-			fmt.Fprintf(&b, "%-7s %-30s %-28s routes.go:%d\n", r.Method, r.Pattern, r.Handler, r.Line)
+			fmt.Fprintf(&b, "%-7s %-30s %-28s %s:%d\n", r.Method, r.Pattern, r.Handler, r.File, r.Line)
 		}
 		return textResult(b.String()), nil, nil
 	})
