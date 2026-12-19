@@ -542,9 +542,11 @@ permissions](admin.md#field-permissions)).
 - **A product lists its variants**, each a link to its screen. An admin adds
   one from there: the new variant's form starts with the product, and the save
   comes back to it.
-- **Amounts are shown as money** in the shop's currency and locale (totals,
-  VAT, prices), through `admin.Field.Format`. The inputs still take minor
-  units (`12500` for 125,00 kr), as they are stored.
+- **Amounts are shown as money** in the shop's currency and locale (order
+  totals and VAT, variant prices), through `admin.Field.Format`. The inputs
+  still take minor units (`12500` for 125,00 kr), as they are stored. An
+  order's lines are not a registered resource, so their unit prices and
+  totals are shown in minor units.
 - Orders are read only in the panel and change through the Order actions
   page, which offers each role the actions it may take and checks them again
   when the form is posted.

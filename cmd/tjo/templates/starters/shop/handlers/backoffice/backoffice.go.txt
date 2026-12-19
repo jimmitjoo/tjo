@@ -124,7 +124,9 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 
 	// Amounts are minor units in the database and money on the screen, in
 	// the cells and the read-only fields: the inputs keep minor units, which
-	// is what they post back. An override takes Hidden, ReadOnly, Required
+	// is what they post back. An order's lines are a table the panel does
+	// not register (it would list every line of every order), so their
+	// amounts are shown in minor units. An override takes Hidden, ReadOnly, Required
 	// and Searchable as written, so each says all of them.
 	price := formatMinor(s)
 	panel.Register(
@@ -150,7 +152,7 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			Name:        "variants",
 			ListColumns: []string{"id", "sku", "name", "product_id", "price_minor", "active"},
 			FieldOverrides: map[string]admin.Field{
-				"price_minor": {Label: "Price in minor units incl VAT", Required: true, Format: price},
+				"price_minor": {Label: "Price incl VAT (entered in minor units)", Required: true, Format: price},
 			},
 		},
 		// Orders change only through the shop, which keeps their stock and

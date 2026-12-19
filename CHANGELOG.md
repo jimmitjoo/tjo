@@ -191,7 +191,8 @@ major version is 0, breaking changes may land in a minor release.
     customers, and shows the id to the warehouse;
   - a customer lists its orders, newest first;
   - a product lists its variants, with Add for the admins;
-  - totals, VAT and prices are shown as money.
+  - order totals, VAT and variant prices are shown as money (an order's
+    lines, an unregistered table, still show minor units).
 
   Existing shops copy the migration, `shop/customers.go`, the `PlaceOrder`
   step, `policies/customers.go` and the backoffice changes from a new shop
