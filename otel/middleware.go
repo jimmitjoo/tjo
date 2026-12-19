@@ -139,8 +139,13 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 // bare key (/confirm?<token>) is a value too. Spans used to carry the raw
 // query as http.query beside this sanitised URL (#273); nothing else in this
 // package may put r.URL.RawQuery or r.RequestURI on a span.
+//
+// The userinfo goes too. A server's r.URL is usually just a path, but a client
+// may send an absolute-form target (GET http://user:pass@host/ HTTP/1.1), and
+// net/http parses its password into r.URL.User.
 func sanitizeURL(r *http.Request) string {
 	u := *r.URL
+	u.User = nil
 	u.RawQuery = ""
 	u.ForceQuery = false
 	u.Fragment = ""

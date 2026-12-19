@@ -37,13 +37,17 @@ func TestSpansCarryNoQueryValues(t *testing.T) {
 		klarnaToken = "0123456789abcdef0123456789abcdef"
 		resetToken  = "resettokenresettokenresettoken42"
 		bareKey     = "barekeysecretbarekeysecretbare77"
+		password    = "userinfopasswordnottobeexported9"
 	)
 	requests := []*http.Request{
 		httptest.NewRequest(http.MethodPost, "/webhooks/klarna?token="+klarnaToken, strings.NewReader("{}")),
 		httptest.NewRequest(http.MethodGet, "/reset-password?email=a%40example.com&token="+resetToken+"#frag", nil),
 		httptest.NewRequest(http.MethodGet, "/reset-password?"+bareKey, nil),
+		// An absolute-form request target, which a client may send and the
+		// server parses with its userinfo: http.url is built from r.URL.
+		httptest.NewRequest(http.MethodGet, "http://admin:"+password+"@example.com/reset-password", nil),
 	}
-	secrets := []string{klarnaToken, resetToken, bareKey, "a@example.com", "a%40example.com"}
+	secrets := []string{klarnaToken, resetToken, bareKey, password, "a@example.com", "a%40example.com"}
 
 	for _, req := range requests {
 		app.HTTP.Router.ServeHTTP(httptest.NewRecorder(), req)
