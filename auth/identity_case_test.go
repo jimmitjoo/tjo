@@ -54,7 +54,6 @@ func TestMigrateMakesAnExistingIdentityTableCaseSensitive(t *testing.T) {
 		ctx := context.Background()
 		db := d.open(t, 0)
 		s := NewSQLIdentityStore(db, d.dialect)
-		fresh(t, db, s.table)
 		// The v0.22 table, as Migrate made it.
 		if _, err := db.Exec(`CREATE TABLE ` + s.table + ` (
 			provider       VARCHAR(64) NOT NULL,
