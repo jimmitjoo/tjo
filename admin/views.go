@@ -381,11 +381,7 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 			// the related row's label, when the person may read it.
 			in.Display = formatted(field, in.Value)
 			if field.Relation != nil && in.Value != nil {
-				label, err := p.labelOf(ctx, field.Relation, in.Value)
-				if err != nil {
-					return out, err
-				}
-				if label != "" {
+				if label := p.labelOf(ctx, field.Relation, in.Value); label != "" {
 					in.Display = label
 				}
 			}
@@ -407,11 +403,7 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 				in.Field.Kind = KindText
 				in.Field.Relation = nil
 				if in.Value != nil {
-					label, err := p.labelOf(ctx, field.Relation, in.Value)
-					if err != nil {
-						return out, err
-					}
-					if label != "" {
+					if label := p.labelOf(ctx, field.Relation, in.Value); label != "" {
 						in.Current = out.T("admin.current_label", "label", label)
 					}
 				}
@@ -521,13 +513,15 @@ func (e Entry) Summary() string {
 }
 
 // labelOf is the label of one related key, or "" where the person may not
-// read it.
-func (p *Panel) labelOf(ctx Context, rel *BelongsTo, key any) (string, error) {
+// read it, or where the key is not one the column can hold: a key typed into
+// a create form's URL ("abc" for an integer is an error on PostgreSQL) is no
+// reason for the form to fail, and the label beside it is only a help.
+func (p *Panel) labelOf(ctx Context, rel *BelongsTo, key any) string {
 	labels, err := p.labels(ctx, rel, []any{key})
 	if err != nil {
-		return "", err
+		return ""
 	}
-	return labels[display(key)], nil
+	return labels[display(key)]
 }
 
 // withReturn makes the form go back to target, the record a return

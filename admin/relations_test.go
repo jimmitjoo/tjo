@@ -113,6 +113,12 @@ func TestBelongsToOverTheLimitRendersAKeyInput(t *testing.T) {
 			t.Errorf("a key that does not exist = %d, want 422", out.Code)
 		}
 
+		// A key in a create form's URL that the column cannot hold is a form
+		// without a label beside it, not an error.
+		if res := get(t, h, "/r/articles/new?author_id=abc"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `name="author_id" value="abc"`) {
+			t.Errorf("a prefilled key the column cannot hold = %d", res.Code)
+		}
+
 		noLabel := build(2, AuthorizerFunc(func(ctx Context, q Query) error {
 			if q.Resource == "authors" && q.Field == "name" {
 				return ErrForbidden
