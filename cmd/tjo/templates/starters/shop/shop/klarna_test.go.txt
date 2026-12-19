@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -382,6 +381,26 @@ func TestKlarnaARefusedRefundCanBeTriedAgain(t *testing.T) {
 	}
 }
 
+// refundHeld is a click on Refund for o whose refund Klarna holds (see
+// holdRefund).
+func (c *klarnaCheckout) refundHeld(t *testing.T, o *shop.Order) func() error {
+	t.Helper()
+	return holdRefund(t, func(gate, entered chan struct{}) {
+		c.k.set(func(f *klarnaFake) { f.refundGate, f.refundEntered = gate, entered })
+	}, func() error { return c.s.RefundOrder(context.Background(), o.PublicID) })
+}
+
+// paid is an order paid with Klarna.
+func (c *klarnaCheckout) paid(t *testing.T) *shop.Order {
+	t.Helper()
+	o := c.started(t)
+	if _, err := c.s.ConfirmPayment(context.Background(), o.PublicID, c.authorize(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	return o
+}
+
 // #297 on Klarna: a call that judged the payment's refunds before another
 // call settled them does not send the refunded order to review (see
 // TestStripeARefundSettledWhileAnotherCallJudgedIsNotReviewed).
@@ -393,14 +412,9 @@ func TestKlarnaARefundSettledWhileAnotherCallJudgedIsNotReviewed(t *testing.T) {
 		{
 			name: "a refund under way",
 			setup: func(t *testing.T, c *klarnaCheckout, o *shop.Order) func() {
-				gate, entered := make(chan struct{}), make(chan struct{})
-				c.k.set(func(f *klarnaFake) { f.refundGate, f.refundEntered = gate, entered })
-				done := make(chan error)
-				go func() { done <- c.s.RefundOrder(context.Background(), o.PublicID) }()
-				<-entered
+				release := c.refundHeld(t, o)
 				return func() {
-					close(gate)
-					if err := <-done; err != nil {
+					if err := release(); err != nil {
 						t.Errorf("the first click: %v", err)
 					}
 				}
@@ -420,23 +434,12 @@ func TestKlarnaARefundSettledWhileAnotherCallJudgedIsNotReviewed(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newKlarnaCheckout(t)
-			ctx := context.Background()
-			o := c.started(t)
-			if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil {
+			o := c.paid(t)
+			judged := inTheWindow(c.s, tc.setup(t, c, o))
+			if err := c.s.ApplyIntent(context.Background(), c.intent(t, o)); err != nil {
 				t.Fatal(err)
 			}
-			c.wantStatus(t, o, shop.OrderPaid)
-			between := tc.setup(t, c, o)
-			var judged atomic.Bool
-			shop.SetRefundsJudged(c.s, func() {
-				if judged.CompareAndSwap(false, true) {
-					between()
-				}
-			})
-			if err := c.s.ApplyIntent(ctx, c.intent(t, o)); err != nil {
-				t.Fatal(err)
-			}
-			if !judged.Load() {
+			if !judged() {
 				t.Fatal("ApplyIntent never judged the refunds")
 			}
 			c.wantStatus(t, o, shop.OrderRefunded)
@@ -445,6 +448,32 @@ func TestKlarnaARefundSettledWhileAnotherCallJudgedIsNotReviewed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A refund Klarna refused does not send the order to review once the next
+// one refunds it, even when a call judges while that one is under way.
+func TestKlarnaARefusedRefundThenARacedRetryIsRefunded(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	c.k.set(func(f *klarnaFake) { f.refundRefuse = 1 })
+	if err := c.s.RefundOrder(ctx, o.PublicID); err == nil {
+		t.Fatal("a refused refund reported success")
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
+	release := c.refundHeld(t, o)
+	judged := inTheWindow(c.s, func() {
+		if err := release(); err != nil {
+			t.Errorf("refunding again: %v", err)
+		}
+	})
+	if err := c.s.ApplyIntent(ctx, c.intent(t, o)); err != nil {
+		t.Fatal(err)
+	}
+	if !judged() {
+		t.Fatal("ApplyIntent never judged the refunds")
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
 }
 
 // Paid means captured: the shop places the Klarna order without auto
