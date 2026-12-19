@@ -242,6 +242,38 @@ func TestTheRedirectPreservesTheMethod(t *testing.T) {
 	}
 }
 
+// Regression (#343): with automatic certificates (Hosts set), the plain-HTTP
+// listener must still answer non-challenge GET and POST requests with 308
+// instead of autocert's default 302/400 fallback, while keeping ACME HTTP-01
+// challenges unredirected.
+func TestAutomaticCertificatesRedirectWith308(t *testing.T) {
+	_, challenge, err := (&TLSConfig{Hosts: []string{"example.com"}, CacheDir: t.TempDir()}).tlsConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := redirectHandler(challenge)
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(method, "http://example.com/pay?id=1", nil))
+			if rec.Code != http.StatusPermanentRedirect {
+				t.Errorf("%s: status = %d, want 308 (body %q)", method, rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Location"); got != "https://example.com/pay?id=1" {
+				t.Errorf("%s: Location = %q, want %q", method, got, "https://example.com/pay?id=1")
+			}
+		})
+	}
+
+	// The ACME challenge path must still go to autocert rather than redirecting.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com/.well-known/acme-challenge/token", nil))
+	if rec.Code >= 300 && rec.Code < 400 {
+		t.Fatalf("ACME challenge path was redirected (%d to %q)", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
 // Configurations that cannot work have to fail at start-up, where somebody is
 // watching, rather than at the first handshake.
 func TestUnusableTLSConfigurationsAreRefused(t *testing.T) {
