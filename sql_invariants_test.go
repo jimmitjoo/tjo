@@ -132,7 +132,7 @@ func mentionsMySQL(exprs []ast.Expr) bool {
 		ast.Inspect(e, func(n ast.Node) bool {
 			switch v := n.(type) {
 			case *ast.BasicLit:
-				if s, err := strconv.Unquote(v.Value); err == nil && (s == "mysql" || s == "mariadb") {
+				if s, err := strconv.Unquote(v.Value); err == nil && s == "mysql" {
 					found = true
 				}
 			case *ast.Ident:
