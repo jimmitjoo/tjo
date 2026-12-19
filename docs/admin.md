@@ -864,6 +864,113 @@ Actor: func(ctx admin.Context) string {
 },
 ```
 
+## Dashboard metrics
+
+The panel's front page can start with cards, each one figure: the orders
+placed today, the revenue of the month, what waits for someone.
+
+```go
+panel.AddMetric(admin.Metric{
+    Name:     "awaiting_fulfilment",
+    Label:    "Awaiting fulfilment",
+    Resource: "orders",
+    Fields:   []string{"status"},
+    Link:     "r/orders?f_status=paid",
+    Value: func(ctx context.Context) (string, error) {
+        n, err := db.Table("orders").Where("status", "=", "paid").Count(ctx)
+        return strconv.FormatInt(n, 10), err
+    },
+})
+```
+
+`Value` returns the figure as it is shown, formatted by the application
+(`"12"`, `"1 234,00 kr"`): the panel does not know a count from an amount.
+A catalogue translates the label under `admin.metric.<name>`.
+
+### Who sees a card
+
+A card is shown to whoever may take its `Action` (default `ActionList`) on
+its `Resource`, with no record, and may read each column in `Fields`, the
+same field permission the list asks. Anybody else sees nothing of it, not an
+empty card, and its `Value` is not called for them. `Resource` is required:
+a figure about the orders is the orders' data. Name in `Fields` the columns
+the figure is made of: a sum of the totals is the totals, and somebody who
+may not read a total may not read their sum.
+
+For a figure only some may see, give the card an action of its own and grant
+it to them:
+
+```go
+admin.Metric{Name: "revenue", Resource: "orders", Action: "revenue", ...}
+```
+
+`RoleAuthorizer` refuses an action its map does not have, so add it there;
+a policy gets it as the ability `"revenue"`. An `AuthorizerFunc` that
+refuses some actions and allows the rest grants it, so refuse it there by
+name.
+
+### The cache, and what a Value may not do
+
+**A `Value` must not depend on who is asking.** Requests that come while a
+card is being computed share that one call, and with `CacheFor` the value is
+kept by `Name` and given to every request until it runs out, whoever sent
+it. Who sees the card is asked on every request, the cached ones too: the
+cache keeps values, not decisions. A figure that is different for each
+person ("my open tickets") belongs on a [custom page](#custom-pages).
+
+The `ctx` a `Value` gets is not the request's, for the same reason: the
+first request going away does not cancel the call the others wait on. It
+ends after `Timeout`. It carries the values of the request that started the
+call (a trace id, say), which for every other request is somebody else's:
+never read who is asking from it. Only successes are kept: a failure is asked again on
+the next visit. The cache is measured on the panel's clock.
+
+### Slow and failing cards
+
+Each card is computed in a goroutine of its own, under its own `Timeout`
+(default 2 seconds). The page waits for the slowest, so at most the longest
+`Timeout`, and returns sooner if the request goes away. A card whose
+`Value` returns an error, panics, or has not answered in time shows
+"Unavailable" (`admin.metric_unavailable`), and the reason is logged with
+`slog.Error`, with the card's name: an error's text is never on the page,
+where it would tell whoever reads it the schema. The other cards are not
+affected.
+
+A `Value` that ignores its context cannot be stopped. The page does not wait
+for it past its `Timeout`, and it is not called again until it returns: its
+card is unavailable meanwhile (and logged as such), so a query that hangs is
+one goroutine, not one for every visit.
+
+### Links
+
+`Link` is `"r/<resource>"`, with the list's query if it has one, or
+`"p/<page>"`. The panel builds the URL again under its mount from the
+resource or page it names, so a card cannot lead out of the panel; anything
+else (`https://`, `//`, `/r/...`, a path below the resource, a fragment) is
+an error from `Err`. So is a list query the list would not honour: a
+parameter it does not read, a filter the resource does not have, a bound on
+a filter that is not a range, a value the filter drops (`f_status=nope`), a
+sort by a column it does not list. A card that says 4 and links to a list of
+40 is worse than no link.
+
+The link is shown only to whoever may follow it: list the resource, use each
+filter in it and read the sort column (a filter somebody may not use is
+dropped from their list, which would then not be what the card counts), or
+open the page. The card is still shown without it.
+
+### What `Err` reports
+
+`AddMetric` checks a card on its own: a name of `a-z`, `0-9` and `_`, two
+cards of one name, no `Resource`, no `Value`, a negative `Timeout` or
+`CacheFor`, and a `Link` that is not one. What it names is checked by `Err`,
+so a card may be added before its resource or page is registered: a
+resource the panel does not have, a column in `Fields` it does not show, and
+the link's resource, page and filters. A panel with any of them does not
+serve.
+
+The cards are laid out by the `.metrics` grid in the panel's stylesheet,
+with nothing inline, so the dashboard keeps to the production CSP.
+
 ## Custom pages
 
 Half the value of an admin panel is that it becomes where internal tooling

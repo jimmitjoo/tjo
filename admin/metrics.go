@@ -69,7 +69,9 @@ type Metric struct {
 	// Value computes the figure, as it is shown: formatted by the
 	// application ("12", "1 234,00 kr"). ctx ends after Timeout, and is
 	// not the request's: requests share the call, and the first of them
-	// going away does not cancel it for the rest.
+	// going away does not cancel it for the rest. It carries the values
+	// of the request that started the call (a trace id), which for every
+	// other request is somebody else's: never read who is asking from it.
 	//
 	// An error, a panic or no answer within Timeout shows the card as
 	// unavailable, and is logged with slog.Error; the error's text is

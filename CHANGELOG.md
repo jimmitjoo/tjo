@@ -310,6 +310,32 @@ major version is 0, breaking changes may land in a minor release.
   a hand-made filter on either is ignored. Only the admins export (orders,
   products, variants, customers), in minor units, an order's customer with
   its address beside it; support and the warehouse get no button and a 403.
+- **Admin dashboard metrics (#172)**: `Panel.AddMetric(admin.Metric{...})`
+  puts cards on the dashboard, each a figure its `Value` returns formatted.
+  A card is shown to whoever may take its `Action` (default `ActionList`) on
+  its `Resource` (required) and read each column in `Fields`, asked on every
+  request; anybody else gets nothing of it, and its `Value` is not called.
+  Each card runs in its own goroutine under its own `Timeout` (default 2s,
+  `DefaultMetricTimeout`); the page waits for the slowest and returns when
+  the request goes away. An error, a panic or no answer shows "Unavailable"
+  (`admin.metric_unavailable`) and is logged with `slog.Error`, never on the
+  page. Requests at once share one call, `CacheFor` keeps a success by name
+  (failures are not kept), and a `Value` that ignores its context is not
+  called again until it returns. A `Value` must not depend on who asks: the
+  value is shared, the permission check is not. `Link` is `r/<resource>`
+  with the list's query or `p/<page>`, rebuilt under the mount, shown only
+  to whoever may follow it; `Err` refuses any other link, and a list link
+  whose filters or values the list would not honour. Labels translate under
+  `admin.metric.<name>`. The `.metrics` grid is in the panel's stylesheet.
+- **Shop starter dashboard (#172)**: the panel's front page shows orders
+  placed today, revenue over today and the 29 days before (the `paid` and
+  `fulfilled` orders in the shop's currency, as money; refunded, in review,
+  pending and cancelled orders are left out; kept for a minute), orders
+  awaiting fulfilment and in review (each linking to the orders list
+  filtered by that status), and customers. The days are the panel's
+  `Location` (UTC), the days the orders' date filter means. Every role sees
+  the order cards; the warehouse, which has no customers, gets no customers
+  card. Tested on SQLite, PostgreSQL, MySQL and MariaDB.
 
 ### Changed
 
