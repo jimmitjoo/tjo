@@ -134,7 +134,10 @@ major version is 0, breaking changes may land in a minor release.
 - **`database.QueryBuilder.InsertGetKey` (#172)**: `InsertGetKey(ctx, key,
   data)` is `InsertGetID` for an integer key with another name (`RETURNING
   <key>` on PostgreSQL, `LastInsertId` elsewhere). `InsertGetID` is
-  `InsertGetKey(ctx, "id", data)`.
+  `InsertGetKey(ctx, "id", data)`. `InsertReturning(ctx, column, dest,
+  data)` reads any column of the row as written with `RETURNING`
+  (PostgreSQL, SQLite 3.35+, MariaDB 10.5+), for a key a default or a
+  trigger gave it, which `LastInsertId` does not report.
 - **A `Field` hook in `tjo make policy` (#172)**: the generated policy's `Can`
   asks `Field(ctx, actor, ability, field, subject)` first when the question is
   about one column (`authz.FieldFrom(ctx)`), and `Field` allows every column
@@ -185,7 +188,11 @@ major version is 0, breaking changes may land in a minor release.
   the column on every row. Structs the model embeds without a `db` tag are
   read as their fields, as Go promotes them, in the panel's columns and in
   the typed record (an embedded struct's fields used to be no columns at
-  all, or its name one).
+  all, or its name one). Every field a column maps to is filled, the
+  shadowed and the ambiguous ones too, and `hidden`, `readonly` and
+  `nosearch` on the embedded field's tag reach all of its fields. An
+  embedded `sql.Scanner`, or an embedded struct with a `db` tag, is one
+  column.
 - **Admin: has-many blocks and belongs-to labels follow the related resource
   (#172)**: when a registered resource matches the related table, its
   `ActionList`, its per-row `ActionView` and its column permissions decide
@@ -222,13 +229,18 @@ major version is 0, breaking changes may land in a minor release.
   ANDed with them now. It was also case-sensitive on PostgreSQL only (E20).
 - **Admin audit on PostgreSQL recorded creates with an empty record id
   (#172)**: the id came from `sql.Result.LastInsertId`, which pgx does not
-  implement, so `Audit.For` never found a created record's entry (E7). An
-  integer key the database generates now comes back from `InsertGetKey`,
-  whatever it is named.
+  implement, so `Audit.For` never found a created record's entry (E7). The
+  key now comes back with `RETURNING` on PostgreSQL and SQLite, as written
+  and whatever it is named. SQLite also recorded the rowid for a key that is
+  not an `INTEGER PRIMARY KEY` (a default), and MySQL and MariaDB recorded 0
+  for a key without `AUTO_INCREMENT`; there the key is now unknown and
+  recorded empty, never as a value the row does not have.
 - **Admin list on PostgreSQL answered 500 to odd query values (#172)**: a NUL
   byte or invalid UTF-8 in `?q=` or `?f_<column>=`, or a filter value its
-  column cannot be compared with (`?f_views=abc`), is now dropped like a
-  filter on an unknown column, on every database.
+  column cannot be compared with (`?f_views=abc`, `?f_rating=1_0`,
+  `?f_published=maybe`), is now dropped like a filter on an unknown column,
+  on every database. Number, boolean and time filters are bound as numbers,
+  booleans and times (as text on SQLite, for times), not as the text typed.
 - **The admin package's tests run on MySQL and MariaDB (#172)** as well as
   SQLite and PostgreSQL, with `TJO_TEST_MYSQL_DSN` and `TJO_TEST_MARIADB_DSN`.
 - **Admin panel and ops dashboard under the production CSP (#253)**: with
@@ -358,6 +370,15 @@ major version is 0, breaking changes may land in a minor release.
   "an editor may delete an article unless it is published" let the editor
   delete the published one through the panel. The policy is now given the
   record as its type, and a record of another type is refused.
+- **Admin: embedded structs are columns now, so check embedded models
+  (#172)**: a struct a model embeds without a `db` tag used to give the panel
+  no columns (an unexported one) or one named after it (an exported one), and
+  the typed record a policy was given had its fields zero. Its fields are now
+  columns, shown to anyone the authorizer lets read the resource, so an
+  existing model can gain columns on upgrade. Before upgrading, check models
+  that embed structs: put `admin:"hidden"` on the embedded field to keep its
+  fields off every screen (they still fill the typed record), or `db:"-"` to
+  keep them out of the panel entirely.
 - **Shop starter showed order secrets in the admin panel (#172)**: the order
   screen rendered `checkout_key`, `payment_intent_id`, `receipt_claim` and
   `payment_token`, and `checkout_key` was searchable. They are

@@ -173,10 +173,34 @@ resource, with the column and the two types and never the value. Until this
 release `PolicyFor` judged the zero value of the type instead, and a rule such
 as "not if it is published" allowed the published one.
 
-A struct the model embeds without a `db` tag is read as its fields, as Go
-promotes them: they are the panel's columns and they are filled in the typed
-record. An embedded `*struct` the panel cannot allocate (an unexported one)
-is a row that cannot fill the model, not a record with those fields zero.
+### Embedded structs
+
+A struct the model embeds without a `db` tag, exported or not, is read as its
+fields, as Go promotes them: they are the panel's columns and they are filled
+in the typed record.
+
+- A column is one column however many fields map to it. Its label, kind and
+  tags come from the field Go promotes (the shallowest), and **every** field
+  mapped to it is filled: the shallower one that shadows a deeper one, the
+  deeper one, and two at the same depth that Go will not choose between. A
+  policy can read any of them (`m.Base.OwnerID` as well as `m.OwnerID`), and
+  a zero one would be an empty owner.
+- `hidden`, `readonly` and `nosearch` on the embedded field's own `admin` tag
+  reach every field of the struct, and a field's own `show` does not undo
+  them. So does any of them on another field mapped to the same column.
+  Other tags (`label`, `choices`, a widget) describe one field and stay on
+  it.
+- An embedded `sql.Scanner` (such as `sql.NullString`) and an embedded struct
+  with a `db` tag are one column each, read by their own `Scan`.
+- An embedded `*struct` the panel cannot allocate (an unexported one) is a
+  row that cannot fill the model, not a record with those fields zero.
+- `db:"-"` on the embedded field keeps its fields off the panel; `admin:"hidden"`
+  keeps them off every screen while still filling the typed record.
+
+Until this release an embedded struct contributed no columns (or, exported,
+one named after the struct), so **an existing model with an embedded struct
+gains its fields as columns on upgrade**, shown to anyone the authorizer lets
+read the resource. Check embedded models before upgrading.
 
 A policy registered for `map[string]any`, which is what `PolicyAuthorizer`
 passed before, is given `Resource.Row`.
@@ -199,12 +223,20 @@ column filters match one column. Both are
   too: `a` finds `å`, `o` finds `ö`. PostgreSQL and SQLite do not;
 - a search with no searchable column this person may read matches nothing.
 
-Number, boolean, select and belongs-to filters match the value exactly.
+Number, boolean, time, select and belongs-to filters match the value exactly,
+bound as what the column holds: an integer, a plain decimal (digits, a point,
+an exponent), `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`), a time.
+On SQLite a time filter is compared as the text typed, since SQLite keeps a
+time as the text it was written as.
 
 A search or filter value no column can hold (a NUL byte, invalid UTF-8) is
 dropped, and so is a filter value its column cannot be compared with (`abc`
-for a number or a time), like a filter on a column the resource does not
-have. PostgreSQL refuses each of them, and a hand-edited URL was a 500.
+or `1.5` for an integer, `1_0`, `0x1p2` or `NaN` for a decimal, `maybe` for a
+boolean, `yesterday` for a time), like a filter on a column the resource does
+not have: the list is the unfiltered one. PostgreSQL refuses each of them, and
+a hand-edited URL was a 500. One is left: an integer that fits 64 bits and not
+the column (`3000000000` for an `INT` on PostgreSQL) is still an error there,
+because the panel does not know the column's width.
 
 ## Configuring a resource
 
