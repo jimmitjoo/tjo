@@ -42,6 +42,7 @@ Describe the tests you ran to verify your changes:
 - [ ] I have updated documentation as needed
 - [ ] My commits have clear, descriptive messages
 - [ ] I have rebased on the latest `main` branch
+- [ ] If AI tools helped, I have named them below, and I have built and run the tests myself
 
 ## Screenshots (if applicable)
 
@@ -49,4 +50,4 @@ Add screenshots to help explain your changes.
 
 ## Additional Notes
 
-Any additional information that reviewers should know.
+Any additional information that reviewers should know. If AI tools helped write this PR, name them here.
