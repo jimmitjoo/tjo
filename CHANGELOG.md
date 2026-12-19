@@ -237,8 +237,10 @@ major version is 0, breaking changes may land in a minor release.
   provider and, with receipts on, where the receipt is (`none`, `sending`,
   `sent`, `unknown`). `shop.IssueRefund` is `RefundOrder` saying whether this
   call made the refund (also after a click that claimed an attempt and
-  stopped before asking for it), so of clicks at once one is told it is done and the
-  others that it is under way, and the history has one `ok` for one refund.
+  stopped before asking for it): only the click that claimed an attempt asks
+  the provider under its key, so of clicks at once one is told it is done
+  and the others that it is under way, and the history has one `ok` for one
+  refund.
   `shop.RecentOrders`, which only the old page used, is removed. **The Order
   actions page (`/admin/p/order-actions`) is removed**, with its policy
   (`policies.OrderActions`): existing shops that copy the new backoffice drop

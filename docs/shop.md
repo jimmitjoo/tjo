@@ -410,6 +410,10 @@ is still paid and can be refunded again; a refund that fails after it had
 succeeded moves a `refunded` order to `needs_review`, with the reason, and it
 can be refunded again from there: the next click claims a new attempt, with
 a new key, by a compare and set, so concurrent clicks still make one refund.
+Only the click that claimed an attempt asks the provider under its key: a
+click that lost the claim to another asks nothing. A click that claimed an
+attempt and stopped before asking (its request cancelled, a restart) leaves
+an attempt with no refund under it, and the next click claims the one after.
 `IssueRefund` is `RefundOrder` that also says whether this call made the
 refund: of clicks at once one did, and the panel tells the others "A refund
 for this order is already under way, or done." (422), so the history has one

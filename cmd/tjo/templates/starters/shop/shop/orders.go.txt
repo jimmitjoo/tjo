@@ -903,7 +903,9 @@ func (s *Shop) RefundOrder(ctx context.Context, pid string) error {
 // made is true for the call that claimed the refund attempt it was made
 // with, and false when it found one under way or done, made by another
 // click at the same time, an earlier one, or in the provider's dashboard.
-// Of clicks at once, one made it; the admin panel tells the others so.
+// Only the call that claimed an attempt asks the provider under its key; a
+// call that lost the claim asks nothing. Of clicks at once, one made it; the
+// admin panel tells the others so.
 func (s *Shop) IssueRefund(ctx context.Context, pid string) (made bool, err error) {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
@@ -919,51 +921,58 @@ func (s *Shop) IssueRefund(ctx context.Context, pid string) (made bool, err erro
 	if s.Payments == nil || o.PaymentIntentID == "" {
 		return false, ErrOrderState
 	}
-	// Claim an attempt when there is none, and when the current one has no
-	// refund under its key: a click that claimed it stopped before asking
-	// for the refund (its request cancelled, the database gone, a restart),
-	// and the click that makes the refund now is the one that made it.
-	// Concurrent clicks still compare and set, so one of them claims.
-	claim := o.RefundAttempt == 0
-	if !claim {
-		asked, err := s.attemptRefunded(ctx, o)
-		if err != nil {
-			return false, err
-		}
-		claim = !asked
+	// The current attempt's refund, under way or done, is finished, not
+	// made again: the Manager asks the provider again with its key when the
+	// provider never answered, and otherwise returns it. A click that only
+	// finishes a refund did not make it. When it was refused or has failed,
+	// the attempt is over and the next is claimed.
+	asked, err := s.attemptRefunded(ctx, o)
+	if err != nil {
+		return false, err
 	}
-	if claim {
-		if o, made, err = s.claimRefundAttempt(ctx, o); err != nil {
-			return false, err
+	if asked {
+		_, err = s.refund(ctx, o)
+		if !errors.Is(err, payments.ErrRefundFailed) {
+			if errors.Is(err, payments.ErrRefundExceedsCaptured) {
+				err = nil
+			}
+			if err != nil {
+				return false, err
+			}
+			return false, s.applyRefund(ctx, o)
 		}
+	}
+
+	// No attempt yet, one whose refund the provider refused or failed, or
+	// one a click claimed and left before asking for its refund (its
+	// request cancelled, the database gone, a restart): claim the next. The
+	// click that claims an attempt is the only one that asks for a refund
+	// under its key, and the only one that says it made it; a click that
+	// lost the claim to another asks the provider nothing.
+	o, made, err = s.claimRefundAttempt(ctx, o)
+	if err != nil || !made {
+		return false, err
 	}
 	_, err = s.refund(ctx, o)
-	if errors.Is(err, payments.ErrRefundFailed) {
-		// This attempt's refund was refused or failed: it is over, and
-		// asking with its key again only repeats that. Start the next.
-		if o, made, err = s.claimRefundAttempt(ctx, o); err != nil {
-			return false, err
-		}
-		_, err = s.refund(ctx, o)
-	}
 	if errors.Is(err, payments.ErrRefundExceedsCaptured) {
-		// Nothing is left to refund: a refund made at the same time, by
-		// another click or in the provider's dashboard, holds the rest.
-		// When it is this attempt's (another click reached the provider
-		// with its key first), the click that claimed the attempt made it.
-		err = nil
-		if made {
-			made, err = s.attemptRefunded(ctx, o)
-		}
+		// Nothing is left to refund: a refund under another key holds it,
+		// made at the same time by a click that claimed the next attempt
+		// after this one, or in the provider's dashboard. Not this one's.
+		made, err = false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	return made, s.applyRefund(ctx, o)
+}
+
+// applyRefund moves the order as its payment now stands.
+func (s *Shop) applyRefund(ctx context.Context, o *Order) error {
 	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
 	if err != nil {
-		return made, err
+		return err
 	}
-	return made, s.ApplyIntent(ctx, in)
+	return s.ApplyIntent(ctx, in)
 }
 
 func (s *Shop) refund(ctx context.Context, o *Order) (*payments.Refund, error) {
@@ -977,6 +986,9 @@ func (s *Shop) refund(ctx context.Context, o *Order) (*payments.Refund, error) {
 // refund attempt's key: the Manager stores the refund before it asks the
 // provider, so a refund under way is found too.
 func (s *Shop) attemptRefunded(ctx context.Context, o *Order) (bool, error) {
+	if o.RefundAttempt == 0 {
+		return false, nil
+	}
 	refunds, err := s.Payments.ListRefunds(ctx, o.PaymentIntentID)
 	if err != nil {
 		return false, err
@@ -990,8 +1002,10 @@ func (s *Shop) attemptRefunded(ctx context.Context, o *Order) (bool, error) {
 }
 
 // claimRefundAttempt moves o's refund attempt on by one, unless another
-// click did first, and returns the order with the attempt to use, and
-// whether this call moved it.
+// click did first, and returns the order with the attempt this call
+// claimed, and whether it claimed one. The attempt is the one claimed, not
+// the one the order has when it is read again: another click may have
+// claimed the next one in between.
 func (s *Shop) claimRefundAttempt(ctx context.Context, o *Order) (*Order, bool, error) {
 	if s.refundClaiming != nil {
 		s.refundClaiming()
@@ -1005,11 +1019,18 @@ func (s *Shop) claimRefundAttempt(ctx context.Context, o *Order) (*Order, bool, 
 	if err != nil {
 		return o, false, err
 	}
+	claimed := o.RefundAttempt + 1
 	if s.refundClaimed != nil {
 		s.refundClaimed()
 	}
 	o, err = s.OrderByPublicID(ctx, o.PublicID)
-	return o, n == 1, err
+	if err != nil {
+		return o, false, err
+	}
+	if n == 1 {
+		o.RefundAttempt = claimed
+	}
+	return o, n == 1, nil
 }
 
 // SweepResult is what one run of SweepOrders did.
