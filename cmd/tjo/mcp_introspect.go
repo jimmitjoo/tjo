@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -34,63 +35,315 @@ type routeInfo struct {
 	Line    int
 }
 
-// findRoutes parses routes.go and reports what the application registers.
+type parsedFunc struct {
+	file string
+	decl *ast.FuncDecl
+}
+
+// findRoutes parses every routes*.go file in root (excluding *_test.go) and
+// reports what the application registers, carrying chi Route/Group prefixes
+// and Mount registrations.
 //
 // Static analysis rather than running the app: an agent asking "what routes
 // exist" is usually mid-edit, when the project may not compile, and that is
 // exactly when the answer is most useful.
 func findRoutes(root string) ([]routeInfo, error) {
-	path := filepath.Join(root, "routes.go")
-	if _, err := os.Stat(path); err != nil {
+	mainPath := filepath.Join(root, "routes.go")
+	if _, err := os.Stat(mainPath); err != nil {
 		return nil, fmt.Errorf("no routes.go in %s -- is this a Tjo project?", root)
 	}
 
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+	matches, err := filepath.Glob(filepath.Join(root, "routes*.go"))
 	if err != nil {
-		return nil, fmt.Errorf("parsing routes.go: %w", err)
+		return nil, fmt.Errorf("listing routes*.go: %w", err)
+	}
+	var paths []string
+	for _, p := range matches {
+		if strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	fset := token.NewFileSet()
+	funcs := make(map[string]parsedFunc)
+	var funcOrder []string
+
+	for _, p := range paths {
+		base := filepath.Base(p)
+		file, err := parser.ParseFile(fset, p, nil, parser.ParseComments)
+		if err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", base, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			name := fn.Name.Name
+			if _, exists := funcs[name]; !exists {
+				funcOrder = append(funcOrder, name)
+			}
+			funcs[name] = parsedFunc{file: base, decl: fn}
+		}
 	}
 
-	verbs := map[string]bool{
-		"Get": true, "Post": true, "Put": true, "Patch": true,
-		"Delete": true, "Head": true, "Options": true, "Handle": true,
+	// Track which local route helpers are called from another function in
+	// routes*.go so helpers like resourceRoutes(r, ...) are walked with their
+	// caller's Route prefix instead of twice (once with "" and once with the
+	// prefix).
+	called := make(map[string]bool)
+	for _, name := range funcOrder {
+		pf := funcs[name]
+		ast.Inspect(pf.decl.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if callee := localFuncName(call.Fun); callee != "" && callee != name {
+				if _, ok := funcs[callee]; ok {
+					called[callee] = true
+				}
+			}
+			return true
+		})
 	}
 
 	var routes []routeInfo
+	walked := make(map[string]bool)
 
-	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || !verbs[sel.Sel.Name] || len(call.Args) < 2 {
-			return true
-		}
-		lit, ok := call.Args[0].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
+	var walk func(node ast.Node, prefix, fileName string, stack map[string]bool)
+	walk = func(node ast.Node, prefix, fileName string, stack map[string]bool) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
 
-		pos := fset.Position(call.Pos())
-		routes = append(routes, routeInfo{
-			Method:  strings.ToUpper(sel.Sel.Name),
-			Pattern: strings.Trim(lit.Value, `"`),
-			Handler: exprString(call.Args[1]),
-			File:    "routes.go",
-			Line:    pos.Line,
+			// Follow calls into local route helpers (e.g. apiRoutes, resourceRoutes)
+			// while preserving the active Route prefix.
+			if callee := localFuncName(call.Fun); callee != "" {
+				if target, exists := funcs[callee]; exists && !stack[callee] {
+					walked[callee] = true
+					stack[callee] = true
+					walk(target.decl.Body, prefix, target.file, stack)
+					delete(stack, callee)
+					return true
+				}
+			}
+
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+
+			switch sel.Sel.Name {
+			case "Route":
+				if len(call.Args) >= 2 {
+					if pat, ok := patternString(call.Args[0]); ok {
+						subPrefix := joinRoutePrefix(prefix, pat)
+						walkRouteTarget(call.Args[1], subPrefix, fileName, funcs, walked, stack, walk)
+						return false
+					}
+				}
+			case "Group":
+				if len(call.Args) >= 1 {
+					walkRouteTarget(call.Args[0], prefix, fileName, funcs, walked, stack, walk)
+					return false
+				}
+			case "Mount":
+				if len(call.Args) >= 2 {
+					pat, ok := patternString(call.Args[0])
+					if !ok {
+						pat = exprString(call.Args[0])
+					}
+					pos := fset.Position(call.Pos())
+					routes = append(routes, routeInfo{
+						Method:  "MOUNT",
+						Pattern: joinRoutePrefix(prefix, pat),
+						Handler: exprString(call.Args[1]),
+						File:    fileName,
+						Line:    pos.Line,
+					})
+				}
+			case "Method", "MethodFunc":
+				if len(call.Args) >= 3 {
+					verb, okVerb := methodVerbString(call.Args[0])
+					pat, okPat := patternString(call.Args[1])
+					if okVerb && okPat {
+						pos := fset.Position(call.Pos())
+						routes = append(routes, routeInfo{
+							Method:  strings.ToUpper(verb),
+							Pattern: joinRoutePrefix(prefix, pat),
+							Handler: exprString(call.Args[2]),
+							File:    fileName,
+							Line:    pos.Line,
+						})
+					}
+				}
+			case "Get", "Post", "Put", "Patch", "Delete", "Head", "Options", "Handle", "HandleFunc":
+				if len(call.Args) >= 2 {
+					if pat, ok := patternString(call.Args[0]); ok {
+						method := strings.ToUpper(sel.Sel.Name)
+						if method == "HANDLEFUNC" {
+							method = "HANDLE"
+						}
+						pos := fset.Position(call.Pos())
+						routes = append(routes, routeInfo{
+							Method:  method,
+							Pattern: joinRoutePrefix(prefix, pat),
+							Handler: exprString(call.Args[1]),
+							File:    fileName,
+							Line:    pos.Line,
+						})
+					}
+				}
+			}
+			return true
 		})
-		return true
-	})
+	}
+
+	for _, name := range funcOrder {
+		if called[name] {
+			continue
+		}
+		pf := funcs[name]
+		walked[name] = true
+		stack := map[string]bool{name: true}
+		walk(pf.decl.Body, "", pf.file, stack)
+	}
+	// Fallback in case mutually recursive helpers were all marked called.
+	for _, name := range funcOrder {
+		if walked[name] {
+			continue
+		}
+		pf := funcs[name]
+		walked[name] = true
+		stack := map[string]bool{name: true}
+		walk(pf.decl.Body, "", pf.file, stack)
+	}
 
 	sort.Slice(routes, func(i, j int) bool {
 		if routes[i].Pattern != routes[j].Pattern {
 			return routes[i].Pattern < routes[j].Pattern
 		}
-		return routes[i].Method < routes[j].Method
+		if routes[i].Method != routes[j].Method {
+			return routes[i].Method < routes[j].Method
+		}
+		if routes[i].File != routes[j].File {
+			return routes[i].File < routes[j].File
+		}
+		return routes[i].Line < routes[j].Line
 	})
 
 	return routes, nil
+}
+
+func walkRouteTarget(
+	arg ast.Expr,
+	prefix, fileName string,
+	funcs map[string]parsedFunc,
+	walked, stack map[string]bool,
+	walk func(ast.Node, string, string, map[string]bool),
+) {
+	switch target := arg.(type) {
+	case *ast.FuncLit:
+		walk(target.Body, prefix, fileName, stack)
+	default:
+		if callee := localFuncName(arg); callee != "" {
+			if pf, ok := funcs[callee]; ok && !stack[callee] {
+				walked[callee] = true
+				stack[callee] = true
+				walk(pf.decl.Body, prefix, pf.file, stack)
+				delete(stack, callee)
+			}
+		}
+	}
+}
+
+func localFuncName(fun ast.Expr) string {
+	switch v := fun.(type) {
+	case *ast.Ident:
+		return v.Name
+	case *ast.SelectorExpr:
+		return v.Sel.Name
+	default:
+		return ""
+	}
+}
+
+func patternString(e ast.Expr) (string, bool) {
+	switch v := e.(type) {
+	case *ast.BasicLit:
+		if v.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(v.Value)
+		if err != nil {
+			return strings.Trim(v.Value, `"`), true
+		}
+		return s, true
+	case *ast.BinaryExpr:
+		if v.Op != token.ADD {
+			return "", false
+		}
+		left, okL := patternString(v.X)
+		if !okL {
+			left = exprString(v.X)
+		}
+		right, okR := patternString(v.Y)
+		if !okR {
+			right = exprString(v.Y)
+		}
+		if !okL && !okR {
+			return "", false
+		}
+		return left + right, true
+	default:
+		return "", false
+	}
+}
+
+func methodVerbString(e ast.Expr) (string, bool) {
+	if s, ok := patternString(e); ok {
+		return s, true
+	}
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	switch sel.Sel.Name {
+	case "MethodGet":
+		return "GET", true
+	case "MethodPost":
+		return "POST", true
+	case "MethodPut":
+		return "PUT", true
+	case "MethodPatch":
+		return "PATCH", true
+	case "MethodDelete":
+		return "DELETE", true
+	case "MethodHead":
+		return "HEAD", true
+	case "MethodOptions":
+		return "OPTIONS", true
+	default:
+		return "", false
+	}
+}
+
+func joinRoutePrefix(prefix, pattern string) string {
+	if prefix == "" {
+		return pattern
+	}
+	if pattern == "" {
+		return prefix
+	}
+	if strings.HasPrefix(pattern, "/") {
+		return strings.TrimRight(prefix, "/") + pattern
+	}
+	return strings.TrimRight(prefix, "/") + "/" + pattern
 }
 
 func exprString(e ast.Expr) string {
@@ -186,6 +439,112 @@ func describeSchema(dbType, dsn string) (string, error) {
 	return b.String(), nil
 }
 
+type configKeyGroup struct {
+	name     string
+	optional bool
+	keys     []string
+}
+
+// configKeyGroups lists every environment variable recognised by config.Load,
+// the opt-in modules, and the starter templates. Kept in step with
+// config/config.go, cmd/tjo/skeleton/.env.example, cmd/tjo/templates/env.txt,
+// and cmd/tjo/templates/starters/*/env.inject.txt by
+// TestDescribeConfigRecognisesSkeletonTemplatesAndConfigKeys.
+var configKeyGroups = []configKeyGroup{
+	{
+		name: "Application",
+		keys: []string{
+			"APP_NAME", "APP_URL", "DEBUG", "PORT", "SERVER_NAME", "SECURE",
+			"KEY", "RENDERER", "LOG_LEVEL", "LOG_FORMAT",
+			"JOB_WORKERS", "JOB_ENABLE_PERSISTENCE",
+		},
+	},
+	{
+		name: "Database",
+		keys: []string{
+			"DATABASE_TYPE", "DATABASE_HOST", "DATABASE_PORT",
+			"DATABASE_USER", "DATABASE_PASS", "DATABASE_NAME",
+			"DATABASE_SSL_MODE", "DATABASE_TABLE_PREFIX",
+		},
+	},
+	{
+		name: "Cache and session",
+		keys: []string{
+			"CACHE", "SESSION_TYPE",
+			"REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_PREFIX",
+			"COOKIE_NAME", "COOKIE_LIFETIME", "COOKIE_PERSIST", "COOKIE_PERSISTS",
+			"COOKIE_SECURE", "COOKIE_DOMAIN",
+		},
+	},
+	{
+		name: "Security",
+		keys: []string{
+			"CORS_ALLOWED_ORIGINS", "TRUSTED_PROXIES",
+			"CSP_POLICY", "FRAME_OPTIONS", "XSS_PROTECTION_MODE",
+			"REFERRER_POLICY", "PERMISSIONS_POLICY",
+		},
+	},
+	{
+		name: "Mail",
+		keys: []string{
+			"SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_ENCRYPTION",
+			"MAIL_DOMAIN", "MAIL_FROM_ADDRESS", "MAIL_FROM_NAME",
+			"MAILER_API", "MAILER_KEY", "MAILER_URL", "EMAIL_TEMPLATES",
+		},
+	},
+	{
+		name:     "Storage",
+		optional: true,
+		keys: []string{
+			"S3_BUCKET", "S3_REGION", "S3_KEY", "S3_SECRET", "S3_ENDPOINT",
+			"MINIO_ENDPOINT", "MINIO_ACCESS_KEY", "MINIO_SECRET",
+			"MINIO_USE_SSL", "MINIO_REGION", "MINIO_BUCKET",
+		},
+	},
+	{
+		name: "SMS",
+		keys: []string{
+			"SMS_PROVIDER",
+			"TWILIO_ACCOUNT_SID", "TWILIO_API_KEY", "TWILIO_API_SECRET", "TWILIO_FROM_NUMBER",
+			"VONAGE_API_KEY", "VONAGE_API_SECRET", "VONAGE_FROM_NUMBER",
+		},
+	},
+	{
+		name:     "Social login",
+		optional: true,
+		keys: []string{
+			"GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET",
+			"GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET",
+			"MICROSOFT_TENANT", "MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_SECRET",
+			"OIDC_NAME", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+		},
+	},
+	{
+		name: "Tracing",
+		keys: []string{
+			"OTEL_ENABLED", "OTEL_SERVICE_NAME", "OTEL_SERVICE_VERSION",
+			"OTEL_ENVIRONMENT", "OTEL_EXPORTER", "OTEL_ENDPOINT",
+			"OTEL_INSECURE", "OTEL_SAMPLER", "OTEL_SAMPLE_RATIO",
+			"OTEL_ENABLE_METRICS", "OTEL_METRICS_ENABLED",
+		},
+	},
+	{
+		name:     "Payments and starters",
+		optional: true,
+		keys: []string{
+			"JWT_SECRET",
+			"BLOG_AUTHOR_USER_IDS",
+			"PAYMENTS_DRIVER",
+			"STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY", "STRIPE_WEBHOOK_SECRET",
+			"KLARNA_USERNAME", "KLARNA_PASSWORD", "KLARNA_NOTIFICATION_TOKEN", "KLARNA_API_URL",
+			"SHOP_ADMIN_USER_IDS", "SHOP_SUPPORT_USER_IDS", "SHOP_WAREHOUSE_USER_IDS",
+			"SHOP_CURRENCY", "SHOP_COUNTRY", "SHOP_LOCALE", "SHOP_MEDIA_DIR",
+			"SHOP_SELLER_NAME", "SHOP_SELLER_ORG_NUMBER", "SHOP_SELLER_VAT_NUMBER",
+			"SHOP_SELLER_ADDRESS", "SHOP_RECEIPTS_DIR", "SHOP_MAIL_DIR",
+		},
+	},
+}
+
 // describeConfig reports which environment variables the project sets, which
 // the framework recognises, and which are missing.
 //
@@ -211,23 +570,11 @@ func describeConfig(root string) (string, error) {
 		set[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 
-	// Grouped so the answer to "what do I still need to configure" is readable
-	// rather than a wall of names.
-	groups := []struct {
-		name string
-		keys []string
-	}{
-		{"Application", []string{"APP_NAME", "APP_URL", "DEBUG", "PORT", "KEY", "RENDERER"}},
-		{"Database", []string{"DATABASE_TYPE", "DATABASE_HOST", "DATABASE_PORT", "DATABASE_USER", "DATABASE_PASS", "DATABASE_NAME"}},
-		{"Cache and session", []string{"CACHE", "SESSION_TYPE", "REDIS_HOST", "REDIS_PASSWORD", "COOKIE_PERSIST", "COOKIE_SECURE", "COOKIE_DOMAIN"}},
-		{"Security", []string{"CORS_ALLOWED_ORIGINS", "TRUSTED_PROXIES"}},
-		{"Mail", []string{"SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "MAIL_FROM_ADDRESS"}},
-		{"SMS", []string{"SMS_PROVIDER", "TWILIO_ACCOUNT_SID", "TWILIO_API_KEY", "VONAGE_API_KEY"}},
-		{"Tracing", []string{"OTEL_ENABLED", "OTEL_SERVICE_NAME", "OTEL_EXPORTER", "OTEL_ENDPOINT"}},
-	}
-
 	var b strings.Builder
-	for _, g := range groups {
+	for _, g := range configKeyGroups {
+		if g.optional && !groupHasAnyKey(g, set) {
+			continue
+		}
 		fmt.Fprintf(&b, "%s\n", g.name)
 		for _, k := range g.keys {
 			v, ok := set[k]
@@ -247,7 +594,7 @@ func describeConfig(root string) (string, error) {
 
 	var unknown []string
 	for k := range set {
-		if !isKnownKey(k, groups) {
+		if !isKnownKey(k, configKeyGroups) {
 			unknown = append(unknown, k)
 		}
 	}
@@ -260,6 +607,15 @@ func describeConfig(root string) (string, error) {
 	return b.String(), nil
 }
 
+func groupHasAnyKey(g configKeyGroup, set map[string]string) bool {
+	for _, k := range g.keys {
+		if _, ok := set[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func isSecretKey(k string) bool {
 	for _, marker := range []string{"KEY", "PASS", "SECRET", "TOKEN", "SID"} {
 		if strings.Contains(k, marker) {
@@ -269,10 +625,7 @@ func isSecretKey(k string) bool {
 	return false
 }
 
-func isKnownKey(k string, groups []struct {
-	name string
-	keys []string
-}) bool {
+func isKnownKey(k string, groups []configKeyGroup) bool {
 	for _, g := range groups {
 		for _, known := range g.keys {
 			if k == known {
