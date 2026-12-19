@@ -309,6 +309,134 @@ func TestPlaceOrderPricesFromTheDatabaseAndHoldsStock(t *testing.T) {
 	}
 }
 
+// Every order is linked to the customer its email address names, one per
+// address whatever its letter case: the address is stored lower-cased and
+// unique, and the order keeps it as typed. Checkouts racing with one
+// address make one customer, and so does a checkout whose insert loses to
+// another transaction's, which it waits for and then finds.
+func TestPlaceOrderLinksOneCustomerPerEmail(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	q := func(query string) string {
+		if dbFamily(f.s.DBType) == "postgres" {
+			return strings.ReplaceAll(query, "?", "$1")
+		}
+		return query
+	}
+	customers := func(email string) (n int) {
+		t.Helper()
+		if err := f.s.DB.QueryRow(q("SELECT COUNT(*) FROM customers WHERE email = ?"), email).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	customerOf := func(o *shop.Order) int64 {
+		t.Helper()
+		if o.CustomerID == nil {
+			t.Fatalf("order %s is linked to no customer", o.PublicID)
+		}
+		return *o.CustomerID
+	}
+
+	first, err := f.s.PlaceOrder(ctx, shop.Cart{f.honey: 1}, "Kim@Example.com", "case-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.s.PlaceOrder(ctx, shop.Cart{f.honey: 1}, "kim@example.COM", "case-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.s.PlaceOrder(ctx, shop.Cart{f.honey: 1}, "ada@example.com", "case-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if customerOf(first) != customerOf(second) {
+		t.Error("two orders from one address in another letter case have two customers")
+	}
+	if customerOf(other) == customerOf(first) {
+		t.Error("two addresses share a customer")
+	}
+	if n := customers("kim@example.com"); n != 1 {
+		t.Errorf("%d customers stored as kim@example.com, want 1", n)
+	}
+	if first.Email != "Kim@Example.com" {
+		t.Errorf("the order's address is %q, want it as typed", first.Email)
+	}
+
+	// Racing checkouts, each for a variant of its own so that nothing but
+	// the customer is shared between them.
+	const n = 6
+	product := addProduct(t, f.s, "race", "standard", true)
+	variants := make([]int64, n)
+	for i := range variants {
+		variants[i] = addVariant(t, f.s, product, "RACE-"+string(rune('a'+i)), 1000, 1, true)
+	}
+	orders := make([]*shop.Order, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			email := "Race@Example.com"
+			if i%2 == 1 {
+				email = "race@example.com"
+			}
+			orders[i], errs[i] = f.s.PlaceOrder(ctx, shop.Cart{variants[i]: 1}, email, "race-"+string(rune('a'+i)))
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("checkout %d: %v", i, err)
+		}
+	}
+	for _, o := range orders[1:] {
+		if customerOf(o) != customerOf(orders[0]) {
+			t.Error("racing checkouts with one address made more than one customer")
+		}
+	}
+	if n := customers("race@example.com"); n != 1 {
+		t.Errorf("%d customers stored as race@example.com, want 1", n)
+	}
+
+	// Another transaction inserts the customer and commits while the
+	// checkout waits on it: on PostgreSQL, MySQL and MariaDB the checkout's
+	// own insert then fails on the unique address, and it finds the
+	// committed row; on SQLite it waits for the lock, and finds it.
+	tx, err := f.s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, q("INSERT INTO customers (email) VALUES (?)"), "late@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var late *shop.Order
+	go func() {
+		defer close(done)
+		late, err = f.s.PlaceOrder(ctx, shop.Cart{f.honey: 1}, "Late@Example.com", "late-1")
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if err != nil {
+		t.Fatalf("the checkout that lost the insert: %v", err)
+	}
+	var lateID int64
+	if err := f.s.DB.QueryRow(q("SELECT id FROM customers WHERE email = ?"), "late@example.com").Scan(&lateID); err != nil {
+		t.Fatal(err)
+	}
+	if customerOf(late) != lateID || customers("late@example.com") != 1 {
+		t.Error("the checkout that lost the insert is not linked to the customer that won it")
+	}
+}
+
 func TestPlaceOrderRefusesWhatCannotBeSold(t *testing.T) {
 	f := newCheckout(t)
 	ctx := context.Background()

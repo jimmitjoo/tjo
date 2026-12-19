@@ -232,6 +232,7 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestEveryAdminScreenPassesTheCSPScanForEveryRole",
 		"--- PASS: TestEveryRoleGetsOnlyWhatItsPolicyAllows",
 		"--- PASS: TestStaffRolesComeFromTheirOwnLists",
+		"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -640,6 +641,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestSearchShowsOnlyPublishedProducts",
 				"--- PASS: TestSeedTwiceCreatesTheCatalogueOnce",
 				"--- PASS: TestPlaceOrderPricesFromTheDatabaseAndHoldsStock",
+				"--- PASS: TestPlaceOrderLinksOneCustomerPerEmail",
 				"--- PASS: TestAnUnclearCreateNeverMakesASecondPayment",
 				"--- PASS: TestASuccessDeliveredTwicePaysOnce",
 				"--- PASS: TestALateSuccessRevivesACancelledOrderOrSendsItToReview",

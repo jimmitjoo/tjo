@@ -1,0 +1,75 @@
+package shop
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+)
+
+// Customer is a row of customers: one per email address an order was
+// placed with, stored lower-cased, so an address typed in another letter
+// case is the same customer. Its orders point at it with customer_id, and
+// keep the address as it was typed. Notes are the staff's.
+//
+// In the admin panel the address is read only (it is what links the
+// orders) and support and admins read the customers, while the warehouse
+// does not: see the policies package.
+type Customer struct {
+	ID        int64     `db:"id,omitempty"`
+	Email     string    `db:"email" admin:"readonly"`
+	Notes     string    `db:"notes"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+// customerFor returns the id of the customer email names, creating it, in
+// tx: the order's transaction, so an order and its customer commit or roll
+// back together.
+//
+// Find it first, and insert it when there is none. Two checkouts with one
+// new address both find none, and the second insert fails on the unique
+// address once the first commits (PostgreSQL, MySQL and MariaDB wait for
+// it); that one finds the first's row instead. The insert runs under a
+// savepoint, because a failed statement on PostgreSQL aborts the whole
+// transaction, and rolling back to the savepoint is what lets the order go
+// on. Not INSERT IGNORE, which on MySQL turns other errors into warnings
+// too, nor an upsert, which the four databases spell four ways.
+func (s *Shop) customerFor(ctx context.Context, tx *sql.Tx, email string) (int64, error) {
+	email = strings.ToLower(email)
+	find := func() (int64, error) {
+		var id int64
+		err := tx.QueryRowContext(ctx, s.q("SELECT id FROM customers WHERE email = ?"), email).Scan(&id)
+		return id, err
+	}
+	if id, err := find(); !errors.Is(err, sql.ErrNoRows) {
+		return id, err
+	}
+
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT shop_customer"); err != nil {
+		return 0, err
+	}
+	id, err := s.tx(tx, "customers").InsertGetID(ctx, map[string]any{"email": email})
+	if err == nil {
+		_, err = tx.ExecContext(ctx, "RELEASE SAVEPOINT shop_customer")
+		return id, err
+	}
+	if !uniqueViolation(err) {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT shop_customer"); err != nil {
+		return 0, err
+	}
+	return find()
+}
+
+// uniqueViolation reports a duplicate key, as each database's driver words
+// it: SQLSTATE 23505 on PostgreSQL, error 1062 on MySQL and MariaDB, and
+// SQLite's UNIQUE constraint failed.
+func uniqueViolation(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "23505") ||
+		strings.Contains(msg, "Error 1062") ||
+		strings.Contains(msg, "UNIQUE constraint failed")
+}
