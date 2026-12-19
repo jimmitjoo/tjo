@@ -135,8 +135,8 @@ func TestMigrateURL(t *testing.T) {
 		db   config.DatabaseConfig
 		want string
 	}{
-		{"sqlite, relative", config.DatabaseConfig{Type: "sqlite", Name: "app.db"}, "sqlite:///srv/app/data/app.db"},
-		{"sqlite, absolute", config.DatabaseConfig{Type: "sqlite3", Name: "/var/lib/app.db"}, "sqlite:///var/lib/app.db"},
+		{"sqlite, relative", config.DatabaseConfig{Type: "sqlite", Name: "app.db"}, "sqlite:///srv/app/data/app.db?_pragma=foreign_keys(1)"},
+		{"sqlite, absolute", config.DatabaseConfig{Type: "sqlite3", Name: "/var/lib/app.db"}, "sqlite:///var/lib/app.db?_pragma=foreign_keys(1)"},
 		{
 			"postgres",
 			config.DatabaseConfig{Type: "pgx", Host: "db", Port: 5432, User: "app", Password: "p@ss/word", Name: "shop", SSLMode: "disable"},

@@ -109,7 +109,7 @@ func migrateURL(c config.DatabaseConfig, rootPath string) (string, error) {
 	switch strings.ToLower(c.Type) {
 	case "sqlite", "sqlite3":
 		// sqlite, not sqlite3: that migrate driver is the cgo one.
-		return "sqlite://" + c.DSN(rootPath), nil
+		return "sqlite://" + withForeignKeys(c.DSN(rootPath)), nil
 
 	case "mysql", "mariadb":
 		return "mysql://" + c.DSN(rootPath), nil

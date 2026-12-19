@@ -46,7 +46,7 @@ func (g *Tjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 	}
 
 	if dbType == "sqlite" {
-		dsn = withBusyTimeout(dsn)
+		dsn = withForeignKeys(withBusyTimeout(dsn))
 	}
 
 	db, err := sql.Open(dbType, dsn)
@@ -78,4 +78,19 @@ func withBusyTimeout(dsn string) string {
 		return dsn + "&_pragma=busy_timeout(5000)"
 	}
 	return dsn + "?_pragma=busy_timeout(5000)"
+}
+
+// withForeignKeys enables SQLite's per-connection foreign-key enforcement.
+// SQLite starts every new connection with foreign_keys=OFF, so ON DELETE
+// CASCADE and REFERENCES constraints in migrations never ran on the
+// application's pool (#339). A DSN that already sets foreign_keys keeps its
+// setting.
+func withForeignKeys(dsn string) string {
+	if strings.Contains(dsn, "foreign_keys") || strings.Contains(dsn, "_fk=") {
+		return dsn
+	}
+	if strings.Contains(dsn, "?") {
+		return dsn + "&_pragma=foreign_keys(1)"
+	}
+	return dsn + "?_pragma=foreign_keys(1)"
 }
