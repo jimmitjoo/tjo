@@ -125,6 +125,14 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Payments: a Klarna session that is not `incomplete` is never "nothing
+  placed"**: `KlarnaDriver.FetchIntentState` read any session status other
+  than `complete` or `incomplete` (none, `expired`, one Klarna does not
+  document) as an open session, so `Manager.Reconcile` reported a payment
+  whose order may have been placed as still requiring action, and a caller
+  could take a second authorization for it. Only `incomplete` proves no
+  order was placed; any other status now returns `ErrInvalidState`, as
+  `complete` does and as `CancelIntent` already did.
 - **Payments: `Manager.Cancel` retries with a fresh idempotency key (`#264`)**:
   `Manager.Cancel` previously sent the fixed key `"cancel:"+intent.ID`, so a
   refusal cached by Stripe for 24h (such as `payment_intent_unexpected_state`
