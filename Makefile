@@ -1,4 +1,4 @@
-.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push vuln lint-workflows comparison-check
+.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint-workflows comparison-check
 
 # Get version from git tag (exact match), fallback to "dev"
 VERSION := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
@@ -33,8 +33,11 @@ vuln:
 # without shellcheck therefore reports success on scripts CI will reject, which
 # is exactly what happened once: two real quoting findings were invisible
 # locally and red on main.
+#
+# The version is the one ci.yml's actionlint job runs; scripts/release checks
+# that the two agree (#331).
 lint-workflows:
-	@docker run --rm -v "$(PWD):/repo:ro" -w /repo rhysd/actionlint:1.7.7 -color \
+	@docker run --rm -v "$(PWD):/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
 		.github/workflows/ci.yml .github/workflows/release.yml
 
 ## cover: open coverage in browser
@@ -79,16 +82,24 @@ changelog:
 ## left half of itself unpublished. They are packages of the root now.
 release:
 	@if [ -z "$(v)" ]; then echo "Usage: make release v=0.7.0"; exit 1; fi
-	@git diff --quiet || { echo "Working tree is dirty; commit first."; exit 1; }
+	@# Staged changes and untracked files count too: the release commit and tag
+	@# must hold exactly what main holds plus the version references (#331).
+	@test -z "$$(git status --porcelain)" || { echo "Working tree is not clean (changed, staged or untracked files); commit or remove them first."; git status --short; exit 1; }
 	@# A fragment left in changes/ is an entry this release would ship without.
 	@go run ./scripts/changelog -check | grep -q '^0 fragment' || { echo "changes/ has fragments; run make changelog in the release PR first."; exit 1; }
+	@# The release PR names the version in the changelog and in both llms files;
+	@# a tag on a tree that does not is a release documented as another one.
+	@grep -qF '## [$(v)]' CHANGELOG.md || { echo "CHANGELOG.md has no '## [$(v)]' heading; the release PR names the version first."; exit 1; }
+	@grep -qF 'Version: v$(v).' llms.txt || { echo "llms.txt does not say 'Version: v$(v).'; the release PR updates it."; exit 1; }
+	@grep -qF 'Version v$(v).' llms-full.txt || { echo "llms-full.txt does not say 'Version v$(v).'; the release PR updates it."; exit 1; }
 	@echo "Creating release v$(v)..."
 	@echo ""
 	@echo "Updating version references..."
 	@# The scaffolding template pins the framework version for new projects.
 	@sed -i.bak 's|github.com/jimmitjoo/tjo v[0-9.]*|github.com/jimmitjoo/tjo v$(v)|g' \
 		cmd/tjo/templates/go.mod.txt && rm -f cmd/tjo/templates/go.mod.txt.bak
-	@git add -A
+	@# Only the file this target changes, never whatever else lies in the tree.
+	@git add cmd/tjo/templates/go.mod.txt
 	@git diff --cached --quiet || git commit -m "Update version references to v$(v)"
 	@echo ""
 	@echo "Tagging..."
@@ -132,11 +143,22 @@ release-check:
 	@$(MAKE) --no-print-directory vuln >/dev/null 2>&1 && echo "  vuln      OK" || { echo "  vuln      FAILED -- run 'make vuln'"; exit 1; }
 	@echo ""
 	@echo "Building and testing..."
-	@go build ./... && echo "  build     OK"
-	@go test -short ./... >/dev/null 2>&1 && echo "  test      OK" || echo "  test      FAILED"
+	@go build ./... && echo "  build     OK" || { echo "  build     FAILED"; exit 1; }
+	@$(MAKE) --no-print-directory release-test
 	@echo ""
 	@echo "Still to run by hand, because it needs the network:"
 	@echo "  make comparison-check"
+
+## release-test: go vet and the short tests with -race
+##
+## Plain commands, so make stops on the first failure with its output in view.
+## The test line used to be `go test -short ./... >/dev/null 2>&1 && echo OK ||
+## echo FAILED`, which hid the output and exited 0 either way (#331). AGENTS.md
+## calls -race not optional. PKGS narrows it; scripts/release's tests use that.
+PKGS ?= ./...
+release-test:
+	@go vet $(PKGS)
+	@go test -short -race $(PKGS)
 
 ## comparison-check: refreshes the framework landscape from the GitHub API
 ##
