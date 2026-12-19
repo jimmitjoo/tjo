@@ -126,7 +126,11 @@ jobs:
           TJO_TEST_MEILISEARCH_URL: ${{ matrix.module == '.' && 'http://127.0.0.1:7700' || '' }}
           TJO_TEST_MEILISEARCH_KEY: ${{ matrix.module == '.' && 'secret' || '' }}
           TJO_TEST_STRIPE_KEY: ${{ secrets.TJO_TEST_STRIPE_KEY }}
-        run: go test -short -race -timeout 5m ./...
+        # -timeout is per package binary, and cmd/tjo builds and tests every
+        # starter: 220 s of a 5 m limit in a green run, so a slow runner failed
+        # PRs that never touched it with "test timed out" (#423). Ten minutes
+        # still stops a real hang.
+        run: go test -short -race -timeout 10m ./...
 
       # The shop starter's domain tests on PostgreSQL, MySQL and MariaDB. Each
       # test makes and migrates its own database, which takes MySQL minutes,
