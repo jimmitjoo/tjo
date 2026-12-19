@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/openai/openai-go/v3"
@@ -114,6 +115,9 @@ func (o *openAI) Stream(ctx context.Context, req Request, fn func(Delta) error) 
 		done(nil, err)
 		return nil, err
 	}
+	params.StreamOptions = openai.ChatCompletionStreamOptionsParam{
+		IncludeUsage: param.NewOpt(true),
+	}
 
 	stream := o.client.Chat.Completions.NewStreaming(ctx, params)
 	defer stream.Close()
@@ -171,6 +175,11 @@ func (o *openAI) Stream(ctx context.Context, req Request, fn func(Delta) error) 
 		if out.Text == "" {
 			out.Text = acc.Choices[0].Message.Content
 		}
+	}
+	if out.StopReason == "" {
+		err := errors.New("llm: openai stream ended before finish_reason")
+		done(out, err)
+		return out, err
 	}
 
 	done(out, nil)
@@ -290,7 +299,7 @@ func (o *openAI) params(req Request) (openai.ChatCompletionNewParams, error) {
 		}
 
 		jsonSchema := shared.ResponseFormatJSONSchemaJSONSchemaParam{
-			Name:   req.Schema.Name,
+			Name:   schemaName(req.Schema.Name),
 			Schema: definition,
 		}
 		if req.Schema.Description != "" {

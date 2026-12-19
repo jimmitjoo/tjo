@@ -271,15 +271,26 @@ func TestStructuredOutputOnBothProviders(t *testing.T) {
 
 func TestStreamingEmitsTextDeltas(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			StreamOptions *struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		decode(t, r, &req)
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
 
 		for _, chunk := range []string{
 			`{"id":"1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}`,
 			`{"id":"1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{"content":"lo"}}]}`,
-			`{"id":"1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`,
+			`{"id":"1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
 		} {
 			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			flusher.Flush()
+		}
+		if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
+			fmt.Fprint(w, `data: {"id":"1","object":"chat.completion.chunk","model":"gpt-test","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}`+"\n\n")
 			flusher.Flush()
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")

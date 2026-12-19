@@ -41,6 +41,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Role is who produced a message.
@@ -139,6 +140,15 @@ type Schema struct {
 
 	// Strict asks the provider to guarantee conformance where it can.
 	Strict bool
+}
+
+// schemaName returns name, or "respond" when it is blank. Both OpenAI
+// (json_schema.name) and Anthropic (forced tool name) require a non-empty name.
+func schemaName(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return "respond"
+	}
+	return name
 }
 
 // Response is what came back.
