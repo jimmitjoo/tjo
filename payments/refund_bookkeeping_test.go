@@ -33,6 +33,7 @@ type bookkeepingEnv struct {
 	confKeys  []string
 	onRefund  func(w http.ResponseWriter, r *http.Request, n int32)
 	onGet     func(w http.ResponseWriter, r *http.Request)
+	onList    func(w http.ResponseWriter, r *http.Request)
 	onCapture func(w http.ResponseWriter, r *http.Request)
 	onConfirm func(w http.ResponseWriter, r *http.Request, n int)
 	initial   string
@@ -86,6 +87,8 @@ func newBookkeepingEnv(t *testing.T, eng testEngine, client *http.Client, setup 
 				"id": e.piID, "status": e.initial, "amount": 1000,
 				"amount_received": 1000, "currency": "sek",
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/refunds" && e.onList != nil:
+			e.onList(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents/"+e.piID+"/capture":
 			e.onCapture(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents/"+e.piID+"/confirm":
