@@ -102,6 +102,9 @@ func (m *Mail) withSender(msg Message) (Message, error) {
 		return msg, errors.New("email: the message has no From and no default sender is configured: set MAIL_FROM_ADDRESS")
 	}
 	addr, err := netmail.ParseAddress(from)
+	if err == nil && isGroup(from) {
+		err = errors.New("a group is not a mailbox")
+	}
 	if err != nil {
 		return msg, fmt.Errorf("email: From %q is not one email address: %w", from, err)
 	}
@@ -113,6 +116,41 @@ func (m *Mail) withSender(msg Message) (Message, error) {
 		msg.FromName = m.FromName
 	}
 	return msg, nil
+}
+
+// isGroup reports whether s has a ':' or ';' outside a quoted string, a
+// comment and a domain literal: RFC 5322 group syntax, "g: a@example.com;".
+// net/mail.ParseAddress accepts a group of one and returns its member, and
+// ParseAddressList flattens groups too, so neither tells a group from a
+// mailbox. Neither character is valid anywhere else in a mailbox.
+func isGroup(s string) bool {
+	quoted, comment, literal := false, 0, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (quoted || comment > 0) && c == '\\':
+			i++ // a quoted-pair: the next character is literal
+		case quoted:
+			quoted = c != '"'
+		case comment > 0:
+			if c == '(' {
+				comment++
+			} else if c == ')' {
+				comment--
+			}
+		case literal:
+			literal = c != ']'
+		case c == '"':
+			quoted = true
+		case c == '(':
+			comment = 1
+		case c == '[':
+			literal = true
+		case c == ':' || c == ';':
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Mail) SendUsingAPI(msg Message, transport string) error {

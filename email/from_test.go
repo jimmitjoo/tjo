@@ -242,6 +242,18 @@ func TestSMTPSendsFromTheDefaultSender(t *testing.T) {
 			wantAddr: "orders@example.com", wantName: "Orders",
 		},
 		{
+			name:     "a colon in a quoted name is not a group",
+			defFrom:  "shop@example.com",
+			msgFrom:  `"Shop: Orders" <orders@example.com>`,
+			wantAddr: "orders@example.com", wantName: "Shop: Orders",
+		},
+		{
+			name:    "a colon in a comment is not a group",
+			defFrom: "shop@example.com", defName: "Kopp och Honung",
+			msgFrom:  "orders@example.com (Shop: Orders)",
+			wantAddr: "orders@example.com", wantName: "Shop: Orders",
+		},
+		{
 			name:    "a name with specials is quoted",
 			defFrom: "shop@example.com", defName: `Kopp, "Honung" & Co`,
 			wantAddr: "shop@example.com", wantName: `Kopp, "Honung" & Co`,
@@ -358,6 +370,9 @@ func TestTheModuleSendsFromMailFromAddressOverSMTP(t *testing.T) {
 func TestAFromThatIsNotOneAddressIsRefused(t *testing.T) {
 	for _, from := range []string{
 		"a@example.com, victim@evil.test",
+		"g: victim@evil.test;",
+		"Shop <shop@example.com>, g: victim@evil.test;",
+		"undisclosed-recipients:;",
 		"a@example.com\r\nRCPT TO:<victim@evil.test>",
 		"\"a\r\nRCPT TO:<victim@evil.test>\"@example.com",
 		"not an address",
