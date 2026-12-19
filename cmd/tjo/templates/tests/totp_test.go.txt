@@ -82,6 +82,21 @@ func wantLinksAnswer(t *testing.T, app *tjotest.App, body string) {
 	}
 }
 
+// Signed out, the security page sends the visitor to sign in and says
+// nothing about anyone's 2FA.
+func TestTheSecurityPageNeedsASignedInUser(t *testing.T) {
+	app, h := authApp(t)
+	app.Router().Get("/user/security", h.UserSecurity)
+
+	res := app.Get("/user/security")
+	if res.Code != http.StatusSeeOther || res.Header().Get("Location") != "/login" {
+		t.Fatalf("GET /user/security signed out = %d to %q, want 303 to /login", res.Code, res.Header().Get("Location"))
+	}
+	if strings.Contains(strings.ToLower(res.Body.String()), "two-factor") {
+		t.Errorf("the signed-out answer says something about 2FA: %q", res.Body.String())
+	}
+}
+
 func TestTurningTwoFactorOnAndOff(t *testing.T) {
 	app, h, user := twoFactorApp(t)
 

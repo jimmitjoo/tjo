@@ -70,15 +70,17 @@ func TestMakeAuthTwoFactorTestsRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("go", "test", "-race", "-count=1", "-v", "-run", "TestTurningTwoFactor", "./handlers")
+	cmd := exec.Command("go", "test", "-race", "-count=1", "-v", "-run", "TestTurningTwoFactor|TestTheSecurityPage", "./handlers")
 	cmd.Dir = appDir
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("generated 2FA tests failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "--- PASS: TestTurningTwoFactorOnAndOff") {
-		t.Fatalf("TestTurningTwoFactorOnAndOff did not run or pass:\n%s", out)
+	for _, name := range []string{"TestTurningTwoFactorOnAndOff", "TestTheSecurityPageNeedsASignedInUser"} {
+		if !strings.Contains(string(out), "--- PASS: "+name) {
+			t.Errorf("%s did not run or pass:\n%s", name, out)
+		}
 	}
 }
 
