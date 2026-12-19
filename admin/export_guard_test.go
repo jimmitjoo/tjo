@@ -7,14 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jimmitjoo/tjo/i18n"
+	"golang.org/x/text/language"
 )
 
 type TimeKeyed struct {
@@ -144,10 +147,12 @@ func TestAnExportWhosePagesDoNotAdvanceIsBrokenOff(t *testing.T) {
 	}
 }
 
-// Rows written while an export runs are in it while they fit: more than a
-// page past what was counted is broken off rather than read on, which is
-// what a key that advances and never ends looks like too.
-func TestAnExportThatOutgrowsItsCountIsBrokenOff(t *testing.T) {
+// An export is of the rows there were when it began: rows a busy table
+// gets meanwhile have keys past the largest one then, and are not read, so
+// the file is the rows counted and the read cap is not reached. Rows
+// written below that key, by more than a page (or a key that never gets
+// past the last), are broken off rather than read on.
+func TestAnExportIsOfTheRowsThereWereWhenItBegan(t *testing.T) {
 	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
 	if err != nil {
 		t.Fatal(err)
@@ -155,41 +160,124 @@ func TestAnExportThatOutgrowsItsCountIsBrokenOff(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
 	fxTable(t, db, "sqlite")
-	insert := func(from, to int) {
+	insert := func(ids ...int) {
 		tx, _ := db.Begin()
-		for i := from; i <= to; i++ {
-			tx.Exec(`INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, i, "c@x.example")
+		for _, id := range ids {
+			tx.Exec(`INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, id, "c@x.example")
 		}
 		tx.Commit()
 	}
-	insert(1, 600)
-	next := 601
+	// 1000 rows, ids 10, 20, ... 10000.
+	var ids []int
+	for i := 1; i <= 1000; i++ {
+		ids = append(ids, 10*i)
+	}
+	insert(ids...)
 	for _, c := range []struct {
 		name    string
-		more    int
+		more    []int
 		aborted bool
+		added   int
 	}{
-		{"a page more than counted", exportPageSize, false},
-		{"two pages more", 2 * exportPageSize, true},
+		// The first page ends at id 5000; the bound is the largest id.
+		{"700 rows appended", span(10001, 700, 1), false, 0},
+		{"a page of rows written below the bound", span(5001, exportPageSize, 10), false, exportPageSize},
+		{"two pages of rows written below the bound", span(5002, 2*exportPageSize, 5), true, 0},
 	} {
 		var once sync.Once
 		p := fxPanel(db, "sqlite", AuthorizerFunc(func(_ Context, q Query) error {
 			if q.Action == ActionView && q.Record != nil {
-				once.Do(func() { insert(next, next+c.more-1) })
+				once.Do(func() { insert(c.more...) })
 			}
 			return nil
 		}), nil, func(r *Resource) { r.ExportLimit = 100000; r.ExportColumns = []string{"id"} })
+		before := 0
+		db.QueryRow(`SELECT COUNT(*) FROM fx_orders`).Scan(&before)
 		rec, aborted := boundedExport(t, p.Handler("/admin"), "fx_orders")
 		if aborted != c.aborted {
-			t.Errorf("%s: aborted %v, want %v (%d bytes)", c.name, aborted, c.aborted, rec.Body.Len())
+			t.Errorf("%s: aborted %v, want %v", c.name, aborted, c.aborted)
+			continue
 		}
-		next += c.more
+		if !aborted {
+			if got := len(readCSV(t, rec.Body.Bytes())) - 1; got != before+c.added {
+				t.Errorf("%s: %d rows exported, want %d", c.name, got, before+c.added)
+			}
+		}
 	}
+}
+
+// span is n ints from first, step apart.
+func span(first, n, step int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = first + i*step
+	}
+	return out
+}
+
+// stallingWriter is a response a browser has stopped reading: a write
+// past its first few bytes waits until the write deadline the handler set
+// passes, then fails as a real connection's does. deadlineErr is what
+// setting the deadline answers.
+type stallingWriter struct {
+	header      http.Header
+	mu          sync.Mutex
+	deadline    time.Time
+	deadlines   int
+	written     int
+	deadlineErr error
+}
+
+func (w *stallingWriter) Header() http.Header { return w.header }
+func (w *stallingWriter) WriteHeader(int)     {}
+func (w *stallingWriter) Flush()              {}
+
+func (w *stallingWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.deadlines++
+	w.deadline = t
+	return w.deadlineErr
+}
+
+func (w *stallingWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	deadline := w.deadline
+	stalled := w.written > 64
+	w.written += len(b)
+	w.mu.Unlock()
+	if !stalled {
+		return len(b), nil
+	}
+	if deadline.IsZero() {
+		select {} // no deadline: as long as the connection stays open
+	}
+	time.Sleep(time.Until(deadline))
+	return 0, os.ErrDeadlineExceeded
+}
+
+func stalledExport(t *testing.T, h http.Handler, w *stallingWriter) (done chan bool) {
+	t.Helper()
+	done = make(chan bool, 1)
+	go func() {
+		aborted := false
+		defer func() {
+			if v := recover(); v != nil {
+				aborted = errors.Is(asError(v), http.ErrAbortHandler)
+			}
+			done <- aborted
+		}()
+		r := httptest.NewRequest("POST", "/export/fx_orders", nil)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		h.ServeHTTP(w, r)
+	}()
+	return done
 }
 
 // A download whose reader stops reading (a paused browser download) does
 // not hold its export slot for as long as the connection stays open: each
-// page has a write deadline, and a write past it ends the export.
+// page has a write deadline, a write past it ends the export, and the slot
+// is free for the next one.
 func TestAStalledDownloadGivesUpItsSlot(t *testing.T) {
 	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
 	if err != nil {
@@ -198,41 +286,98 @@ func TestAStalledDownloadGivesUpItsSlot(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
 	fxTable(t, db, "sqlite")
-	tx, _ := db.Begin()
-	long := strings.Repeat("x", 400)
-	for i := 1; i <= 20000; i++ {
-		tx.Exec(`INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, i, long+"@x.example")
+	for i := 1; i <= 3*exportPageSize; i++ {
+		mustExec(t, db, `INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, i, "c@x.example")
 	}
-	tx.Commit()
-	p := fxPanel(db, "sqlite", AllowAll, nil, func(r *Resource) { r.ExportLimit = 100000 })
-	p.exportWriteTimeout = time.Second
-	srv := httptest.NewServer(p.Handler("/admin"))
-	defer srv.Close()
-	stall := func() net.Conn {
-		c, err := net.Dial("tcp", srv.Listener.Addr().String())
-		if err != nil {
+	p := fxPanel(db, "sqlite", AllowAll, nil)
+	p.exportWriteTimeout = 200 * time.Millisecond
+	h := p.Handler("/admin")
+
+	a, b := &stallingWriter{header: http.Header{}}, &stallingWriter{header: http.Header{}}
+	doneA, doneB := stalledExport(t, h, a), stalledExport(t, h, b)
+	for name, done := range map[string]chan bool{"first": doneA, "second": doneB} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the %s stalled download still holds its slot", name)
+		}
+	}
+	if a.deadlines == 0 || b.deadlines == 0 {
+		t.Errorf("deadlines set: %d and %d", a.deadlines, b.deadlines)
+	}
+	if rec := postExport(t, h, "fx_orders", "f_id=1"); rec.Code != http.StatusOK {
+		t.Errorf("an export after two stalled ones = %d", rec.Code)
+	}
+}
+
+// A write deadline the connection refuses to set (other than not
+// supporting deadlines at all) is a file that could hang: the export is
+// broken off rather than run without one.
+func TestAnExportWhoseDeadlineCannotBeSetIsBrokenOff(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
+	fxFour(t, db, "sqlite")
+	w := &stallingWriter{header: http.Header{}, deadlineErr: errors.New("the connection is closed")}
+	select {
+	case aborted := <-stalledExport(t, fxPanel(db, "sqlite", AllowAll, nil).Handler("/admin"), w):
+		if !aborted {
+			t.Error("the export ran on without a write deadline")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the export hung")
+	}
+}
+
+// A SQLite table keyed by time is paged by rowid; a view or a table
+// WITHOUT ROWID has none, and its export is a 500 page before the file
+// begins, not a download that fails.
+func TestATimeKeyWithoutARowidIsA500BeforeTheFile(t *testing.T) {
+	db := rfc3339Keys(t, 10)
+	mustExec(t, db, `CREATE TABLE time_keyed_norowid (at DATETIME PRIMARY KEY, note TEXT) WITHOUT ROWID`)
+	mustExec(t, db, `INSERT INTO time_keyed_norowid SELECT * FROM time_keyed`)
+	mustExec(t, db, `CREATE VIEW time_keyed_view AS SELECT at, note FROM time_keyed`)
+	for _, table := range []string{"time_keyed_norowid", "time_keyed_view"} {
+		p := New(Config{DB: db, Driver: "sqlite", Authorizer: AllowAll})
+		p.Register(Resource{Model: TimeKeyed{}, Table: table, PrimaryKey: "at"})
+		if err := p.Err(); err != nil {
 			t.Fatal(err)
 		}
-		if tc, ok := c.(*net.TCPConn); ok {
-			tc.SetReadBuffer(4096)
+		rec, aborted := boundedExport(t, p.Handler("/admin"), table)
+		if aborted || rec.Code != http.StatusInternalServerError || rec.Header().Get("Content-Disposition") != "" {
+			t.Errorf("%s: aborted %v, %d %q", table, aborted, rec.Code, rec.Header().Get("Content-Disposition"))
 		}
-		fmt.Fprintf(c, "POST /export/fx_orders HTTP/1.1\r\nHost: x\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n")
-		return c
 	}
-	a, b := stall(), stall()
-	defer a.Close()
-	defer b.Close()
+}
 
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		rec := postExport(t, p.Handler("/admin"), "fx_orders", "f_id=1")
-		if rec.Code == http.StatusOK {
-			return
+// A panic in the middle of an export (an authorizer's, on the second page)
+// breaks the connection off from the panel itself, whatever recoverer the
+// application has: one that answers with a 500 and returns would end the
+// file as if it were whole.
+func TestAnExportThatPanicsMidwayIsBrokenOff(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
+	fxTable(t, db, "sqlite")
+	for i := 1; i <= exportPageSize+5; i++ {
+		mustExec(t, db, `INSERT INTO fx_orders (id, email, status) VALUES (?, ?, 'paid')`, i, "c@x.example")
+	}
+	var views atomic.Int32
+	h := fxPanel(db, "sqlite", AuthorizerFunc(func(_ Context, q Query) error {
+		if q.Action == ActionView && q.Record != nil && views.Add(1) == exportPageSize+1 {
+			panic("authorizer bug")
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("two stalled downloads still hold every export slot (%d)", rec.Code)
-		}
-		time.Sleep(200 * time.Millisecond)
+		return nil
+	}), nil).Handler("/admin")
+	rec, aborted := boundedExport(t, h, "fx_orders")
+	if !aborted {
+		t.Errorf("the export ended as if complete: %d bytes", rec.Body.Len())
 	}
 }
 
@@ -377,5 +522,28 @@ func TestARefusedExportIsAPanelPageWithAWayBack(t *testing.T) {
 	}
 	if busy.Header().Get("Retry-After") == "" {
 		t.Error("busy: no Retry-After")
+	}
+}
+
+// A refusal's reason is a translation, and a translation is text: markup
+// in one is shown, not run.
+func TestARefusalsReasonIsEscaped(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`)
+	fxFour(t, db, "sqlite")
+	catalogue := i18n.NewWithFramework(language.English)
+	catalogue.SetString(language.Swedish, "admin.export_too_many", `<img src=x onerror=alert(1)> {count} & {limit}`)
+	inner := catalogue.Middleware(fxPanel(db, "sqlite", AllowAll, nil, func(r *Resource) { r.ExportLimit = 3 }).Handler("/admin"))
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Accept-Language", "sv")
+		inner.ServeHTTP(w, r)
+	})
+	body := postExport(t, h, "fx_orders", "").Body.String()
+	if strings.Contains(body, "<img") || !strings.Contains(body, "&lt;img src=x onerror=alert(1)&gt; 4 &amp; 3") {
+		t.Errorf("the reason is not escaped:\n%s", body)
 	}
 }

@@ -409,22 +409,29 @@ minutes) to reach the browser: a download that is paused longer than that
 is ended, and its slot is free for the next export.
 
 **How it is read.** 500 rows at a time by the key, `WHERE <filters> AND key >
-<last> ORDER BY key LIMIT 500`, with the connection handed back between
-pages. So the file is in key order, whatever the list was sorted by: an
-offset, or a sort on a column that is not unique, repeats and skips rows when
-the table changes between pages, and the key does neither. A time key on
-SQLite is the exception: the driver reads its text as a time and binds it
-back in its own format, which compares as other text than the row holds, so
-such a table is read by its `rowid` instead, and the file is in rowid order.
-Each page is written and flushed before the next is read; a browser that
-goes away stops the export at the next page. A database that fails after the
-file has begun breaks the connection off (`http.ErrAbortHandler`), so the
-browser reports a failed download rather than keeping one that looks whole;
-the error is logged, never sent. So does a page that does not get past the
-last one, or more rows read than were counted by over a page: whatever a
-driver does to a key, the export never repeats a page until the memory runs
-out. The application's router passes the abort on (`logging.RecoveryMiddleware`
-does, as chi's `Recoverer` does).
+<last> AND key <= <largest> ORDER BY key LIMIT 500`, with the connection
+handed back between pages. `<largest>` is the largest key of the rows when the
+export begins: rows a busy table gets while it runs are not in it, so the file
+is the rows that were counted. The file is in key order, whatever the list was
+sorted by: an offset, or a sort on a column that is not unique, repeats and
+skips rows when the table changes between pages, and the key does neither. A
+time key on SQLite is the exception: the driver reads its text as a time and
+binds it back in its own format, which compares as other text than the row
+holds, so such a table is read by its `rowid` instead, and the file is in
+rowid order. A view or a table `WITHOUT ROWID` keyed by a time on SQLite has
+no rowid, and its export is a 500. The largest key and the first page are read
+before the file begins, so a database that fails there is a 500 page. Each
+page is written and flushed before the next is read; a browser that goes away
+stops the export at the next page. A database that fails after the file has
+begun breaks the connection off (`http.ErrAbortHandler`), so the browser
+reports a failed download rather than keeping one that looks whole; the error
+is logged, never sent. So does a panic after the file has begun, whatever
+recoverer the application has; a write deadline that cannot be set; a page
+that does not get past the last one; and more rows read than were counted by
+over a page (rows written below the largest key meanwhile): whatever a driver
+does to a key, the export never repeats a page until the memory runs out. The
+application's router passes the abort on: `logging.RecoveryMiddleware` is its
+only recoverer.
 
 **In the audit trail** every export is an entry: action `export`, the
 resource, no record, and `{"query": ..., "rows": ..., "columns": [...]}`

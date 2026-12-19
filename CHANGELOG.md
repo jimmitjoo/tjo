@@ -287,10 +287,15 @@ major version is 0, breaking changes may land in a minor release.
   headings, `attachment; filename="<resource>-<yyyymmdd>.csv"`, `no-store`
   and `nosniff`. More rows than `Resource.ExportLimit` (default 10 000, at
   most 100 000) is a 422 with the count, never a file cut short. It reads 500
-  rows at a time by key, so the file is in key order (rowid order for a time
-  key on SQLite, whose driver binds a time back as other text than the row
-  holds), stops when the browser goes away, and breaks the connection off if
-  the database fails midway or a page does not get past the last one. A
+  rows at a time by key, up to the largest key when it began (rows a busy
+  table gets meanwhile are not in it), so the file is in key order (rowid
+  order for a time key on SQLite, whose driver binds a time back as other
+  text than the row holds; a view or a table `WITHOUT ROWID` keyed by a time
+  there is a 500 page), stops when the browser goes away, and breaks the
+  connection off if the database fails or anything panics after the file
+  began, or a page does not get past the last one. The largest key and the
+  first page are read before the file begins, so a failure there is a 500
+  page, not a failed download. A
   panel runs two at once (a third is 429), and a download paused past
   `ExportWriteTimeout` (2 minutes) a page is ended, freeing its slot. The 422
   and the 429 are panel pages with a link back to the list. Row-level

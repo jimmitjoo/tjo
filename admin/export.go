@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -185,11 +186,45 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 
+	// The export is of the rows there are now: bounded by the largest key
+	// at the start, so rows written while it runs (a busy table's new
+	// orders) are not read, and the file is the rows that were counted.
+	// The bound and the first page are read before the file begins, so a
+	// table they fail on (a SQLite time key on a view or a table WITHOUT
+	// ROWID, which has no rowid to page by) is a 500 page, not a download
+	// that fails.
+	page := p.exportKeyset(resource)
+	bound, err := p.exportBound(ctx, resource, params, cols, page)
+	if err != nil {
+		p.serverError(w, ctx, resource, err)
+		return
+	}
+	var rows []map[string]any
+	if bound != nil {
+		if rows, err = p.exportPage(ctx, resource, params, cols, page, bound, nil); err != nil {
+			p.serverError(w, ctx, resource, err)
+			return
+		}
+	}
+
 	h := w.Header()
 	h.Set("Content-Type", "text/csv; charset=utf-8")
 	h.Set("Content-Disposition", `attachment; filename="`+exportFilename(resource.slug(), p.now().In(p.location))+`"`)
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
+
+	// From here the file has begun: any panic (an authorizer's, a label
+	// lookup's) breaks the connection off, whatever recoverer the
+	// application has around the panel. One that answers a panic with a
+	// 500 and returns would end the file cleanly, cut short.
+	defer func() {
+		if v := recover(); v != nil {
+			if v != http.ErrAbortHandler {
+				slog.ErrorContext(ctx, "admin: an export panicked after it began", "resource", resource.slug(), "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			}
+			panic(http.ErrAbortHandler)
+		}
+	}()
 	w.WriteHeader(http.StatusOK)
 
 	// A BOM, or Excel reads UTF-8 as the system's code page and every å is
@@ -203,44 +238,16 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 	_ = out.Write(heading)
 
 	control := http.NewResponseController(w)
-	page := p.exportKeyset(resource)
-	// More rows read than were counted, by more than a page of rows
-	// written meanwhile, is a page that does not advance: broken off,
-	// never a file that repeats until the memory runs out.
+	// More rows read than were counted, by more than a page, is a page that
+	// does not advance (or rows written below the bound meanwhile, by the
+	// hundred): broken off, never a file that repeats until the memory runs
+	// out.
 	readCap := total + exportPageSize
 	var (
 		last any
 		read int64
 	)
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		// A browser that stops reading (a paused download) would hold
-		// its export slot as long as its connection stays open.
-		if err := control.SetWriteDeadline(time.Now().Add(p.exportWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			return
-		}
-		qb := p.query(resource, params, cols)
-		if page.selectAs != "" {
-			qb = qb.Select("*", page.selectAs)
-		}
-		if last != nil {
-			qb = qb.Where(page.column, ">", last)
-		}
-		result, err := qb.OrderBy(page.column, "ASC").Limit(exportPageSize).Get(ctx)
-		var rows []map[string]any
-		if err == nil {
-			rows, err = scanRows(result)
-			result.Close()
-		}
-		if err != nil {
-			p.abortExport(ctx, resource, err)
-			return
-		}
-		if len(rows) == 0 {
-			break
-		}
+	for len(rows) > 0 {
 		next := rows[len(rows)-1][page.value]
 		read += int64(len(rows))
 		switch {
@@ -259,6 +266,14 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 			for _, row := range rows {
 				delete(row, page.value)
 			}
+		}
+
+		// A browser that stops reading (a paused download) would hold its
+		// export slot as long as its connection stays open. A deadline
+		// that cannot be set is a file that could hang: broken off.
+		if err := control.SetWriteDeadline(time.Now().Add(p.exportWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			p.abortExport(ctx, resource, fmt.Errorf("the write deadline: %w", err))
+			return
 		}
 
 		visible := rows[:0:0]
@@ -306,11 +321,52 @@ func (p *Panel) handleExport(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = control.Flush()
 
-		if len(rows) < exportPageSize {
+		if len(rows) < exportPageSize || ctx.Err() != nil {
 			break
+		}
+		if rows, err = p.exportPage(ctx, resource, params, cols, page, bound, last); err != nil {
+			p.abortExport(ctx, resource, err)
+			return
 		}
 	}
 	out.Flush()
+}
+
+// exportBound is the largest key (or rowid) of the rows the export is of,
+// nil when there are none.
+func (p *Panel) exportBound(ctx Context, r *Resource, params listParams, cols columns, page exportKeyset) (any, error) {
+	result, err := p.query(r, params, cols).Select("MAX(" + page.column + ") AS " + exportMax).Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := scanRows(result)
+	result.Close()
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return rows[0][exportMax], nil
+}
+
+// exportMax is the name the largest key is read under.
+const exportMax = "tjo_export_max"
+
+// exportPage reads the page after last (from the start when nil), up to
+// bound.
+func (p *Panel) exportPage(ctx Context, r *Resource, params listParams, cols columns, page exportKeyset, bound, last any) ([]map[string]any, error) {
+	qb := p.query(r, params, cols)
+	if page.selectAs != "" {
+		qb = qb.Select("*", page.selectAs)
+	}
+	qb = qb.Where(page.column, "<=", bound)
+	if last != nil {
+		qb = qb.Where(page.column, ">", last)
+	}
+	result, err := qb.OrderBy(page.column, "ASC").Limit(exportPageSize).Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	return scanRows(result)
 }
 
 // exportKeyset is the column an export pages by, and the name its value
