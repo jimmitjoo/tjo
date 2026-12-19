@@ -15,6 +15,7 @@
         {{else if .Review}}Paid, and we are checking the payment. We will be in touch at {{.Email}}.
         {{else}}{{.Status}}.{{end}}
     </p>
+    {{if .Receipt}}<p><a href="/orders/{{.ID}}/receipt">Download the receipt (PDF)</a></p>{{end}}
     <table class="shop-cart">
         <thead>
             <tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">Quantity</th><th scope="col">Total</th></tr>

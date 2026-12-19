@@ -1,0 +1,21 @@
+{{define "content"}}
+{{with .Data}}
+<p>Thank you for your order. Your receipt is attached as a PDF.</p>
+<table style="width:100%;border-collapse:collapse;font-size:14px;">
+    <thead>
+        <tr><th align="left">Product</th><th align="right">Quantity</th><th align="right">Total</th></tr>
+    </thead>
+    <tbody>
+        {{range .Lines}}
+        <tr><td>{{.Name}}{{if .Variant}}, {{.Variant}}{{end}}</td><td align="right">{{.Quantity}}</td><td align="right">{{.Total}}</td></tr>
+        {{end}}
+    </tbody>
+    <tfoot>
+        <tr><th align="left" colspan="2">Total including VAT</th><td align="right">{{.Total}}</td></tr>
+        <tr><td colspan="2">Of which VAT</td><td align="right">{{.VAT}}</td></tr>
+    </tfoot>
+</table>
+<p>Order {{.OrderID}}{{if .OrderURL}}: <a href="{{.OrderURL}}">see your order</a>{{end}}.</p>
+<p>{{.Seller}}</p>
+{{end}}
+{{end}}

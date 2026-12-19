@@ -1031,6 +1031,7 @@ func shopViewCases() []struct {
 		Lines                         []orderLine
 		Pending, Paid, Cancelled      bool
 		Review                        bool
+		Receipt                       bool
 		Error                         string
 	}
 	type pay struct {
@@ -1043,7 +1044,7 @@ func shopViewCases() []struct {
 		Lines: []orderLine{{Name: "Stoneware mug", Variant: "Blue", UnitPrice: "229,00 kr", Total: "458,00 kr", Quantity: 2}}}
 	pending, paid := placed, placed
 	pending.Pending, pending.Error = true, "The payment is still being processed."
-	paid.Paid = true
+	paid.Paid, paid.Receipt = true, true
 
 	mug := card{Slug: "mug", Name: "Stoneware mug", ImageURL: "/media/_v/products/mug.png/thumb.webp", FromPrice: "229,00 kr"}
 	return []struct {
@@ -1070,6 +1071,7 @@ func shopViewCases() []struct {
 		{"shop/checkout", checkout{Lines: []line{blue}, Gross: "458,00 kr", VAT: "91,60 kr", Rates: []rate{{Percent: "25 %", VAT: "91,60 kr"}}, Key: "abc123"}, `name="checkout_key" value="abc123"`},
 		{"shop/order", pending, `action="/orders/0123456789abcdef0123456789abcdef/cancel"`},
 		{"shop/order", paid, "Paid. Thank you"},
+		{"shop/order", paid, `href="/orders/0123456789abcdef0123456789abcdef/receipt"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "stripe", ClientSecret: "pi_1_secret_2", PublishableKey: "pk_test_1", ReturnURL: "https://shop.example/orders/" + placed.ID}, `src="/public/js/shop-pay.js"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Driver: "fake"}, `action="/orders/0123456789abcdef0123456789abcdef/fake-pay"`},
 		{"shop/pay", pay{ID: placed.ID, Total: "458,00 kr", Uncertain: true}, "Trying again cannot charge you twice"},

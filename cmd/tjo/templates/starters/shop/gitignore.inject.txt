@@ -1,2 +1,7 @@
 # Product images uploaded through the admin panel, and their variants.
 /storage/media/
+
+# Receipts (an archive to back up, not to commit) and mail the development
+# mailer wrote.
+/storage/receipts/
+/storage/mail/

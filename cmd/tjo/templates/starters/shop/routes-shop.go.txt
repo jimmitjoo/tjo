@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"${APP_NAME}/handlers/backoffice"
 	"${APP_NAME}/handlers/storefront"
@@ -13,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/pdf"
 	"github.com/jimmitjoo/tjo/scheduler"
 	"github.com/jimmitjoo/tjo/search"
 	"github.com/jimmitjoo/tjo/webhook"
@@ -41,6 +43,19 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	driver, payCfg, err := shop.PaymentsFromEnv(getenv, app.Debug)
 	if err != nil {
 		return nil, err
+	}
+	// Open checkout sends receipts: the seller they name and the mail
+	// they go out with are checked here too, and stop the application
+	// without DEBUG if they are missing.
+	var seller pdf.Party
+	var mailer tjo.Mailer
+	if driver != nil {
+		if seller, err = shop.SellerFromEnv(getenv, app.Debug); err != nil {
+			return nil, err
+		}
+		if mailer, err = shop.MailFromEnv(getenv, app.Debug, app.Background.Mail, cfg.MailDir); err != nil {
+			return nil, err
+		}
 	}
 	s, err := shop.New(app.Data.DB.Pool, app.Config.Database.Type, cfg, app.Background.Jobs, app.Clock)
 	if err != nil {
@@ -73,6 +88,13 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	}
 
 	if driver != nil {
+		base := payCfg.AppURL
+		if base == "" {
+			base = strings.TrimRight(strings.TrimSpace(getenv("APP_URL")), "/")
+		}
+		if err := enableReceipts(ctx, app, s, seller, mailer, base); err != nil {
+			return nil, err
+		}
 		if err := enablePayments(ctx, app, mux, s, driver); err != nil {
 			return nil, err
 		}
@@ -94,6 +116,7 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	mux.With(storefront.WithPayCSP).Get("/orders/{order}/pay", h.PayPage)
 	mux.Post("/orders/{order}/pay", h.Pay)
 	mux.Post("/orders/{order}/cancel", h.CancelOrder)
+	mux.Get("/orders/{order}/receipt", h.Receipt)
 	if s.PaymentDriver() == "fake" {
 		mux.Post("/orders/{order}/fake-pay", h.FakePay)
 	}
@@ -103,6 +126,29 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	mux.Mount(backoffice.MountPath, backoffice.Handler(panel))
 
 	return s, nil
+}
+
+// enableReceipts mails a receipt for every order that becomes paid, from a
+// job, rendered from views/mail/receipt.html and .txt with its PDF.
+func enableReceipts(ctx context.Context, app *tjo.Tjo, s *shop.Shop, seller pdf.Party, mailer tjo.Mailer, base string) error {
+	send := func(ctx context.Context, msg tjo.MailMessage) error {
+		msg, err := app.RenderMail(ctx, msg)
+		if err != nil {
+			return err
+		}
+		return mailer.Send(ctx, msg)
+	}
+	var orderURL func(string) string
+	if base != "" {
+		orderURL = func(pid string) string { return base + "/orders/" + pid }
+	}
+	return s.EnableReceipts(ctx, shop.ReceiptsConfig{
+		Seller:   seller,
+		Dir:      s.Config.ReceiptsDir,
+		Jobs:     app.Background.Jobs,
+		Send:     send,
+		OrderURL: orderURL,
+	})
 }
 
 // enablePayments opens checkout: the payments tables, the provider's

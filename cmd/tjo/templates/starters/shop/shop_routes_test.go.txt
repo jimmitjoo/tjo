@@ -58,7 +58,13 @@ func newShopAppWith(t *testing.T, driver string, debug bool) (*tjotest.App, *app
 	requireSQLiteProject(t)
 	t.Setenv("SHOP_ADMIN_USER_IDS", strconv.Itoa(testAdminID))
 	t.Setenv("SHOP_MEDIA_DIR", t.TempDir())
+	t.Setenv("SHOP_RECEIPTS_DIR", t.TempDir())
+	t.Setenv("SHOP_MAIL_DIR", t.TempDir())
 	t.Setenv("PAYMENTS_DRIVER", driver)
+	// The seller receipts name, which an open checkout needs without DEBUG.
+	t.Setenv("SHOP_SELLER_NAME", "Kopp och Honung AB")
+	t.Setenv("SHOP_SELLER_ORG_NUMBER", "556677-8899")
+	t.Setenv("SHOP_SELLER_VAT_NUMBER", "SE556677889901")
 
 	app := tjotest.New(t, func(g *tjo.Tjo) {
 		g.Migrations = os.DirFS("migrations")

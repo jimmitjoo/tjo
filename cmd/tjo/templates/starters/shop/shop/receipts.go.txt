@@ -1,0 +1,509 @@
+package shop
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/filesystems/localfs"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/pdf"
+	"github.com/jimmitjoo/tjo/statemachine"
+	"github.com/jimmitjoo/tjo/tax"
+)
+
+// A paid order's receipt is a mail with the receipt as a PDF, sent by a job.
+// The job is enqueued in the transaction that moves the order to paid (an
+// outbox: no paid order without its job, no job for a payment rolled back),
+// under a unique key, so a success delivered twice enqueues one.
+//
+// A receipt is sent at most once by the job. The send is claimed first with
+// a compare and set on receipt_claim, and marked done in receipt_sent_at
+// after the mailer accepted it:
+//
+//   - the mailer refusing it is not a receipt sent: the claim is given back
+//     and the job is tried again;
+//   - the mail accepted but the mark not written (the database went away,
+//     the job's time ran out) leaves the claim in place. The job, tried
+//     again, cannot know whether the mail went out, so it does not send it
+//     again: the order's receipt shows as unknown in the admin panel, which
+//     can send it again by hand once ReceiptClaimTimeout has passed. A
+//     second mail is the admin's decision, never a retry's.
+//
+// The PDF is archived under ReceiptsConfig.Dir before the claim, and never
+// overwritten: the mail carries the archived copy.
+
+// ReceiptJob is the job type that sends a receipt.
+const ReceiptJob = "shop:send-receipt"
+
+// ReceiptClaimTimeout is how long a claimed send counts as under way. After
+// it, a receipt claimed and not marked sent is unknown, and the admin may
+// send it again.
+const ReceiptClaimTimeout = 10 * time.Minute
+
+// ReceiptJobKey is the unique key of an order's receipt job.
+func ReceiptJobKey(pid string) string { return "shop:receipt:" + pid }
+
+var (
+	// ErrReceiptsOff is what sending a receipt returns before EnableReceipts.
+	ErrReceiptsOff = errors.New("shop: receipts are not enabled")
+	// ErrReceiptInFlight means a send of the receipt may be under way.
+	ErrReceiptInFlight = errors.New("shop: the receipt is being sent; try again in a few minutes")
+)
+
+// ReceiptStatus is where an order's receipt is.
+type ReceiptStatus string
+
+const (
+	// ReceiptNone: not sent, and no send under way.
+	ReceiptNone ReceiptStatus = "none"
+	// ReceiptSending: claimed, less than ReceiptClaimTimeout ago.
+	ReceiptSending ReceiptStatus = "sending"
+	// ReceiptSent: the mailer accepted it.
+	ReceiptSent ReceiptStatus = "sent"
+	// ReceiptUnknown: claimed long ago and never marked sent. It may have
+	// gone out; only the admin sends it again.
+	ReceiptUnknown ReceiptStatus = "unknown"
+)
+
+// ReceiptsConfig is what receipts need.
+type ReceiptsConfig struct {
+	// Seller is the shop's company as the receipt names it: name,
+	// organisation number and VAT number are required (see SellerFromEnv).
+	Seller pdf.Party
+	// Dir archives the receipts' PDFs, one per order, never overwritten.
+	Dir string
+	// Jobs runs the receipt job. Its queue must be the database's
+	// (tjo_jobs), as an application with a database has it: the job is
+	// enqueued in the order's own transaction.
+	Jobs *jobs.JobManager
+	// Send renders and sends a mail: the application's SendMail.
+	Send func(ctx context.Context, msg tjo.MailMessage) error
+	// OrderURL is the order page's address for the mail, or nil for none.
+	OrderURL func(pid string) string
+}
+
+type receipts struct {
+	cfg  ReceiptsConfig
+	disk *localfs.Disk
+	root *os.Root
+}
+
+// ReceiptMail is what the receipt mail's templates see as .Data.
+type ReceiptMail struct {
+	OrderID  string
+	Seller   string
+	Lines    []ReceiptMailLine
+	Total    string
+	VAT      string
+	OrderURL string
+}
+
+// ReceiptMailLine is one line of the receipt mail.
+type ReceiptMailLine struct {
+	Name, Variant, UnitPrice, Total string
+	Quantity                        int64
+}
+
+// SellerFromEnv reads the seller for receipts from SHOP_SELLER_NAME,
+// SHOP_SELLER_ORG_NUMBER, SHOP_SELLER_VAT_NUMBER and SHOP_SELLER_ADDRESS
+// (lines separated by ";"). A Swedish receipt names the seller and its
+// organisation and VAT numbers, so all three are required; with debug true
+// a missing one is a placeholder, so development needs none of them.
+func SellerFromEnv(getenv func(string) string, debug bool) (pdf.Party, error) {
+	p := pdf.Party{
+		Name:      strings.TrimSpace(getenv("SHOP_SELLER_NAME")),
+		OrgNumber: strings.TrimSpace(getenv("SHOP_SELLER_ORG_NUMBER")),
+		VATNumber: strings.TrimSpace(getenv("SHOP_SELLER_VAT_NUMBER")),
+	}
+	for _, line := range strings.Split(getenv("SHOP_SELLER_ADDRESS"), ";") {
+		if line = strings.TrimSpace(line); line != "" {
+			p.Address = append(p.Address, line)
+		}
+	}
+	var missing []string
+	for _, f := range []struct {
+		name  string
+		value *string
+		dev   string
+	}{
+		{"SHOP_SELLER_NAME", &p.Name, "Development Shop (DEBUG)"},
+		{"SHOP_SELLER_ORG_NUMBER", &p.OrgNumber, "000000-0000"},
+		{"SHOP_SELLER_VAT_NUMBER", &p.VATNumber, "SE000000000001"},
+	} {
+		if *f.value != "" {
+			continue
+		}
+		if debug {
+			*f.value = f.dev
+			continue
+		}
+		missing = append(missing, f.name)
+	}
+	if len(missing) > 0 {
+		return pdf.Party{}, fmt.Errorf("shop: receipts need %s: a receipt names the seller and its organisation and VAT numbers", strings.Join(missing, ", "))
+	}
+	return p, nil
+}
+
+// EnableReceipts sends a receipt for every order that becomes paid. Call it
+// once, after EnablePayments and before the application serves.
+func (s *Shop) EnableReceipts(ctx context.Context, cfg ReceiptsConfig) error {
+	if s.receipts != nil {
+		return errors.New("shop: receipts are enabled already")
+	}
+	if cfg.Jobs == nil || cfg.Send == nil {
+		return errors.New("shop: receipts need a job manager and a mailer")
+	}
+	if cfg.Seller.Name == "" || cfg.Seller.OrgNumber == "" || cfg.Seller.VATNumber == "" {
+		return errors.New("shop: receipts need the seller's name, organisation number and VAT number")
+	}
+	if strings.TrimSpace(cfg.Dir) == "" {
+		return errors.New("shop: receipts need a directory to archive them in")
+	}
+	disk, err := localfs.New(cfg.Dir)
+	if err != nil {
+		return fmt.Errorf("shop: receipts directory %q: %w", cfg.Dir, err)
+	}
+	root, err := os.OpenRoot(cfg.Dir)
+	if err != nil {
+		_ = disk.Close()
+		return fmt.Errorf("shop: receipts directory %q: %w", cfg.Dir, err)
+	}
+	s.receipts = &receipts{cfg: cfg, disk: disk, root: root}
+
+	cfg.Jobs.RegisterHandlerFunc(ReceiptJob, func(ctx context.Context, job *jobs.Job) error {
+		pid, _ := job.Payload["order"].(string)
+		if pid == "" {
+			return errors.New("shop: a receipt job without an order")
+		}
+		return s.SendReceipt(ctx, pid)
+	})
+	// Every way into paid: a payment, a late payment reviving a cancelled
+	// order. The job commits or rolls back with the move.
+	s.orders.OnTransition(func(ctx context.Context, tx *sql.Tx, t statemachine.Transition[OrderStatus]) error {
+		if t.To != OrderPaid {
+			return nil
+		}
+		job := jobs.NewJob(ReceiptJob, "", map[string]any{"order": t.ID}).WithUniqueKey(ReceiptJobKey(t.ID))
+		return cfg.Jobs.EnqueueTx(ctx, tx, job)
+	})
+	return nil
+}
+
+// ReceiptsEnabled reports whether EnableReceipts has run.
+func (s *Shop) ReceiptsEnabled() bool { return s.receipts != nil }
+
+// HasReceipt reports whether the order's receipt is archived.
+func (s *Shop) HasReceipt(pid string) bool {
+	if s.receipts == nil {
+		return false
+	}
+	_, err := s.receipts.root.Stat(receiptFile(pid))
+	return err == nil
+}
+
+// ReceiptStatus says where the order's receipt is.
+func (s *Shop) ReceiptStatus(o *Order) ReceiptStatus {
+	switch {
+	case o.ReceiptSentAt != 0:
+		return ReceiptSent
+	case o.ReceiptClaim == "":
+		return ReceiptNone
+	case s.now().Sub(time.UnixMilli(o.ReceiptClaimedAt)) < ReceiptClaimTimeout:
+		return ReceiptSending
+	default:
+		return ReceiptUnknown
+	}
+}
+
+// SendReceipt is the receipt job: it sends the order's receipt unless it
+// was sent, or a send was claimed (see the top of this file). An order
+// never paid has none. An error means nothing was sent and the job is to
+// be tried again, except the mark failing after the send, which is
+// reported once and then left to the admin.
+func (s *Shop) SendReceipt(ctx context.Context, pid string) error {
+	if s.receipts == nil {
+		return ErrReceiptsOff
+	}
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return err
+	}
+	if o.ReceiptSentAt != 0 {
+		return nil
+	}
+	if o.ReceiptClaim != "" {
+		slog.ErrorContext(ctx, "shop: a receipt may have been sent but was not marked sent; it is not sent again by itself, send it from the admin panel if the customer has none",
+			"order", pid, "claimed_at", time.UnixMilli(o.ReceiptClaimedAt))
+		return nil
+	}
+	paidAt, err := s.paidAt(ctx, pid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // never paid: a receipt is for a payment
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.sendReceipt(ctx, o, paidAt)
+	return err
+}
+
+// ResendReceipt sends the receipt of a paid order whose receipt has not
+// been marked sent: none sent yet, or one whose send is unknown. It is the
+// admin's, and refuses while a send may be under way.
+func (s *Shop) ResendReceipt(ctx context.Context, pid string) error {
+	if s.receipts == nil {
+		return ErrReceiptsOff
+	}
+	o, err := s.OrderByPublicID(ctx, pid)
+	if err != nil {
+		return err
+	}
+	switch s.ReceiptStatus(o) {
+	case ReceiptSent:
+		return nil
+	case ReceiptSending:
+		return ErrReceiptInFlight
+	}
+	paidAt, err := s.paidAt(ctx, pid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrOrderState
+	}
+	if err != nil {
+		return err
+	}
+	won, err := s.sendReceipt(ctx, o, paidAt)
+	if err == nil && !won {
+		return ErrReceiptInFlight
+	}
+	return err
+}
+
+// sendReceipt archives the receipt, claims the send from the claim o has,
+// sends, and marks it sent. It reports whether it held the claim.
+func (s *Shop) sendReceipt(ctx context.Context, o *Order, paidAt time.Time) (bool, error) {
+	r := s.receipts
+	raw, err := s.archiveReceipt(ctx, o, paidAt)
+	if err != nil {
+		return false, err
+	}
+
+	token := newClaimToken()
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET receipt_claim = ?, receipt_claimed_at = ?
+		WHERE public_id = ? AND receipt_sent_at = 0 AND receipt_claim = ?`),
+		token, s.now().UnixMilli(), o.PublicID, o.ReceiptClaim); err != nil {
+		return false, err
+	}
+	// Judged by reading the row back, not by affected rows (see
+	// cancelUnsent): the token is new, so the row holds it only if this
+	// claim won.
+	now, err := s.OrderByPublicID(ctx, o.PublicID)
+	if err != nil {
+		return false, err
+	}
+	if now.ReceiptClaim != token {
+		return false, nil
+	}
+
+	msg, err := s.receiptMail(ctx, o)
+	if err != nil {
+		s.releaseReceipt(ctx, o.PublicID, token)
+		return true, err
+	}
+	cleanup, err := pdf.Attach(&msg, receiptFile(o.PublicID), raw)
+	if err != nil {
+		s.releaseReceipt(ctx, o.PublicID, token)
+		return true, err
+	}
+	defer cleanup()
+	if err := r.cfg.Send(ctx, msg); err != nil {
+		s.releaseReceipt(ctx, o.PublicID, token)
+		return true, fmt.Errorf("shop: sending the receipt of order %s: %w", o.PublicID, err)
+	}
+
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET receipt_sent_at = ? WHERE public_id = ? AND receipt_claim = ?`),
+		s.now().UnixMilli(), o.PublicID, token); err != nil {
+		return true, fmt.Errorf("shop: the receipt of order %s was sent but not marked sent, and is not sent again by itself: %w", o.PublicID, err)
+	}
+	return true, nil
+}
+
+// releaseReceipt gives a claim back after a send that did not happen, so
+// the job's retry sends. If that fails too, the receipt shows as unknown.
+func (s *Shop) releaseReceipt(ctx context.Context, pid, token string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET receipt_claim = '', receipt_claimed_at = 0
+		WHERE public_id = ? AND receipt_claim = ?`), pid, token); err != nil {
+		slog.ErrorContext(ctx, "shop: could not give back a receipt's claim; it shows as unknown", "order", pid, "error", err)
+	}
+}
+
+// ReceiptPDF returns the order's archived receipt, or ErrNotFound if none
+// was made yet.
+func (s *Shop) ReceiptPDF(ctx context.Context, pid string) ([]byte, error) {
+	if s.receipts == nil {
+		return nil, ErrReceiptsOff
+	}
+	raw, err := fs.ReadFile(s.receipts.root.FS(), receiptFile(pid))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	return raw, err
+}
+
+// archiveReceipt renders the receipt and stores it, or returns the one
+// stored before: the archive is never overwritten, and the mail carries
+// what it holds.
+func (s *Shop) archiveReceipt(ctx context.Context, o *Order, paidAt time.Time) ([]byte, error) {
+	if raw, err := s.ReceiptPDF(ctx, o.PublicID); err == nil {
+		return raw, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	raw, err := s.RenderReceipt(ctx, o, paidAt)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := pdf.Store(ctx, s.receipts.disk, "", receiptFile(o.PublicID), raw); err != nil {
+		if !errors.Is(err, pdf.ErrAlreadyExists) {
+			return nil, err
+		}
+		return s.ReceiptPDF(ctx, o.PublicID) // stored meanwhile by another worker
+	}
+	return raw, nil
+}
+
+// RenderReceipt renders the order's receipt from what the order holds: its
+// lines as they were bought, its currency, and VAT per rate from
+// tax.Calculate. Nothing comes from the catalogue or a cart.
+func (s *Shop) RenderReceipt(ctx context.Context, o *Order, paidAt time.Time) ([]byte, error) {
+	if s.receipts == nil {
+		return nil, ErrReceiptsOff
+	}
+	lines, err := s.OrderLines(ctx, o.ID)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]pdf.LineItem, len(lines))
+	taxLines := make([]tax.Line, len(lines))
+	for i, l := range lines {
+		price := money.New(l.UnitPriceMinor, o.Currency)
+		name := l.ProductName
+		if l.VariantName != "" {
+			name += ", " + l.VariantName
+		}
+		items[i] = pdf.LineItem{Description: latin1(name), Quantity: l.Quantity, Unit: "st", UnitPrice: price, VATRate: tax.Rate(l.VATRate)}
+		taxLines[i] = tax.Line{Price: price, Quantity: l.Quantity, Rate: tax.Rate(l.VATRate)}
+	}
+	// The receipt's total is computed from the lines; it must be what the
+	// order was paid.
+	b, err := tax.Calculate(taxLines, tax.Options{Inclusive: true})
+	if err != nil {
+		return nil, err
+	}
+	if b.Gross.Amount != o.TotalMinor {
+		return nil, fmt.Errorf("shop: order %s's lines come to %d, not its total %d", o.PublicID, b.Gross.Amount, o.TotalMinor)
+	}
+	// A copy: the address is the configuration's slice, shared by every
+	// job running at once.
+	seller := s.receipts.cfg.Seller
+	seller.Name = latin1(seller.Name)
+	seller.Address = make([]string, len(s.receipts.cfg.Seller.Address))
+	for i, a := range s.receipts.cfg.Seller.Address {
+		seller.Address[i] = latin1(a)
+	}
+	return pdf.RenderReceipt(pdf.Receipt{
+		Locale:        s.Config.Locale,
+		Number:        o.PublicID,
+		OrderNumber:   o.PublicID,
+		PaidAt:        paidAt,
+		PaymentMethod: paymentMethodName(o.PaymentProvider),
+		Seller:        seller,
+		Buyer:         pdf.Party{Email: latin1(o.Email)},
+		Lines:         items,
+		Tax:           tax.Options{Inclusive: true},
+	})
+}
+
+func (s *Shop) receiptMail(ctx context.Context, o *Order) (tjo.MailMessage, error) {
+	lines, err := s.OrderLines(ctx, o.ID)
+	if err != nil {
+		return tjo.MailMessage{}, err
+	}
+	data := ReceiptMail{
+		OrderID: o.PublicID,
+		Seller:  s.receipts.cfg.Seller.Name,
+		Total:   money.New(o.TotalMinor, o.Currency).Format(s.Config.Locale),
+		VAT:     money.New(o.VATMinor, o.Currency).Format(s.Config.Locale),
+	}
+	for _, l := range lines {
+		data.Lines = append(data.Lines, ReceiptMailLine{
+			Name: l.ProductName, Variant: l.VariantName, Quantity: l.Quantity,
+			UnitPrice: money.New(l.UnitPriceMinor, o.Currency).Format(s.Config.Locale),
+			Total:     money.New(l.TotalMinor, o.Currency).Format(s.Config.Locale),
+		})
+	}
+	if s.receipts.cfg.OrderURL != nil {
+		data.OrderURL = s.receipts.cfg.OrderURL(o.PublicID)
+	}
+	return tjo.MailMessage{
+		To:       o.Email,
+		Subject:  "Your receipt from " + s.receipts.cfg.Seller.Name,
+		Template: "receipt",
+		Data:     data,
+	}, nil
+}
+
+// paidAt is when the order first became paid, from its history.
+func (s *Shop) paidAt(ctx context.Context, pid string) (time.Time, error) {
+	var ms int64
+	err := s.DB.QueryRowContext(ctx, s.q(`SELECT created_at FROM tjo_state_history
+		WHERE entity = 'order' AND entity_id = ? AND to_state = ? ORDER BY id LIMIT 1`), pid, string(OrderPaid)).Scan(&ms)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(ms).UTC(), nil
+}
+
+func receiptFile(pid string) string { return "receipt-" + pid + ".pdf" }
+
+func newClaimToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func paymentMethodName(driver string) string {
+	switch driver {
+	case "stripe":
+		return "Card (Stripe)"
+	case "klarna":
+		return "Klarna"
+	case "fake":
+		return "Fake payment (DEBUG)"
+	}
+	return driver
+}
+
+// latin1 replaces what the PDF's standard fonts cannot write with "?": a
+// receipt with an odd character beats one that is never sent.
+func latin1(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 0x20 && r <= 0x7e) || (r >= 0xa0 && r <= 0xff) {
+			return r
+		}
+		return '?'
+	}, s)
+}

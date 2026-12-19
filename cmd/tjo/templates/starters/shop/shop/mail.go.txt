@@ -1,0 +1,121 @@
+package shop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jimmitjoo/tjo"
+)
+
+// MailFromEnv returns the mailer receipts go out with, from the same
+// settings as the email module registered in bootstrap.go:
+//
+//   - SMTP_HOST (with SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD) or MAILER_API
+//     (with MAILER_KEY and MAILER_URL) set: appMailer, the module, sending
+//     from MAIL_FROM_ADDRESS, which is then required;
+//   - neither, with debug true: a LogMailer writing each mail to devDir;
+//   - neither, without debug: an error. The shop takes payments only if it
+//     can send their receipts, so an application without mail does not
+//     start with checkout open.
+func MailFromEnv(getenv func(string) string, debug bool, appMailer tjo.Mailer, devDir string) (tjo.Mailer, error) {
+	host := strings.TrimSpace(getenv("SMTP_HOST"))
+	api := strings.TrimSpace(getenv("MAILER_API"))
+	if host == "" && api == "" {
+		if debug {
+			return &LogMailer{Dir: devDir}, nil
+		}
+		return nil, errors.New("shop: checkout sends receipts and needs mail: set SMTP_HOST, SMTP_PORT, SMTP_USERNAME and SMTP_PASSWORD (or MAILER_API, MAILER_KEY and MAILER_URL) and MAIL_FROM_ADDRESS; with DEBUG=true mail is written to " + devDir + " instead")
+	}
+	var missing []string
+	need := func(key string) {
+		if strings.TrimSpace(getenv(key)) == "" {
+			missing = append(missing, key)
+		}
+	}
+	if api != "" {
+		need("MAILER_KEY")
+		need("MAILER_URL")
+	} else {
+		need("SMTP_PORT")
+	}
+	need("MAIL_FROM_ADDRESS")
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("shop: mail is configured without %s", strings.Join(missing, ", "))
+	}
+	if appMailer == nil {
+		return nil, errors.New("shop: mail is configured but no mailer is registered; pass email.NewModule() to app.New in bootstrap.go")
+	}
+	return &fromMailer{next: appMailer, from: strings.TrimSpace(getenv("MAIL_FROM_ADDRESS")), name: strings.TrimSpace(getenv("MAIL_FROM_NAME"))}, nil
+}
+
+// fromMailer sets the sender, which the email module's SMTP path does not
+// fill in by itself.
+type fromMailer struct {
+	next       tjo.Mailer
+	from, name string
+}
+
+func (m *fromMailer) Send(ctx context.Context, msg tjo.MailMessage) error {
+	if msg.From == "" {
+		msg.From, msg.FromName = m.from, m.name
+	}
+	return m.next.Send(ctx, msg)
+}
+
+// LogMailer is development's mailer: it sends nothing, and writes each mail
+// to a directory of its own under Dir (message.txt, message.html and the
+// attachments), and logs where.
+type LogMailer struct {
+	Dir string
+}
+
+// Send writes msg.
+func (m *LogMailer) Send(ctx context.Context, msg tjo.MailMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir := filepath.Join(m.Dir, time.Now().UTC().Format("20060102T150405.000000000")+"-"+newClaimToken()[:8])
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	head := fmt.Sprintf("To: %s\nFrom: %s\nSubject: %s\n\n", msg.To, msg.From, msg.Subject)
+	if err := os.WriteFile(filepath.Join(dir, "message.txt"), []byte(head+msg.Text), 0o600); err != nil {
+		return err
+	}
+	if msg.HTML != "" {
+		if err := os.WriteFile(filepath.Join(dir, "message.html"), []byte(msg.HTML), 0o600); err != nil {
+			return err
+		}
+	}
+	for _, a := range msg.Attachments {
+		if err := copyFile(a, filepath.Join(dir, filepath.Base(a))); err != nil {
+			return err
+		}
+	}
+	slog.InfoContext(ctx, "mail: not sent (development mailer), written to disk", "to", msg.To, "subject", msg.Subject, "dir", dir)
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}

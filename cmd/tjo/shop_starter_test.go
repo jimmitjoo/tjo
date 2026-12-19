@@ -100,7 +100,9 @@ func TestStarterEnvInjectAddsMissingVariablesOnce(t *testing.T) {
 // A shop view must work under the production policy, script-src 'self' and
 // style-src 'self': no inline script, no event handler attributes and no
 // inline styles, or the page silently loses them in production while it
-// works under the relaxed DEBUG policy.
+// works under the relaxed DEBUG policy. Mail views are read in a mail
+// client, not under the page's policy, and mail clients need inline styles:
+// there styles are allowed and scripts are not, of any kind.
 func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
 	inlineScript := regexp.MustCompile(`(?i)<script(\s[^>]*)?>`)
 	handler := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
@@ -117,13 +119,17 @@ func TestShopViewsNeedNoInlineScriptOrStyle(t *testing.T) {
 		}
 		checked++
 		src := string(data)
+		mail := strings.HasPrefix(p, "templates/starters/shop/views/mail/")
 		for _, tag := range inlineScript.FindAllString(src, -1) {
-			if !strings.Contains(tag, "src=") {
+			if mail || !strings.Contains(tag, "src=") {
 				t.Errorf("%s has an inline script: %s", p, tag)
 			}
 		}
 		if m := handler.FindString(src); m != "" {
 			t.Errorf("%s has an event handler attribute: %q", p, m)
+		}
+		if mail {
+			return nil
 		}
 		if m := styleAttr.FindString(src); m != "" {
 			t.Errorf("%s has an inline style attribute: %q", p, m)
@@ -203,6 +209,8 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestMediaServesOnlyGeneratedVariants",
 		"--- PASS: TestAdminRefusesAnonymousOutsidersAndDeletes",
 		"--- PASS: TestAdminUploadsAnImageAndSetsStock",
+		"--- PASS: TestAPaidOrdersReceiptIsMailedAndOnlyItsSessionDownloadsIt",
+		"--- PASS: TestCheckoutWithoutMailOrSellerDoesNotStart",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -218,6 +226,24 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("demo %s failed: %v\n%s", sub, err, out)
 		}
+	}
+}
+
+// The shop mails receipts, so it registers the email module in bootstrap.go
+// as tjo make auth does; make auth run afterwards finds it there.
+func TestShopStarterRegistersTheEmailModule(t *testing.T) {
+	_, appDir := scaffoldStarterForTest(t, "shop", "sqlite")
+	raw, err := os.ReadFile(filepath.Join(appDir, "bootstrap.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := regexp.MustCompile(`app\.New\(path[^)]*email\.NewModule\(\)`)
+	if !call.Match(raw) || !strings.Contains(string(raw), `"github.com/jimmitjoo/tjo/email"`) {
+		t.Fatalf("bootstrap.go does not pass email.NewModule() to app.New:\n%s", raw)
+	}
+	again, err := registerEmailModule(raw)
+	if err != nil || string(again) != string(raw) {
+		t.Errorf("make auth after the shop would change bootstrap.go again: %v", err)
 	}
 }
 
@@ -479,6 +505,13 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestStripeACancelInTheSameSecondAsTheLastWriteIsNotLost",
 				"--- PASS: TestStripeARefundThatFailsAfterSucceedingSendsTheOrderToReview",
 				"--- PASS: TestStripeASlowCreateRacingACancel",
+				"--- PASS: TestPayingAnOrderEnqueuesItsReceiptWithIt",
+				"--- PASS: TestAReceiptIsSentOnceWithItsPDF",
+				"--- PASS: TestAReceiptShowsTheSaleAsItWas",
+				"--- PASS: TestAReceiptSentButNotMarkedIsNeverSentTwiceByItself",
+				"--- PASS: TestConcurrentSendsOfAReceiptMailOnce",
+				"--- PASS: TestALateSuccessSendsOneReceipt",
+				"--- PASS: TestTheReceiptJobRunsFromTheQueue",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

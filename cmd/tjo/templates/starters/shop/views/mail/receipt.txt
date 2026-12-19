@@ -1,0 +1,11 @@
+{{with .Data}}Thank you for your order. Your receipt is attached as a PDF.
+
+{{range .Lines}}{{.Name}}{{if .Variant}}, {{.Variant}}{{end}}  x{{.Quantity}}  {{.Total}}
+{{end}}
+Total including VAT: {{.Total}}
+Of which VAT: {{.VAT}}
+
+Order {{.OrderID}}{{if .OrderURL}}: {{.OrderURL}}{{end}}
+
+{{.Seller}}
+{{end}}

@@ -16,6 +16,7 @@ import (
 	"${APP_NAME}/shop"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/security"
 	"github.com/jimmitjoo/tjo/tjotest"
@@ -399,6 +400,9 @@ func TestFakePayIsRoutedOnlyForTheFakeDriver(t *testing.T) {
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_x")
 	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_x")
 	t.Setenv("APP_URL", "https://shop.example")
+	t.Setenv("SMTP_HOST", "smtp.example")
+	t.Setenv("SMTP_PORT", "587")
+	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
 	stripeApp, _ := newShopAppWith(t, "stripe", false)
 	if routed(stripeApp) {
 		t.Error("fake-pay is routed with the Stripe driver")
@@ -448,5 +452,140 @@ func TestAdminOffersWhatTheStatusAllows(t *testing.T) {
 	page := app.Get("/admin/p/order-actions").Body.String()
 	if !strings.Contains(page, `value="cancel"`) || strings.Contains(page, `value="fulfil"`) || strings.Contains(page, `value="refund"`) {
 		t.Errorf("a pending order's actions are not just cancel:\n%s", page)
+	}
+}
+
+// receiptMail waits for the receipt mail to the customer: the job may run
+// on the application's worker, or here.
+func receiptMail(t *testing.T, app *tjotest.App, a *application, pid string) tjo.MailMessage {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if err := a.Shop.SendReceipt(context.Background(), pid); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range app.Mails() {
+			if m.Template == "receipt" && m.To == "kim@example.com" {
+				return m
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no receipt mailed for %s: %+v", pid, app.Mails())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A paid order's receipt is mailed through the application's mailer,
+// rendered from views/mail with the PDF attached, from MAIL_FROM_ADDRESS;
+// the order page links to it, and only the session that placed the order
+// can download it.
+func TestAPaidOrdersReceiptIsMailedAndOnlyItsSessionDownloadsIt(t *testing.T) {
+	t.Setenv("SMTP_HOST", "smtp.example")
+	t.Setenv("SMTP_PORT", "587")
+	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
+	app, a, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
+	if res := app.Post("/orders/"+pid+"/fake-pay", url.Values{}); res.Code != http.StatusSeeOther {
+		t.Fatalf("fake-pay = %d", res.Code)
+	}
+	m := receiptMail(t, app, a, pid)
+	if m.From != "shop@example.com" || !strings.Contains(m.HTML, pid) || !strings.Contains(m.HTML, "250,00") || !strings.Contains(m.Text, "250,00") {
+		t.Errorf("receipt mail from %q:\n%s\n%s", m.From, m.HTML, m.Text)
+	}
+	if len(m.Attachments) != 1 || !strings.HasSuffix(m.Attachments[0], "receipt-"+pid+".pdf") {
+		t.Errorf("attachments %v, want the receipt", m.Attachments)
+	}
+	if page := app.Get("/orders/" + pid).Body.String(); !strings.Contains(page, "/orders/"+pid+"/receipt") {
+		t.Errorf("the order page does not link to the receipt:\n%s", page)
+	}
+	res := app.Get("/orders/" + pid + "/receipt")
+	if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "application/pdf" || !strings.HasPrefix(res.Body.String(), "%PDF-") {
+		t.Fatalf("GET receipt = %d %q", res.Code, res.Header().Get("Content-Type"))
+	}
+	if cc := res.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("Cache-Control %q, want no-store", cc)
+	}
+	app.Post("/__test/forget-orders", url.Values{})
+	if res := app.Get("/orders/" + pid + "/receipt"); res.Code != http.StatusNotFound {
+		t.Errorf("another session's GET receipt = %d, want 404", res.Code)
+	}
+}
+
+// With checkout open and no DEBUG, the application does not start without
+// mail for the receipts, or without the seller they name.
+func TestCheckoutWithoutMailOrSellerDoesNotStart(t *testing.T) {
+	requireSQLiteProject(t)
+	t.Setenv("SHOP_MEDIA_DIR", t.TempDir())
+	t.Setenv("SHOP_RECEIPTS_DIR", t.TempDir())
+	t.Setenv("PAYMENTS_DRIVER", "stripe")
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_x")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_x")
+	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_x")
+	t.Setenv("APP_URL", "https://shop.example")
+	start := func() error {
+		app := tjotest.New(t)
+		s, err := shopRoutes(app.Tjo, app.Router())
+		if err == nil {
+			_ = s.Close()
+		}
+		return err
+	}
+	t.Setenv("SHOP_SELLER_NAME", "Kopp och Honung AB")
+	t.Setenv("SHOP_SELLER_ORG_NUMBER", "556677-8899")
+	t.Setenv("SHOP_SELLER_VAT_NUMBER", "SE556677889901")
+	if err := start(); err == nil || !strings.Contains(err.Error(), "SMTP_HOST") {
+		t.Errorf("no mail: %v, want an error naming SMTP_HOST", err)
+	}
+	t.Setenv("SMTP_HOST", "smtp.example")
+	t.Setenv("SMTP_PORT", "587")
+	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
+	t.Setenv("SHOP_SELLER_VAT_NUMBER", "")
+	if err := start(); err == nil || !strings.Contains(err.Error(), "SHOP_SELLER_VAT_NUMBER") {
+		t.Errorf("no VAT number: %v, want an error naming SHOP_SELLER_VAT_NUMBER", err)
+	}
+	t.Setenv("SHOP_SELLER_VAT_NUMBER", "SE556677889901")
+	if err := start(); err != nil {
+		t.Errorf("with mail and seller: %v", err)
+	}
+}
+
+// The admin sees each paid order's receipt and can send one that has not
+// gone out; a sent one offers nothing.
+func TestAdminSendsAReceiptThatHasNotGoneOut(t *testing.T) {
+	t.Setenv("SMTP_HOST", "smtp.example")
+	t.Setenv("SMTP_PORT", "587")
+	t.Setenv("MAIL_FROM_ADDRESS", "shop@example.com")
+	app, a, f, _ := newCheckoutApp(t)
+	pid := checkout(t, app, f)
+	app.Post("/orders/"+pid+"/fake-pay", url.Values{})
+	login(t, app, testAdminID)
+	o, err := a.Shop.OrderByPublicID(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Shop.ReceiptStatus(o) == shop.ReceiptNone {
+		page := app.Get("/admin/p/order-actions").Body.String()
+		if !strings.Contains(page, `value="receipt"`) {
+			t.Fatalf("a paid order without its receipt offers no Send receipt:\n%s", page)
+		}
+		res := app.Post("/admin/p/order-actions", url.Values{"order": {pid}, "do": {"receipt"}, "csrf_token": {app.CSRFToken()}})
+		if res.Code != http.StatusSeeOther {
+			t.Fatalf("Send receipt = %d", res.Code)
+		}
+	}
+	receiptMail(t, app, a, pid)
+	page := app.Get("/admin/p/order-actions").Body.String()
+	if !strings.Contains(page, ">sent<") || strings.Contains(page, `value="receipt"`) {
+		t.Errorf("a sent receipt is not shown as sent, or offers Send receipt:\n%s", page)
+	}
+	n := 0
+	for _, m := range app.Mails() {
+		if m.Template == "receipt" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d receipts mailed, want 1", n)
 	}
 }
