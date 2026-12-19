@@ -389,6 +389,51 @@ func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuild
 	return qb
 }
 
+// WhereContainsAny keeps the rows where any of columns contains needle, in
+// any letter case: a search box over several columns.
+//
+// It is one group, (LOWER(a) LIKE LOWER(?) ESCAPE '!' OR LOWER(b) ...),
+// ANDed with the rest of the query. A search built from Where and OrWhere
+// instead is "filter AND a LIKE ? OR b LIKE ?", which drops the filter for
+// every row that matches b. Both sides are lowered by the database rather
+// than one by Go, because LIKE is case-sensitive on PostgreSQL and SQLite's
+// LOWER only folds ASCII: lowering the needle in Go would make "Å" miss an
+// "Å" stored in SQLite.
+//
+// The needle's %, _ and ! are escaped with !, so they match themselves. !
+// rather than backslash, because backslash is already an escape inside
+// MySQL string literals and is not on PostgreSQL and SQLite.
+//
+// No columns matches no rows. An empty needle matches every row.
+func (qb *QueryBuilder) WhereContainsAny(columns []string, needle string) *QueryBuilder {
+	if len(columns) == 0 {
+		qb.whereConds = append(qb.whereConds, whereCondition{logic: "AND", raw: "1 = 0"})
+		return qb
+	}
+
+	pattern := "%" + likeEscaper.Replace(needle) + "%"
+	parts := make([]string, 0, len(columns))
+	params := make([]interface{}, 0, len(columns))
+	for _, column := range columns {
+		if !isValidIdentifier(column) {
+			qb.err = fmt.Errorf("invalid column name in WhereContainsAny: %q", column)
+			return qb
+		}
+		parts = append(parts, "LOWER("+column+") LIKE LOWER(?) ESCAPE '!'")
+		params = append(params, pattern)
+	}
+
+	qb.whereConds = append(qb.whereConds, whereCondition{
+		logic:  "AND",
+		raw:    "(" + strings.Join(parts, " OR ") + ")",
+		params: params,
+	})
+	return qb
+}
+
+// likeEscaper escapes LIKE's wildcards, and its escape character, with !.
+var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
 // WhereBetween adds a BETWEEN condition
 func (qb *QueryBuilder) WhereBetween(column string, start, end interface{}) *QueryBuilder {
 	if !isValidIdentifier(column) {
