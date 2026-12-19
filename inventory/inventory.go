@@ -69,8 +69,15 @@ func New(db *sql.DB, dialect jobs.Dialect) *Store {
 }
 
 // SetClock sets the clock expiry is measured by (the application's clock, so
-// tjotest.Travel moves reservations toward expiry).
-func (s *Store) SetClock(now func() time.Time) { s.now = now }
+// tjotest.Travel moves reservations toward expiry). Nil is time.Now, as an
+// application's Clock is outside tests, so SetClock(app.Clock) is safe in
+// production (#316).
+func (s *Store) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+}
 
 // Migrate creates the tables, skipping what exists, so an application whose
 // database role may only read and write rows still starts once they are
@@ -484,12 +491,8 @@ func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 		if tx, err = s.db.BeginTx(ctx, s.txOptions()); err != nil {
 			return err
 		}
-		if err = fn(tx); err == nil {
-			if err = tx.Commit(); err == nil {
-				return nil
-			}
-		} else {
-			tx.Rollback()
+		if err = s.attempt(tx, fn); err == nil {
+			return nil
 		}
 		if !retryable(err) {
 			return err
@@ -501,6 +504,18 @@ func (s *Store) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 		}
 	}
 	return err
+}
+
+// attempt runs fn in tx and commits it. The deferred Rollback is what ends
+// the transaction when fn panics: the HTTP recoverer catches the panic, and
+// the connection and its row locks were held until the context ended, which
+// for a background sweep is never (#316). After a commit it does nothing.
+func (s *Store) attempt(tx *sql.Tx, fn func(*sql.Tx) error) error {
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // txOptions is READ COMMITTED on MySQL and MariaDB. Under their default
