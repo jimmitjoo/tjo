@@ -2,10 +2,12 @@ package email
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"io/ioutil"
-	"path/filepath"
 	htmltemplate "html/template"
+	"io/ioutil"
+	netmail "net/mail"
+	"path/filepath"
 	"text/template"
 	"time"
 
@@ -79,12 +81,29 @@ func (m *Mail) ChooseAPI(msg Message) error {
 	}
 }
 
-func (m *Mail) SendUsingAPI(msg Message, transport string) error {
+// withSender fills an empty From and FromName from the defaults, which the
+// module takes from MAIL_FROM_ADDRESS and MAIL_FROM_NAME, each on its own:
+// a message with a From of its own and no name gets the default name. Every
+// transport starts with it. Only the API path used to, so a message without
+// a From went out over SMTP with the null sender, MAIL FROM:<>, and no From
+// header, which servers refuse or file as spam (#272).
+func (m *Mail) withSender(msg Message) (Message, error) {
 	if msg.From == "" {
 		msg.From = m.From
 	}
 	if msg.FromName == "" {
 		msg.FromName = m.FromName
+	}
+	if msg.From == "" {
+		return msg, errors.New("email: the message has no From and no default sender is configured: set MAIL_FROM_ADDRESS")
+	}
+	return msg, nil
+}
+
+func (m *Mail) SendUsingAPI(msg Message, transport string) error {
+	msg, err := m.withSender(msg)
+	if err != nil {
+		return err
 	}
 
 	cfg := apimail.Config{
@@ -157,6 +176,10 @@ func (m *Mail) addAPIAttachments(msg Message, tx *apimail.Transmission) error {
 }
 
 func (m *Mail) SendSMTPMessage(msg Message) error {
+	msg, err := m.withSender(msg)
+	if err != nil {
+		return err
+	}
 
 	formattedMessage, err := m.buildHTMLMessage(msg)
 	if err != nil {
@@ -183,8 +206,15 @@ func (m *Mail) SendSMTPMessage(msg Message) error {
 		return err
 	}
 
+	// net/mail formats the header: it quotes a name with specials (a comma
+	// would otherwise split it into two addresses) and writes a non-ASCII one
+	// as an RFC 2047 encoded-word. go-simple-mail parses the string back with
+	// net/mail.ParseAddress, takes the envelope sender from it, and stores the
+	// header as Address.String(), which is ASCII, so it is not encoded twice.
+	from := (&netmail.Address{Name: msg.FromName, Address: msg.From}).String()
+
 	email := mail.NewMSG()
-	email.SetFrom(msg.From).AddTo(msg.To).SetSubject(msg.Subject)
+	email.SetFrom(from).AddTo(msg.To).SetSubject(msg.Subject)
 	email.SetBody(mail.TextHTML, formattedMessage)
 	// A mail rendered without a .txt view has no text part to offer.
 	if plainTextMessage != "" {
