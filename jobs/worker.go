@@ -142,7 +142,7 @@ func (w *Worker) processNextJob() {
 		return
 	}
 
-	held := &Job{ID: job.ID, lease: job.lease}
+	held := &Job{ID: job.ID, lease: job.lease, leased: job.leased}
 	w.mutex.Lock()
 	w.held = held
 	w.mutex.Unlock()
@@ -250,8 +250,15 @@ func (w *Worker) keepLease(cancel context.CancelCauseFunc, held *Job) (stop func
 
 		// When the claim was last known to be ours (conservatively recorded at
 		// the start of each successful Extend, matching locked_at in the DB).
-		confirmed := time.Now()
-		wait := every
+		// At first that is when the claim was made. It used to be now, after
+		// the claim's answer had come back: one slow answer and the first
+		// Extend, a full every from here, arrived after the claim had
+		// expired, and the margin was counted from the wrong moment (#292).
+		confirmed := held.leased
+		if confirmed.IsZero() {
+			confirmed = time.Now()
+		}
+		wait := max(0, time.Until(confirmed.Add(every)))
 
 		for {
 			timer := time.NewTimer(wait)
