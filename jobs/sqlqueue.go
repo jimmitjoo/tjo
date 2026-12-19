@@ -916,7 +916,14 @@ func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
 				}
 				batchJobs = append(batchJobs, item)
 			}
-			if err := rows.Close(); err != nil {
+			// Rows that ended on an error are not all of them, and the
+			// UPDATE below fails every abandoned job, so one not settled
+			// here would leave its batch waiting for ever.
+			err := rows.Err()
+			if cerr := rows.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
 				return err
 			}
 			for _, item := range batchJobs {
