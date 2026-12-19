@@ -82,20 +82,35 @@ func (m *Mail) ChooseAPI(msg Message) error {
 }
 
 // withSender fills an empty From and FromName from the defaults, which the
-// module takes from MAIL_FROM_ADDRESS and MAIL_FROM_NAME, each on its own:
-// a message with a From of its own and no name gets the default name. Every
-// transport starts with it. Only the API path used to, so a message without
-// a From went out over SMTP with the null sender, MAIL FROM:<>, and no From
-// header, which servers refuse or file as spam (#272).
+// module takes from MAIL_FROM_ADDRESS and MAIL_FROM_NAME. Every transport
+// starts with it. Only the API path used to, so a message without a From went
+// out over SMTP with the null sender, MAIL FROM:<>, and no From header, which
+// servers refuse or file as spam (#272).
+//
+// The From is one address, bare or in name-addr form ("Shop <shop@example>"),
+// as net/mail.ParseAddress reads it, and leaves here bare. The name is the
+// message's FromName, else the one in its From (or in MAIL_FROM_ADDRESS when
+// that is the From), else MAIL_FROM_NAME. Parsing here, before any transport,
+// is what refuses a list or a line break: once the name is formatted in front
+// of the address for the SMTP header, go-simple-mail no longer sees either.
 func (m *Mail) withSender(msg Message) (Message, error) {
-	if msg.From == "" {
-		msg.From = m.From
+	from := msg.From
+	if from == "" {
+		from = m.From
+	}
+	if from == "" {
+		return msg, errors.New("email: the message has no From and no default sender is configured: set MAIL_FROM_ADDRESS")
+	}
+	addr, err := netmail.ParseAddress(from)
+	if err != nil {
+		return msg, fmt.Errorf("email: From %q is not one email address: %w", from, err)
+	}
+	msg.From = addr.Address
+	if msg.FromName == "" {
+		msg.FromName = addr.Name
 	}
 	if msg.FromName == "" {
 		msg.FromName = m.FromName
-	}
-	if msg.From == "" {
-		return msg, errors.New("email: the message has no From and no default sender is configured: set MAIL_FROM_ADDRESS")
 	}
 	return msg, nil
 }
@@ -191,6 +206,30 @@ func (m *Mail) SendSMTPMessage(msg Message) error {
 		return err
 	}
 
+	// net/mail formats the header: it quotes a name with specials (a comma
+	// would otherwise split it into two addresses) and writes a non-ASCII one
+	// as an RFC 2047 encoded-word. go-simple-mail parses the string back with
+	// net/mail.ParseAddress, takes the envelope sender from it, and stores the
+	// header as Address.String(), which is ASCII, so it is not encoded twice.
+	from := (&netmail.Address{Name: msg.FromName, Address: msg.From}).String()
+
+	// The message is built, and its errors (an address, an attachment)
+	// returned, before connecting: a send that failed after Connect used to
+	// leave the connection open.
+	email := mail.NewMSG()
+	email.SetFrom(from).AddTo(msg.To).SetSubject(msg.Subject)
+	email.SetBody(mail.TextHTML, formattedMessage)
+	// A mail rendered without a .txt view has no text part to offer.
+	if plainTextMessage != "" {
+		email.AddAlternative(mail.TextPlain, plainTextMessage)
+	}
+	for _, attachment := range msg.Attachments {
+		email.AddAttachment(attachment)
+	}
+	if err := email.GetError(); err != nil {
+		return err
+	}
+
 	server := mail.NewSMTPClient()
 	server.Host = m.Host
 	server.Port = m.Port
@@ -205,34 +244,11 @@ func (m *Mail) SendSMTPMessage(msg Message) error {
 	if err != nil {
 		return err
 	}
+	// Send QUITs and closes on most paths, not on all of them (no recipient
+	// returns before it); closing twice is harmless.
+	defer smtpClient.Close()
 
-	// net/mail formats the header: it quotes a name with specials (a comma
-	// would otherwise split it into two addresses) and writes a non-ASCII one
-	// as an RFC 2047 encoded-word. go-simple-mail parses the string back with
-	// net/mail.ParseAddress, takes the envelope sender from it, and stores the
-	// header as Address.String(), which is ASCII, so it is not encoded twice.
-	from := (&netmail.Address{Name: msg.FromName, Address: msg.From}).String()
-
-	email := mail.NewMSG()
-	email.SetFrom(from).AddTo(msg.To).SetSubject(msg.Subject)
-	email.SetBody(mail.TextHTML, formattedMessage)
-	// A mail rendered without a .txt view has no text part to offer.
-	if plainTextMessage != "" {
-		email.AddAlternative(mail.TextPlain, plainTextMessage)
-	}
-
-	if len(msg.Attachments) > 0 {
-		for _, attachment := range msg.Attachments {
-			email.AddAttachment(attachment)
-		}
-	}
-
-	err = email.Send(smtpClient)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return email.Send(smtpClient)
 }
 
 func (m *Mail) getEncryption(encryption string) mail.Encryption {
