@@ -1,4 +1,4 @@
-.PHONY: test test-simple cover coverage build_cli build clean release release-push vuln lint-workflows comparison-check
+.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push vuln lint-workflows comparison-check
 
 # Get version from git tag (exact match), fallback to "dev"
 VERSION := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
@@ -54,6 +54,15 @@ build:
 	@go build $(LDFLAGS) -o ./dist/tjo ./cmd/tjo
 	@echo "Built tjo version $(VERSION)"
 
+## changelog: folds changes/<heading>/*.md into CHANGELOG.md's [Unreleased]
+##
+## Run it in the release PR, before the [Unreleased] heading gets its version.
+## Each PR writes its entry to a file of its own instead of to CHANGELOG.md,
+## because every PR adding to the end of the same heading put the next one in
+## conflict. See changes/README.md and #406.
+changelog:
+	@go run ./scripts/changelog
+
 ## release: creates a new release (usage: make release v=0.7.0)
 ##
 ## If this release fixes a vulnerability, publish the advisory AND request a CVE
@@ -71,6 +80,8 @@ build:
 release:
 	@if [ -z "$(v)" ]; then echo "Usage: make release v=0.7.0"; exit 1; fi
 	@git diff --quiet || { echo "Working tree is dirty; commit first."; exit 1; }
+	@# A fragment left in changes/ is an entry this release would ship without.
+	@go run ./scripts/changelog -check | grep -q '^0 fragment' || { echo "changes/ has fragments; run make changelog in the release PR first."; exit 1; }
 	@echo "Creating release v$(v)..."
 	@echo ""
 	@echo "Updating version references..."
