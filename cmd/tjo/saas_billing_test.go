@@ -133,6 +133,10 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 		"--- PASS: TestATeamOwnerWithoutAMembershipRowIsRefused",
 		"--- PASS: TestSaaSRoutesReachTheirHandlers",
 		"--- PASS: TestSaaSRoutesWithoutStripeKeysCloseBillingOnly",
+		"--- PASS: TestAnOwnerWhoseRowSaysMemberCannotManageTheTeam",
+		"--- PASS: TestInsertLeavesNoTeamWhenTheOwnerCannotBeAdded",
+		"--- PASS: TestGetForMemberFindsOnlyAMembersTeam",
+		"--- PASS: TestCanManageBillingTakesTheRoleOnly",
 		"--- PASS: TestDashboardTeamRoutesRequireAuthAndMembership",
 		"--- PASS: TestBillingEndToEndThroughRouter",
 	} {
