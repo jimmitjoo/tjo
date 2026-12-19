@@ -326,67 +326,17 @@ jobs:
           go build ./...
           go vet ./...
 
-      # go build cannot see Jet templates and go test proves nothing about the
+      # go build cannot see templates and go test proves nothing about the
       # running app. Carried over from tjo-bare/.github/workflows/build.yml when
       # the skeleton was embedded: the router was once built before the session,
       # every page returned 500, and build, vet and test were all green.
+      # Runs on default, blog, saas and api; shop has its own smoke script below.
       - name: Smoke test the generated project
-        if: matrix.template == 'default'
+        if: matrix.template != 'shop'
         working-directory: ${{ runner.temp }}/demo
         run: |
           go build -o "$RUNNER_TEMP/demo-app" .
-
-          # The deploy step for a server that has only the binary. Twice,
-          # because the second run has nothing to apply and must still succeed.
-          "$RUNNER_TEMP/demo-app" migrate
-          "$RUNNER_TEMP/demo-app" migrate
-
-          PORT=4111 "$RUNNER_TEMP/demo-app" > "$RUNNER_TEMP/app.log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-
-          ready=0
-          for _ in $(seq 1 30); do
-            if curl -sf -o /dev/null http://localhost:4111/; then
-              ready=1
-              break
-            fi
-            sleep 1
-          done
-          if [ "$ready" -ne 1 ]; then
-            echo "::error::generated app did not become ready on port 4111"
-            exit 1
-          fi
-
-          curl -sf -o "$RUNNER_TEMP/page.html" -w 'GET / -> %{http_code}\n' http://localhost:4111/
-
-          # Every asset the page references must resolve. A bare curl of / is
-          # 200 even when the hero image and every favicon 404.
-          grep -oE '(src|href)="/[^"]*"' "$RUNNER_TEMP/page.html" | cut -d'"' -f2 | sort -u | while IFS= read -r asset; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:4111$asset")
-            echo "$asset -> $code"
-            if [ "$code" != "200" ]; then
-              echo "::error::$asset returned $code"
-              exit 1
-            fi
-          done
-
-          # CSRF only mounts when the session exists; an empty token means the
-          # app is serving without CSRF protection.
-          if ! grep -q 'csrf_token" content="..*"' "$RUNNER_TEMP/page.html"; then
-            echo "::error::CSRF token is empty: session middleware did not mount"
-            exit 1
-          fi
-
-          # Everything the app logs goes through its Logger as JSON. Packages
-          # that used the standard log package, and chi's request logger, once
-          # wrote plain lines a log shipper dropped (#135).
-          kill "$pid"
-          wait "$pid" 2>/dev/null || true
-          if grep -v '^{' "$RUNNER_TEMP/app.log"; then
-            echo "::error::the app wrote log lines that are not JSON (above)"
-            exit 1
-          fi
+          "$GITHUB_WORKSPACE/.github/scripts/starter-smoke.sh" "${{ matrix.template }}" "$RUNNER_TEMP/demo-app"
 
       # The shop's own walk through the running app: migrate and seed twice,
       # then the storefront, an image variant, a product added to the cart
@@ -432,7 +382,13 @@ jobs:
           go mod tidy
           go build ./...
           go vet ./...
-          go test ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+          go test -race -count=1 ./...
+
+      - name: Authenticated SaaS user reaches /teams/new
+        if: matrix.template == 'saas'
+        working-directory: ${{ runner.temp }}/demo
+        run: "$GITHUB_WORKSPACE/.github/scripts/saas-auth-smoke.sh"
 
       # The generated register handler once stored its errors under a session
       # key nothing read, so a failed sign-up came back blank (#147). This
