@@ -260,12 +260,13 @@ func (m *Mail) SendUsingAPI(msg Message, transport string) error {
 		return err
 	}
 
-	_, err = driver.Send(tx)
+	resp, err := driver.Send(tx)
 	if err != nil {
 		return err
 	}
-
-	return nil
+	// sendgrid-go returns a 4xx or 5xx as a response and a nil error, so the
+	// status is the only sign the mail was refused (#318).
+	return checkAPIResponse(transport, resp)
 }
 
 // addAPIAttachments takes the transmission by pointer: given a copy, the
