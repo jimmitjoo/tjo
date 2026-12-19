@@ -154,6 +154,7 @@ Keep commits focused - one logical change per commit.
 - [ ] Documentation updated if needed
 - [ ] Commit messages are clear
 - [ ] PR description explains the changes
+- [ ] AI assistance, if any, is named in the PR description
 
 ### Review Process
 
@@ -161,6 +162,16 @@ Keep commits focused - one logical change per commit.
 2. Address any feedback or requested changes
 3. Once approved, your PR will be merged
 4. Your contribution will be included in the next release
+
+## AI-Assisted Contributions
+
+Contributions written with AI tools (Codex, Claude, Copilot, Cursor and others) are welcome, under the same rules as any other contribution:
+
+- **Say so.** Name the tool in the PR description, under "Additional Notes". One line is enough.
+- **Run it before you open it.** The PR must build, and the tests you touched and the package they live in must pass on your machine. Say what you ran and on which databases. A PR that does not compile will be closed.
+- **Show the test failing first.** A bug fix needs a regression test that fails without the fix. Say that you saw it fail.
+- **You own it.** A person is responsible for the PR and answers review comments. Read the diff yourself before you ask for review.
+- **One issue at a time.** Do not open a PR for an issue someone is already working on. Comment on the issue first if it is not clear.
 
 ## Good First Issues
 
