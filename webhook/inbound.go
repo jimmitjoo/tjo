@@ -456,13 +456,7 @@ func (in *Inbound) serveInbound(w http.ResponseWriter, r *http.Request, provider
 		return
 	}
 
-	job := jobs.NewJob(jobType, pcfg.queue, map[string]interface{}{
-		"webhook_id": rowID,
-		"provider":   provider,
-		"event_id":   verified.ID,
-		"event_type": verified.EventType,
-	}).WithMaxAttempts(pcfg.maxAttempts)
-
+	job := processingJob(jobType, pcfg, rowID, provider, verified)
 	if err := in.jobs.EnqueueTx(r.Context(), tx, job); err != nil {
 		in.logger.Error("webhook: could not enqueue processing job", "provider", provider, "event_id", dedupID, "error", err)
 		writeWebhookJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not enqueue webhook"})
@@ -480,6 +474,17 @@ func (in *Inbound) serveInbound(w http.ResponseWriter, r *http.Request, provider
 		"id":       rowID,
 		"event_id": verified.ID,
 	})
+}
+
+// processingJob is the job that runs the provider's handler for the stored
+// event rowID.
+func processingJob(jobType string, pcfg providerConfig, rowID, provider string, verified VerifiedEvent) *jobs.Job {
+	return jobs.NewJob(jobType, pcfg.queue, map[string]interface{}{
+		"webhook_id": rowID,
+		"provider":   provider,
+		"event_id":   verified.ID,
+		"event_type": verified.EventType,
+	}).WithMaxAttempts(pcfg.maxAttempts)
 }
 
 func publicVerifyError(err error) string {
