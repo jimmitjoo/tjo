@@ -822,3 +822,61 @@ func TestTheRevenueCardIsKeptForAMinute(t *testing.T) {
 		t.Errorf("Awaiting fulfilment = %q, want 2: counts are not kept", got)
 	}
 }
+
+// placedLocally stores the orders in Stockholm's time, with created_at as
+// checkout leaves it on SQLite: CURRENT_TIMESTAMP's text, in UTC.
+func placedLocally(t *testing.T, s *shop.Shop, orders map[string]time.Time) []string {
+	t.Helper()
+	var pids []string
+	for pid, at := range orders {
+		placeOrderAt(t, s, pid, pid+"@kund.example", 100, shop.OrderPending, at)
+		execSQL(t, s, "UPDATE orders SET created_at = '"+at.UTC().Format("2006-01-02 15:04:05")+"' WHERE public_id = ?", pid)
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// The orders list's day and the card's day are one day, in the panel's
+// time zone: the same orders, not only as many. Stockholm's day starts an
+// hour before UTC's, so a list left in UTC would hold the next local
+// midnight's order instead of this one's, the same count either way.
+func TestTheOrdersListForTheCardsDayHasTheCardsOrders(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Stockholm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2031, 3, 10, 12, 0, 0, 0, loc)
+	s := newShopAt(t, func() time.Time { return now })
+	o := newOfficeIn(t, s, loc)
+	start := time.Date(2031, 3, 10, 0, 0, 0, 0, loc)
+	pids := placedLocally(t, s, map[string]time.Time{"local-first": start, "local-next": start.AddDate(0, 0, 1)})
+
+	values, _ := dashboardCards(o.get(t, staffAdmin, "/admin/"))
+	got := listedPIDs(o.get(t, staffAdmin, "/admin/r/orders?f_created_at=2031-03-10"), pids...)
+	if values["Orders today"] != "1" || strings.Join(got, ",") != "local-first" {
+		t.Errorf("the card says %q and the day's list has %v; want 1 and [local-first]", values["Orders today"], got)
+	}
+}
+
+// Half past midnight in Stockholm is still yesterday in UTC: today is the
+// local date of the shop's clock, not the UTC one.
+func TestOrdersTodayJustAfterLocalMidnight(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Stockholm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2031, 3, 10, 0, 30, 0, 0, loc)
+	s := newShopAt(t, func() time.Time { return now })
+	o := newOfficeIn(t, s, loc)
+	start := time.Date(2031, 3, 10, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 1)
+	pids := placedLocally(t, s, map[string]time.Time{
+		"before": start.Add(-time.Second), "first": start, "last": end.Add(-time.Second), "next": end,
+	})
+
+	values, _ := dashboardCards(o.get(t, staffAdmin, "/admin/"))
+	got := listedPIDs(o.get(t, staffAdmin, "/admin/r/orders?f_created_at=2031-03-10"), pids...)
+	if values["Orders today"] != "2" || len(got) != 2 {
+		t.Errorf("at 00:30 local the card says %q and the day's list has %v; want 2 (first and last)", values["Orders today"], got)
+	}
+}

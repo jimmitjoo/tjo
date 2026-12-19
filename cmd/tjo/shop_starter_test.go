@@ -275,6 +275,8 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestTheDashboardCardsOnEveryDatabase",
 		"--- PASS: TestTheDashboardCardsKeepThePanelsTimeZone",
 		"--- PASS: TestTheRevenueCardIsKeptForAMinute",
+		"--- PASS: TestTheOrdersListForTheCardsDayHasTheCardsOrders",
+		"--- PASS: TestOrdersTodayJustAfterLocalMidnight",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -754,6 +756,8 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestTheDashboardCardsOnEveryDatabase",
 				"--- PASS: TestTheDashboardCardsKeepThePanelsTimeZone",
 				"--- PASS: TestTheRevenueCardIsKeptForAMinute",
+				"--- PASS: TestTheOrdersListForTheCardsDayHasTheCardsOrders",
+				"--- PASS: TestOrdersTodayJustAfterLocalMidnight",
 				"--- PASS: TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached",
 				"--- PASS: TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe",
 				"--- PASS: TestStripeAFailedRefundLeavesTheOrderRefundable",
