@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,25 +35,124 @@ func (r *Resource) typed(row map[string]any) (any, error) {
 	}
 
 	out := reflect.New(t)
-	value := out.Elem()
-	for i := range t.NumField() {
-		sf := t.Field(i)
-		if !sf.IsExported() {
-			continue
-		}
-		column := columnName(sf)
-		if column == "-" {
-			continue
-		}
-		cell, ok := row[column]
+	for _, mf := range modelFields(t) {
+		cell, ok := row[mf.column]
 		if !ok {
-			return nil, fmt.Errorf("admin: the row of %q has no column %q for %s.%s", r.slug(), column, t.Name(), sf.Name)
+			return nil, fmt.Errorf("admin: the row of %q has no column %q for %s.%s", r.slug(), mf.column, t.Name(), mf.field.Name)
 		}
-		if err := assign(value.Field(i), cell); err != nil {
-			return nil, fmt.Errorf("admin: %s.%s: %w", r.slug(), column, err)
+		dst, err := fieldAt(out.Elem(), mf.index)
+		if err != nil {
+			return nil, fmt.Errorf("admin: %s.%s: %w", r.slug(), mf.column, err)
+		}
+		if assign(dst, cell) != nil {
+			// Not the error itself: it can quote the cell, and a cell is
+			// customer data on its way to a log.
+			return nil, &cellError{Resource: r.slug(), Column: mf.column, Cell: fmt.Sprintf("%T", cell), Field: mf.field.Type.String()}
 		}
 	}
 	return out.Interface(), nil
+}
+
+// cellError is a cell that does not fit its model field. It names the
+// column and the two types, never the value.
+type cellError struct {
+	Resource, Column, Cell, Field string
+}
+
+func (e *cellError) Error() string {
+	return fmt.Sprintf("admin: %s.%s: cannot read a %s cell as %s", e.Resource, e.Column, e.Cell, e.Field)
+}
+
+// fieldAt is the field at index in v, allocating the embedded pointers on
+// the way. One it cannot set (an unexported embedded *struct) is an error:
+// leaving its fields zero is the fail-open typed exists to end.
+func fieldAt(v reflect.Value, index []int) (reflect.Value, error) {
+	for i, x := range index {
+		if i > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return reflect.Value{}, fmt.Errorf("cannot fill the unexported embedded %s", v.Type())
+				}
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(x)
+	}
+	return v, nil
+}
+
+// modelField is one column of a model struct and where it is.
+type modelField struct {
+	field  reflect.StructField
+	index  []int // from the model, through any embedded structs
+	column string
+}
+
+var scannerType = reflect.TypeFor[sql.Scanner]()
+
+// modelFields lists a model's columns: its exported fields, and the fields
+// of the structs it embeds without a db tag, promoted as Go promotes them
+// (a field nearer the model wins over an embedded one with the same column).
+// The panel's columns and the typed record are both read from this, so a
+// column the panel shows is always a field a policy is given.
+func modelFields(t reflect.Type) []modelField {
+	var out []modelField
+	emitted := map[string]bool{}
+
+	var walk func(t reflect.Type, index []int, reserved map[string]bool)
+	walk = func(t reflect.Type, index []int, reserved map[string]bool) {
+		level := map[string]bool{}
+		for i := range t.NumField() {
+			sf := t.Field(i)
+			if sf.IsExported() && embeddedStruct(sf) == nil {
+				level[columnName(sf)] = true
+			}
+		}
+		inner := maps.Clone(reserved)
+		maps.Copy(inner, level)
+
+		for i := range t.NumField() {
+			sf := t.Field(i)
+			at := append(slices.Clone(index), i)
+			if st := embeddedStruct(sf); st != nil {
+				walk(st, at, inner)
+				continue
+			}
+			if !sf.IsExported() {
+				continue
+			}
+			column := columnName(sf)
+			if column == "-" || reserved[column] || emitted[column] {
+				continue
+			}
+			emitted[column] = true
+			out = append(out, modelField{field: sf, index: at, column: column})
+		}
+	}
+	walk(t, nil, map[string]bool{})
+	return out
+}
+
+// embeddedStruct is the struct type an anonymous field embeds, when its
+// fields are the model's columns: no db or json tag naming it a column of
+// its own, and not a value the database fills as one (time.Time, a
+// sql.Scanner).
+func embeddedStruct(sf reflect.StructField) reflect.Type {
+	if !sf.Anonymous {
+		return nil
+	}
+	if name, _, _ := strings.Cut(sf.Tag.Get("db")+sf.Tag.Get("json"), ","); name != "" {
+		return nil
+	}
+	t := sf.Type
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || t == timeType || reflect.PointerTo(t).Implements(scannerType) {
+		return nil
+	}
+	return t
 }
 
 var timeType = reflect.TypeOf(time.Time{})
@@ -103,7 +204,7 @@ func assign(dst reflect.Value, cell any) error {
 			return err
 		}
 		if dst.OverflowInt(n) {
-			return fmt.Errorf("%d does not fit %s", n, dst.Type())
+			return fmt.Errorf("%w: too large for %s", errCell, dst.Type())
 		}
 		dst.SetInt(n)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
@@ -112,7 +213,7 @@ func assign(dst reflect.Value, cell any) error {
 			return err
 		}
 		if n < 0 || dst.OverflowUint(uint64(n)) {
-			return fmt.Errorf("%d does not fit %s", n, dst.Type())
+			return fmt.Errorf("%w: too large for %s", errCell, dst.Type())
 		}
 		dst.SetUint(uint64(n))
 	case reflect.Float32, reflect.Float64:
@@ -146,6 +247,8 @@ func assign(dst reflect.Value, cell any) error {
 	return nil
 }
 
+// errCell is a cell that does not fit. Its messages never quote the cell,
+// and do not wrap strconv's errors, which do.
 var errCell = errors.New("admin: unreadable cell")
 
 func cellBool(cell any) (bool, error) {
@@ -161,7 +264,9 @@ func cellBool(cell any) (bool, error) {
 	case float64:
 		return v != 0, nil
 	case string:
-		return strconv.ParseBool(strings.TrimSpace(v))
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			return b, nil
+		}
 	}
 	return false, fmt.Errorf("%w: %T as a bool", errCell, cell)
 }
@@ -176,12 +281,12 @@ func cellInt(cell any) (int64, error) {
 		return int64(v), nil
 	case uint64:
 		if v > 1<<63-1 {
-			return 0, fmt.Errorf("%w: %d is too large", errCell, v)
+			return 0, fmt.Errorf("%w: too large for an int64", errCell)
 		}
 		return int64(v), nil
 	case float64:
 		if v != float64(int64(v)) {
-			return 0, fmt.Errorf("%w: %v is not a whole number", errCell, v)
+			return 0, fmt.Errorf("%w: not a whole number", errCell)
 		}
 		return int64(v), nil
 	case bool:
@@ -215,7 +320,9 @@ func cellFloat(cell any) (float64, error) {
 	case int:
 		return float64(v), nil
 	case string:
-		return strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f, nil
+		}
 	}
 	return 0, fmt.Errorf("%w: %T as a number", errCell, cell)
 }
@@ -270,7 +377,7 @@ func cellTime(cell any) (time.Time, error) {
 				return at, nil
 			}
 		}
-		return time.Time{}, fmt.Errorf("%w: %q as a time", errCell, s)
+		return time.Time{}, fmt.Errorf("%w: text as a time", errCell)
 	}
 	return time.Time{}, fmt.Errorf("%w: %T as a time", errCell, cell)
 }

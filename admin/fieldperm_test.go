@@ -231,11 +231,11 @@ func TestPolicyAuthorizerJudgesTheRealRecord(t *testing.T) {
 		seed(t, db, driver) // article 1 is published
 
 		gate := authz.New()
-		var seen []Article
-		authz.PolicyFor(gate, "articles", func(_ context.Context, actor authz.Actor, ability string, a Article) bool {
+		var seen []*Article
+		authz.PolicyFor(gate, "articles", func(_ context.Context, actor authz.Actor, ability string, a *Article) bool {
 			if ability == "delete" {
 				seen = append(seen, a)
-				return actor.HasRole("editor") && !a.Published
+				return actor.HasRole("editor") && a != nil && !a.Published
 			}
 			return actor.HasRole("editor")
 		})
@@ -253,7 +253,7 @@ func TestPolicyAuthorizerJudgesTheRealRecord(t *testing.T) {
 		if out.Code != http.StatusForbidden {
 			t.Errorf("deleting the published article: %d, want 403", out.Code)
 		}
-		if len(seen) == 0 || seen[0].ID != 1 || seen[0].Title != "First post" || !seen[0].Published || seen[0].CreatedAt.IsZero() {
+		if len(seen) == 0 || seen[0] == nil || seen[0].ID != 1 || seen[0].Title != "First post" || !seen[0].Published || seen[0].CreatedAt.IsZero() {
 			t.Errorf("the policy was given %+v, want article 1 as stored", seen)
 		}
 

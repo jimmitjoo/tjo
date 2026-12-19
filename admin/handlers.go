@@ -523,14 +523,16 @@ func (p *Panel) handlePagePost(w http.ResponseWriter, r *http.Request) {
 // The key comes back from the database: sql.Result.LastInsertId is not
 // implemented by the PostgreSQL drivers, and taking it from there audited
 // every create on PostgreSQL with an empty record id, which For never
-// finds. InsertGetID asks with RETURNING there. It is used only for an
-// integer column named id, which is what it returns: anything else is
-// inserted as it was, with LastInsertId where the driver has one.
+// finds. InsertGetKey asks with RETURNING there. It is used for an integer
+// key the database generates, whatever it is named; a key the form posted
+// is the key, and any other is inserted as it was, with LastInsertId where
+// the driver has one.
 func (p *Panel) insert(ctx Context, resource *Resource, values map[string]any) (string, error) {
 	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(resource.Table)
 
-	if key, ok := resource.Field(resource.key()); ok && key.Name == "id" && key.Kind == KindNumber {
-		id, err := qb.InsertGetID(ctx, values)
+	_, posted := values[resource.key()]
+	if key, ok := resource.Field(resource.key()); ok && key.Kind == KindNumber && !posted {
+		id, err := qb.InsertGetKey(ctx, key.Name, values)
 		if err != nil {
 			return "", err
 		}

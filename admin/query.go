@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jimmitjoo/tjo/database"
 )
@@ -38,7 +39,7 @@ func parseListParams(r *Resource, q url.Values, cols columns) listParams {
 	p := listParams{
 		Page:    1,
 		PerPage: r.perPage(atoiOr(q.Get("per_page"), 0)),
-		Search:  strings.TrimSpace(q.Get("q")),
+		Search:  strings.TrimSpace(textParam(q.Get("q"))),
 		Filters: map[string]string{},
 	}
 
@@ -67,15 +68,53 @@ func parseListParams(r *Resource, q url.Values, cols columns) listParams {
 	// are dropped rather than passed through.
 	for key, values := range q {
 		column, found := strings.CutPrefix(key, "f_")
-		if !found || len(values) == 0 || values[0] == "" {
+		if !found || len(values) == 0 {
 			continue
 		}
-		if f, ok := r.Field(column); ok && cols.read[f.Name] {
+		if f, ok := r.Field(column); ok && cols.read[f.Name] && r.filterFits(f, values[0]) {
 			p.Filters[f.Name] = values[0]
 		}
 	}
 
 	return p
+}
+
+// textParam is a search or filter value, or "" for one no database column
+// can hold as text: a NUL byte or invalid UTF-8, which PostgreSQL refuses in
+// a text parameter, and which made a 500 of a hand-edited URL. Dropped, like
+// a filter on a column the resource does not have.
+func textParam(v string) string {
+	if strings.IndexByte(v, 0) >= 0 || !utf8.ValidString(v) {
+		return ""
+	}
+	return v
+}
+
+// filterFits reports whether a filter value is one its column can be
+// compared with. "abc" for an integer is no match on SQLite and MySQL and an
+// error on PostgreSQL, so it is dropped on all four.
+func (r *Resource) filterFits(f Field, v string) bool {
+	if textParam(v) == "" {
+		return false
+	}
+	kind := f.Kind
+	if kind == KindSelect {
+		// A belongs-to or a choice is compared as the column it is stored
+		// in.
+		kind = r.storedKind(f.Name)
+	}
+	switch kind {
+	case KindNumber:
+		_, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return err == nil
+	case KindDecimal:
+		_, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return err == nil
+	case KindTime:
+		_, err := cellTime(v)
+		return err == nil && strings.TrimSpace(v) != ""
+	}
+	return true
 }
 
 // query builds the list query with the filters applied but no paging, so the

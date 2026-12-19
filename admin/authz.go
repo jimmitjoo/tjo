@@ -251,8 +251,15 @@ func (p *Panel) warnUntyped(r *Resource, err error) {
 	if _, seen := p.untypedWarned.LoadOrStore(r.slug(), true); seen {
 		return
 	}
-	slog.Warn("admin: a row cannot be read as the resource's model, so a typed policy refuses it",
-		"resource", r.slug(), "error", err)
+	const msg = "admin: a row cannot be read as the resource's model, so a typed policy refuses it"
+	// The column and the two types, never the cell: it is customer data,
+	// and the log is read by more people than the panel is.
+	var cell *cellError
+	if errors.As(err, &cell) {
+		slog.Warn(msg, "resource", cell.Resource, "column", cell.Column, "cell_type", cell.Cell, "field_type", cell.Field)
+		return
+	}
+	slog.Warn(msg, "resource", r.slug(), "error", err)
 }
 
 // allowField reports whether one column may be read or written.
