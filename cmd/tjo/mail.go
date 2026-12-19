@@ -5,6 +5,18 @@ import (
 	"strings"
 )
 
+// mailFilePaths returns the project-relative paths written by doMail (plus the
+// shared layout file ensured alongside them), so CLI and MCP tool replies name
+// the exact files on disk.
+func mailFilePaths(name string) []string {
+	lower := strings.ToLower(name)
+	return []string{
+		"views/mail/" + lower + ".html",
+		"views/mail/" + lower + ".txt",
+		"views/mail/layout.html",
+	}
+}
+
 // doMail writes views/mail/<name>.html and .txt, and the shared mail layout
 // if the project has none. Mail lives with the other views so it is compiled
 // into the binary with them; app.SendMail renders it.

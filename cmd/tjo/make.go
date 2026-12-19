@@ -697,19 +697,34 @@ func doTest(name string) error {
 	return nil
 }
 
+// dockerFileSpecs is the single list of files doDocker writes, in stable order,
+// shared with the tjo_setup_docker MCP reply so the two cannot drift (#319).
+var dockerFileSpecs = []struct {
+	fileName     string
+	templatePath string
+}{
+	{"Dockerfile", "templates/docker/Dockerfile.txt"},
+	{"Dockerfile.dev", "templates/docker/Dockerfile.dev.txt"},
+	{"docker-compose.yml", "templates/docker/docker-compose.yml.txt"},
+	{"docker-compose.dev.yml", "templates/docker/docker-compose.dev.yml.txt"},
+	{"nginx.conf", "templates/docker/nginx.conf.txt"},
+	{".air.toml", "templates/docker/air.toml.txt"},
+}
+
+func dockerFileNames() []string {
+	out := make([]string, len(dockerFileSpecs))
+	for i, spec := range dockerFileSpecs {
+		out[i] = spec.fileName
+	}
+	return out
+}
+
 // doDocker creates Docker configuration files
 func doDocker() error {
-	files := map[string]string{
-		"Dockerfile":             "templates/docker/Dockerfile.txt",
-		"Dockerfile.dev":         "templates/docker/Dockerfile.dev.txt",
-		"docker-compose.yml":     "templates/docker/docker-compose.yml.txt",
-		"docker-compose.dev.yml": "templates/docker/docker-compose.dev.yml.txt",
-		"nginx.conf":             "templates/docker/nginx.conf.txt",
-		".air.toml":              "templates/docker/air.toml.txt",
-	}
-
 	rootPath := getRootPath()
-	for fileName, templatePath := range files {
+	for _, spec := range dockerFileSpecs {
+		fileName := spec.fileName
+		templatePath := spec.templatePath
 		filePath := rootPath + "/" + fileName
 
 		if fileExists(filePath) {
