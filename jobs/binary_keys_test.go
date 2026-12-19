@@ -1,8 +1,12 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -116,6 +120,9 @@ func keyCollations(t *testing.T, q *SQLQueue) map[string]string {
 				}
 			}
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
 		if err := rows.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -135,42 +142,69 @@ func assertBinaryKeys(t *testing.T, q *SQLQueue, when string) {
 	}
 }
 
-// Tables made before #351 have key columns in the server's case-insensitive
-// collation. Migrate converts them and keeps their rows, and a role that may
-// not change the schema then starts against the converted tables, because a
-// second Migrate finds nothing to do.
-func TestMigrateMakesTheKeyColumnsOfOldTablesBinary(t *testing.T) {
+// makeKeysOld sets the key columns back to what CREATE TABLE made before
+// #351: the table's default collation.
+func makeKeysOld(t *testing.T, q *SQLQueue) {
+	t.Helper()
+	for table, columns := range keyColumns {
+		var modify []string
+		for _, c := range columns {
+			null := " NOT NULL"
+			if c == "locked_by" || strings.HasPrefix(c, "unique_key") || c == "batch_id" {
+				null = " NULL"
+			}
+			modify = append(modify, "MODIFY "+c+" VARCHAR(191)"+null)
+		}
+		if _, err := q.db.Exec(`ALTER TABLE ` + table + ` ` + strings.Join(modify, ", ")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for key, collation := range keyCollations(t, q) {
+		if collation == "utf8mb4_bin" {
+			t.Fatalf("setting up an old table: %s is still utf8mb4_bin", key)
+		}
+	}
+}
+
+// migrateSaying runs what tjo.New runs and returns the DDL Migrate advised,
+// by table, from the warnings it logged.
+func migrateSaying(t *testing.T, db *sql.DB, dialect Dialect) (map[string]string, error) {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	err := migrateAll(db, dialect)
+	slog.SetDefault(old)
+
+	advised := map[string]string{}
+	for _, line := range bytes.Split(buf.Bytes(), []byte("\n")) {
+		var rec struct{ Msg, Table, DDL string }
+		if json.Unmarshal(line, &rec) == nil && strings.Contains(rec.Msg, "key columns") {
+			advised[rec.Table] = rec.DDL
+		}
+	}
+	return advised, err
+}
+
+// Converting a table made before #351 rebuilds it with ALGORITHM=COPY, which
+// blocks every write to it for as long as the copy takes, and tjo_jobs keeps
+// settled jobs. So Migrate never runs it at start, where it also has 30
+// seconds: it says, on every start, which statement to run, and the
+// application starts as before, a role that may not change the schema
+// included. The statement converts the table and keeps its rows.
+func TestMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
 		if q.dialect != DialectMySQL {
 			t.Skip("collations are a MySQL and MariaDB matter")
 		}
 		ctx := context.Background()
 		dropSchema(t, q.db)
-		if err := migrateAll(q.db, q.dialect); err != nil {
-			t.Fatal(err)
+		if advised, err := migrateSaying(t, q.db, q.dialect); err != nil || len(advised) > 0 {
+			t.Fatalf("Migrate on a new database: err=%v, advised %v", err, advised)
 		}
 		assertBinaryKeys(t, q, "new tables")
 
-		// What CREATE TABLE made before #351: the table's default collation.
-		for table, columns := range keyColumns {
-			var modify []string
-			for _, c := range columns {
-				null := " NOT NULL"
-				if c == "locked_by" || strings.HasPrefix(c, "unique_key") || c == "batch_id" {
-					null = " NULL"
-				}
-				modify = append(modify, "MODIFY "+c+" VARCHAR(191)"+null)
-			}
-			if _, err := q.db.Exec(`ALTER TABLE ` + table + ` ` + strings.Join(modify, ", ")); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for key, collation := range keyCollations(t, q) {
-			if collation == "utf8mb4_bin" {
-				t.Fatalf("setting up an old table: %s is still utf8mb4_bin", key)
-			}
-		}
-
+		makeKeysOld(t, q)
 		for i := range 3 {
 			if err := q.Push(NewJob("old", "default", nil).WithUniqueKey(fmt.Sprintf("k%d", i))); err != nil {
 				t.Fatal(err)
@@ -182,26 +216,44 @@ func TestMigrateMakesTheKeyColumnsOfOldTablesBinary(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := migrateAll(q.db, q.dialect); err != nil {
+		advised, err := migrateSaying(t, q.db, q.dialect)
+		if err != nil {
 			t.Fatalf("Migrate on old tables: %v", err)
 		}
-		assertBinaryKeys(t, q, "after Migrate")
-		if got := q.Size(); got != 3 {
-			t.Errorf("after Migrate the queue holds %d jobs, want the 3 from before", got)
+		for key, collation := range keyCollations(t, q) {
+			if collation == "utf8mb4_bin" {
+				t.Errorf("Migrate converted %s at start", key)
+			}
+		}
+		if err := migrateAll(asRowsOnlyRole(t, q), q.dialect); err != nil {
+			t.Errorf("Migrate as a rows-only role on old tables: %v", err)
 		}
 
-		if err := migrateAll(asRowsOnlyRole(t, q), q.dialect); err != nil {
-			t.Errorf("Migrate as a rows-only role on converted tables: %v", err)
+		for table := range keyColumns {
+			ddl := advised[table]
+			if !strings.HasPrefix(ddl, "ALTER TABLE "+table+" ") {
+				t.Fatalf("Migrate advised %q for %s", ddl, table)
+			}
+			if _, err := q.db.Exec(ddl); err != nil {
+				t.Fatalf("running the advised %q: %v", ddl, err)
+			}
+		}
+		assertBinaryKeys(t, q, "after the advised statements")
+		if got := q.Size(); got != 3 {
+			t.Errorf("after the advised statements the queue holds %d jobs, want the 3 from before", got)
+		}
+		if advised, err := migrateSaying(t, q.db, q.dialect); err != nil || len(advised) > 0 {
+			t.Errorf("Migrate on converted tables: err=%v, still advised %v", err, advised)
 		}
 	})
 }
 
 // utf8mb4_bin is PAD SPACE and MySQL 8's default collation is NO PAD, so two
 // keys of an old table that differ only in trailing spaces become one. The
-// conversion cannot keep both, and Migrate says so, with the DDL, instead of
-// starting on a table that is half converted. MariaDB's default collation is
-// PAD SPACE as well, so such a table cannot exist there.
-func TestMigrateSaysSoWhenTwoOldKeysBecomeOne(t *testing.T) {
+// advised statement cannot keep both: it fails with the duplicate and changes
+// nothing. MariaDB's default collation is PAD SPACE as well, so such a table
+// cannot exist there.
+func TestTheAdvisedConversionFailsWhenTwoOldKeysBecomeOne(t *testing.T) {
 	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
 		if q.dialect != DialectMySQL {
 			t.Skip("collations are a MySQL and MariaDB matter")
@@ -210,9 +262,7 @@ func TestMigrateSaysSoWhenTwoOldKeysBecomeOne(t *testing.T) {
 		if err := migrateAll(q.db, q.dialect); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := q.db.Exec(`ALTER TABLE tjo_workflow_steps MODIFY job_id VARCHAR(191) NOT NULL, MODIFY name VARCHAR(191) NOT NULL`); err != nil {
-			t.Fatal(err)
-		}
+		makeKeysOld(t, q)
 		for _, name := range []string{"s", "s "} {
 			if _, err := q.db.Exec(`INSERT INTO tjo_workflow_steps (job_id, name, status, attempts, updated_at)
 				VALUES ('j', ?, 'completed', 1, NOW(6))`, name); err != nil {
@@ -220,12 +270,16 @@ func TestMigrateSaysSoWhenTwoOldKeysBecomeOne(t *testing.T) {
 			}
 		}
 
-		err := NewWorkflows(q.db, q.dialect).Migrate(context.Background())
-		if err == nil {
-			t.Fatal("Migrate converted a table whose keys \"s\" and \"s \" collide in utf8mb4_bin")
+		advised, err := migrateSaying(t, q.db, q.dialect)
+		if err != nil {
+			t.Fatalf("Migrate: %v", err)
 		}
-		if !strings.Contains(err.Error(), "ALTER TABLE tjo_workflow_steps MODIFY") {
-			t.Errorf("Migrate failed without the DDL to run: %v", err)
+		if _, err := q.db.Exec(advised["tjo_workflow_steps"]); err == nil {
+			t.Fatal(`the advised statement converted a table whose keys "s" and "s " collide in utf8mb4_bin`)
+		}
+		var n int
+		if err := q.db.QueryRow(`SELECT COUNT(*) FROM tjo_workflow_steps`).Scan(&n); err != nil || n != 2 {
+			t.Errorf("after the failed statement: %d rows (err %v), want both", n, err)
 		}
 	})
 }

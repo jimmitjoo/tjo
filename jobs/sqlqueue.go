@@ -343,12 +343,18 @@ type keyColumn struct {
 }
 
 // binaryKeys is a table's key columns being binary, which MySQL tables made
-// before #351 are not. One ALTER TABLE converts them all: the table is
-// rebuilt once, and atomically. Other dialects compare bytes already.
+// before #351 are not. Other dialects compare bytes already.
+//
+// ensureSchema says the ALTER TABLE that converts them and never runs it.
+// Changing a column's collation rebuilds the table with ALGORITHM=COPY, which
+// blocks every write to it until the copy is done; tjo_jobs keeps settled
+// jobs and tjo_workflow_steps every checkpoint, and Migrate runs at start,
+// with 30 seconds. Run at start, a large table would stop the queue for the
+// whole copy, or the copy would be cancelled and rolled back on every start.
 //
 // The ALTER can fail on MySQL 8 when two rows differ only in trailing spaces:
 // its default collation is NO PAD and utf8mb4_bin is PAD SPACE, so the two
-// become one key. Migrate then fails with the duplicate and the DDL.
+// become one key. It then fails with the duplicate and changes nothing.
 func binaryKeys(table string, columns ...keyColumn) schemaObject {
 	o := schemaObject{name: table + " key collation", keysOn: table}
 	modify := make([]string, len(columns))
@@ -391,6 +397,12 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 			return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, err)
 		}
 		if exists {
+			continue
+		}
+		if o.keysOn != "" {
+			// Said, never run: see binaryKeys.
+			slog.Warn("jobs: the key columns of this table ignore case and accents, so different keys can be taken for one; run the ddl once, at a quiet moment",
+				"table", o.keysOn, "ddl", o.ddl)
 			continue
 		}
 
