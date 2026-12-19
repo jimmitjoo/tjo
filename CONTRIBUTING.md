@@ -130,6 +130,13 @@ Keep commits focused - one logical change per commit.
    go vet ./...
    ```
 
+4. Describe the change for the changelog in a file of its own,
+   `changes/<heading>/<issue>.md` (for example `changes/fixed/258.md`), where
+   `<heading>` is `added`, `changed`, `deprecated`, `removed`, `fixed` or
+   `security`. Do not edit `CHANGELOG.md`: the fragments are folded into it at
+   release, so two PRs never conflict over it. See
+   [changes/README.md](changes/README.md).
+
 ### Submitting
 
 1. Push to your fork:
@@ -152,6 +159,7 @@ Keep commits focused - one logical change per commit.
 - [ ] No linting errors (`go vet ./...`)
 - [ ] New tests added for new features
 - [ ] Documentation updated if needed
+- [ ] Changelog entry in `changes/<heading>/<issue>.md`, not in `CHANGELOG.md`
 - [ ] Commit messages are clear
 - [ ] PR description explains the changes
 - [ ] AI assistance, if any, is named in the PR description
