@@ -412,9 +412,9 @@ func TestCartHoldsAtMostTwentyLines(t *testing.T) {
 	}
 }
 
-// Production's policy has no inline script or style for the storefront;
-// the admin panel alone gets inline styles, and still no inline script.
-func TestOnlyTheAdminPanelAllowsInlineStyles(t *testing.T) {
+// Production's policy has no inline script or style, and neither has the
+// admin panel's own: the panel serves its stylesheet and script itself.
+func TestNothingAllowsInlineScriptOrStyle(t *testing.T) {
 	app, a := newShopApp(t)
 	addFixture(t, a.Shop)
 	login(t, app, testAdminID)
@@ -436,8 +436,17 @@ func TestOnlyTheAdminPanelAllowsInlineStyles(t *testing.T) {
 		t.Fatalf("GET /admin/ as admin = %d", res.Code)
 	}
 	csp := res.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "style-src 'self' 'unsafe-inline'") || !strings.Contains(csp, "script-src 'self';") {
-		t.Errorf("admin CSP = %q, want inline styles and no inline script", csp)
+	if !strings.Contains(csp, "style-src 'self';") || !strings.Contains(csp, "script-src 'self';") || strings.Contains(csp, "unsafe-inline") {
+		t.Errorf("admin CSP = %q, want no inline script or style", csp)
+	}
+	body := res.Body.String()
+	if strings.Contains(body, "<style") || strings.Contains(body, " style=") || strings.Contains(body, " onclick=") || strings.Contains(body, " onsubmit=") {
+		t.Error("the admin panel renders inline script or style")
+	}
+	for _, asset := range []string{"/admin/_static/panel.css", "/admin/_static/panel.js"} {
+		if res := app.Get(asset); res.Code != http.StatusOK {
+			t.Errorf("GET %s as admin = %d, want 200", asset, res.Code)
+		}
 	}
 }
 

@@ -17,8 +17,8 @@ major version is 0, breaking changes may land in a minor release.
   admin panel at `/admin` for products, variants, stock and the search
   index. Prices are minor units including VAT; stock lives only in the
   `inventory` tables under `variant-<id>`. The panel admits only the users in
-  `SHOP_ADMIN_USER_IDS`, refuses deletes, and gets its own CSP for its inline
-  styles while the storefront keeps the strict one. `./myshop seed` creates
+  `SHOP_ADMIN_USER_IDS`, refuses deletes, and gets its own CSP, stricter
+  than the storefront's and with no `'unsafe-inline'` either. `./myshop seed` creates
   a demo catalogue and can be run again. The generated `shop` package's
   tests run on SQLite, and on PostgreSQL, MySQL or MariaDB with
   `SHOP_TEST_DSN`. The CI scaffold job builds, tests and smoke-tests the
@@ -127,6 +127,21 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **Admin panel and ops dashboard under the production CSP (#253)**: with
+  `DEBUG=false` the framework sends `script-src 'self'; style-src 'self'`,
+  which refused the panel's inline `<style>`, so it rendered unstyled, and
+  its inline handlers, so select-all was dead and bulk delete, record delete
+  and the ops dashboard's discard ran without their confirmation. The
+  panel now serves its own stylesheet and script at
+  `{mount}/_static/panel.css` and `panel.js`, behind its authorizer (404 for
+  an anonymous visitor), with `nosniff` and a content hash in the linked
+  URL. Confirmations are `data-confirm` attributes on the form or the
+  submit button, which also stops a bulk action's label being interpolated
+  into a JavaScript string; inline styles are classes. Custom pages can use
+  both. The profiler index links the panel's stylesheet instead of a
+  `<style>` block, and the shop starter's backoffice CSP drops
+  `'unsafe-inline'`. Existing shop apps can remove it from
+  `handlers/backoffice/backoffice.go` once they upgrade.
 - **Payments: a Klarna session that is not `incomplete` is never "nothing
   placed"**: `KlarnaDriver.FetchIntentState` read any session status other
   than `complete` or `incomplete` (none, `expired`, one Klarna does not
