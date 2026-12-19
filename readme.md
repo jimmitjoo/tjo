@@ -37,17 +37,29 @@ macOS binaries are unsigned, so Gatekeeper will ask before the first run.
 - Admin Panel - Model-driven CRUD over your own structs, server-rendered, no build step ([docs](docs/admin.md))
 - Ops Dashboard - Self-hosted errors, slow queries, job queue, cron and health ([docs](docs/admin.md#the-ops-dashboard))
 - Authentication - Passwords, 2FA with recovery codes, remember-me, passkeys, social login, organizations and roles, as a package rather than generated code ([social login docs](docs/social-login.md))
-- Security First - CSRF protection, rate limiting, input validation, XSS prevention, 2FA
-- Email System - Multiple provider support with templates
+- Authorization - Policy-based resource authorization with `tjo make policy` ([docs](docs/authorization.md))
+- Security First - CSRF protection, rate limiting, input validation, XSS prevention, 2FA ([validation docs](docs/validation.md))
+- Payments - Stripe, Klarna, and Swish payment intents, captures, refunds, and webhooks ([docs](docs/payments.md))
+- Money & Tax - Integer minor-unit money arithmetic with locale formatting, plus EU/Nordic VAT calculation and reverse charge ([money docs](docs/money.md), [tax docs](docs/tax.md))
+- Inventory & State Machine - Atomic stock reservations with expiry, and compare-and-set state transitions with audit history ([docs](docs/inventory.md))
+- PDF Invoices - Pure-Go PDF invoice and receipt generation ([docs](docs/pdf.md))
+- Image Pipeline - Upload, resizing, WebP/JPEG variants, and responsive `srcset` helpers ([docs](docs/images.md))
+- Full-Text Search - Portable search across SQLite FTS5, PostgreSQL tsvector, and MySQL ([docs](docs/search.md))
+- Webhooks - Inbound signature verification and signed outbound delivery with retries and delivery log ([docs](docs/webhooks.md))
+- Notifications - Multi-channel notifications across mail, SMS, in-app, and webhooks ([docs](docs/notifications.md))
+- API Idempotency - `Idempotency-Key` middleware backed by SQL or cache ([docs](docs/idempotency.md))
+- Outbound HTTP Client - Timeouts, retries, circuit breaker, and SSRF guard ([docs](docs/http-client.md))
+- Deterministic Clock - Injectable application clock with `clock.Fake` and `tjotest` time travel ([docs](docs/testing.md))
+- Domain Events - Typed event bus with sync and async listeners ([docs](docs/events.md))
+- Email System - Multiple provider support with templates ([docs](docs/mail.md))
 - Caching - Redis and Badger cache implementations
-- Background Jobs - Database-backed queue with cron scheduler and durable, checkpointed workflows
-- WebSocket Support - Real-time communication with hub pattern
-- Server-Sent Events - Streaming, and broadcast of rendered fragments to subscribed clients
-- File Storage - S3 and MinIO filesystem integrations
-- SMS Integration - Multiple SMS provider support
+- Background Jobs - Database-backed queue with cron scheduler and durable, checkpointed workflows ([docs](docs/scheduling.md))
+- WebSocket & SSE - Real-time hub pattern and server-sent events with topic broadcast ([docs](docs/realtime.md))
+- File Storage - Local disk, S3, MinIO, and in-memory filesystem integrations ([docs](docs/filesystems.md))
+- SMS Integration - Multiple SMS provider support ([docs](docs/modules.md))
 - Templates - standard `html/template` views with layouts, partials and typed page data
 - Logging & Metrics - Structured logging with health monitoring
-- OpenTelemetry - Distributed tracing and observability
+- OpenTelemetry - Distributed tracing and observability ([docs](docs/opentelemetry.md))
 - LLM Integration - Chat, tools, structured output and embeddings over the first-party SDKs ([docs](docs/modules.md#llm-module))
 - Vector Search - pgvector and sqlite-vec in the query builder
 - Session Management - Secure session handling with multiple stores
@@ -89,16 +101,16 @@ tjo new myapp                      # Default template
 tjo new myapp -t blog              # Blog starter
 tjo new myapp -t api               # API-only starter
 tjo new myapp -t saas              # SaaS starter with billing
-tjo new myapp -t shop              # Shop with catalogue, cart and admin
+tjo new myapp -t shop              # Shop with catalogue, cart, checkout, payments and admin
 ```
 
 | Template | Description |
 |----------|-------------|
-| `default` | Basic web application with authentication |
-| `blog` | Blog with posts, categories, and comments |
+| `default` | Basic web application (add authentication with `tjo make auth`) |
+| `blog` | Blog with posts and author-gated writing and editing |
 | `api` | REST API with versioning and JWT auth |
-| `saas` | SaaS with Stripe billing and subscriptions |
-| `shop` | Shop with catalogue, search, images, cart and admin (checkout next) |
+| `saas` | SaaS with teams, Stripe billing and subscriptions |
+| `shop` | Shop with catalogue, search, images, cart, checkout, Stripe/Klarna payments, PDF receipts and admin ([docs](docs/shop.md)) |
 
 ### Running Your Application
 
@@ -114,14 +126,15 @@ tjo run -w           # Short form
 myapp/
 ├── .env                 # Environment configuration
 ├── Makefile             # Build and development commands
+├── main.go              # Entry point and application wiring
+├── routes.go            # Application routes
 ├── handlers/            # HTTP handlers
-├── migrations/          # Database migrations
-├── views/               # Template files
-├── email/               # Email templates
-├── data/                # Models and database logic
-├── public/              # Static assets
 ├── middleware/          # Custom middleware
-└── logs/                # Application logs
+├── data/                # Models and database logic
+├── migrations/          # Database migrations
+├── views/               # HTML and mail templates (views/mail/)
+├── resources/           # Frontend source assets (Tailwind CSS)
+└── public/              # Static assets
 ```
 
 ## CLI Commands
@@ -178,6 +191,10 @@ Add to your MCP config:
 | `tjo_create_session_table` | Create session table |
 | `tjo_setup_docker` | Generate Docker config |
 | `tjo_module_info` | Get module setup instructions |
+| `tjo_routes_list` | List HTTP routes registered in `routes*.go` |
+| `tjo_schema_describe` | Describe tables and columns in the live database |
+| `tjo_config_describe` | Report configured, recognised, and missing `.env` keys (secrets redacted) |
+| `tjo_docs` | Read and search embedded docs for the installed Tjo version |
 
 ### Usage
 
@@ -254,11 +271,12 @@ DATABASE_PASS=password
 
 # Cache
 CACHE=redis
-REDIS_HOST=localhost:6379
+REDIS_HOST=localhost
+REDIS_PORT=6379
 
 # Session
 SESSION_TYPE=redis
-SESSION_LIFETIME=24
+COOKIE_LIFETIME=1440
 
 # OpenTelemetry (optional)
 OTEL_ENABLED=false
@@ -363,17 +381,18 @@ func TestThing(t *testing.T) {
 Each app gets its own temporary root, an SQLite database there, the in-memory
 session store, and capturing fakes for mail and SMS. Pass the migrations your
 application embeds with `tjotest.New(t, func(a *tjo.Tjo) { a.Migrations = ... })`
-and they run on the fresh database. It configures itself with `t.Setenv`, so not
-from parallel tests. `tjo make handler` and `tjo make controller` generate tests
-that use it.
+and they run on the fresh database. Each test app reads its configuration from
+`Tjo.Env` rather than process globals, so tests may call `t.Parallel()` (unless
+the test itself calls `t.Setenv`). `tjo make handler` and `tjo make controller`
+generate tests that use it.
 
 What a request passes on its way to the handler:
 
 | | On the path |
 |---|---|
-| The framework's middleware: request ID, logging, recovery, session, cross-origin protection, CSRF | Yes, in production order |
+| The framework's middleware: request ID, logging, recovery, security headers, CORS, session, cross-origin protection, CSRF | Yes, in production order |
 | The application's views | Yes: read from `views/` beside the module's `go.mod`, or from `Views` when an option sets it. A view that fails to render fails the test |
-| The application's `routes.go`: its security headers, CORS, its own middleware, its routes | No, from a test in `handlers`: `routes()` belongs to package `main`. The test mounts the handler itself |
+| The application's `routes.go`: its own middleware and routes | No, from a test in `handlers`: `routes()` belongs to package `main`. The test mounts the handler itself |
 | The application's migrations | Only when passed through an option. They are not read from disk, because PostgreSQL or MySQL migrations do not run on the test's SQLite |
 | `.env`, the real mailer and SMS provider | No |
 
