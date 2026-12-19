@@ -422,7 +422,7 @@ major version is 0, breaking changes may land in a minor release.
   team slugs could be enumerated. The billing and dashboard team routes now
   answer a non-member and a missing team with the same 404 (a fixed page in
   the layout for HTML), and look up the team and the membership in one
-  query, so the two take the same time as well. `CanManageBilling` let the
+  query, so the two take nearly the same time (one index probe apart). `CanManageBilling` let the
   `owner_id` holder through with no `team_members` row, or with the
   `member` role, so they could subscribe, confirm and cancel; the role on
   the membership row now decides alone, and `owner_id` grants nothing. A
