@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,6 +343,96 @@ func TestStripeConcurrentRefundsAreOne(t *testing.T) {
 		t.Errorf("Stripe made %d refunds, want 1", n)
 	}
 	c.wantStatus(t, o, shop.OrderRefunded)
+}
+
+// #297: a call that judged the payment's refunds before another call
+// settled them does not send the refunded order to review. The call is a
+// second click, which finds the rest held by the first click's refund and
+// applies the payment as it is (TestStripeConcurrentRefundsAreOne), or a
+// webhook. Between its judgement and its move the refund it saw under way,
+// or not yet asked for, succeeds, and the order becomes refunded.
+func TestStripeARefundSettledWhileAnotherCallJudgedIsNotReviewed(t *testing.T) {
+	cases := []struct {
+		name string
+		// setup runs before the call judges, and returns what to run in
+		// its window.
+		setup func(t *testing.T, c *stripeCheckout, o *shop.Order) func()
+	}{
+		{
+			// The first click's refund is at Stripe: the Manager counts
+			// it, and it is pending.
+			name: "a refund under way",
+			setup: func(t *testing.T, c *stripeCheckout, o *shop.Order) func() {
+				gate, entered := make(chan struct{}), make(chan struct{})
+				c.st.set(func(f *stripeFake) { f.refundGate, f.refundEntered = gate, entered })
+				done := make(chan error)
+				go func() { done <- c.s.RefundOrder(context.Background(), o.PublicID) }()
+				<-entered
+				return func() {
+					close(gate)
+					if err := <-done; err != nil {
+						t.Errorf("the first click: %v", err)
+					}
+				}
+			},
+		},
+		{
+			name: "a refund not yet asked for",
+			setup: func(t *testing.T, c *stripeCheckout, o *shop.Order) func() {
+				return func() {
+					if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+						t.Errorf("the click: %v", err)
+					}
+				}
+			},
+		},
+		{
+			// Stripe answered the refund pending, and says later that it
+			// succeeded.
+			name: "a refund pending at Stripe",
+			setup: func(t *testing.T, c *stripeCheckout, o *shop.Order) func() {
+				c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
+				if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+					t.Fatal(err)
+				}
+				return func() {
+					for _, rf := range c.st.settleRefunds("succeeded") {
+						c.deliver(t, "refund.updated", rf)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newStripeCheckout(t)
+			ctx := context.Background()
+			o := c.paid(t)
+			between := tc.setup(t, c, o)
+			// Only the first judgement waits: the calls made in the
+			// window judge too.
+			var judged atomic.Bool
+			shop.SetRefundsJudged(c.s, func() {
+				if judged.CompareAndSwap(false, true) {
+					between()
+				}
+			})
+			in, err := c.s.Payments.GetIntent(ctx, c.get(t, o.PublicID).PaymentIntentID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.s.ApplyIntent(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+			if !judged.Load() {
+				t.Fatal("ApplyIntent never judged the refunds")
+			}
+			c.wantStatus(t, o, shop.OrderRefunded)
+			if n := len(c.st.madeRefunds()); n != 1 {
+				t.Errorf("Stripe made %d refunds, want 1", n)
+			}
+		})
+	}
 }
 
 // A refund of part of the order, in Stripe's dashboard, leaves it paid.

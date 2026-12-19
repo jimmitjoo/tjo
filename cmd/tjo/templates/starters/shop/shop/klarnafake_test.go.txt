@@ -75,6 +75,9 @@ type klarnaFake struct {
 	// placeGate, when set, holds every placement until it is closed (at
 	// most 10 seconds), so that two can be under way at once.
 	placeGate chan struct{}
+	// refundGate, when set, holds the next refund before Klarna acts on it,
+	// after closing refundEntered: a refund under way.
+	refundGate, refundEntered chan struct{}
 	// How the next orders are placed.
 	fraud string // ACCEPTED (default), PENDING or REJECTED
 }
@@ -209,6 +212,16 @@ func (f *klarnaFake) serve(w http.ResponseWriter, r *http.Request) {
 			case <-gate:
 			case <-time.After(10 * time.Second):
 			}
+		}
+	}
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/refunds") {
+		f.mu.Lock()
+		gate, entered := f.refundGate, f.refundEntered
+		f.refundGate, f.refundEntered = nil, nil
+		f.mu.Unlock()
+		if gate != nil {
+			close(entered)
+			<-gate
 		}
 	}
 	f.mu.Lock()

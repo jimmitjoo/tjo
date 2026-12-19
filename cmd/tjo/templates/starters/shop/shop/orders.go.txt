@@ -454,6 +454,9 @@ func (s *Shop) ApplyIntent(ctx context.Context, in *payments.Intent) error {
 		if err != nil {
 			return err
 		}
+		if s.refundsJudged != nil {
+			s.refundsJudged()
+		}
 		if refunded {
 			return s.settleRefunded(ctx, pid)
 		}

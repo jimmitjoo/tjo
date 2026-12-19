@@ -70,6 +70,9 @@ type stripeFake struct {
 	// createGate, when set, holds the next create before Stripe acts on it,
 	// after closing createEntered: a slow create.
 	createGate, createEntered chan struct{}
+	// refundGate and refundEntered are the same for the next refund: a
+	// refund under way.
+	refundGate, refundEntered chan struct{}
 }
 
 func newStripeFake(t *testing.T, now func() time.Time) *stripeFake {
@@ -135,6 +138,16 @@ func (f *stripeFake) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		gate, entered := f.createGate, f.createEntered
 		f.createGate, f.createEntered = nil, nil
+		f.mu.Unlock()
+		if gate != nil {
+			close(entered)
+			<-gate
+		}
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/refunds" {
+		f.mu.Lock()
+		gate, entered := f.refundGate, f.refundEntered
+		f.refundGate, f.refundEntered = nil, nil
 		f.mu.Unlock()
 		if gate != nil {
 			close(entered)

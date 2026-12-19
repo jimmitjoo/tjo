@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -378,6 +379,71 @@ func TestKlarnaARefusedRefundCanBeTriedAgain(t *testing.T) {
 	c.wantStatus(t, o, shop.OrderRefunded)
 	if ko := c.k.order(c.klarnaOrderID(t, o)); ko.Refunded != 36200 || len(ko.Refunds) != 1 {
 		t.Errorf("Klarna order %+v, want one refund of 362,00", ko)
+	}
+}
+
+// #297 on Klarna: a call that judged the payment's refunds before another
+// call settled them does not send the refunded order to review (see
+// TestStripeARefundSettledWhileAnotherCallJudgedIsNotReviewed).
+func TestKlarnaARefundSettledWhileAnotherCallJudgedIsNotReviewed(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, c *klarnaCheckout, o *shop.Order) func()
+	}{
+		{
+			name: "a refund under way",
+			setup: func(t *testing.T, c *klarnaCheckout, o *shop.Order) func() {
+				gate, entered := make(chan struct{}), make(chan struct{})
+				c.k.set(func(f *klarnaFake) { f.refundGate, f.refundEntered = gate, entered })
+				done := make(chan error)
+				go func() { done <- c.s.RefundOrder(context.Background(), o.PublicID) }()
+				<-entered
+				return func() {
+					close(gate)
+					if err := <-done; err != nil {
+						t.Errorf("the first click: %v", err)
+					}
+				}
+			},
+		},
+		{
+			name: "a refund not yet asked for",
+			setup: func(t *testing.T, c *klarnaCheckout, o *shop.Order) func() {
+				return func() {
+					if err := c.s.RefundOrder(context.Background(), o.PublicID); err != nil {
+						t.Errorf("the click: %v", err)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newKlarnaCheckout(t)
+			ctx := context.Background()
+			o := c.started(t)
+			if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); err != nil {
+				t.Fatal(err)
+			}
+			c.wantStatus(t, o, shop.OrderPaid)
+			between := tc.setup(t, c, o)
+			var judged atomic.Bool
+			shop.SetRefundsJudged(c.s, func() {
+				if judged.CompareAndSwap(false, true) {
+					between()
+				}
+			})
+			if err := c.s.ApplyIntent(ctx, c.intent(t, o)); err != nil {
+				t.Fatal(err)
+			}
+			if !judged.Load() {
+				t.Fatal("ApplyIntent never judged the refunds")
+			}
+			c.wantStatus(t, o, shop.OrderRefunded)
+			if ko := c.k.order(c.klarnaOrderID(t, o)); ko.Refunded != 36200 || len(ko.Refunds) != 1 {
+				t.Errorf("Klarna order %+v, want one refund of 362,00", ko)
+			}
+		})
 	}
 }
 

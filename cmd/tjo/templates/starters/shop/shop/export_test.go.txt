@@ -1,0 +1,6 @@
+package shop
+
+// SetRefundsJudged has fn run in ApplyIntent between judging a payment's
+// refunds and moving its order, so that a test can put another call in
+// that window (#297).
+func SetRefundsJudged(s *Shop, fn func()) { s.refundsJudged = fn }
