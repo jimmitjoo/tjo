@@ -7,14 +7,52 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // ErrNoProvider is returned when attempting to send SMS without a configured provider
 var ErrNoProvider = errors.New("no SMS provider configured")
+
+// ErrOutcomeUnknown is wrapped by a send whose request reached the provider
+// but whose answer did not come back: a timeout, a reset or a closed
+// connection after the request was written, or a 504 from the provider's
+// gateway. The text may have gone out. Neither Twilio's nor Vonage's API
+// takes an idempotency key, so sending it again may send it twice; a caller
+// that retries should not do so blindly. A failure without it (a dial or DNS
+// error, or an answer from the provider) means the text was not sent.
+//
+// A custom SMSProvider can wrap it too.
+var ErrOutcomeUnknown = errors.New("sms: the provider's answer was lost, the message may have been sent")
+
+// do sends req with client, and marks a failure after the request was
+// written as ErrOutcomeUnknown.
+func do(client HTTPClient, req *http.Request) (*http.Response, error) {
+	// WroteRequest runs on the transport's write goroutine.
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			wrote.Store(true)
+		}
+	}}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	resp, err := client.Do(req)
+	if err != nil {
+		if wrote.Load() {
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+		}
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusGatewayTimeout {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%w: HTTP %d", ErrOutcomeUnknown, resp.StatusCode)
+	}
+	return resp, nil
+}
 
 // SMSProvider defines the interface for SMS providers
 type SMSProvider interface {
@@ -92,14 +130,18 @@ func (v *Vonage) sendWithHTTPClient(to string, msg string, unicode bool) error {
 		client = defaultHTTPClient()
 	}
 
-	resp, err := client.Do(req)
+	resp, err := do(client, req)
 	if err != nil {
-		return err
+		return fmt.Errorf("vonage: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// Vonage says per message in the body whether it sent it.
+			return fmt.Errorf("vonage: %w: reading the answer: %w", ErrOutcomeUnknown, err)
+		}
 		return err
 	}
 
@@ -122,7 +164,9 @@ func (v *Vonage) sendWithHTTPClient(to string, msg string, unicode bool) error {
 	}
 
 	if unmarshalErr != nil {
-		return unmarshalErr
+		// A 2xx Vonage could not say per message what it sent. Not the body
+		// in the error: it holds the recipient's number.
+		return fmt.Errorf("vonage: %w: unreadable answer: %w", ErrOutcomeUnknown, unmarshalErr)
 	}
 
 	if len(response.Messages) == 0 {
@@ -245,9 +289,9 @@ func (t *Twilio) sendWithHTTPClient(to string, msg string, unicode bool) error {
 		client = defaultHTTPClient()
 	}
 
-	resp, err := client.Do(req)
+	resp, err := do(client, req)
 	if err != nil {
-		return err
+		return fmt.Errorf("twilio: %w", err)
 	}
 	defer resp.Body.Close()
 
