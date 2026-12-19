@@ -456,6 +456,17 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **The blog starter serves its posts, and only authors write them
+  (#308)**: `blogRoutes` was never called, because the blog starter had no
+  `routes.go` of its own, so every blog page was a 404 in a new app. Wired up
+  by hand, it let anyone create, edit and delete posts. The starter now has a
+  `routes.go` that mounts the blog; reading stays public, and writing is for
+  the users in `BLOG_AUTHOR_USER_IDS` (added to `.env`, empty meaning nobody,
+  like the shop's `SHOP_ADMIN_USER_IDS`). A visitor who is not signed in is
+  sent to `/login`, a signed-in reader gets 403, and the post pages show the
+  writing controls to authors only. Existing blog apps copy `routes.go`,
+  `routes-blog.go`, `handlers/authors.go`, `handlers/posts.go` and
+  `views/posts/{index,show}.html` from a new app and set the variable.
 - **The saas starter can create a team (#307)**: the dashboard linked to
   `/teams/new`, which no route served, so a new saas app had no way to create
   a team and every team, settings and billing page was out of reach. A

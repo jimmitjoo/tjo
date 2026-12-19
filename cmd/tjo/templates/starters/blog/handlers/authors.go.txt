@@ -1,0 +1,44 @@
+package handlers
+
+import (
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// IsAuthor reports whether the signed-in user may write posts: their id is
+// in BLOG_AUTHOR_USER_IDS (comma separated). Nobody signed in, and an empty
+// list, mean no. Signing up (tjo make auth) is open to anyone, so being
+// signed in is not enough.
+func (h *Handlers) IsAuthor(r *http.Request) bool {
+	if h.App == nil || h.App.HTTP == nil || h.App.HTTP.Session == nil {
+		return false
+	}
+	userID := h.App.HTTP.Session.GetInt(r.Context(), "userID")
+	if userID == 0 {
+		return false
+	}
+	for _, field := range strings.Split(os.Getenv("BLOG_AUTHOR_USER_IDS"), ",") {
+		if id, err := strconv.Atoi(strings.TrimSpace(field)); err == nil && id == userID {
+			return true
+		}
+	}
+	return false
+}
+
+// RequireAuthor lets only authors through. A visitor who is not signed in is
+// sent to /login; a signed-in user who is not an author gets 403.
+func (h *Handlers) RequireAuthor(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.IsAuthor(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if h.App != nil && h.App.HTTP != nil && h.App.HTTP.Session != nil && h.App.HTTP.Session.GetInt(r.Context(), "userID") != 0 {
+			h.App.ErrorStatus(w, http.StatusForbidden)
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+	})
+}

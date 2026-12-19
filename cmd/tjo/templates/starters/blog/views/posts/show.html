@@ -13,6 +13,7 @@
             {{.Data.Post.Content}}
         </div>
 
+        {{if .Data.CanWrite}}
         <footer class="mt-8 pt-8 border-t flex justify-between">
             <a href="/posts/{{.Data.Post.ID}}/edit" class="text-blue-500 hover:text-blue-700">Edit post</a>
             <form action="/posts/{{.Data.Post.ID}}/delete" method="POST" class="inline" data-confirm="Delete this post?">
@@ -22,6 +23,7 @@
                 </button>
             </form>
         </footer>
+        {{end}}
     </article>
 </div>
 <script src="/public/js/confirm.js" defer></script>

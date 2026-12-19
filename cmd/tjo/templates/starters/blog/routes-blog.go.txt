@@ -8,7 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// blogRoutes adds blog-specific routes, initializes queued post search once at
+// blogRoutes adds the blog's routes (routes() calls it), initializes queued post search once at
 // startup, and backfills any existing posts into the index.
 func blogRoutes(mux *chi.Mux, h *handlers.Handlers) {
 	ctx := context.Background()
@@ -18,12 +18,15 @@ func blogRoutes(mux *chi.Mux, h *handlers.Handlers) {
 		h.App.Logging.Logger.Warn("search: could not backfill posts", map[string]interface{}{"error": err.Error()})
 	}
 
-	// Blog posts
+	// Blog posts: anyone reads them, only an author writes them.
 	mux.Get("/posts", h.PostsIndex)
-	mux.Get("/posts/new", h.PostsNew)
-	mux.Post("/posts", h.PostsCreate)
+	mux.Group(func(r chi.Router) {
+		r.Use(h.RequireAuthor)
+		r.Get("/posts/new", h.PostsNew)
+		r.Post("/posts", h.PostsCreate)
+		r.Get("/posts/{id}/edit", h.PostsEdit)
+		r.Post("/posts/{id}", h.PostsUpdate)
+		r.Post("/posts/{id}/delete", h.PostsDelete)
+	})
 	mux.Get("/posts/{id}", h.PostsShow)
-	mux.Get("/posts/{id}/edit", h.PostsEdit)
-	mux.Post("/posts/{id}", h.PostsUpdate)
-	mux.Post("/posts/{id}/delete", h.PostsDelete)
 }

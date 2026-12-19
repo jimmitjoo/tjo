@@ -636,10 +636,14 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		{"2fa-disable", nil, "Disable Two-Factor Authentication"},
 		{"2fa-recovery-codes", struct{ Codes []string }{Codes: []string{"CODE-1", "CODE-2"}}, "CODE-1"},
 		{"posts/index", struct {
-			Posts []*samplePost
-			Query string
-		}{Posts: []*samplePost{post}, Query: "hello"}, "Hello"},
-		{"posts/show", struct{ Post *samplePost }{Post: post}, "Hello"},
+			Posts    []*samplePost
+			Query    string
+			CanWrite bool
+		}{Posts: []*samplePost{post}, Query: "hello", CanWrite: true}, `href="/posts/new"`},
+		{"posts/show", struct {
+			Post     *samplePost
+			CanWrite bool
+		}{Post: post, CanWrite: true}, "Delete post"},
 		{"posts/new", nil, "Create Post"},
 		{"posts/edit", struct{ Post *samplePost }{Post: post}, `value="Hello"`},
 		{"billing/plans", struct {

@@ -194,11 +194,13 @@ func (h *Handlers) PostsIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = h.App.HTTP.Render.Page(w, r, "posts/index", struct {
-		Posts []*data.Post
-		Query string
+		Posts    []*data.Post
+		Query    string
+		CanWrite bool
 	}{
-		Posts: posts,
-		Query: query,
+		Posts:    posts,
+		Query:    query,
+		CanWrite: h.IsAuthor(r),
 	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())
@@ -222,9 +224,11 @@ func (h *Handlers) PostsShow(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = h.App.HTTP.Render.Page(w, r, "posts/show", struct {
-		Post *data.Post
+		Post     *data.Post
+		CanWrite bool
 	}{
-		Post: post,
+		Post:     post,
+		CanWrite: h.IsAuthor(r),
 	})
 	if err != nil {
 		h.App.Logging.Logger.Error(err.Error())

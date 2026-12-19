@@ -1,0 +1,176 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"${APP_NAME}/data"
+	"${APP_NAME}/handlers"
+	"${APP_NAME}/middleware"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+// These tests go through the application's own routes(), so a blog route
+// that is not mounted, or a writing route that is not behind the author
+// check, fails them.
+
+const (
+	testAuthorID = 7
+	testReaderID = 8
+)
+
+// newBlogApp builds the application with authors as BLOG_AUTHOR_USER_IDS,
+// one post, and a test-only route that signs a user in.
+func newBlogApp(t *testing.T, authors string) (*tjotest.App, data.Models, int) {
+	t.Helper()
+	if env, _ := godotenv.Read(".env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the blog route tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+	t.Setenv("BLOG_AUTHOR_USER_IDS", authors)
+
+	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = os.DirFS("migrations") })
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &application{
+		App:        app.Tjo,
+		Handlers:   &handlers.Handlers{App: app.Tjo, Models: models},
+		Middleware: &middleware.Middleware{App: app.Tjo, Models: models},
+	}
+	a.routes()
+	app.Router().Post("/__test/login/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		app.HTTP.Session.Put(r.Context(), "userID", id)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	id, err := models.Posts.Insert(context.Background(), data.Post{Title: "Existing Post", Slug: "existing-post", Content: "Already here."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app, models, id
+}
+
+func signInAs(t *testing.T, app *tjotest.App, id int) {
+	t.Helper()
+	if res := app.Post("/__test/login/"+strconv.Itoa(id), url.Values{}); res.Code != http.StatusNoContent {
+		t.Fatalf("signing in %d = %d", id, res.Code)
+	}
+}
+
+func postCount(t *testing.T, models data.Models) int {
+	t.Helper()
+	posts, err := models.Posts.GetAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(posts)
+}
+
+// writes is every request that changes or offers to change a post.
+func writes(id int) []struct{ method, path string } {
+	p := "/posts/" + strconv.Itoa(id)
+	return []struct{ method, path string }{
+		{http.MethodGet, "/posts/new"},
+		{http.MethodPost, "/posts"},
+		{http.MethodGet, p + "/edit"},
+		{http.MethodPost, p},
+		{http.MethodPost, p + "/delete"},
+	}
+}
+
+var newPost = url.Values{"title": {"Fresh Post"}, "slug": {"fresh-post"}, "content": {"Written by someone."}}
+
+func send(app *tjotest.App, method, path string) *http.Response {
+	var res interface{ Result() *http.Response }
+	if method == http.MethodGet {
+		res = app.Get(path)
+	} else {
+		res = app.Post(path, newPost)
+	}
+	return res.Result()
+}
+
+// Regression (#308): routes() mounts the blog, and reading it is public.
+func TestTheBlogIsMountedAndReadable(t *testing.T) {
+	app, _, id := newBlogApp(t, strconv.Itoa(testAuthorID))
+	for _, path := range []string{"/posts", "/posts/" + strconv.Itoa(id)} {
+		if res := app.Get(path); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Existing Post") {
+			t.Errorf("anonymous GET %s = %d, want 200 showing the post", path, res.Code)
+		}
+	}
+	if body := app.Get("/posts").Body.String(); strings.Contains(body, `href="/posts/new"`) || strings.Contains(body, "/delete") {
+		t.Error("the post list offers writing controls to an anonymous visitor")
+	}
+}
+
+// Regression (#308): nobody but an author changes a post. Anonymous visitors
+// are sent to log in, a signed-in reader is refused, and neither changes
+// anything.
+func TestOnlyAnAuthorWritesPosts(t *testing.T) {
+	app, models, id := newBlogApp(t, strconv.Itoa(testAuthorID))
+
+	for _, w := range writes(id) {
+		res := send(app, w.method, w.path)
+		if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/login" {
+			t.Errorf("anonymous %s %s = %d to %q, want 303 to /login", w.method, w.path, res.StatusCode, res.Header.Get("Location"))
+		}
+	}
+	signInAs(t, app, testReaderID)
+	for _, w := range writes(id) {
+		if res := send(app, w.method, w.path); res.StatusCode != http.StatusForbidden {
+			t.Errorf("reader %s %s = %d, want 403", w.method, w.path, res.StatusCode)
+		}
+	}
+	if body := app.Get("/posts").Body.String(); strings.Contains(body, `href="/posts/new"`) {
+		t.Error("the post list offers a new post to a reader")
+	}
+	post, err := models.Posts.Get(context.Background(), id)
+	if err != nil || post.Title != "Existing Post" || postCount(t, models) != 1 {
+		t.Fatalf("after refused writes: post %+v, err %v, %d posts; want it unchanged and alone", post, err, postCount(t, models))
+	}
+
+	signInAs(t, app, testAuthorID)
+	if body := app.Get("/posts").Body.String(); !strings.Contains(body, `href="/posts/new"`) {
+		t.Error("the post list does not offer an author a new post")
+	}
+	if res := app.Get("/posts/new"); res.Code != http.StatusOK {
+		t.Errorf("author GET /posts/new = %d, want 200", res.Code)
+	}
+	if res := app.Post("/posts", newPost); res.Code != http.StatusSeeOther || postCount(t, models) != 2 {
+		t.Errorf("author POST /posts = %d with %d posts, want 303 and 2", res.Code, postCount(t, models))
+	}
+	p := "/posts/" + strconv.Itoa(id)
+	if res := app.Post(p, url.Values{"title": {"Edited Post"}, "slug": {"existing-post"}, "content": {"Changed."}}); res.Code != http.StatusSeeOther {
+		t.Errorf("author POST %s = %d, want 303", p, res.Code)
+	}
+	if post, err := models.Posts.Get(context.Background(), id); err != nil || post.Title != "Edited Post" {
+		t.Errorf("after the author's edit: %+v, %v", post, err)
+	}
+	if res := app.Post(p+"/delete", url.Values{}); res.Code != http.StatusSeeOther || postCount(t, models) != 1 {
+		t.Errorf("author POST %s/delete = %d with %d posts, want 303 and 1", p, res.Code, postCount(t, models))
+	}
+}
+
+// With BLOG_AUTHOR_USER_IDS empty nobody writes, a signed-in user included.
+func TestWithoutAuthorsNobodyWrites(t *testing.T) {
+	app, models, id := newBlogApp(t, "")
+	signInAs(t, app, testAuthorID)
+	for _, w := range writes(id) {
+		if res := send(app, w.method, w.path); res.StatusCode != http.StatusForbidden {
+			t.Errorf("%s %s with no authors = %d, want 403", w.method, w.path, res.StatusCode)
+		}
+	}
+	if postCount(t, models) != 1 {
+		t.Error("a write went through with no authors configured")
+	}
+}
