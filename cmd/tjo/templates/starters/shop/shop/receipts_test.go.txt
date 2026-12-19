@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -989,15 +990,16 @@ func (f mailerFunc) Send(ctx context.Context, msg tjo.MailMessage) error { retur
 type receiptJobRow struct {
 	status                string
 	attempts, maxAttempts int
+	scheduledAt           sql.NullTime
 }
 
 // receiptJob is the order's newest receipt job.
 func (f *receiptFixture) receiptJob(t *testing.T, pid string) receiptJobRow {
 	t.Helper()
 	var j receiptJobRow
-	err := f.s.DB.QueryRow(rebindFor(f.s.DBType, `SELECT status, attempts, max_attempts FROM tjo_jobs
+	err := f.s.DB.QueryRow(rebindFor(f.s.DBType, `SELECT status, attempts, max_attempts, scheduled_at FROM tjo_jobs
 		WHERE type = ? AND unique_key_orig = ? ORDER BY created_at DESC, id DESC`),
-		shop.ReceiptJob, shop.ReceiptJobKey(pid)).Scan(&j.status, &j.attempts, &j.maxAttempts)
+		shop.ReceiptJob, shop.ReceiptJobKey(pid)).Scan(&j.status, &j.attempts, &j.maxAttempts, &j.scheduledAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1057,32 +1059,53 @@ func TestAMailOutageOfAnHourDoesNotLoseTheReceipt(t *testing.T) {
 		sent++
 		return nil
 	})
+	o := f.paid(t)
+	j := f.receiptJob(t, o.PublicID)
+	if j.maxAttempts != shop.ReceiptJobAttempts {
+		t.Errorf("the receipt job has %d attempts, want %d", j.maxAttempts, shop.ReceiptJobAttempts)
+	}
+	outageEnd := f.clock.Now().Add(time.Hour)
 	if err := f.jm.Start(); err != nil {
 		t.Fatal(err)
 	}
-	o := f.paid(t)
-	if j := f.receiptJob(t, o.PublicID); j.maxAttempts != shop.ReceiptJobAttempts {
-		t.Errorf("the receipt job has %d attempts, want %d", j.maxAttempts, shop.ReceiptJobAttempts)
+	// The SQL worker polls on real time. Hold the fake clock still until
+	// each attempt has settled, so the worker cannot skip backoff steps.
+	deadline := time.Now().Add(30 * time.Second)
+	waitForAttempt := func(previous int) receiptJobRow {
+		t.Helper()
+		for time.Now().Before(deadline) {
+			row := f.receiptJob(t, o.PublicID)
+			if row.attempts > previous && row.status != "running" {
+				return row
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("receipt try after attempt %d did not settle (job %+v)", previous, f.receiptJob(t, o.PublicID))
+		return receiptJobRow{}
 	}
-	for start := f.clock.Now(); f.clock.Now().Sub(start) < time.Hour; {
-		time.Sleep(50 * time.Millisecond)
-		f.clock.Travel(30 * time.Second)
+	for {
+		j = waitForAttempt(j.attempts)
+		if j.status == "failed" {
+			t.Fatalf("an hour's mail outage ended the receipt job after %d tries", j.attempts)
+		}
+		if j.status != "pending" || !j.scheduledAt.Valid || !j.scheduledAt.Time.After(f.clock.Now()) {
+			t.Fatalf("receipt job did not schedule a future retry: %+v", j)
+		}
+		if !j.scheduledAt.Time.Before(outageEnd) {
+			break
+		}
+		f.clock.Travel(j.scheduledAt.Time.Sub(f.clock.Now()))
 	}
-	if j := f.receiptJob(t, o.PublicID); j.status == "failed" {
-		t.Fatalf("an hour's mail outage ended the receipt job after %d tries", j.attempts)
-	}
+
+	// Settle the last outage failure before restoring service (#280).
+	f.clock.Travel(outageEnd.Sub(f.clock.Now()))
 	mu.Lock()
 	down = false
 	mu.Unlock()
-	// The clock keeps moving while the test waits. A try that took the job
-	// while the server was still down can record its failure after the
-	// server came back, scheduling its retry from the clock as it is then:
-	// one jump of an hour, followed by real time only, left that retry
-	// forever due in the future (#280).
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) && f.s.ReceiptStatus(f.order(t, o.PublicID)) != shop.ReceiptSent {
-		f.clock.Travel(2 * time.Minute)
-		time.Sleep(100 * time.Millisecond)
+	f.clock.Travel(j.scheduledAt.Time.Sub(f.clock.Now()))
+	j = waitForAttempt(j.attempts)
+	if j.status != "completed" {
+		t.Fatalf("receipt job did not complete after the outage: %+v", j)
 	}
 	mu.Lock()
 	defer mu.Unlock()
