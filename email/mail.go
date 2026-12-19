@@ -6,6 +6,7 @@ import (
 	"fmt"
 	htmltemplate "html/template"
 	"io/ioutil"
+	"log/slog"
 	netmail "net/mail"
 	"path/filepath"
 	"strings"
@@ -52,13 +53,20 @@ type Result struct {
 // turned Module.Shutdown -- which closes Jobs precisely to stop this goroutine
 // -- into a hot spin that tried to send the empty message millions of times a
 // second instead of returning.
+//
+// A failed send is logged. Each outcome also goes to Results if there is room
+// for it, and is dropped if not: nothing in the framework reads Results, and a
+// listener waiting for a reader stopped sending mail (#387).
 func (m *Mail) ListenForMail() {
 	for msg := range m.Jobs {
-		err := m.Send(msg)
-		if err != nil {
-			m.Results <- Result{Success: false, Error: err}
-		} else {
-			m.Results <- Result{Success: true}
+		r := Result{Success: true}
+		if err := m.Send(msg); err != nil {
+			slog.Error("email: queued message not sent", "error", err)
+			r = Result{Error: err}
+		}
+		select {
+		case m.Results <- r:
+		default:
 		}
 	}
 }

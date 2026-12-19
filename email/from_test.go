@@ -34,6 +34,10 @@ type fakeSMTP struct {
 	// the client has connected.
 	rejectMailFrom bool
 
+	// gate, when set (by hold), keeps each connection's greeting until it is
+	// closed: a mail server that is slow to answer.
+	gate chan struct{}
+
 	open     map[net.Conn]bool // connections the client has not closed
 	accepted int
 }
@@ -101,12 +105,32 @@ func (s *fakeSMTP) assertClosed(t *testing.T) {
 	}
 }
 
+// hold makes the server keep every new connection waiting for its greeting
+// until the returned release is called, which the test's cleanup also does.
+func (s *fakeSMTP) hold(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	s.mu.Lock()
+	s.gate = gate
+	s.mu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	return release
+}
+
 func (s *fakeSMTP) port() int { return s.ln.Addr().(*net.TCPAddr).Port }
 
 func (s *fakeSMTP) serve(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
 	reply := func(line string) { c.Write([]byte(line + "\r\n")) }
+	s.mu.Lock()
+	gate := s.gate
+	s.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	reply("220 fake ESMTP")
 	var cur smtpCapture
 	for {
