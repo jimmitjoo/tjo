@@ -3,6 +3,7 @@ package shop_test
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -596,5 +597,129 @@ func TestTheOrderFiltersAndExportOnEveryDatabase(t *testing.T) {
 		if res := o.post(who, "/admin/export/orders"); res.Code != http.StatusForbidden {
 			t.Errorf("user %d: export = %d, want 403", who, res.Code)
 		}
+	}
+}
+
+// dashboardCards are the cards on a dashboard page, by label: each one's
+// value, and its link ("" for none).
+func dashboardCards(body string) (values, links map[string]string) {
+	card := regexp.MustCompile(`(?s)<section class="metric">\s*<h3>(?:<a href="([^"]*)">)?(.*?)(?:</a>)?</h3>\s*<p class="metric-value[^"]*">(.*?)</p>`)
+	values, links = map[string]string{}, map[string]string{}
+	for _, m := range card.FindAllStringSubmatch(body, -1) {
+		label := html.UnescapeString(m[2])
+		values[label] = html.UnescapeString(m[3])
+		links[label] = html.UnescapeString(m[1])
+	}
+	return values, links
+}
+
+// listedPIDs are the orders among pids that a list page shows.
+func listedPIDs(body string, pids ...string) []string {
+	var out []string
+	for _, pid := range pids {
+		if strings.Contains(body, ">"+pid+"<") {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+// The dashboard's cards on every database the shop runs on, as each role
+// sees them: the orders placed today (in the panel's time zone, the day
+// the orders list's date filter means), the revenue of the last 30 days
+// (paid and sent orders in the shop's currency, as money), the orders
+// awaiting fulfilment and in review, each linking to the list filtered to
+// just those, and the customers, which the warehouse does not see.
+func TestTheDashboardCardsOnEveryDatabase(t *testing.T) {
+	// Not the machine's day, so a card that read the machine's clock
+	// instead of the shop's would count nothing.
+	now := time.Date(2031, 3, 10, 15, 30, 0, 0, time.UTC)
+	s := newShopAt(t, func() time.Time { return now })
+	o := newOffice(t, s)
+	today := time.Date(2031, 3, 10, 0, 0, 0, 0, time.UTC)
+	first := today.AddDate(0, 0, -29) // the first of the 30 days, in February
+	// Today: three, of which one paid. Placed at the first second of the
+	// day, and one in review.
+	placeOrderAt(t, s, "today-paid", "a@kund.example", 10000, shop.OrderPaid, today)
+	placeOrderAt(t, s, "today-pending", "b@kund.example", 500, shop.OrderPending, today.Add(15*time.Hour))
+	placeOrderAt(t, s, "today-review", "c@kund.example", 7000, shop.OrderNeedsReview, today.Add(10*time.Hour))
+	// The last second of yesterday, sent.
+	placeOrderAt(t, s, "yesterday-sent", "d@kund.example", 25000, shop.OrderFulfilled, today.Add(-time.Second))
+	// The first day of the 30 and the last second before it.
+	placeOrderAt(t, s, "first-day", "e@kund.example", 1000, shop.OrderPaid, first)
+	placeOrderAt(t, s, "before-it", "f@kund.example", 99999, shop.OrderPaid, first.Add(-time.Second))
+	// Money that did not stay, or never came, or is in another currency.
+	placeOrderAt(t, s, "refunded", "g@kund.example", 40000, shop.OrderRefunded, today.AddDate(0, 0, -9))
+	placeOrderAt(t, s, "cancelled", "h@kund.example", 3000, shop.OrderCancelled, today.AddDate(0, 0, -9))
+	placeOrderAt(t, s, "in-euro", "i@kund.example", 8800, shop.OrderFulfilled, today.AddDate(0, 0, -9))
+	execSQL(t, s, "UPDATE orders SET currency = 'EUR' WHERE public_id = ?", "in-euro")
+	// Tomorrow, by a clock ahead of the shop's.
+	placeOrderAt(t, s, "tomorrow", "j@kund.example", 777, shop.OrderPaid, today.AddDate(0, 0, 1))
+	// Checkout leaves created_at to the column's default, which SQLite
+	// writes as CURRENT_TIMESTAMP's text, not the driver's: the cards
+	// compare with that too, at the edges of the day and of the 30.
+	const text = "2006-01-02 15:04:05"
+	for pid, at := range map[string]time.Time{
+		"today-pending": today.Add(8 * time.Hour), "first-day": first, "before-it": first.Add(-time.Second),
+		"tomorrow": today.AddDate(0, 0, 1),
+	} {
+		execSQL(t, s, "UPDATE orders SET created_at = '"+at.Format(text)+"' WHERE public_id = ?", pid)
+	}
+	for _, email := range []string{"a@kund.example", "b@kund.example"} {
+		if _, err := s.Table("customers").InsertGetID(context.Background(), map[string]any{"email": email}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := []string{"today-paid", "today-pending", "today-review", "yesterday-sent", "first-day", "before-it", "refunded", "cancelled", "in-euro", "tomorrow"}
+
+	revenue := s.Format(s.Money(10000 + 25000 + 1000))
+	if !strings.Contains(revenue, "360") {
+		t.Fatalf("the shop formats 36000 minor units as %q", revenue)
+	}
+	want := map[string]string{
+		"Orders today":        "3",
+		"Revenue, 30 days":    revenue,
+		"Awaiting fulfilment": "4",
+		"Needs review":        "1",
+		"Customers":           "2",
+	}
+	for who, sees := range map[int][]string{
+		staffAdmin:     {"Orders today", "Revenue, 30 days", "Awaiting fulfilment", "Needs review", "Customers"},
+		staffSupport:   {"Orders today", "Revenue, 30 days", "Awaiting fulfilment", "Needs review", "Customers"},
+		staffWarehouse: {"Orders today", "Revenue, 30 days", "Awaiting fulfilment", "Needs review"},
+	} {
+		page := o.get(t, who, "/admin/")
+		values, links := dashboardCards(page)
+		if len(values) != len(sees) {
+			t.Errorf("user %d sees %d cards (%v), want %v", who, len(values), values, sees)
+		}
+		for _, label := range sees {
+			if got, ok := values[label]; !ok || got != want[label] {
+				t.Errorf("user %d: %s = %q (shown %v), want %q", who, label, got, ok, want[label])
+			}
+		}
+		if who == staffWarehouse && strings.Contains(page, "/admin/r/customers") {
+			t.Error("the warehouse's dashboard links to the customers")
+		}
+
+		// The links are to the list filtered to what the card counts.
+		for label, wantListed := range map[string][]string{
+			"Awaiting fulfilment": {"today-paid", "first-day", "before-it", "tomorrow"},
+			"Needs review":        {"today-review"},
+		} {
+			link := links[label]
+			if !strings.HasPrefix(link, "/admin/r/orders?f_status=") {
+				t.Errorf("user %d: %s links to %q", who, label, link)
+				continue
+			}
+			if got := listedPIDs(o.get(t, who, link), all...); strings.Join(got, ",") != strings.Join(wantListed, ",") {
+				t.Errorf("user %d: %s's list %s has %v, want %v", who, label, link, got, wantListed)
+			}
+		}
+	}
+
+	// Today is the day the orders list's date filter means.
+	if got := listedPIDs(o.get(t, staffAdmin, "/admin/r/orders?f_created_at=2031-03-10"), all...); len(got) != 3 {
+		t.Errorf("the orders list for today has %v, and the card says 3", got)
 	}
 }

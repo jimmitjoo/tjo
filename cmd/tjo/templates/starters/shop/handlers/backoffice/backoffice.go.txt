@@ -103,6 +103,11 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 	userID := opts.UserID
 	gate := Gate()
 	actor := Actor(s.Config, userID)
+	// The days the date filters and the dashboard's cards mean. UTC, as
+	// the database's times are; a shop that wants its own days says
+	// time.LoadLocation's here (and embeds time/tzdata if its servers have
+	// no zoneinfo).
+	location := time.UTC
 	panel := admin.New(admin.Config{
 		DB:         s.DB,
 		Driver:     s.DBType,
@@ -116,10 +121,7 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		},
 		Uploads:   imageUploader(s),
 		CSRFToken: opts.CSRFToken,
-		// The days the date filters mean. UTC, as the database's times
-		// are; a shop that wants its own days says time.LoadLocation's
-		// here (and embeds time/tzdata if its servers have no zoneinfo).
-		Location: time.UTC,
+		Location:  location,
 	})
 
 	// Amounts are minor units in the database and money on the screen, in
@@ -229,10 +231,82 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		admin.Page{Path: "stock", Title: "Stock", Body: stockBody(s), Post: stockPost(s)},
 		admin.Page{Path: "search", Title: "Search index", Body: searchBody(), Post: searchPost(s)},
 	)
+	panel.AddMetric(dashboard(s, location)...)
 	if err := panel.Err(); err != nil {
 		return nil, err
 	}
 	return panel, nil
+}
+
+// dashboard are the cards on the panel's front page. Who sees each is the
+// policies': a card is shown to whoever may list its resource and read the
+// columns it is made of, so every role sees the orders' (the totals
+// included: each order's is on the list it may read already), and the
+// warehouse, which has no customers, has no customers card. Each counts
+// what its link lists: the awaiting and review cards link to the orders
+// list filtered by status. Today is the day in loc, the day the orders
+// list's date filter means.
+//
+// A card's value is the same for everybody who sees it (the panel shares
+// and caches it), so none of these asks who is looking.
+func dashboard(s *shop.Shop, loc *time.Location) []admin.Metric {
+	count := func(n int64, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		return strconv.FormatInt(n, 10), nil
+	}
+	today := func() (from, to time.Time) {
+		y, m, d := s.Now().In(loc).Date()
+		from = time.Date(y, m, d, 0, 0, 0, 0, loc)
+		return from, from.AddDate(0, 0, 1)
+	}
+	return []admin.Metric{
+		{
+			Name: "orders_today", Label: "Orders today", Resource: "orders",
+			Fields: []string{"created_at"}, Link: "r/orders",
+			Value: func(ctx context.Context) (string, error) {
+				from, to := today()
+				return count(s.OrdersPlaced(ctx, from, to))
+			},
+		},
+		{
+			// Today and the 29 days before it: what the paid and sent
+			// orders placed then brought in (shop.RevenueStatuses), in the
+			// shop's money. Summing a month of orders is the slowest card,
+			// so it is kept for a minute.
+			Name: "revenue_30d", Label: "Revenue, 30 days", Resource: "orders",
+			Fields: []string{"status", "currency", "total_minor", "created_at"}, CacheFor: time.Minute,
+			Value: func(ctx context.Context) (string, error) {
+				from, to := today()
+				minor, err := s.Revenue(ctx, from.AddDate(0, 0, -29), to)
+				if err != nil {
+					return "", err
+				}
+				return s.Format(s.Money(minor)), nil
+			},
+		},
+		{
+			Name: "awaiting_fulfilment", Label: "Awaiting fulfilment", Resource: "orders",
+			Fields: []string{"status"}, Link: "r/orders?f_status=" + string(shop.OrderPaid),
+			Value: func(ctx context.Context) (string, error) {
+				return count(s.OrdersWithStatus(ctx, shop.OrderPaid))
+			},
+		},
+		{
+			Name: "needs_review", Label: "Needs review", Resource: "orders",
+			Fields: []string{"status"}, Link: "r/orders?f_status=" + string(shop.OrderNeedsReview),
+			Value: func(ctx context.Context) (string, error) {
+				return count(s.OrdersWithStatus(ctx, shop.OrderNeedsReview))
+			},
+		},
+		{
+			Name: "customers", Label: "Customers", Resource: "customers", Link: "r/customers",
+			Value: func(ctx context.Context) (string, error) {
+				return count(s.CustomerCount(ctx))
+			},
+		},
+	}
 }
 
 // orderStatuses are the statuses an order can have, for the orders list's

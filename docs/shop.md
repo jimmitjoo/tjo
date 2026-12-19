@@ -582,6 +582,30 @@ with the customer's address beside its id, and none of the order's secrets.
 It is refused past 10 000 rows (narrow the filters), and audited as `export`
 (see [CSV export](admin.md#csv-export)).
 
+The panel's front page has five cards (see [Dashboard
+metrics](admin.md#dashboard-metrics)), each shown to whoever may list what it
+counts and read the columns it is made of:
+
+| Card | What it counts | Links to | admin, support | warehouse |
+|---|---|---|---|---|
+| Orders today | orders placed today, in any status | the orders | yes | yes |
+| Revenue, 30 days | the totals of the `paid` and `fulfilled` orders placed today and in the 29 days before, in the shop's currency, as money | nothing | yes | yes |
+| Awaiting fulfilment | `paid` orders | the orders, `?f_status=paid` | yes | yes |
+| Needs review | `needs_review` orders | the orders, `?f_status=needs_review` | yes | yes |
+| Customers | customers | the customers | yes | no: no customers at all |
+
+Revenue leaves out `refunded` orders (a refund is in full, so leaving them
+out and subtracting them are the same), orders in review (paid, but not as
+the order says: they count once someone has decided), pending and cancelled
+orders (never paid), and orders in another currency than `SHOP_CURRENCY`.
+It is kept for a minute; the other cards are counted on every visit. Every
+role may read each order's total on the list, so every role sees the sum:
+to keep it from a role, give the card an `Action` of its own in
+`dashboard()` (`backoffice.go`) and grant it in the orders policy. "Today"
+and the 30 days are days in the panel's `Location` (UTC), the days the
+orders list's date filter means, so `?f_created_at=<today>` lists the orders
+the card counts. The figures are in `shop/dashboard.go`.
+
 Publishing or unpublishing the selected products rebuilds the search index
 once for all of them. If the rebuild fails the products are still changed,
 and the failure is logged: rebuild it from the Search index page.
