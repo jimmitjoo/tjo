@@ -175,11 +175,13 @@ func (c *TLSConfig) autocertConfig() (*tls.Config, http.Handler, error) {
 	settings := manager.TLSConfig()
 	settings.MinVersion = c.minVersion()
 
-	// HTTPHandler answers /.well-known/acme-challenge/ and sends everything
-	// else to HTTPS. Calling it is also what enables HTTP-01, so a server
-	// behind a firewall that only opens 443 still gets certificates through
-	// TLS-ALPN-01 -- and one that opens 80 has both.
-	return settings, manager.HTTPHandler(nil), nil
+	// HTTPHandler answers /.well-known/acme-challenge/ and delegates everything
+	// else to our 308 redirect handler (passing nil would use autocert's
+	// built-in 302/400 fallback instead of the documented 308, #343). Calling
+	// HTTPHandler is also what enables HTTP-01, so a server behind a firewall
+	// that only opens 443 still gets certificates through TLS-ALPN-01, and one
+	// that opens 80 has both.
+	return settings, manager.HTTPHandler(httpsRedirectHandler()), nil
 }
 
 func (c *TLSConfig) minVersion() uint16 {
@@ -213,25 +215,36 @@ func (c *TLSConfig) redirectAddr() string {
 
 // redirectHandler sends plain HTTP to HTTPS.
 //
-// challenge is autocert's, when there is one. It has to come first: redirecting
+// challenge is autocert's, when there is one, already wrapping
+// httpsRedirectHandler as its fallback. It has to come first: redirecting
 // /.well-known/acme-challenge/ to HTTPS makes the certificate that would let
 // the redirect work a prerequisite for obtaining it.
 func redirectHandler(challenge http.Handler) http.Handler {
 	if challenge != nil {
 		return challenge
 	}
+	return httpsRedirectHandler()
+}
 
+func httpsRedirectHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
+		if host == "" {
+			http.Error(w, "missing Host header", http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+			host = "[" + host + "]"
+		}
 
 		target := "https://" + host + r.URL.RequestURI()
 
-		// 308 rather than 301: a permanent redirect that preserves the method,
-		// so a POST to http:// arrives as a POST rather than silently becoming
-		// a GET and losing its body.
+		// 308 rather than 301/302: a permanent redirect that preserves the
+		// method, so a POST to http:// arrives as a POST rather than silently
+		// becoming a GET and losing its body.
 		http.Redirect(w, r, target, http.StatusPermanentRedirect)
 	})
 }

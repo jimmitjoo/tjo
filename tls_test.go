@@ -242,6 +242,61 @@ func TestTheRedirectPreservesTheMethod(t *testing.T) {
 	}
 }
 
+// Regression (#343): with automatic certificates (Hosts set), the plain-HTTP
+// listener must still answer non-challenge GET and POST requests with 308
+// instead of autocert's default 302/400 fallback, while keeping ACME HTTP-01
+// challenges unredirected.
+func TestAutomaticCertificatesRedirectWith308(t *testing.T) {
+	_, challenge, err := (&TLSConfig{Hosts: []string{"example.com"}, CacheDir: t.TempDir()}).tlsConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := redirectHandler(challenge)
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(method, "http://example.com/pay?id=1", nil))
+			if rec.Code != http.StatusPermanentRedirect {
+				t.Errorf("%s: status = %d, want 308 (body %q)", method, rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Location"); got != "https://example.com/pay?id=1" {
+				t.Errorf("%s: Location = %q, want %q", method, got, "https://example.com/pay?id=1")
+			}
+		})
+	}
+
+	// The ACME challenge path must still go to autocert rather than redirecting.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com/.well-known/acme-challenge/token", nil))
+	if rec.Code >= 300 && rec.Code < 400 {
+		t.Fatalf("ACME challenge path was redirected (%d to %q)", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Empty Host refuses with 400 rather than redirecting to "https:///...".
+	emptyHost := httptest.NewRequest(http.MethodGet, "http://example.com/pay?id=1", nil)
+	emptyHost.Host = ""
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, emptyHost)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("empty Host: status = %d, want 400", rec.Code)
+	}
+
+	// IPv6 literals keep brackets after port stripping so the Location URL stays valid.
+	for _, host := range []string{"[::1]:80", "[::1]"} {
+		ipv6 := httptest.NewRequest(http.MethodPost, "http://[::1]/pay?id=1", nil)
+		ipv6.Host = host
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, ipv6)
+		if rec.Code != http.StatusPermanentRedirect {
+			t.Errorf("IPv6 host %q: status = %d, want 308", host, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "https://[::1]/pay?id=1" {
+			t.Errorf("IPv6 host %q: Location = %q, want %q", host, got, "https://[::1]/pay?id=1")
+		}
+	}
+}
+
 // Configurations that cannot work have to fail at start-up, where somebody is
 // watching, rather than at the first handshake.
 func TestUnusableTLSConfigurationsAreRefused(t *testing.T) {
