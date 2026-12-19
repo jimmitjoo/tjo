@@ -58,7 +58,11 @@ func NewSecurityLogger(logger *log.Logger) *SecurityLogger {
 }
 
 // SetLogQueryKeys enables or disables logging sorted query parameter names
-// (never values) on security events. Off by default.
+// (never values) on security events for this SecurityLogger instance. Off by
+// default. Built-in middleware (CORSMiddleware, DoubleSubmitCSRFMiddleware,
+// IPBlacklistMiddleware, InputValidationMiddleware, and DefaultSecurityMonitor)
+// logs through DefaultSecurityLogger, so call
+// security.DefaultSecurityLogger.SetLogQueryKeys(true) to enable it for them.
 func (sl *SecurityLogger) SetLogQueryKeys(enabled bool) {
 	sl.logQueryKeys.Store(enabled)
 }
@@ -86,14 +90,15 @@ func (sl *SecurityLogger) newEvent(r *http.Request, eventType SecurityEventType,
 	return ev
 }
 
-// requestPath returns the request path without query string, fragment, or
-// userinfo.
+// requestPath returns the escaped request path without query string, fragment,
+// or userinfo. Using EscapedPath preserves percent-encoded '?' characters
+// inside path segments (such as /files/a%3Fb) when LogEvent runs stripQuery.
 func requestPath(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
 	if r.URL != nil {
-		return r.URL.Path
+		return r.URL.EscapedPath()
 	}
 	return stripQuery(r.RequestURI)
 }

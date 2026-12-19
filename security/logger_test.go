@@ -150,6 +150,18 @@ func TestSecurityLoggerDirectLogEventAndEdgeCases(t *testing.T) {
 		t.Fatalf("nil URL request_uri = %q, want /reset", ev.RequestURI)
 	}
 
+	// Percent-encoded '?' inside a path segment is preserved while query string is dropped.
+	buf.Reset()
+	encReq := httptest.NewRequest(http.MethodGet, "/files/a%3Fb?token=encoded-path-secret", nil)
+	encReq.RequestURI = "/files/a%3Fb?token=encoded-path-secret"
+	sl.LogAuthFailure(encReq, "u", "denied")
+	if strings.Contains(buf.String(), "encoded-path-secret") {
+		t.Fatalf("encoded path request leaked query value: %s", buf.String())
+	}
+	if ev := parseLoggedEvent(t, buf.String()); ev.RequestURI != "/files/a%3Fb" {
+		t.Fatalf("encoded path request_uri = %q, want /files/a%%3Fb", ev.RequestURI)
+	}
+
 	// Concurrent SetLogQueryKeys + logging must be race-free.
 	var muBuf bytes.Buffer
 	raceLogger := NewSecurityLogger(log.New(&synchronizedWriter{w: &muBuf}, "", 0))

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -79,9 +80,10 @@ func (api *API) setupMiddleware() {
 	// controls -- the bypass published as GHSA-hm83-wmj9-52fm, reachable
 	// through a different file.
 
-	// Logger
+	// Logger: use a path-only logger rather than chi's middleware.Logger,
+	// which prints r.RequestURI including the full query string (#289).
 	if api.Config.Debug {
-		api.Router.Use(middleware.Logger)
+		api.Router.Use(debugRequestLogger)
 	}
 	
 	// Recoverer
@@ -113,6 +115,24 @@ func (api *API) setupMiddleware() {
 	
 	// Content type checking
 	api.Router.Use(ContentTypeJSON)
+}
+
+// debugRequestLogger logs completed API requests with r.URL.Path only (never
+// r.RequestURI or query values, which may carry tokens or OAuth codes).
+func debugRequestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		slog.InfoContext(r.Context(), "api: request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", ww.Status(),
+			"bytes", ww.BytesWritten(),
+			"duration", time.Since(start),
+			"request_id", middleware.GetReqID(r.Context()),
+		)
+	})
 }
 
 // rateLimit applies api.RateLimiter, read per request; nil is no limit.
