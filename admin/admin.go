@@ -137,6 +137,10 @@ type Panel struct {
 	pages     []*Page
 	byPath    map[string]*Page
 
+	// metrics are the dashboard's cards, in order, each with its cache.
+	metrics      []*metricState
+	metricByName map[string]*metricState
+
 	// mount is the path the panel is served under, so links are absolute.
 	mount string
 
@@ -155,7 +159,8 @@ type Panel struct {
 	// MaxConcurrentExports at once.
 	exports chan struct{}
 
-	// now is the clock an export's file name is dated by.
+	// now is the clock an export's file name is dated by, and a metric's
+	// CacheFor is measured on.
 	now func() time.Time
 
 	// exportWriteTimeout is how long an export waits for the browser to
@@ -238,6 +243,7 @@ func New(cfg Config) *Panel {
 		csrfToken:          cfg.CSRFToken,
 		byName:             map[string]*Resource{},
 		byPath:             map[string]*Page{},
+		metricByName:       map[string]*metricState{},
 	}
 }
 
@@ -298,14 +304,18 @@ func (p *Panel) AddPage(pages ...Page) *Panel {
 }
 
 // Err reports a registration problem, if there was one: a resource that
-// cannot work, or a relation naming a resource the panel does not have.
+// cannot work, a relation naming a resource the panel does not have, or a
+// metric naming a resource, a column, a page or a filter it does not have.
 func (p *Panel) Err() error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.registerErr != nil {
 		return p.registerErr
 	}
-	return p.checkLinksLocked()
+	if err := p.checkLinksLocked(); err != nil {
+		return err
+	}
+	return p.checkMetricsLocked()
 }
 
 // Audit returns the trail, so an application can migrate it, prune it, or read

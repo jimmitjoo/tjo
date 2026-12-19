@@ -32,6 +32,7 @@
   "admin.filter_to": "up to {to}",
   "admin.from": "from",
   "admin.history": "History",
+  "admin.metric_unavailable": "Unavailable",
   "admin.new": "New",
   "admin.new_resource": "New {resource}",
   "admin.no": "No",

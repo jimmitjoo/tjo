@@ -2,6 +2,16 @@
 {{template "chrome_start" .Nav}}
 <div class="head"><h2>{{.Nav.Title}}</h2></div>
 
+{{if .Metrics}}
+<div class="metrics">
+  {{range .Metrics}}<section class="metric">
+    <h3>{{if .URL}}<a href="{{.URL}}">{{.Label}}</a>{{else}}{{.Label}}{{end}}</h3>
+    {{if .Unavailable}}<p class="metric-value unavailable">{{$.T "admin.metric_unavailable"}}</p>{{else}}<p class="metric-value">{{.Value}}</p>{{end}}
+  </section>
+  {{end}}
+</div>
+{{end}}
+
 {{if .Nav.Resources}}
 <div class="card">
   <h3>{{.T "admin.data"}}</h3>

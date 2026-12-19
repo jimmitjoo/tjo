@@ -46,6 +46,16 @@ a:hover { text-decoration: underline; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-inline-end: 16px; border-bottom: 1px solid var(--line); }
 .card-head h3 { border-bottom: 0; }
 
+/* The dashboard's metric cards: as many to a row as fit, each a figure under
+   its label. */
+.metrics { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); margin-bottom: 20px; }
+.metric { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
+.metric h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.metric h3 a { color: inherit; }
+.metric h3 a:hover { color: var(--accent); }
+.metric-value { margin: 0; font-size: 26px; font-weight: 650; line-height: 1.2; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.metric-value.unavailable { font-size: 14px; font-weight: 400; color: var(--muted); }
+
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; }
 th, td { text-align: start; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }

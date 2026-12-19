@@ -180,6 +180,9 @@ type dashboardPage struct {
 	localised
 
 	Nav nav
+
+	// Metrics are the cards this person may see, with their values.
+	Metrics []metricCard
 }
 
 type listRow struct {

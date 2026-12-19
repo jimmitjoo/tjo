@@ -11,7 +11,8 @@ import (
 	"github.com/jimmitjoo/tjo/database"
 )
 
-// handleDashboard lists the resources this visitor may see.
+// handleDashboard lists the resources this visitor may see, under the
+// metric cards they may see.
 //
 // Filtered by the authorizer rather than listing everything and refusing on
 // click: a nav entry for a resource somebody cannot open is a disclosure of
@@ -20,12 +21,14 @@ func (p *Panel) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := p.context(r)
 
 	nav := p.navFor(ctx)
-	if len(nav.Resources) == 0 && len(nav.Pages) == 0 {
+	cards := p.visibleMetrics(ctx)
+	if len(nav.Resources) == 0 && len(nav.Pages) == 0 && len(cards) == 0 {
 		p.deny(w, p.allow(ctx, Query{Action: ActionList, Resource: ""}))
 		return
 	}
 
-	p.render(w, r, dashboardPage{localised: nav.localised, Nav: nav})
+	p.fillMetrics(ctx, cards)
+	p.render(w, r, dashboardPage{localised: nav.localised, Nav: nav, Metrics: cards})
 }
 
 func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
