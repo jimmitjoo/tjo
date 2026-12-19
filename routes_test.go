@@ -1,7 +1,9 @@
 package tjo
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,7 +13,9 @@ import (
 	"github.com/alexedwards/scs/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo/config"
+	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/render"
+	"github.com/jimmitjoo/tjo/security"
 )
 
 // newRoutableApp returns a Tjo with just enough wired up for routes() to
@@ -338,5 +342,82 @@ func TestRenderHalfwayFailureAnswers500WithoutPartialOutput(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), sentinel) {
 		t.Errorf("response body leaked partial output before error: %q", rec.Body.String())
+	}
+}
+
+// TestRouterLogsNeverIncludeQueryValues exercises a full Tjo router (logging,
+// recovery, CORS/security headers) and verifies secret query values never reach
+// either the structured application logger or security.DefaultSecurityLogger (#289).
+func TestRouterLogsNeverIncludeQueryValues(t *testing.T) {
+	const (
+		secretTok  = "router-klarna-secret-991"
+		secretCode = "router-oauth-code-882"
+		target     = "/webhooks/klarna?token=" + secretTok + "&code=" + secretCode
+	)
+
+	var appLogBuf bytes.Buffer
+	appLogger := logging.New(logging.Config{
+		Level:      logging.InfoLevel,
+		Writer:     &appLogBuf,
+		Service:    "test",
+		EnableJSON: true,
+	})
+	appMetrics := logging.NewApplicationMetrics()
+
+	var secLogBuf bytes.Buffer
+	origSecLogger := security.DefaultSecurityLogger
+	security.DefaultSecurityLogger = security.NewSecurityLogger(log.New(&secLogBuf, "", 0))
+	t.Cleanup(func() { security.DefaultSecurityLogger = origSecLogger })
+
+	g := newRoutableApp(false)
+	g.Config = &config.Config{}
+	g.Logging = &LoggingService{
+		Logger: appLogger,
+		App:    appMetrics,
+	}
+	secCfg := security.DefaultSecurityConfig()
+	secCfg.AllowedOrigins = []string{"https://allowed.example"}
+	g.HTTP.Security = secCfg
+
+	mux, err := g.routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux.Use(security.CORSMiddleware(secCfg))
+	mux.Get("/webhooks/klarna", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.Get("/panic", func(w http.ResponseWriter, r *http.Request) {
+		panic("boom")
+	})
+
+	// 1. Normal request with secret query params.
+	r1 := httptest.NewRequest(http.MethodGet, target, nil)
+	r1.RequestURI = target
+	mux.ServeHTTP(httptest.NewRecorder(), r1)
+
+	// 2. Rejected CORS origin triggering security.DefaultSecurityLogger.LogInvalidOrigin.
+	r2 := httptest.NewRequest(http.MethodGet, target, nil)
+	r2.RequestURI = target
+	r2.Header.Set("Origin", "https://evil.example")
+	mux.ServeHTTP(httptest.NewRecorder(), r2)
+
+	// 3. Panic recovered by logging.RecoveryMiddleware.
+	panicTarget := "/panic?token=" + secretTok
+	r3 := httptest.NewRequest(http.MethodGet, panicTarget, nil)
+	r3.RequestURI = panicTarget
+	mux.ServeHTTP(httptest.NewRecorder(), r3)
+
+	combined := appLogBuf.String() + "\n" + secLogBuf.String()
+	if !strings.Contains(appLogBuf.String(), "/webhooks/klarna") {
+		t.Fatalf("expected structured app logs to contain /webhooks/klarna, got:\n%s", appLogBuf.String())
+	}
+	if !strings.Contains(secLogBuf.String(), "/webhooks/klarna") {
+		t.Fatalf("expected security logs to contain /webhooks/klarna, got:\n%s", secLogBuf.String())
+	}
+	for _, secret := range []string{secretTok, secretCode} {
+		if strings.Contains(combined, secret) {
+			t.Errorf("router logs leaked query secret %q:\napp:\n%s\nsec:\n%s", secret, appLogBuf.String(), secLogBuf.String())
+		}
 	}
 }
