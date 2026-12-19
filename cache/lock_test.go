@@ -324,6 +324,33 @@ func TestLockChurnOnlyEverNotAcquired(t *testing.T) {
 	})
 }
 
+// A Lock whose answer comes back after its TTL has run out still wrote its own
+// row: the row holds its token, and no one has taken it over. Lock used to read
+// that row back against a fresh clock, found it expired, and reported the key
+// held by someone else, with its own row left behind (#448). On a loaded CI
+// runner a 60 ms TTL was enough.
+func TestSQLLockSlowerThanItsTTLIsStillOurs(t *testing.T) {
+	eachSQLCache(t, func(t *testing.T, c *SQLCache) {
+		ctx := context.Background()
+		var calls atomic.Int64
+		start := time.Now().UTC().Truncate(time.Millisecond)
+		// Every reading of the clock is 100 ms after the last one: the
+		// write and the read-back of one Lock are a TTL apart.
+		c.SetClock(func() time.Time {
+			return start.Add(time.Duration(calls.Add(1)) * 100 * time.Millisecond)
+		})
+		key := fmt.Sprintf("slow-%d", time.Now().UnixNano())
+
+		lk, err := c.Lock(ctx, key, 60*time.Millisecond)
+		if err != nil {
+			t.Fatalf("Lock = %v, want the lock its own row says it has", err)
+		}
+		if err := lk.Release(ctx); err != nil {
+			t.Fatalf("Release = %v", err)
+		}
+	})
+}
+
 // On the application clock, which SetClock moves without sleeping: a live
 // row stays its holder's, and a row at its expiry goes to the next caller.
 func TestSQLLockTakesOverOnlyAnExpiredRow(t *testing.T) {
