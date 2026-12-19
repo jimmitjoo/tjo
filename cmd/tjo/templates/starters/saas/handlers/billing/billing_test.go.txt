@@ -556,10 +556,10 @@ func TestBillingEndToEndThroughRouter(t *testing.T) {
 		t.Fatalf("unauthenticated GET /team/acme/billing = %d, want 401", res.Code)
 	}
 
-	// 2. Non-member user 2 is refused with 403.
+	// 2. Non-member user 2 is refused with 404, as for a missing team (#240).
 	loginAs(t, app, 2)
-	if res := app.Post("/team/acme/billing/subscribe/pro", url.Values{}); res.Code != http.StatusForbidden {
-		t.Fatalf("non-member POST subscribe = %d, want 403", res.Code)
+	if res := app.Post("/team/acme/billing/subscribe/pro", url.Values{}); res.Code != http.StatusNotFound {
+		t.Fatalf("non-member POST subscribe = %d, want 404", res.Code)
 	}
 
 	// 3. Log in as team owner user 1.

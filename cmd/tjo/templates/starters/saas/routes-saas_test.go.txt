@@ -1,0 +1,395 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"${APP_NAME}/data"
+	"${APP_NAME}/handlers"
+	"${APP_NAME}/handlers/billing"
+	"${APP_NAME}/middleware"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+// These tests go through saasRoutes, the function routes() wires the SaaS
+// dashboard, team and billing routes with: a route that is dropped, or wired
+// to the wrong handler, fails them.
+
+// The people: the owner of Acme Inc, the owner of Other Co (who is nobody at
+// Acme), a plain member of Acme and an admin of Acme.
+const (
+	testOwnerID    = 1
+	testOutsiderID = 2
+	testMemberID   = 3
+	testAdminID    = 4
+)
+
+func requireSQLiteProject(t *testing.T) {
+	t.Helper()
+	if env, _ := godotenv.Read(".env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the saas route tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+}
+
+// newSaaSApp builds the application and creates Acme Inc and Other Co, with a
+// test-only route that signs a user in.
+//
+// With billing, the routes are saasRoutes' with payments.FakeDriver, so no
+// test can reach Stripe, even one whose access check has regressed. Without,
+// they are the application's own routes(), with the Stripe keys unset.
+func newSaaSApp(t *testing.T, withBilling bool) (*tjotest.App, data.Models, *data.Team) {
+	t.Helper()
+	requireSQLiteProject(t)
+	t.Setenv("STRIPE_SECRET_KEY", "")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
+
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Migrations = os.DirFS("migrations")
+	})
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if withBilling {
+		h, err := saasRoutes(app.Tjo, app.Router(), models, billing.WithDriver(payments.NewFakeDriver()))
+		if err != nil || h == nil {
+			t.Fatalf("saasRoutes = %v, %v; want billing handlers", h, err)
+		}
+	} else {
+		a := &application{
+			App:        app.Tjo,
+			Handlers:   &handlers.Handlers{App: app.Tjo, Models: models},
+			Middleware: &middleware.Middleware{App: app.Tjo, Models: models},
+		}
+		a.routes()
+	}
+
+	app.Router().Post("/__test/login/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		app.HTTP.Session.Put(r.Context(), "userID", id)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	ctx := context.Background()
+	if _, err := models.Teams.Insert(ctx, data.Team{Name: "Acme Inc", Slug: "acme", OwnerID: testOwnerID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := models.Teams.Insert(ctx, data.Team{Name: "Other Co", Slug: "other", OwnerID: testOutsiderID}); err != nil {
+		t.Fatal(err)
+	}
+	acme, err := models.Teams.GetBySlug(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, acme.ID, testMemberID, "member"); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, acme.ID, testAdminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	return app, models, acme
+}
+
+func signIn(t *testing.T, app *tjotest.App, id int) {
+	t.Helper()
+	if res := app.Post(fmt.Sprintf("/__test/login/%d", id), url.Values{}); res.Code != http.StatusNoContent {
+		t.Fatalf("signIn(%d) = %d", id, res.Code)
+	}
+}
+
+// teamRoute is one route under /team/{team}, with %s where the slug goes.
+type teamRoute struct {
+	method, path string
+}
+
+// teamRoutes is every route saasRoutes mounts under /team/{team}.
+var teamRoutes = []teamRoute{
+	{http.MethodGet, "/team/%s"},
+	{http.MethodGet, "/team/%s/"},
+	{http.MethodGet, "/team/%s/settings"},
+	{http.MethodPost, "/team/%s/settings"},
+	{http.MethodGet, "/team/%s/billing"},
+	{http.MethodPost, "/team/%s/billing/subscribe/pro"},
+	{http.MethodPost, "/team/%s/billing/confirm"},
+	{http.MethodPost, "/team/%s/billing/cancel"},
+	{http.MethodGet, "/team/%s/billing/invoices"},
+}
+
+// send makes the request a browser (asJSON false) or an API client (asJSON
+// true) would, with the session's CSRF token on a POST.
+func send(app *tjotest.App, method, path string, asJSON bool) *httptest.ResponseRecorder {
+	if !asJSON {
+		if method == http.MethodPost {
+			return app.Post(path, url.Values{"name": {"Taken Over"}})
+		}
+		return app.Get(path)
+	}
+	var req *http.Request
+	if method == http.MethodPost {
+		req = httptest.NewRequest(method, path, strings.NewReader(`{"name":"Taken Over"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", app.CSRFToken())
+	} else {
+		req = httptest.NewRequest(method, path, nil)
+	}
+	req.Header.Set("Accept", "application/json")
+	return app.Do(req)
+}
+
+func kind(asJSON bool) string {
+	if asJSON {
+		return "JSON"
+	}
+	return "HTML"
+}
+
+// requireSameResponse fails unless got and want have the same status, body
+// and headers.
+func requireSameResponse(t *testing.T, what string, got, want *httptest.ResponseRecorder) {
+	t.Helper()
+	if got.Code != want.Code {
+		t.Errorf("%s: status %d, want %d as for a team that does not exist", what, got.Code, want.Code)
+	}
+	if got.Body.String() != want.Body.String() {
+		t.Errorf("%s: body %q, want %q as for a team that does not exist", what, got.Body.String(), want.Body.String())
+	}
+	if g, w := comparableHeaders(got), comparableHeaders(want); !reflect.DeepEqual(g, w) {
+		t.Errorf("%s: headers %v, want %v as for a team that does not exist", what, g, w)
+	}
+}
+
+// comparableHeaders is every response header, with each Set-Cookie written
+// out in full but for its expiry: the cookie session store sends the cookie
+// again on each response, with an Expires that moves with the wall clock.
+// Max-Age is kept by its sign, so a cookie deleted on one path still shows.
+func comparableHeaders(res *httptest.ResponseRecorder) http.Header {
+	h := res.Header().Clone()
+	if cookies := res.Result().Cookies(); len(cookies) > 0 {
+		shapes := make([]string, len(cookies))
+		for i, c := range cookies {
+			maxAge := 0
+			switch {
+			case c.MaxAge > 0:
+				maxAge = 1
+			case c.MaxAge < 0:
+				maxAge = -1
+			}
+			shapes[i] = fmt.Sprintf("%s=%s; Path=%s; Domain=%s; Secure=%v; HttpOnly=%v; SameSite=%v; Max-Age sign %d",
+				c.Name, c.Value, c.Path, c.Domain, c.Secure, c.HttpOnly, c.SameSite, maxAge)
+		}
+		h["Set-Cookie"] = shapes
+	}
+	return h
+}
+
+// Regression (#240): somebody signed in who is not on a team gets the same
+// 404 for it as for a slug no team has, so team slugs cannot be enumerated.
+func TestTeamRoutesLookTheSameToANonMemberWhetherOrNotTheTeamExists(t *testing.T) {
+	app, models, acme := newSaaSApp(t, true)
+	signIn(t, app, testOutsiderID)
+
+	for _, rt := range teamRoutes {
+		for _, asJSON := range []bool{true, false} {
+			what := fmt.Sprintf("non-member %s %s %s", kind(asJSON), rt.method, fmt.Sprintf(rt.path, "acme"))
+			missing := send(app, rt.method, fmt.Sprintf(rt.path, "no-such-team"), asJSON)
+			existing := send(app, rt.method, fmt.Sprintf(rt.path, "acme"), asJSON)
+
+			if missing.Code != http.StatusNotFound {
+				t.Errorf("%s: a missing team answers %d, want 404", what, missing.Code)
+			}
+			if ct := missing.Header().Get("Content-Type"); asJSON && !strings.HasPrefix(ct, "application/json") {
+				t.Errorf("%s: a missing team answers Content-Type %q, want application/json", what, ct)
+			}
+			if loc := missing.Header().Get("Location"); loc != "" {
+				t.Errorf("%s: a missing team redirects to %q, want a 404", what, loc)
+			}
+			if !asJSON {
+				body := missing.Body.String()
+				if ct := missing.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+					t.Errorf("%s: a missing team answers Content-Type %q, want text/html", what, ct)
+				}
+				if !strings.Contains(body, "Team not found") || !strings.Contains(body, `href="/dashboard"`) || !strings.Contains(body, `href="/public/css/styles.css"`) {
+					t.Errorf("%s: a missing team's page is not the layout's team-not-found page with a link to /dashboard: %q", what, body)
+				}
+			}
+			requireSameResponse(t, what, existing, missing)
+			if strings.Contains(existing.Body.String(), "Acme") {
+				t.Errorf("%s: the response names the team: %q", what, existing.Body.String())
+			}
+		}
+	}
+
+	if got, _ := models.Teams.Get(context.Background(), acme.ID); got.Name != "Acme Inc" {
+		t.Fatalf("a non-member renamed the team to %q", got.Name)
+	}
+}
+
+// Regression (#240): owner_id alone grants nothing. An owner whose
+// team_members row is gone is refused on GET and POST alike, the way any
+// non-member is, and billing refuses them too.
+func TestATeamOwnerWithoutAMembershipRowIsRefused(t *testing.T) {
+	app, models, acme := newSaaSApp(t, true)
+	ctx := context.Background()
+	if err := models.Teams.RemoveMember(ctx, acme.ID, testOwnerID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := models.Teams.CanManageBilling(ctx, acme, testOwnerID); err != nil || ok {
+		t.Errorf("CanManageBilling(owner without a membership row) = %v, %v; want false, nil", ok, err)
+	}
+
+	signIn(t, app, testOwnerID)
+	for _, rt := range teamRoutes {
+		for _, asJSON := range []bool{true, false} {
+			what := fmt.Sprintf("owner without membership %s %s %s", kind(asJSON), rt.method, fmt.Sprintf(rt.path, "acme"))
+			missing := send(app, rt.method, fmt.Sprintf(rt.path, "no-such-team"), asJSON)
+			existing := send(app, rt.method, fmt.Sprintf(rt.path, "acme"), asJSON)
+			if existing.Code != http.StatusNotFound {
+				t.Errorf("%s = %d, want 404", what, existing.Code)
+			}
+			requireSameResponse(t, what, existing, missing)
+		}
+	}
+
+	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Inc" {
+		t.Fatalf("an owner without a membership row renamed the team to %q", got.Name)
+	}
+}
+
+// Regression (#240): the role alone decides who may manage a team. The
+// owner_id holder whose row says "member" is a member: they see the team and
+// get 403 on everything that changes it.
+func TestAnOwnerWhoseRowSaysMemberCannotManageTheTeam(t *testing.T) {
+	app, models, acme := newSaaSApp(t, true)
+	ctx := context.Background()
+	if err := models.Teams.RemoveMember(ctx, acme.ID, testOwnerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, acme.ID, testOwnerID, "member"); err != nil {
+		t.Fatal(err)
+	}
+
+	signIn(t, app, testOwnerID)
+	for _, path := range []string{"/team/acme", "/team/acme/settings", "/team/acme/billing"} {
+		if res := app.Get(path); res.Code != http.StatusOK {
+			t.Errorf("demoted owner GET %s = %d, want 200", path, res.Code)
+		}
+	}
+	for path, wantErr := range map[string]string{
+		"/team/acme/settings":              "owner or admin role required",
+		"/team/acme/billing/subscribe/pro": "owner or admin role required for billing changes",
+		"/team/acme/billing/confirm":       "owner or admin role required for billing changes",
+		"/team/acme/billing/cancel":        "owner or admin role required for billing changes",
+	} {
+		if res := send(app, http.MethodPost, path, true); res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), wantErr) {
+			t.Errorf("demoted owner POST %s = %d %q, want 403 %q", path, res.Code, res.Body.String(), wantErr)
+		}
+		if res := send(app, http.MethodPost, path, false); res.Code != http.StatusForbidden {
+			t.Errorf("demoted owner HTML POST %s = %d, want 403", path, res.Code)
+		}
+	}
+	if got, _ := models.Teams.Get(ctx, acme.ID); got.Name != "Acme Inc" {
+		t.Fatalf("a demoted owner renamed the team to %q", got.Name)
+	}
+	if sub, err := models.Subscriptions.GetByTeam(ctx, acme.ID); err == nil && sub.PendingPlanID != "" {
+		t.Fatalf("a demoted owner staged a plan: %+v", sub)
+	}
+}
+
+// Regression (#240): every dashboard, team and billing route reaches its
+// handler through saasRoutes. A member is used because a member's answers
+// come from the handlers themselves (a 200 page or the role check's 403),
+// where a dropped route would answer the router's 404 or 405.
+func TestSaaSRoutesReachTheirHandlers(t *testing.T) {
+	app, _, _ := newSaaSApp(t, true)
+	signIn(t, app, testMemberID)
+
+	// Each page and something only its own view shows.
+	pages := map[string]string{
+		"/dashboard":                  "Acme Inc",
+		"/team/acme":                  "Acme Inc",
+		"/team/acme/":                 "Acme Inc",
+		"/team/acme/settings":         "Acme Inc",
+		"/team/acme/billing":          "Subscription Plans",
+		"/team/acme/billing/invoices": "Billing History",
+	}
+	for path, want := range pages {
+		res := app.Get(path)
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), want) {
+			t.Errorf("member GET %s = %d, want 200 showing %q (body %q)", path, res.Code, want, res.Body.String())
+		}
+	}
+
+	// The role checks of the handlers that change things, which only an
+	// owner or admin passes.
+	roleChecks := map[string]string{
+		"/team/acme/settings":              "owner or admin role required",
+		"/team/acme/billing/subscribe/pro": "owner or admin role required for billing changes",
+		"/team/acme/billing/confirm":       "owner or admin role required for billing changes",
+		"/team/acme/billing/cancel":        "owner or admin role required for billing changes",
+	}
+	for path, wantErr := range roleChecks {
+		res := send(app, http.MethodPost, path, true)
+		if res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), wantErr) {
+			t.Errorf("member POST %s = %d %q, want 403 %q", path, res.Code, res.Body.String(), wantErr)
+		}
+	}
+
+	// Only the checkout carries the Stripe policy.
+	if csp := send(app, http.MethodPost, "/team/acme/billing/subscribe/pro", true).Header().Get("Content-Security-Policy"); csp != billing.StripeCheckoutCSP {
+		t.Errorf("subscribe Content-Security-Policy = %q, want the Stripe checkout policy", csp)
+	}
+	if csp := app.Get("/team/acme/billing").Header().Get("Content-Security-Policy"); csp == billing.StripeCheckoutCSP {
+		t.Errorf("plans page carries the Stripe checkout policy, want the framework's")
+	}
+
+	// The webhook takes no CSRF token and refuses an unsigned payload.
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", strings.NewReader(`{"id":"evt_unsigned"}`))
+	req.Header.Set("Content-Type", "application/json")
+	if res := app.Do(req); res.Code != http.StatusBadRequest {
+		t.Errorf("unsigned POST /webhooks/stripe = %d, want 400", res.Code)
+	}
+}
+
+// Regression (#240): routes() wires saasRoutes in. Without Stripe keys the
+// team routes still work and every billing route, the webhook included,
+// answers 503.
+func TestSaaSRoutesWithoutStripeKeysCloseBillingOnly(t *testing.T) {
+	app, _, _ := newSaaSApp(t, false)
+	signIn(t, app, testMemberID)
+
+	for _, path := range []string{"/dashboard", "/team/acme", "/team/acme/settings"} {
+		if res := app.Get(path); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Acme Inc") {
+			t.Errorf("member GET %s without Stripe = %d, want 200 naming Acme Inc", path, res.Code)
+		}
+	}
+	if res := send(app, http.MethodPost, "/team/acme/settings", true); res.Code != http.StatusForbidden {
+		t.Errorf("member POST /team/acme/settings without Stripe = %d, want 403", res.Code)
+	}
+
+	for _, rt := range teamRoutes {
+		if !strings.Contains(rt.path, "/billing") {
+			continue
+		}
+		path := fmt.Sprintf(rt.path, "acme")
+		if res := send(app, rt.method, path, false); res.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s without Stripe = %d, want 503", rt.method, path, res.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", strings.NewReader(`{}`))
+	if res := app.Do(req); res.Code != http.StatusServiceUnavailable {
+		t.Errorf("POST /webhooks/stripe without Stripe = %d, want 503", res.Code)
+	}
+}

@@ -54,6 +54,28 @@ func (m TeamModel) GetBySlug(ctx context.Context, slug string) (*Team, error) {
 	return database.One[*Team](ctx, m.table().Where("slug", "=", slug))
 }
 
+// teamMembership is a team row with the role of one member on it.
+type teamMembership struct {
+	Team
+	Role string `db:"role"`
+}
+
+// GetForMember returns the team with slug and userID's role on it, in one
+// query that joins the membership row. A team that does not exist and a team
+// userID is not a member of both return sql.ErrNoRows, and cost the same
+// query, so neither the answer nor its timing tells them apart.
+func (m TeamModel) GetForMember(ctx context.Context, slug string, userID int) (*Team, string, error) {
+	row, err := database.One[teamMembership](ctx, m.table().
+		Select("teams.id", "teams.name", "teams.slug", "teams.owner_id", "teams.created_at", "teams.updated_at", "team_members.role").
+		Join("team_members", "team_members.team_id = teams.id").
+		Where("teams.slug", "=", slug).
+		Where("team_members.user_id", "=", userID))
+	if err != nil {
+		return nil, "", err
+	}
+	return &row.Team, row.Role, nil
+}
+
 // GetUserTeams returns all teams for a user
 func (m TeamModel) GetUserTeams(ctx context.Context, userID int) ([]*Team, error) {
 	members, err := database.All[TeamMember](ctx, m.members().Where("user_id", "=", userID))
@@ -75,21 +97,31 @@ func (m TeamModel) GetUserTeams(ctx context.Context, userID int) ([]*Team, error
 	return database.All[*Team](ctx, m.table().WhereIn("id", teamIDs))
 }
 
-// Insert creates a new team
+// Insert creates a new team with its owner as a member holding the "owner"
+// role. Both rows are written in one transaction, so a team is never left
+// without its owner's membership, and a failed Insert leaves the slug free.
 func (m TeamModel) Insert(ctx context.Context, team Team) (int, error) {
 	team.CreatedAt = time.Now()
 	team.UpdatedAt = team.CreatedAt
 
-	id, err := m.table().InsertGetID(ctx, database.Values(team))
+	var id int64
+	err := m.table().Transaction(ctx, func(tx *database.QueryBuilder) error {
+		var err error
+		id, err = tx.Table("teams").InsertGetID(ctx, database.Values(team))
+		if err != nil {
+			return err
+		}
+		_, err = tx.Table("team_members").Insert(ctx, database.Values(TeamMember{
+			TeamID:    int(id),
+			UserID:    team.OwnerID,
+			Role:      "owner",
+			CreatedAt: team.CreatedAt,
+		}))
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-
-	// Add owner as team member
-	if err := m.AddMember(ctx, int(id), team.OwnerID, "owner"); err != nil {
-		return 0, err
-	}
-
 	return int(id), nil
 }
 
@@ -168,18 +200,23 @@ func (m TeamModel) MemberRole(ctx context.Context, teamID, userID int) (string, 
 	return members[0].Role, nil
 }
 
-// CanManageBilling reports whether userID is the team owner or holds the
-// "owner" or "admin" role on the team.
+// CanManageBilling reports whether userID may change the team's settings and
+// billing: a member whose role is "owner" or "admin". The role alone decides.
+// owner_id grants nothing, so the owner_id holder whose row is gone, or says
+// "member", is refused like anybody else without the role.
 func (m TeamModel) CanManageBilling(ctx context.Context, team *Team, userID int) (bool, error) {
 	if team == nil || userID == 0 {
 		return false, nil
-	}
-	if team.OwnerID == userID {
-		return true, nil
 	}
 	role, err := m.MemberRole(ctx, team.ID, userID)
 	if err != nil {
 		return false, err
 	}
-	return role == "owner" || role == "admin", nil
+	return RoleCanManage(role), nil
+}
+
+// RoleCanManage reports whether a member with role may change the team's
+// settings and billing.
+func RoleCanManage(role string) bool {
+	return role == "owner" || role == "admin"
 }

@@ -1,0 +1,140 @@
+package data_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"testing"
+
+	"${APP_NAME}/data"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+func newTeamModels(t *testing.T) (*tjotest.App, data.Models) {
+	t.Helper()
+	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("the team model tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Migrations = os.DirFS("../migrations")
+	})
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app, models
+}
+
+// Regression (#240): a team whose owner could not be made a member is not
+// left behind, and its slug stays free.
+func TestInsertLeavesNoTeamWhenTheOwnerCannotBeAdded(t *testing.T) {
+	app, models := newTeamModels(t)
+	ctx := context.Background()
+
+	// Make adding user 999 to any team fail.
+	if _, err := app.Data.DB.Pool.ExecContext(ctx, `CREATE TRIGGER refuse_member_999 BEFORE INSERT ON team_members
+		WHEN NEW.user_id = 999 BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := models.Teams.Insert(ctx, data.Team{Name: "Orphan", Slug: "orphan", OwnerID: 999}); err == nil {
+		t.Fatal("Insert succeeded although the owner could not be added")
+	}
+	if team, err := models.Teams.GetBySlug(ctx, "orphan"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetBySlug after a failed Insert = %+v, %v; want sql.ErrNoRows", team, err)
+	}
+
+	if _, err := app.Data.DB.Pool.ExecContext(ctx, `DROP TRIGGER refuse_member_999`); err != nil {
+		t.Fatal(err)
+	}
+	id, err := models.Teams.Insert(ctx, data.Team{Name: "Orphan", Slug: "orphan", OwnerID: 999})
+	if err != nil {
+		t.Fatalf("Insert with the slug of a failed Insert: %v", err)
+	}
+	if role, err := models.Teams.MemberRole(ctx, id, 999); err != nil || role != "owner" {
+		t.Fatalf("owner's role = %q, %v; want owner", role, err)
+	}
+}
+
+// Regression (#240): GetForMember finds a team only for a member of it, in one
+// query, and answers a missing team and a non-member alike.
+func TestGetForMemberFindsOnlyAMembersTeam(t *testing.T) {
+	_, models := newTeamModels(t)
+	ctx := context.Background()
+
+	id, err := models.Teams.Insert(ctx, data.Team{Name: "Acme Inc", Slug: "acme", OwnerID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := models.Teams.AddMember(ctx, id, 3, "member"); err != nil {
+		t.Fatal(err)
+	}
+
+	for userID, wantRole := range map[int]string{1: "owner", 3: "member"} {
+		team, role, err := models.Teams.GetForMember(ctx, "acme", userID)
+		if err != nil {
+			t.Fatalf("GetForMember(acme, %d): %v", userID, err)
+		}
+		if team.ID != id || team.Name != "Acme Inc" || team.Slug != "acme" || team.OwnerID != 1 || team.CreatedAt.IsZero() {
+			t.Fatalf("GetForMember(acme, %d) team = %+v", userID, team)
+		}
+		if role != wantRole {
+			t.Fatalf("GetForMember(acme, %d) role = %q, want %q", userID, role, wantRole)
+		}
+	}
+
+	for _, tc := range []struct {
+		slug   string
+		userID int
+	}{{"acme", 2}, {"no-such-team", 1}, {"acme", 0}} {
+		team, role, err := models.Teams.GetForMember(ctx, tc.slug, tc.userID)
+		if !errors.Is(err, sql.ErrNoRows) || team != nil || role != "" {
+			t.Fatalf("GetForMember(%s, %d) = %+v, %q, %v; want nil, \"\", sql.ErrNoRows", tc.slug, tc.userID, team, role, err)
+		}
+	}
+}
+
+// Regression (#240): the role alone decides who may manage a team. owner_id
+// grants nothing without the owner or admin role on the membership row.
+func TestCanManageBillingTakesTheRoleOnly(t *testing.T) {
+	_, models := newTeamModels(t)
+	ctx := context.Background()
+
+	id, err := models.Teams.Insert(ctx, data.Team{Name: "Acme Inc", Slug: "acme", OwnerID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	team, err := models.Teams.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for userID, role := range map[int]string{3: "member", 4: "admin", 5: "owner"} {
+		if err := models.Teams.AddMember(ctx, id, userID, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(userID int, want bool, what string) {
+		t.Helper()
+		if got, err := models.Teams.CanManageBilling(ctx, team, userID); err != nil || got != want {
+			t.Fatalf("CanManageBilling(%s) = %v, %v; want %v", what, got, err, want)
+		}
+	}
+	check(1, true, "owner_id holder with the owner role")
+	check(3, false, "member")
+	check(4, true, "admin")
+	check(5, true, "a second owner")
+	check(2, false, "non-member")
+
+	// The owner_id holder demoted to member.
+	if err := models.Teams.RemoveMember(ctx, id, 1); err != nil {
+		t.Fatal(err)
+	}
+	check(1, false, "owner_id holder with no row")
+	if err := models.Teams.AddMember(ctx, id, 1, "member"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, false, "owner_id holder whose row says member")
+}

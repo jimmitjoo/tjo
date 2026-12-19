@@ -299,7 +299,47 @@ func randomToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-func (h *Handlers) resolveTeamAndUser(w http.ResponseWriter, r *http.Request) (*data.Team, int, bool) {
+// teamNotFound is the answer for a team that does not exist and for a team
+// the signed-in user is not a member of. The two must not differ in status,
+// body or headers, or the response tells which team slugs exist, so the HTML
+// page is the dashboard's fixed view that names no team.
+func (h *Handlers) teamNotFound(w http.ResponseWriter, r *http.Request) {
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "team not found"})
+		return
+	}
+	if err := h.App.HTTP.Render.Page(&statusWriter{ResponseWriter: w, status: http.StatusNotFound}, r, "dashboard/team-not-found", nil); err != nil {
+		h.logError("billing: render team not found", err)
+		h.App.Error500(w, r)
+	}
+}
+
+// statusWriter sends status, rather than 200, with the first write. Render
+// writes the page only once it has rendered, so a page that fails to render
+// leaves the response untouched for the 500.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (s *statusWriter) WriteHeader(code int) {
+	if !s.wrote {
+		s.wrote = true
+		s.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (s *statusWriter) Write(b []byte) (int, error) {
+	s.WriteHeader(s.status)
+	return s.ResponseWriter.Write(b)
+}
+
+// requireTeamMember resolves the team in the path for a signed-in member of
+// it, with the member's role. The team and the membership are read in one
+// query, so a team that does not exist and a team the user is not on cost
+// the same and both get teamNotFound.
+func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*data.Team, string, bool) {
 	userID := h.App.HTTP.Session.GetInt(r.Context(), "userID")
 	if userID == 0 {
 		if wantsJSON(r) {
@@ -307,7 +347,7 @@ func (h *Handlers) resolveTeamAndUser(w http.ResponseWriter, r *http.Request) (*
 		} else {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 		}
-		return nil, 0, false
+		return nil, "", false
 	}
 
 	teamSlug := r.PathValue("team")
@@ -317,47 +357,29 @@ func (h *Handlers) resolveTeamAndUser(w http.ResponseWriter, r *http.Request) (*
 		} else {
 			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		}
-		return nil, 0, false
+		return nil, "", false
 	}
 
-	team, err := h.Models.Teams.GetBySlug(r.Context(), teamSlug)
+	team, role, err := h.Models.Teams.GetForMember(r.Context(), teamSlug, userID)
 	if err != nil {
-		if wantsJSON(r) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "team not found"})
-		} else {
-			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+		if !errors.Is(err, sql.ErrNoRows) {
+			h.logError("billing: look up team membership", err)
 		}
-		return nil, 0, false
+		h.teamNotFound(w, r)
+		return nil, "", false
 	}
-	return team, userID, true
+	return team, role, true
 }
 
-func (h *Handlers) requireTeamMember(w http.ResponseWriter, r *http.Request) (*data.Team, bool) {
-	team, userID, ok := h.resolveTeamAndUser(w, r)
-	if !ok {
-		return nil, false
-	}
-	member, err := h.Models.Teams.IsMember(r.Context(), team.ID, userID)
-	if err != nil || !member {
-		if wantsJSON(r) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		} else {
-			http.Error(w, "Forbidden", http.StatusForbidden)
-		}
-		return nil, false
-	}
-	return team, true
-}
-
-// requireTeamAdmin enforces that the authenticated user is the team owner or
-// holds the "owner" or "admin" role before mutating billing state.
+// requireTeamAdmin is requireTeamMember for a member who may change billing:
+// an owner or admin (see data.RoleCanManage). A member who may not gets 403:
+// they already know the team exists.
 func (h *Handlers) requireTeamAdmin(w http.ResponseWriter, r *http.Request) (*data.Team, bool) {
-	team, userID, ok := h.resolveTeamAndUser(w, r)
+	team, role, ok := h.requireTeamMember(w, r)
 	if !ok {
 		return nil, false
 	}
-	allowed, err := h.Models.Teams.CanManageBilling(r.Context(), team, userID)
-	if err != nil || !allowed {
+	if !data.RoleCanManage(role) {
 		if wantsJSON(r) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "owner or admin role required for billing changes"})
 		} else {
@@ -393,7 +415,7 @@ func (h *Handlers) rotateCheckoutKeys(ctx context.Context, teamID int) {
 
 // Plans displays available subscription plans for the team.
 func (h *Handlers) Plans(w http.ResponseWriter, r *http.Request) {
-	team, ok := h.requireTeamMember(w, r)
+	team, _, ok := h.requireTeamMember(w, r)
 	if !ok {
 		return
 	}
@@ -916,7 +938,7 @@ func (h *Handlers) Cancel(w http.ResponseWriter, r *http.Request) {
 
 // Invoices displays payment history for the team from payments.Manager.
 func (h *Handlers) Invoices(w http.ResponseWriter, r *http.Request) {
-	team, ok := h.requireTeamMember(w, r)
+	team, _, ok := h.requireTeamMember(w, r)
 	if !ok {
 		return
 	}
