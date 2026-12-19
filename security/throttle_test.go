@@ -190,10 +190,12 @@ func TestGetRealIP(t *testing.T) {
 			expected:   "203.0.113.1",
 		},
 		{
-			name:       "X-Forwarded-For multiple IPs",
+			// The proxy appended 198.51.100.1, the peer it saw; 203.0.113.1
+			// is what the client wrote (#345).
+			name:       "X-Forwarded-For multiple IPs takes the rightmost untrusted",
 			remoteAddr: "127.0.0.1:1234",
 			headers:    map[string]string{"X-Forwarded-For": "203.0.113.1, 198.51.100.1"},
-			expected:   "203.0.113.1",
+			expected:   "198.51.100.1",
 		},
 		{
 			name:       "X-Real-IP",

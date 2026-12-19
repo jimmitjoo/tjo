@@ -281,11 +281,21 @@ func TestTrustedProxyIPKeyFunc(t *testing.T) {
 			wantIP:         "203.0.113.2",
 		},
 		{
-			name:           "from trusted proxy with X-Forwarded-For multiple",
+			// A chain of trusted proxies is stepped over from the right (#345).
+			name:           "from trusted proxy chain with X-Forwarded-For multiple",
+			remoteAddr:     "10.0.0.1:1234",
+			headers:        map[string]string{"X-Forwarded-For": "203.0.113.3, 10.0.0.2, 10.0.0.3"},
+			trustedProxies: []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
+			wantIP:         "203.0.113.3",
+		},
+		{
+			// 10.0.0.3 is not a trusted proxy, so it is the client as far
+			// as anyone trusted can say; what it claims on its left is not.
+			name:           "from trusted proxy, the rightmost untrusted hop is the client",
 			remoteAddr:     "10.0.0.1:1234",
 			headers:        map[string]string{"X-Forwarded-For": "203.0.113.3, 10.0.0.2, 10.0.0.3"},
 			trustedProxies: []string{"10.0.0.1"},
-			wantIP:         "203.0.113.3",
+			wantIP:         "10.0.0.3",
 		},
 		{
 			name:           "from untrusted proxy ignores headers",
@@ -295,12 +305,21 @@ func TestTrustedProxyIPKeyFunc(t *testing.T) {
 			wantIP:         "10.0.0.1",
 		},
 		{
-			name:           "X-Real-IP takes precedence over X-Forwarded-For",
-			remoteAddr:     "10.0.0.1:1234",
-			headers:        map[string]string{
+			// X-Forwarded-For is the header a proxy appends to; an X-Real-IP
+			// it does not set itself is passed on from the client (#345).
+			name:       "X-Forwarded-For takes precedence over X-Real-IP",
+			remoteAddr: "10.0.0.1:1234",
+			headers: map[string]string{
 				"X-Real-IP":       "203.0.113.5",
 				"X-Forwarded-For": "203.0.113.6",
 			},
+			trustedProxies: []string{"10.0.0.1"},
+			wantIP:         "203.0.113.6",
+		},
+		{
+			name:           "X-Real-IP alone from a trusted proxy",
+			remoteAddr:     "10.0.0.1:1234",
+			headers:        map[string]string{"X-Real-IP": "203.0.113.5"},
 			trustedProxies: []string{"10.0.0.1"},
 			wantIP:         "203.0.113.5",
 		},
