@@ -467,6 +467,15 @@ major version is 0, breaking changes may land in a minor release.
   writing controls to authors only. Existing blog apps copy `routes.go`,
   `routes-blog.go`, `handlers/authors.go`, `handlers/posts.go` and
   `views/posts/{index,show}.html` from a new app and set the variable.
+- **A SendGrid refusal is an error, not a sent mail (#318)**: sendgrid-go
+  returns a 4xx or 5xx as a response without an error, and the email module
+  threw the response away, so a revoked API key, a rejected message, rate
+  limiting and a SendGrid outage were all reported as sent: nothing was
+  logged and a queued mail was not retried. A mail API answering outside 2xx
+  is now an `*email.APIError` with the status, the start of the provider's
+  answer and its `Retry-After`; `Retryable()` is true for 429 and 5xx. The
+  API key is never in the error. Mailgun and SparkPost already returned an
+  error and behave as before.
 - **The saas starter can create a team (#307)**: the dashboard linked to
   `/teams/new`, which no route served, so a new saas app had no way to create
   a team and every team, settings and billing page was out of reach. A
