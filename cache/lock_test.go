@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
@@ -56,16 +56,23 @@ func eachSQLCache(t *testing.T, fn func(t *testing.T, c *SQLCache)) {
 	}
 
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
-		t.Run("mysql", func(t *testing.T) {
-			db := testdb.Open(t, "mysql", dsn)
+		// clientFoundRows=true makes MySQL count matched rows instead of
+		// changed ones (AGENTS.md item 2); the lock must not depend on which.
+		for _, v := range []struct{ name, dsn string }{
+			{"mysql", dsn},
+			{"mysql-foundrows", withFoundRows(t, dsn)},
+		} {
+			t.Run(v.name, func(t *testing.T) {
+				db := testdb.Open(t, "mysql", v.dsn)
 
-			prefix := fmt.Sprintf("my_%d:", time.Now().UnixNano())
-			c := NewSQLCache(db, DialectMySQL, prefix)
-			if err := c.Migrate(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			fn(t, c)
-		})
+				prefix := fmt.Sprintf("my_%d:", time.Now().UnixNano())
+				c := NewSQLCache(db, DialectMySQL, prefix)
+				if err := c.Migrate(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				fn(t, c)
+			})
+		}
 	}
 
 	if dsn := os.Getenv("TJO_TEST_MARIADB_DSN"); dsn != "" {
@@ -80,6 +87,16 @@ func eachSQLCache(t *testing.T, fn func(t *testing.T, c *SQLCache)) {
 			fn(t, c)
 		})
 	}
+}
+
+func withFoundRows(t *testing.T, dsn string) string {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("parse mysql DSN: %v", err)
+	}
+	cfg.ClientFoundRows = true
+	return cfg.FormatDSN()
 }
 
 func eachLocker(t *testing.T, fn func(t *testing.T, l Locker)) {
@@ -253,6 +270,91 @@ func TestLockRejectsNonPositiveTTL(t *testing.T) {
 		}
 		if _, err := l.Lock(context.Background(), "bad-ttl", -time.Second); err == nil {
 			t.Error("Lock with negative TTL succeeded, want error")
+		}
+	})
+}
+
+// Callers locking and releasing one key at the same time. A holder's DELETE
+// racing other callers' INSERT is what deadlocks InnoDB (#417): every caller
+// must still get the lock or ErrLockNotAcquired, never another error, and
+// never two at once.
+func TestLockChurnOnlyEverNotAcquired(t *testing.T) {
+	eachLocker(t, func(t *testing.T, l Locker) {
+		ctx := context.Background()
+		const workers = 16
+		const tries = 30
+		key := fmt.Sprintf("churn-%d", time.Now().UnixNano())
+
+		var (
+			wg       sync.WaitGroup
+			holding  atomic.Int32
+			acquired atomic.Int32
+		)
+		start := make(chan struct{})
+		for w := 0; w < workers; w++ {
+			wg.Go(func() {
+				<-start
+				for i := 0; i < tries; i++ {
+					lk, err := l.Lock(ctx, key, 5*time.Second)
+					if errors.Is(err, ErrLockNotAcquired) {
+						continue
+					}
+					if err != nil {
+						t.Errorf("Lock: %v", err)
+						return
+					}
+					if n := holding.Add(1); n != 1 {
+						t.Errorf("%d callers hold the lock at once", n)
+					}
+					acquired.Add(1)
+					holding.Add(-1)
+					if err := lk.Release(ctx); err != nil {
+						t.Errorf("Release: %v", err)
+						return
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		if acquired.Load() == 0 {
+			t.Fatal("no caller ever acquired the lock")
+		}
+	})
+}
+
+// On the application clock, which SetClock moves without sleeping: a live
+// row stays its holder's, and a row at its expiry goes to the next caller.
+func TestSQLLockTakesOverOnlyAnExpiredRow(t *testing.T) {
+	eachSQLCache(t, func(t *testing.T, c *SQLCache) {
+		ctx := context.Background()
+		var now atomic.Pointer[time.Time]
+		set := func(t time.Time) { now.Store(&t) }
+		set(time.Now().UTC().Truncate(time.Millisecond))
+		c.SetClock(func() time.Time { return *now.Load() })
+		key := fmt.Sprintf("takeover-clock-%d", time.Now().UnixNano())
+
+		first, err := c.Lock(ctx, key, time.Minute)
+		if err != nil {
+			t.Fatalf("first Lock: %v", err)
+		}
+
+		set(now.Load().Add(time.Minute - time.Millisecond))
+		if _, err := c.Lock(ctx, key, time.Minute); !errors.Is(err, ErrLockNotAcquired) {
+			t.Fatalf("Lock on a live row = %v, want ErrLockNotAcquired", err)
+		}
+
+		set(now.Load().Add(time.Millisecond))
+		second, err := c.Lock(ctx, key, time.Minute)
+		if err != nil {
+			t.Fatalf("Lock on an expired row = %v, want the lock", err)
+		}
+		if err := first.Release(ctx); !errors.Is(err, ErrLockNotHeld) {
+			t.Errorf("expired holder's Release = %v, want ErrLockNotHeld", err)
+		}
+		if err := second.Release(ctx); err != nil {
+			t.Errorf("new holder's Release = %v", err)
 		}
 	})
 }

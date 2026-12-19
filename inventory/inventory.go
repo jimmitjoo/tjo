@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -531,21 +532,12 @@ func (s *Store) txOptions() *sql.TxOptions {
 	return nil
 }
 
-// retryable reports a deadlock or serialization failure, which a database
-// raises to break a cycle rather than because the work was wrong.
+// retryable reports a reservation row inserted concurrently, or an error a
+// database raises to break a conflict rather than because the work was
+// wrong (a deadlock, a serialization failure, MariaDB 11's "record changed
+// since read", SQLite past busy_timeout).
 func retryable(err error) bool {
-	if errors.Is(err, ErrConflict) {
-		return true
-	}
-	var st interface{ SQLState() string } // pgconn.PgError
-	if errors.As(err, &st) {
-		code := st.SQLState()
-		return code == "40P01" || code == "40001"
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "Error 1213") || // MySQL deadlock
-		strings.Contains(msg, "Error 1020") || // MariaDB 11 snapshot isolation: record changed since read
-		strings.Contains(msg, "database is locked") // SQLite past busy_timeout
+	return errors.Is(err, ErrConflict) || sqlerr.Transient(err)
 }
 
 func normalize(items []Item) ([]Item, error) {
