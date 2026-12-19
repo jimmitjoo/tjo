@@ -338,3 +338,28 @@ func TestAReadOnlyBelongsToShowsItsLabel(t *testing.T) {
 		}
 	})
 }
+
+// Two resources on one table are one row: a delete of drafts/3 that
+// returns to articles/3 returns to the row it deleted, and goes to the
+// list instead.
+func TestADeleteNeverReturnsToTheRowItDeleted(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		p := New(Config{DB: db, Driver: driver, Authorizer: AllowAll})
+		p.Register(
+			Resource{Model: Article{}, Table: "articles"},
+			Resource{Model: Article{}, Table: "articles", Name: "drafts"},
+			Resource{Model: Author{}, Table: "authors"},
+		)
+		h := p.Handler("/admin")
+		for path, want := range map[string]string{
+			"/r/drafts/3/delete?return=articles%2F3": "/admin/r/drafts",
+			"/r/drafts/2/delete?return=authors%2F2":  "/admin/r/authors/2",
+			"/r/drafts/1/delete?return=articles%2F2": "/admin/r/articles/2",
+		} {
+			if loc := post(t, h, path, url.Values{}).Header().Get("Location"); loc != want {
+				t.Errorf("%s went to %q, want %q", path, loc, want)
+			}
+		}
+	})
+}

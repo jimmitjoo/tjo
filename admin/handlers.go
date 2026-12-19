@@ -337,10 +337,12 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	p.record(ctx, ActionDelete, resource, id, diff(existing, nil, resource.Fields()))
 
-	// Back where the screen came from, as a save goes, unless that was the
-	// record just deleted.
-	target, _ := p.returnTo(r)
-	if target == "" || target == p.url("r", resource.slug(), url.PathEscape(id)) {
+	// Back where the screen came from, as a save goes, unless that is the
+	// row just deleted: by table and key, since two resources on one table
+	// are one row.
+	target, param := p.returnTo(r)
+	if name, key, _ := strings.Cut(param, "/"); target == "" ||
+		(p.resource(name).Table == resource.Table && p.resource(name).key() == resource.key() && key == id) {
 		target = p.url("r", resource.slug())
 	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
