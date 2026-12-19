@@ -33,9 +33,22 @@ type Minio struct {
 	Client    MinioClientInterface
 }
 
-func (m *Minio) getCredentials() MinioClientInterface {
+func safeEndpoint(endpoint string) string {
+	if strings.Contains(endpoint, "@") {
+		if u, err := url.Parse(endpoint); err == nil && u.User != nil {
+			return u.Redacted()
+		}
+	}
+	return endpoint
+}
+
+func objectKey(folder, fileName string) string {
+	return strings.TrimPrefix(path.Join(folder, path.Base(fileName)), "/")
+}
+
+func (m *Minio) getCredentials() (MinioClientInterface, error) {
 	if m.Client != nil {
-		return m.Client
+		return m.Client, nil
 	}
 
 	client, err := minio.New(m.Endpoint, &minio.Options{
@@ -44,18 +57,21 @@ func (m *Minio) getCredentials() MinioClientInterface {
 	})
 	if err != nil {
 		// Log connection error without sensitive details
-		slog.Error("minio: could not connect to storage")
+		slog.Error("minio: could not connect to storage", "error", err)
+		return nil, fmt.Errorf("minio: endpoint %q: %w", safeEndpoint(m.Endpoint), err)
 	}
 
-	return client
+	return client, nil
 }
 
 // Put uploads a file to the Minio bucket.
 func (m *Minio) Put(ctx context.Context, fileName, folder string) error {
-
-	objectName := path.Base(fileName)
-	client := m.getCredentials()
-	_, err := client.FPutObject(ctx, m.Bucket, path.Join(folder, objectName), fileName, minio.PutObjectOptions{})
+	key := objectKey(folder, fileName)
+	client, err := m.getCredentials()
+	if err != nil {
+		return err
+	}
+	_, err = client.FPutObject(ctx, m.Bucket, key, fileName, minio.PutObjectOptions{})
 	if err != nil {
 		// Log error without exposing bucket name or internal details
 		slog.Error("minio: could not upload file", "file", fileName)
@@ -69,11 +85,14 @@ func (m *Minio) Put(ctx context.Context, fileName, folder string) error {
 // not already exist (If-None-Match: * via SetMatchETagExcept("*")). Returns an
 // error wrapping fs.ErrExist if the object already exists.
 func (m *Minio) PutExclusive(ctx context.Context, fileName, folder string) error {
-	key := strings.TrimPrefix(path.Join(folder, path.Base(fileName)), "/")
-	client := m.getCredentials()
+	key := objectKey(folder, fileName)
+	client, err := m.getCredentials()
+	if err != nil {
+		return err
+	}
 	opts := minio.PutObjectOptions{}
 	opts.SetMatchETagExcept("*")
-	_, err := client.FPutObject(ctx, m.Bucket, key, fileName, opts)
+	_, err = client.FPutObject(ctx, m.Bucket, key, fileName, opts)
 	if err != nil {
 		resp := minio.ToErrorResponse(err)
 		if resp.Code == "PreconditionFailed" || resp.StatusCode == http.StatusPreconditionFailed {
@@ -92,7 +111,10 @@ func (m *Minio) List(ctx context.Context, prefix string) ([]filesystems.Listing,
 		prefix = ""
 	}
 
-	client := m.getCredentials()
+	client, err := m.getCredentials()
+	if err != nil {
+		return nil, err
+	}
 	objects := client.ListObjects(ctx, m.Bucket, minio.ListObjectsOptions{
 		Prefix: prefix,
 	})
@@ -127,7 +149,10 @@ func (m *Minio) List(ctx context.Context, prefix string) ([]filesystems.Listing,
 // whose owner had locked them, such as records that must be kept (#357).
 // A locked object is refused by the server, and Delete returns that error.
 func (m *Minio) Delete(ctx context.Context, items []string) error {
-	client := m.getCredentials()
+	client, err := m.getCredentials()
+	if err != nil {
+		return err
+	}
 
 	for _, item := range items {
 		err := client.RemoveObject(ctx, m.Bucket, item, minio.RemoveObjectOptions{})
@@ -142,8 +167,10 @@ func (m *Minio) Delete(ctx context.Context, items []string) error {
 }
 
 func (m *Minio) Get(ctx context.Context, destination string, items ...string) error {
-
-	client := m.getCredentials()
+	client, err := m.getCredentials()
+	if err != nil {
+		return err
+	}
 	for _, item := range items {
 		objectName := path.Base(item)
 		err := client.FGetObject(ctx, m.Bucket, item, path.Join(destination, objectName), minio.GetObjectOptions{})
@@ -168,7 +195,11 @@ type presigner interface {
 
 // TemporaryURL returns a presigned GET for key, valid for ttl.
 func (m *Minio) TemporaryURL(ctx context.Context, key string, ttl time.Duration) (string, error) {
-	p, ok := m.getCredentials().(presigner)
+	client, err := m.getCredentials()
+	if err != nil {
+		return "", err
+	}
+	p, ok := client.(presigner)
 	if !ok {
 		return "", errors.New("minio: this client cannot presign URLs")
 	}
