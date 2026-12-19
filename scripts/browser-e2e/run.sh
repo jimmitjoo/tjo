@@ -10,7 +10,9 @@
 # browser download, e.g. E2E_CHROMIUM=/usr/bin/chromium.
 #
 # Environment: E2E_WORKDIR (default: a temp dir), E2E_PORT (4111),
-# E2E_SMTP_PORT (2526), PLAYWRIGHT_VERSION (pinned below).
+# E2E_SMTP_PORT (2526), PLAYWRIGHT_VERSION (pinned below), and E2E_TJO: a CLI
+# already built from this checkout with its template pointing here, as the
+# starter CI job builds it. Without it the CLI is built on a copy.
 set -euo pipefail
 
 template=${1:?usage: run.sh <default|blog|saas|api|shop>}
@@ -32,11 +34,16 @@ trap cleanup EXIT
 # The generated go.mod must point at this checkout before the CLI is built:
 # the template is embedded at build time and tjo new runs go mod tidy itself.
 # Done on a copy so a local run leaves the working tree untouched.
-build=$(mktemp -d)
-cp -R "$repo/." "$build/"
-printf '\nreplace github.com/jimmitjoo/tjo => %s\n' "$repo" >> "$build/cmd/tjo/templates/go.mod.txt"
-(cd "$build" && go build -o "$work/tjo" ./cmd/tjo && go build -o "$work/smtpsink" ./scripts/browser-e2e/smtpsink)
-rm -rf "$build"
+if [ -n "${E2E_TJO:-}" ]; then
+  cp "$E2E_TJO" "$work/tjo"
+else
+  build=$(mktemp -d)
+  cp -R "$repo/." "$build/"
+  printf '\nreplace github.com/jimmitjoo/tjo => %s\n' "$repo" >> "$build/cmd/tjo/templates/go.mod.txt"
+  (cd "$build" && go build -o "$work/tjo" ./cmd/tjo)
+  rm -rf "$build"
+fi
+(cd "$repo" && go build -o "$work/smtpsink" ./scripts/browser-e2e/smtpsink)
 
 app="$work/app-$template"
 rm -rf "$app"
