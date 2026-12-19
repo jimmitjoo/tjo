@@ -84,12 +84,13 @@ func doAuth() error {
 	// This used to interpolate dbType straight into the filename, so `make auth`
 	// failed outright on two of the four databases `tjo new -d` accepts:
 	// sqlite had no file, and mariadb looked for one instead of reusing mysql's.
-	err = copyFileFromTemplate("templates/migrations/auth_tables."+migrationDialect(dbType)+".up.sql", upFile)
+	dialect := migrationDialect(dbType)
+	err = copyFileFromTemplate("templates/migrations/auth_tables."+dialect+".up.sql", upFile)
 	if err != nil {
 		return err
 	}
 
-	err = copyDataToFile([]byte("DROP TABLE IF EXISTS users CASCADE;DROP TABLE IF EXISTS tokens CASCADE;DROP TABLE IF EXISTS remember_tokens CASCADE;"), downFile)
+	err = copyFileFromTemplate("templates/migrations/auth_tables."+dialect+".down.sql", downFile)
 	if err != nil {
 		return err
 	}
