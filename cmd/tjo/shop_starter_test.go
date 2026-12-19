@@ -549,6 +549,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestKlarnaAStopBeforeTheCaptureCancelsTheOrder",
 				"--- PASS: TestKlarnaARefusedSecondSendWhileTheFirstIsUnderWayKeepsTheToken",
 				"--- PASS: TestKlarnaASessionWithAnOrderAndNoTokenGoesToReview",
+				"--- PASS: TestKlarnaANotificationIsTriedForADay",
 			} {
 				if !strings.Contains(string(out), want) {
 					t.Errorf("%q is not in the output on %s:\n%s", want, tc.name, out)

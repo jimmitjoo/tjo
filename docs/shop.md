@@ -223,7 +223,10 @@ cards or off-session payments, and the shop needs none.
   the authorization at Klarna, never capturing it, and cancels the order
   with its stock back. Klarna sends the notification once, so if Klarna
   does not take the cancel, the notification fails and the webhook tries
-  it again.
+  it again. Because the webhook answers as soon as a notification is stored,
+  Klarna never sends it again: the job tries it `WebhookJobAttempts` (36)
+  times, backing off to an hour, for about a day, so a stop outlasts an
+  outage of Klarna's Order Management that long.
 - **An authorization that expires** without a capture (Klarna's order
   `EXPIRED`, for instance while captures kept failing) cancels the order and
   returns its stock at the next sweep.

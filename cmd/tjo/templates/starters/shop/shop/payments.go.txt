@@ -154,8 +154,18 @@ func (s *Shop) WebhookHandler(inbound *webhook.Inbound) (http.Handler, error) {
 	if v == nil {
 		return nil, fmt.Errorf("shop: payment driver %q verifies no webhooks", s.driver)
 	}
-	return inbound.Handler(s.driver, v, s.ApplyWebhook)
+	return inbound.Handler(s.driver, v, s.ApplyWebhook, webhook.WithProviderMaxAttempts(WebhookJobAttempts))
 }
+
+// WebhookJobAttempts is how often a stored notification is tried. The
+// webhook is answered as soon as a notification is stored, so the provider
+// never sends it again and the job is all the retrying there is. Klarna's
+// stop is the one notification nothing else can rebuild, since asking
+// Klarna about the order does not say it was stopped. On the SQL queue, 36
+// tries wait 2^n seconds, then an hour each, for about a day: the time
+// Klarna itself would have kept trying, so an outage of Klarna's Order
+// Management for that long does not lose a stop.
+const WebhookJobAttempts = 36
 
 // PaymentDriver is the name of the driver new orders are paid with, or ""
 // when checkout is closed.

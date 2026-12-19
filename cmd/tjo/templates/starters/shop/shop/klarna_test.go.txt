@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,8 +13,10 @@ import (
 
 	"${APP_NAME}/shop"
 
+	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/search"
 	"github.com/jimmitjoo/tjo/webhook"
 )
 
@@ -944,5 +947,62 @@ func TestKlarnaASessionWithAnOrderAndNoTokenGoesToReview(t *testing.T) {
 	}
 	if n := c.available(t); n != 10 {
 		t.Errorf("available %d, want the stock back (10)", n)
+	}
+}
+
+// Klarna's notifications are stored and answered at once, so Klarna never
+// sends one again: the job is all the retrying there is. A stop is the one
+// notification nothing else can rebuild (asking Klarna about the order does
+// not say it was stopped), so its job must outlast an outage of Klarna's
+// Order Management for as long as Klarna itself would have kept trying, a
+// day, and not give up after webhook.Inbound's default of a minute.
+func TestKlarnaANotificationIsTriedForADay(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	cfg := jobs.DefaultManagerConfig()
+	cfg.MaxQueueSize = 0
+	cfg.NewQueue = func(name string) jobs.Queue {
+		q := jobs.NewSQLQueue(c.s.DB, name, search.DialectForType(c.s.DBType))
+		if err := q.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	jm := jobs.NewJobManager(cfg)
+	t.Cleanup(func() { _ = jm.Stop() })
+	inbound, err := webhook.NewInbound(c.s.DB, search.DialectForType(c.s.DBType), jm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbound.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hook, err := c.s.WebhookHandler(inbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/klarna",
+		strings.NewReader(`{"order_id":"ko-1","event_type":"FRAUD_RISK_STOPPED"}`))
+	req.Header.Set(payments.KlarnaNotificationTokenHeader, "ntok")
+	rec := httptest.NewRecorder()
+	hook.ServeHTTP(rec, req)
+	if rec.Code >= 300 {
+		t.Fatalf("the notification was answered %d: %s", rec.Code, rec.Body)
+	}
+
+	var attempts int
+	if err := c.s.DB.QueryRow(rebindFor(c.s.DBType, `SELECT max_attempts FROM tjo_jobs WHERE type = ?`),
+		"webhook.inbound.klarna").Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	// The SQL queue waits 2^n seconds after the nth failed try, an hour at
+	// most.
+	var span time.Duration
+	for n := 1; n < attempts; n++ {
+		span += min(time.Duration(1<<min(n, 12))*time.Second, time.Hour)
+	}
+	if span < 24*time.Hour {
+		t.Errorf("a notification is tried %d times, over %s: a Klarna outage longer than that loses a stop", attempts, span)
 	}
 }
