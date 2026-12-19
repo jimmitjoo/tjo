@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -362,19 +364,27 @@ func TestUserKeyFunc(t *testing.T) {
 }
 
 func TestAPIKeyFunc(t *testing.T) {
+	sum := sha256.Sum256([]byte("key-1"))
 	tests := []struct {
-		name    string
-		apiKey  string
-		wantKey string
+		name     string
+		header   string
+		verified string
+		wantKey  string
 	}{
 		{
-			name:    "with API key",
-			apiKey:  "sk-12345",
-			wantKey: "api:sk-12345",
+			name:     "a verified key is its own, hashed, bucket",
+			header:   "sk-12345",
+			verified: "key-1",
+			wantKey:  "api:" + hex.EncodeToString(sum[:16]),
+		},
+		{
+			// The header alone is not a key: nothing has checked it (#347).
+			name:    "an unverified header falls back to IP",
+			header:  "sk-12345",
+			wantKey: "192.168.1.1",
 		},
 		{
 			name:    "without API key falls back to IP",
-			apiKey:  "",
 			wantKey: "192.168.1.1",
 		},
 	}
@@ -383,8 +393,11 @@ func TestAPIKeyFunc(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest("GET", "/", nil)
 			r.RemoteAddr = "192.168.1.1:1234"
-			if tt.apiKey != "" {
-				r.Header.Set("X-API-Key", tt.apiKey)
+			if tt.header != "" {
+				r.Header.Set("X-API-Key", tt.header)
+			}
+			if tt.verified != "" {
+				r = r.WithContext(WithVerifiedAPIKey(r.Context(), tt.verified))
 			}
 
 			key := APIKeyFunc(r)
