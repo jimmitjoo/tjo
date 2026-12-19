@@ -40,6 +40,21 @@ and `t` and `n` translate in the language on `ctx`. The `.txt` view is
 optional; the `.html` view is required, and a missing one is an error before
 anything is sent. The email module inlines the CSS of the HTML part.
 
+## Sender
+
+A message without a `From` is sent from `MAIL_FROM_ADDRESS`, and one without
+a `FromName` with `MAIL_FROM_NAME`, over SMTP and the API drivers alike. Each
+is filled only when the message leaves it empty, so a mail can name its own
+sender:
+
+```go
+tjo.MailMessage{From: "orders@example.com", FromName: "Orders", To: o.Email, Subject: "Your order", Template: "order", Data: o}
+```
+
+With neither a `From` nor `MAIL_FROM_ADDRESS`, sending is an error. A name
+that is not ASCII is encoded for the header, so `MAIL_FROM_NAME=Åsa Öberg`
+works as it is.
+
 ## Previews
 
 In debug, `/_mail` lists the samples registered with `MailPreview` and renders

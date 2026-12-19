@@ -127,6 +127,16 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **SMTP mail is sent from `MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME` (#272)**:
+  the email module filled a message's empty `From` and `FromName` from the
+  defaults only on the API drivers (mailgun, sparkpost, sendgrid). Over SMTP,
+  a message without a `From` went out with the null envelope sender
+  (`MAIL FROM:<>`) and no `From` header, which servers refuse or file as
+  spam, and `FromName` never reached the `From` header at all. Every
+  transport now fills both, each only when the message leaves it empty, and
+  SMTP sends `From: "Name" <address>`, quoted where the name needs it and
+  RFC 2047 encoded when it is not ASCII (`Åsa Öberg`). A message with no
+  `From` and no `MAIL_FROM_ADDRESS` is now an error before anything is sent.
 - **Idempotency: a retry no longer repeats a side effect after the lock
   renewer gives up (#247)**: when the store was unreachable for 15 to 25s at
   the default 30s lock TTL, the renewer gave up and cancelled the handler's
