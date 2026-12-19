@@ -157,6 +157,45 @@ func TestOnlyThePayPageAllowsStripe(t *testing.T) {
 	}
 }
 
+// Regression (#335): the pay page and admin panel extend the application's
+// configured CSP rather than replacing it with a static copy, so changes to
+// the framework policy reach every route.
+func TestPayPageAndAdminCSPExtendFrameworkPolicy(t *testing.T) {
+	app, a := newShopAppWith(t, "fake", true)
+	app.HTTP.Security.ContentSecurityPolicy += "; object-src 'none'; report-to csp-endpoint"
+	f := addFixture(t, a.Shop)
+	pid := checkout(t, app, f)
+
+	o, _ := a.Shop.OrderByPublicID(context.Background(), pid)
+	if _, err := a.Shop.DB.Exec(`UPDATE tjo_payment_intents SET provider = 'stripe' WHERE id = ?`, o.PaymentIntentID); err != nil {
+		t.Fatal(err)
+	}
+	payCSP := app.Get("/orders/" + pid + "/pay").Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"object-src 'none'",
+		"report-to csp-endpoint",
+		"script-src 'self' https://js.stripe.com",
+		"frame-src https://js.stripe.com",
+	} {
+		if !strings.Contains(payCSP, want) {
+			t.Errorf("pay page CSP = %q, want %q preserved alongside Stripe sources", payCSP, want)
+		}
+	}
+
+	login(t, app, testAdminID)
+	adminCSP := app.Get("/admin/").Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"object-src 'none'",
+		"report-to csp-endpoint",
+		"form-action 'self'",
+		"base-uri 'self'",
+	} {
+		if !strings.Contains(adminCSP, want) {
+			t.Errorf("admin CSP = %q, want %q preserved alongside admin directives", adminCSP, want)
+		}
+	}
+}
+
 // Point 7: an order is the session's that placed it. Another session gets
 // 404 on every page and action, as if it did not exist.
 func TestOrdersAreOnlyTheSessionsThatPlacedThem(t *testing.T) {

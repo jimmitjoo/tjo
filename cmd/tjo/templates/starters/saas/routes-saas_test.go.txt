@@ -347,12 +347,19 @@ func TestSaaSRoutesReachTheirHandlers(t *testing.T) {
 		}
 	}
 
-	// Only the checkout carries the Stripe policy.
-	if csp := send(app, http.MethodPost, "/team/acme/billing/subscribe/pro", true).Header().Get("Content-Security-Policy"); csp != billing.StripeCheckoutCSP {
-		t.Errorf("subscribe Content-Security-Policy = %q, want the Stripe checkout policy", csp)
+	// Only the checkout carries the Stripe sources on top of the framework policy.
+	checkoutCSP := send(app, http.MethodPost, "/team/acme/billing/subscribe/pro", true).Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"script-src 'self' https://js.stripe.com",
+		"frame-src 'self' https://js.stripe.com https://hooks.stripe.com",
+		"connect-src 'self' https://api.stripe.com",
+	} {
+		if !strings.Contains(checkoutCSP, want) {
+			t.Errorf("subscribe Content-Security-Policy = %q, missing %q", checkoutCSP, want)
+		}
 	}
-	if csp := app.Get("/team/acme/billing").Header().Get("Content-Security-Policy"); csp == billing.StripeCheckoutCSP {
-		t.Errorf("plans page carries the Stripe checkout policy, want the framework's")
+	if csp := app.Get("/team/acme/billing").Header().Get("Content-Security-Policy"); strings.Contains(csp, "stripe.com") {
+		t.Errorf("plans page carries Stripe sources (%q), want the framework's policy only", csp)
 	}
 
 	// The webhook takes no CSRF token and refuses an unsigned payload.
@@ -360,6 +367,35 @@ func TestSaaSRoutesReachTheirHandlers(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	if res := app.Do(req); res.Code != http.StatusBadRequest {
 		t.Errorf("unsigned POST /webhooks/stripe = %d, want 400", res.Code)
+	}
+}
+
+// Regression (#335): billing checkout extends the application's configured CSP
+// rather than overwriting it with a static copy, so changes to the framework
+// policy reach checkout routes too.
+func TestSaaSCheckoutCSPExtendsFrameworkPolicy(t *testing.T) {
+	app, _, _ := newSaaSApp(t, true)
+	app.HTTP.Security.ContentSecurityPolicy += "; object-src 'none'; report-to csp-endpoint"
+	signIn(t, app, testAdminID)
+
+	checkoutCSP := send(app, http.MethodPost, "/team/acme/billing/subscribe/pro", true).Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"object-src 'none'",
+		"report-to csp-endpoint",
+		"script-src 'self' https://js.stripe.com",
+		"frame-src 'self' https://js.stripe.com https://hooks.stripe.com",
+	} {
+		if !strings.Contains(checkoutCSP, want) {
+			t.Errorf("checkout Content-Security-Policy = %q, missing %q", checkoutCSP, want)
+		}
+	}
+
+	plansCSP := app.Get("/team/acme/billing").Header().Get("Content-Security-Policy")
+	if !strings.Contains(plansCSP, "object-src 'none'") || !strings.Contains(plansCSP, "report-to csp-endpoint") {
+		t.Errorf("plans Content-Security-Policy = %q, missing custom framework directives", plansCSP)
+	}
+	if strings.Contains(plansCSP, "stripe.com") {
+		t.Errorf("plans Content-Security-Policy = %q, should not carry Stripe sources", plansCSP)
 	}
 }
 

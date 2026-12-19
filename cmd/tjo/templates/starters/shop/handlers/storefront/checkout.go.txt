@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo/payments"
+	"github.com/jimmitjoo/tjo/security"
 )
 
 const (
@@ -24,35 +25,40 @@ const (
 	checkoutKeyName = "checkout_key"
 )
 
-// StripePayCSP is the policy of the pay page alone when it shows Stripe's
-// Payment Element: Stripe.js and its frames, which the application's own
-// policy refuses everywhere else. Its script is in /public/js/shop-pay.js,
-// so script-src still needs no 'unsafe-inline'; the Payment Element sets
-// inline styles, which style-src allows here only.
-const StripePayCSP = "default-src 'self'; " +
-	"script-src 'self' https://js.stripe.com https://*.js.stripe.com; " +
-	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: https:; " +
-	"font-src 'self' data:; " +
-	"frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com; " +
-	"connect-src 'self' https://api.stripe.com; " +
-	"form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+// StripePayCSPSources extends the application's Content-Security-Policy on the
+// pay page alone when it shows Stripe's Payment Element: Stripe.js and its
+// frames, which the application's own policy refuses everywhere else. Its
+// script is in /public/js/shop-pay.js, so script-src still needs no
+// 'unsafe-inline'; the Payment Element sets inline styles, which style-src
+// allows here only.
+var StripePayCSPSources = map[string][]string{
+	"script-src":  {"https://js.stripe.com", "https://*.js.stripe.com"},
+	"style-src":   {"'unsafe-inline'"},
+	"font-src":    {"data:"},
+	"frame-src":   {"https://js.stripe.com", "https://*.js.stripe.com", "https://hooks.stripe.com"},
+	"connect-src": {"https://api.stripe.com"},
+	"form-action": {"'self'"},
+	"base-uri":    {"'self'"},
+}
 
-// KlarnaPayCSP is the pay page's policy when it shows the Klarna widget,
-// with the sources Klarna's documentation lists for Klarna Payments
+// KlarnaPayCSPSources extends the application's Content-Security-Policy on the
+// pay page when it shows the Klarna widget, with the sources Klarna's
+// documentation lists for Klarna Payments
 // (https://docs.klarna.com/klarna-payments/integrate-with-klarna-payments/step-2-check-out/22-get-authorization/):
-// its SDK from x.klarnacdn.net and js.klarna.com, its frames and API calls
-// on klarna.com, and its analytics on klarnaevt.com. Its script is in
-// /public/js/shop-klarna.js; the widget sets inline styles, which
-// style-src allows here only.
-const KlarnaPayCSP = "default-src 'self'; " +
-	"script-src 'self' https://x.klarnacdn.net https://js.klarna.com; " +
-	"style-src 'self' 'unsafe-inline' https://x.klarnacdn.net https://js.klarna.com; " +
-	"img-src 'self' data: https://x.klarnacdn.net https://*.klarnaevt.com; " +
-	"font-src 'self' https://x.klarnacdn.net; " +
-	"frame-src https://*.klarna.com https://x.klarnacdn.net; " +
-	"connect-src 'self' https://*.klarna.com https://*.klarnaevt.com https://x.klarnacdn.net; " +
-	"form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+// its SDK from x.klarnacdn.net and js.klarna.com, its frames and API calls on
+// klarna.com, and its analytics on klarnaevt.com. Its script is in
+// /public/js/shop-klarna.js; the widget sets inline styles, which style-src
+// allows here only.
+var KlarnaPayCSPSources = map[string][]string{
+	"script-src":  {"https://x.klarnacdn.net", "https://js.klarna.com"},
+	"style-src":   {"'unsafe-inline'", "https://x.klarnacdn.net", "https://js.klarna.com"},
+	"img-src":     {"https://x.klarnacdn.net", "https://*.klarnaevt.com"},
+	"font-src":    {"https://x.klarnacdn.net"},
+	"frame-src":   {"https://*.klarna.com", "https://x.klarnacdn.net"},
+	"connect-src": {"https://*.klarna.com", "https://*.klarnaevt.com", "https://x.klarnacdn.net"},
+	"form-action": {"'self'"},
+	"base-uri":    {"'self'"},
+}
 
 type checkoutPage struct {
 	Lines      []cartLine
@@ -240,13 +246,13 @@ func (h *Handlers) renderPay(w http.ResponseWriter, r *http.Request, o *shop.Ord
 			data.ClientSecret = in.ClientSecret
 			data.PublishableKey = h.PublishableKey
 			data.ReturnURL = h.AppURL + "/orders/" + o.PublicID
-			w.Header().Set("Content-Security-Policy", StripePayCSP)
+			security.ApplyCSPExtension(w, StripePayCSPSources)
 		case "klarna":
 			data.RetryToken = retryToken
 			data.Review = shop.InPaymentReview(in)
 			if retryToken == "" && !data.Review {
 				data.ClientSecret = in.ClientSecret
-				w.Header().Set("Content-Security-Policy", KlarnaPayCSP)
+				security.ApplyCSPExtension(w, KlarnaPayCSPSources)
 			}
 		}
 	}

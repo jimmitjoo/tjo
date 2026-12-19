@@ -29,28 +29,29 @@ import (
 	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/database"
 	"github.com/jimmitjoo/tjo/money"
+	"github.com/jimmitjoo/tjo/security"
 )
 
 // MountPath is where the panel is served.
 const MountPath = "/admin"
 
-// CSP is the policy for the panel's pages, stricter than the application's:
-// images only from this origin, forms posted only here, and no <base>. No
-// 'unsafe-inline' anywhere: the panel serves its own stylesheet and script
-// under MountPath/_static/, and its confirmations are data-confirm
+// BackofficeCSPSources extends the application's Content-Security-Policy on
+// the panel's pages so forms post only to this origin and <base> is restricted
+// to 'self'. No 'unsafe-inline' is added: the panel serves its own stylesheet
+// and script under MountPath/_static/, and its confirmations are data-confirm
 // attributes that script handles, so nothing it renders is inline.
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
-	"img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; " +
-	"frame-ancestors 'none'; base-uri 'self'"
+var BackofficeCSPSources = map[string][]string{
+	"form-action": {"'self'"},
+	"base-uri":    {"'self'"},
+}
 
 // Handler serves panel at MountPath, for mounting there with chi's Mount:
-// with its own CSP, which replaces the application's, and with /admin sent
-// on to /admin/. The panel routes with an http.ServeMux of its own, so the
-// mount prefix is stripped first.
+// extending the application's CSP for the panel, and sending /admin on to
+// /admin/. The panel routes with an http.ServeMux of its own, so the mount
+// prefix is stripped first.
 func Handler(panel *admin.Panel) http.Handler {
 	inner := http.StripPrefix(MountPath, panel.Handler(MountPath))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", CSP)
+	return security.ExtendCSP(BackofficeCSPSources)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == MountPath {
 			// Stripped, this would be an empty path, which the panel's mux
 			// redirects to "/": the storefront.
@@ -58,7 +59,7 @@ func Handler(panel *admin.Panel) http.Handler {
 			return
 		}
 		inner.ServeHTTP(w, r)
-	})
+	}))
 }
 
 // Actor names who is signed in, for the policies: their user id, from

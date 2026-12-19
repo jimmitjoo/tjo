@@ -100,6 +100,7 @@ func newKlarnaApp(t *testing.T) (*tjotest.App, *application, fixture, *klarnaStu
 // inline, and asks Klarna nothing.
 func TestThePayPageLoadsTheKlarnaWidgetUnderKlarnasPolicyOnly(t *testing.T) {
 	app, _, f, k := newKlarnaApp(t)
+	app.HTTP.Security.ContentSecurityPolicy += "; object-src 'none'; report-to csp-endpoint"
 	pid := checkout(t, app, f)
 	if res := app.Post("/orders/"+pid+"/pay", url.Values{}); res.Code != http.StatusSeeOther {
 		t.Fatalf("POST pay = %d", res.Code)
@@ -114,8 +115,10 @@ func TestThePayPageLoadsTheKlarnaWidgetUnderKlarnasPolicyOnly(t *testing.T) {
 	}
 	csp := res.Header().Get("Content-Security-Policy")
 	for _, want := range []string{
+		"object-src 'none'",
+		"report-to csp-endpoint",
 		"script-src 'self' https://x.klarnacdn.net https://js.klarna.com;",
-		"frame-src https://*.klarna.com https://x.klarnacdn.net;",
+		"frame-src https://*.klarna.com https://x.klarnacdn.net",
 		"connect-src 'self' https://*.klarna.com https://*.klarnaevt.com https://x.klarnacdn.net;",
 	} {
 		if !strings.Contains(csp, want) {
