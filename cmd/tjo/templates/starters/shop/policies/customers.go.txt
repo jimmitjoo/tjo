@@ -13,7 +13,8 @@ import (
 // customer's orders, so it is read only for everyone (it is admin:"readonly"
 // on shop.Customer too), and checkout, not the panel, makes a customer: no
 // create, and no delete. The warehouse has no use for an address book and
-// gets none of it.
+// gets none of it. Only an admin exports them: support reads a customer at
+// a time, and an address book in a file is an admin's call.
 func Customers(ctx context.Context, actor authz.Actor, ability string, _ *shop.Customer) bool {
 	if !actor.HasRole(shop.RoleAdmin, shop.RoleSupport) {
 		return false
@@ -21,6 +22,8 @@ func Customers(ctx context.Context, actor authz.Actor, ability string, _ *shop.C
 	switch {
 	case reading(ability):
 		return true
+	case ability == "export":
+		return actor.HasRole(shop.RoleAdmin)
 	case ability == "update":
 		field := authz.FieldFrom(ctx)
 		return field == "" || field == "notes"

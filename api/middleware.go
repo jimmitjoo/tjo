@@ -43,6 +43,11 @@ func ErrorHandler(debug bool) func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if err := recover(); err != nil {
+					// A handler asking for the connection to be broken
+					// off (a stream that failed midway) gets that.
+					if err == http.ErrAbortHandler {
+						panic(err)
+					}
 					// Log stack trace
 					if debug {
 						fmt.Printf("Panic: %v\n", err)

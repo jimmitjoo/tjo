@@ -49,7 +49,6 @@ var templates = template.Must(template.New("admin").Funcs(template.FuncMap{
 		}
 		return "▴"
 	},
-	"filterValue": func(l listPage, column string) string { return l.Params.Filters[column] },
 	"pageNumbers": pageNumbers,
 	"isChecked":   func(v any) bool { return parseBool(display(v)) },
 }).ParseFS(templateFiles, "templates/*.html"))
@@ -222,6 +221,20 @@ type listPage struct {
 	Pages    int
 	CanWrite bool
 	BaseURL  string
+	BulkURL  string
+
+	// FilterInputs are the filter form, Chips the filters applied, and
+	// FilterNotice what was ignored of them. SortDir keeps the sort's
+	// direction on the form.
+	FilterInputs []filterInput
+	Chips        []filterChip
+	FilterNotice string
+	SortDir      string
+
+	// CanExport shows the export form, which posts the list's query to
+	// ExportURL.
+	CanExport bool
+	ExportURL string
 
 	// Selectable: some row has a checkbox, so the bulk bar is shown, with
 	// delete when CanDelete and the actions in Bulk.
@@ -315,12 +328,20 @@ func (customPage) templateName() string    { return "page.html" }
 type page interface{ templateName() string }
 
 func (p *Panel) render(w http.ResponseWriter, r *http.Request, data page) {
+	p.renderStatus(w, r, http.StatusOK, data)
+}
+
+// renderStatus is render with a status other than 200. The headers are set
+// before it is written: after WriteHeader they would be dropped, and the
+// page would go out without its framing and referrer rules.
+func (p *Panel) renderStatus(w http.ResponseWriter, r *http.Request, status int, data page) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 	// An admin panel has no business being framed or indexed.
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	w.WriteHeader(status)
 
 	if err := templates.ExecuteTemplate(w, data.templateName(), data); err != nil {
 		// The response has already begun, so this cannot become a 500. Saying
@@ -527,8 +548,7 @@ func (p *Panel) renderFormWithProblems(w http.ResponseWriter, r *http.Request, c
 	}
 	page.withReturn(p.returnTo(r))
 
-	w.WriteHeader(http.StatusUnprocessableEntity)
-	p.render(w, r, page)
+	p.renderStatus(w, r, http.StatusUnprocessableEntity, page)
 }
 
 // pageNumbers returns the pagination window: the first, the last, and a few

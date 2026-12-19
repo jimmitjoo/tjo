@@ -72,7 +72,7 @@ form.inline { display: inline; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .filters label { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 3px; }
 input[type=text], input[type=search], input[type=email], input[type=url], input[type=number],
-input[type=datetime-local], input[type=password], input[type=file], select, textarea {
+input[type=datetime-local], input[type=date], input[type=password], input[type=file], select, textarea {
   padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--bg); color: var(--ink); font: inherit; font-size: 14px; width: 100%;
 }
@@ -85,6 +85,17 @@ textarea { min-height: 120px; resize: vertical; }
 .field .err { color: var(--danger); font-size: 13px; margin-top: 4px; }
 .field.wide { grid-column: 1 / -1; }
 .field .ro { padding: 7px 10px; background: var(--bg); border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); overflow-wrap: anywhere; }
+
+/* The list's filters: a choice filter's checkboxes, and the filters applied,
+   each with its remove link. */
+.filters fieldset.choices { border: 0; margin: 0; padding: 0; min-width: 0; }
+.filters fieldset.choices legend { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 3px; padding: 0; }
+.filters label.choice { display: inline-flex; gap: 4px; align-items: center; margin-inline-end: 10px; font-size: 14px; color: var(--ink); text-transform: none; letter-spacing: 0; }
+.filters label.choice input { width: auto; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.chip { display: inline-flex; gap: 6px; align-items: center; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; background: var(--bg); }
+.chip a { color: var(--muted); }
+.chip a:hover { color: var(--danger); text-decoration: none; }
 
 details.card-details { border-top: 1px solid var(--line); }
 details.card-details > summary { padding: 10px 16px; cursor: pointer; color: var(--muted); font-size: 13px; list-style: none; }

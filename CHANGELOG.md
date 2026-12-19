@@ -245,9 +245,90 @@ major version is 0, breaking changes may land in a minor release.
   actions page (`/admin/p/order-actions`) is removed**, with its policy
   (`policies.OrderActions`): existing shops that copy the new backoffice drop
   it too, and keep their bookmarks on the orders list.
+- **Admin filters (#172)**: `Resource.Filters` lists a list's filters,
+  `admin.Filter{Field, Kind, Label, Choices}`, of five kinds: contains
+  (`?f_email=ada`, in any letter case), choice
+  (`?f_status=paid&f_status=fulfilled`, bound as an `IN` list, at most
+  `MaxFilterValues` (50) values, a choice the filter does not offer dropped),
+  relation (`?f_customer_id=7`), bool (`?f_published=1` or `0`, bound as a Go
+  `bool`) and range of numbers and times (`?f_total.from=100&f_total.to=500`,
+  both included; `?f_total=100` is both). Nil derives one filter per list
+  column. A date's `to` is the whole of that day in the new `Config.Location`
+  (UTC by default): it is bound as `<` the next midnight there. Times are
+  bound in UTC, on SQLite as `2006-01-02 15:04:05` text, which compares right
+  against what `CURRENT_TIMESTAMP` and the Go driver (and so the panel's own
+  form) write. The end of `9999-12-31`, and a `from` of `0001-01-01` east of
+  UTC, are no bound rather than year 10000 or year 0. A value a filter cannot
+  read is dropped and the list says which filter (`admin.filter_ignored`),
+  never the value; so is a contains filter or a search past
+  `MaxTextFilterLength` (200) characters. A filter on a column the person may
+  not read, or a relation into a resource they may not list, is neither drawn
+  nor applied, with the same rows, count and page as a filter on no column: no
+  oracle. The list draws a form per kind (checkboxes, a dropdown, yes and no,
+  two inputs for a range), shows the filters applied with a link to remove
+  each and one to clear them, and its pager, headings, form and export keep
+  the search, the sort and the filters, said canonically. Registering a filter
+  that cannot work is an error from `Panel.Err`. Tested on SQLite, PostgreSQL,
+  MySQL and MariaDB.
+- **Admin CSV export (#172)**: `POST /export/<resource>?<the list's
+  query>` downloads every row the list's filters and search keep, from an
+  Export CSV button shown to whoever may export. It needs `ActionList` and
+  the new `ActionExport`, which `DefaultPermissions` does not map (so
+  `RoleAuthorizer` refuses it until it is), is a POST behind the
+  application's CSRF middleware and the panel's cross-origin protection, and
+  is audited as `export` with `{"query", "rows", "columns"}`. The columns
+  are `Resource.ExportColumns` (every shown column when empty) that the
+  person may read, the rows those they may `ActionView`, and a belongs-to
+  gets a label column only where its labels may be read. Values are raw:
+  RFC 3339 UTC times, `true`/`false`, NULL empty, numbers as digits, and
+  `Field.Format` unused, so money is in minor units. Text and headings that
+  start with `=`, `+`, `-`, `@`, a tab or a carriage return get a `'` first
+  (`=1+1@example.com` is a valid address). UTF-8 with a BOM, translated
+  headings, `attachment; filename="<resource>-<yyyymmdd>.csv"`, `no-store`
+  and `nosniff`. More rows than `Resource.ExportLimit` (default 10 000, at
+  most 100 000) is a 422 with the count, never a file cut short. It reads 500
+  rows at a time by key, up to the largest key when it began (rows a busy
+  table gets meanwhile are not in it), so the file is in key order (rowid
+  order for a time key on SQLite, whose driver binds a time back as other
+  text than the row holds; a view or a table `WITHOUT ROWID` keyed by a time
+  there is a 500 page), stops when the browser goes away, and breaks the
+  connection off if the database fails or anything panics after the file
+  began, or a page does not get past the last one. The largest key and the
+  first page are read before the file begins, so a failure there is a 500
+  page, not a failed download. A
+  panel runs two at once (a third is 429), and a download paused past
+  `ExportWriteTimeout` (2 minutes) a page is ended, freeing its slot. The 422
+  and the 429 are panel pages with a link back to the list. Row-level
+  `ActionView` hides rows and is not a boundary for counts: the list's total
+  and the 422's count include rows the person may not view (see docs/admin.md,
+  Field permissions).
+- **Shop starter filters and exports (#172)**: orders filter by status,
+  the day they were placed, total in minor units, customer and email;
+  products by published and VAT category; variants by their list's columns;
+  customers by the day they were created. The warehouse's order filters are
+  status, day and total: the email and the customer are not its to read, and
+  a hand-made filter on either is ignored. Only the admins export (orders,
+  products, variants, customers), in minor units, an order's customer with
+  its address beside it; support and the warehouse get no button and a 403.
 
 ### Changed
 
+- **Breaking: the admin's bulk form posts to `POST {mount}/bulk/{resource}`
+  (#172)**, not `/r/{resource}/bulk`, where `bulk` is also a record's key: a
+  record keyed `bulk` could not be saved from its form. The panel's own form
+  moves with it; a script that posts bulk actions by hand changes its URL.
+  A form still posted to the old URL (`ids` or `action` and none of the
+  resource's fields) is a 400, not an update of the record keyed `bulk`.
+  The export is `POST {mount}/export/{resource}` for the same reason.
+- **Admin list filters are the resource's filters (#172)**: `?f_<column>=`
+  used to filter by any column the person could read, by equality for
+  numbers, booleans, times and selects. It now takes the filters in
+  `Resource.Filters`, which default to the list's columns, so a filter on a
+  column the list does not show needs a `Filters` entry. `?f_<number>=10` is
+  still that number (a range from 10 to 10), `?f_<time>=<day>` is now the
+  whole of that day rather than its midnight, and on SQLite a time is bound
+  as UTC text rather than as the text typed. The filter form draws an input
+  per kind instead of a text box per column.
 - **Breaking: `admin.BulkAction` is checked with `RunAction(Name)`, not
   `ActionUpdate` (#172)**: whoever could edit a record could run every bulk
   action on it. Under `RoleAuthorizer`, and a policy that returns false for
@@ -344,6 +425,29 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Fixed
 
+- **`logging.RecoveryMiddleware` broke off nothing (#172)**: it recovered a
+  handler's `panic(http.ErrAbortHandler)` and wrote a 500 into a body that
+  had begun, so an admin export the database failed in the middle of ended
+  cleanly through every app's router, and the browser kept the first rows as
+  the whole file. It now passes `http.ErrAbortHandler` on without logging it
+  as a panic, as chi's `Recoverer` does, and a panic after the response has
+  begun (a status, a byte, a flush or a hijack) is logged with its stack and
+  breaks the connection off instead of writing a 500 into it.
+  `api.ErrorHandler` passes `http.ErrAbortHandler` on too.
+- **`g.routes()` no longer installs chi's `middleware.Recoverer` (#172)**: it
+  sat inside `logging.RecoveryMiddleware`, caught every panic first, wrote a
+  500 and returned, so a late panic in a download or an event stream still
+  ended cleanly on HTTP/1.1 and HTTP/2. `logging.RecoveryMiddleware` is now
+  the only recoverer, installed with or without a logger (the default one
+  then). A panic is logged as JSON with its `stack` field, where chi's
+  printed a coloured stack to stderr in development; nothing else changes.
+  An app that mounts its own routes on `g.HTTP.Router` and wants chi's
+  output adds `middleware.Recoverer` there itself.
+- **Admin: a form refused with 422 went out without its headers (#172)**: the
+  status was written before the panel's `X-Frame-Options`, `Referrer-Policy`
+  and `Content-Type`, which were then dropped. A list query the database
+  refuses (an integer past an `INT` on PostgreSQL) is a plain 500, no
+  longer the driver's error on the page.
 - **Admin: a record is its key as the database holds it (#172)**: a
   database finds a row under other spellings of its key (`02`, ` 2`, `+2`,
   and `2abc` on MySQL), and the panel used the URL's spelling after finding

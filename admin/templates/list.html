@@ -5,13 +5,23 @@
   <h2>{{.Plural .Resource}}</h2>
   <span class="count">{{.N "admin.records" .Total "count" .Total}}</span>
   <span class="spacer"></span>
+  {{if .CanExport}}<form method="POST" action="{{.ExportURL}}" class="inline">
+{{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
+    <button class="btn" type="submit">{{.T "admin.export"}}</button>
+  </form>{{end}}
   {{if .CanWrite}}<a class="btn btn-primary" href="{{.BaseURL}}/new">{{.T "admin.new"}}</a>{{end}}
 </div>
 
 {{with .Notice}}<div class="note{{if not $.NoticeFailed}} done{{end}}" role="status">{{.}}</div>{{end}}
+{{with .FilterNotice}}<div class="note filter-ignored" role="status">{{.}}</div>{{end}}
 
 <div class="card">
   <form method="GET" action="{{.BaseURL}}">
+    {{/* The sort survives a new search or filter; the page does not, since
+         the rows it counted are not the rows there are now. */}}
+    <input type="hidden" name="sort" value="{{.Params.Sort}}">
+    <input type="hidden" name="dir" value="{{.SortDir}}">
+    {{if .Params.PerPageAsked}}<input type="hidden" name="per_page" value="{{.Params.PerPage}}">{{end}}
     <div class="filters">
       {{if .Search}}
       <div class="grow-2">
@@ -22,29 +32,73 @@
       <div><button class="btn btn-primary" type="submit">{{.T "admin.search"}}</button></div>
       {{if or .Params.Search .Params.Filters}}<div><a class="btn" href="{{$.BaseURL}}">{{.T "admin.clear"}}</a></div>{{end}}
       <span class="spacer"></span>
-      <div><a class="btn" href="#column-filters" data-opens="column-filters">{{.T "admin.filter_by_column"}}</a></div>
+      {{if .FilterInputs}}<div><a class="btn" href="#column-filters" data-opens="column-filters">{{.T "admin.filter_by_column"}}</a></div>{{end}}
     </div>
 
-    <!-- Per-column filters are folded away: on a wide table they are a wall of
+    {{if .Chips}}
+    <div class="chips">
+      {{range .Chips}}<span class="chip">{{.Text}} <a href="{{.RemoveURL}}" aria-label="{{$.T "admin.remove_filter"}}">×</a></span>{{end}}
+    </div>
+    {{end}}
+
+    {{if .FilterInputs}}
+    <!-- The filters are folded away: on a wide table they are a wall of
          inputs above the data somebody came to look at. Open when one is set. -->
     <details id="column-filters" class="card-details" {{if .Params.Filters}}open{{end}}>
       <summary>{{.T "admin.column_filters"}}</summary>
       <div class="filters">
-        {{range .Fields}}
-          {{if not .PrimaryKey}}
+        {{range .FilterInputs}}
+          {{if eq .Kind "contains"}}
           <div class="grow-1">
-            <label for="f_{{.Name}}">{{$.Label $.Resource .}}</label>
-            <input id="f_{{.Name}}" type="text" name="f_{{.Name}}" value="{{filterValue $ .Name}}">
+            <label for="{{.Name}}">{{.Label}}</label>
+            <input id="{{.Name}}" type="text" name="{{.Name}}" value="{{.Value}}">
+          </div>
+          {{else if eq .Kind "bool"}}
+          <div class="grow-1">
+            <label for="{{.Name}}">{{.Label}}</label>
+            <select id="{{.Name}}" name="{{.Name}}">
+              <option value="">{{$.T "admin.any"}}</option>
+              <option value="1"{{if eq .Value "1"}} selected{{end}}>{{$.T "admin.yes"}}</option>
+              <option value="0"{{if eq .Value "0"}} selected{{end}}>{{$.T "admin.no"}}</option>
+            </select>
+          </div>
+          {{else if eq .Kind "relation"}}
+          <div class="grow-1">
+            <label for="{{.Name}}">{{.Label}}</label>
+            {{if .Options}}
+            <select id="{{.Name}}" name="{{.Name}}">
+              <option value="">{{$.T "admin.any"}}</option>
+              {{range .Options}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+            </select>
+            {{else}}
+            <input id="{{.Name}}" type="text" name="{{.Name}}" value="{{.Value}}">
+            {{end}}
+          </div>
+          {{else if eq .Kind "choice"}}
+          <fieldset class="grow-1 choices">
+            <legend>{{.Label}}</legend>
+            {{$name := .Name}}
+            {{range .Choices}}<label class="choice"><input type="checkbox" name="{{$name}}" value="{{.Value}}"{{if .Checked}} checked{{end}}> {{.Label}}</label>{{end}}
+          </fieldset>
+          {{else if eq .Kind "range"}}
+          <div class="grow-1">
+            <label for="{{.Name}}.from">{{.Label}}: {{$.T "admin.from"}}</label>
+            <input id="{{.Name}}.from" type="{{.FromType}}"{{with .FromStep}} step="{{.}}"{{end}} name="{{.Name}}.from" value="{{.From}}">
+          </div>
+          <div class="grow-1">
+            <label for="{{.Name}}.to">{{.Label}}: {{$.T "admin.to"}}</label>
+            <input id="{{.Name}}.to" type="{{.ToType}}"{{with .ToStep}} step="{{.}}"{{end}} name="{{.Name}}.to" value="{{.To}}">
           </div>
           {{end}}
         {{end}}
         <div><button class="btn" type="submit">{{.T "admin.apply"}}</button></div>
       </div>
     </details>
+    {{end}}
   </form>
 
   {{if .Rows}}
-  <form method="POST" action="{{.BaseURL}}/bulk" id="bulk">
+  <form method="POST" action="{{.BulkURL}}" id="bulk">
 {{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
     <div class="scroll">
       <table>

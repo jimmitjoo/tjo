@@ -32,6 +32,15 @@ const (
 	// process's memory, and RoleAuthorizer refuses actions its map does not
 	// mention, so granting it has to be a decision somebody wrote down.
 	ActionProfile Action = "profile"
+
+	// ActionExport is downloading a resource's list as CSV: every row the
+	// filters keep, at once, into a file the panel never sees again. Asked
+	// with ActionList, which it needs too.
+	//
+	// Not in DefaultPermissions either, so RoleAuthorizer refuses it until
+	// it is mapped. An AuthorizerFunc that refuses some actions and allows
+	// the rest grants it, so refuse it there by name too.
+	ActionExport Action = "export"
 )
 
 // The two ways to refuse, and the difference between them is what a visitor
@@ -224,6 +233,9 @@ func PolicyAuthorizer(gate *authz.Gate, resolve func(ctx Context) (authz.Actor, 
 //
 //	permissions := admin.DefaultPermissions()
 //	permissions[admin.ActionProfile] = auth.PermManageOrg
+//
+// Nor is ActionExport: reading a table a screen at a time is not taking
+// all of it away in a file.
 func DefaultPermissions() map[Action]auth.Permission {
 	return map[Action]auth.Permission{
 		ActionList:   auth.PermRead,

@@ -3,6 +3,7 @@ package logging
 import (
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-chi/chi/v5/middleware"
@@ -88,31 +89,52 @@ func StructuredLoggingMiddleware(logger *Logger) func(next http.Handler) http.Ha
 	}
 }
 
-// RecoveryMiddleware creates structured logging recovery middleware
+// RecoveryMiddleware recovers a handler's panic, logs it with its stack
+// and answers 500. It is the only recoverer g.routes() installs.
+//
+// Two panics are not answered with a 500. http.ErrAbortHandler is a
+// handler asking the server to break the connection off (an export the
+// database failed in the middle of, say): it is passed on, as chi's
+// Recoverer does, and not logged as a panic. And a panic after the handler
+// has begun its response (a status, a byte, a flush or a hijack) is logged,
+// then the connection is broken off the same way: a 500 written into a
+// body that has begun would end it cleanly, and the client would keep half
+// a file, or a stream, as if it were whole.
 func RecoveryMiddleware(logger *Logger) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sw := &startedWriter{ResponseWriter: w}
 			defer func() {
-				if rvr := recover(); rvr != nil {
-					// Log panic with request context, fallback to provided logger if context doesn't have one
-					contextLogger := FromContext(r.Context())
-					if contextLogger == GetDefaultLogger() && logger != nil {
-						contextLogger = logger
-					}
-					
-					contextLogger.Error("Panic recovered", map[string]interface{}{
-						"panic":      fmt.Sprintf("%v", rvr),
-						"method":     r.Method,
-						"path":       r.URL.Path,
-						"user_agent": r.UserAgent(),
-						"remote_ip":  r.RemoteAddr,
-					})
-					
-					http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				rvr := recover()
+				if rvr == nil {
+					return
 				}
+				if rvr == http.ErrAbortHandler {
+					panic(rvr)
+				}
+
+				// Log panic with request context, fallback to provided logger if context doesn't have one
+				contextLogger := FromContext(r.Context())
+				if contextLogger == GetDefaultLogger() && logger != nil {
+					contextLogger = logger
+				}
+
+				contextLogger.Error("Panic recovered", map[string]interface{}{
+					"panic":      fmt.Sprintf("%v", rvr),
+					"stack":      string(debug.Stack()),
+					"method":     r.Method,
+					"path":       r.URL.Path,
+					"user_agent": r.UserAgent(),
+					"remote_ip":  r.RemoteAddr,
+				})
+
+				if sw.started {
+					panic(http.ErrAbortHandler)
+				}
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			}()
-			
-			next.ServeHTTP(w, r)
+
+			next.ServeHTTP(sw, r)
 		})
 	}
 }

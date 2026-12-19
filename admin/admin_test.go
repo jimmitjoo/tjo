@@ -508,7 +508,7 @@ func TestBulkDeleteChecksEveryRecord(t *testing.T) {
 
 		h := testPanel(db, driver, rules).Handler("/admin")
 
-		out := post(t, h, "/r/articles/bulk", url.Values{"action": {"delete"}, "ids": {"1", "2"}})
+		out := post(t, h, "/bulk/articles", url.Values{"action": {"delete"}, "ids": {"1", "2"}})
 		if out.Code != http.StatusForbidden {
 			t.Fatalf("bulk delete including a refused record: %d, want 403", out.Code)
 		}
@@ -520,7 +520,7 @@ func TestBulkDeleteChecksEveryRecord(t *testing.T) {
 		}
 
 		// The permitted subset works.
-		ok := post(t, h, "/r/articles/bulk", url.Values{"action": {"delete"}, "ids": {"1", "3"}})
+		ok := post(t, h, "/bulk/articles", url.Values{"action": {"delete"}, "ids": {"1", "3"}})
 		if ok.Code != http.StatusSeeOther {
 			t.Fatalf("permitted bulk delete: %d", ok.Code)
 		}

@@ -546,7 +546,7 @@ with the lists empty, nobody gets in, and an id in two lists stops the app.
 
 | Role | List | May |
 |---|---|---|
-| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish and unpublish products (one or the selected ones), refund, rebuild the search index. |
+| admin | `SHOP_ADMIN_USER_IDS` | Everything below, create and edit products and variants, publish and unpublish products (one or the selected ones), refund, rebuild the search index, and export every list as CSV. |
 | support | `SHOP_SUPPORT_USER_IDS` | Read products, variants and orders with the customer's email; read customers and write their notes; cancel orders and send receipts. |
 | warehouse | `SHOP_WAREHOUSE_USER_IDS` | Read products, variants and orders without the customer's email, and no customers; mark orders sent (one or the selected ones), keep the stock, switch a variant on or off (`active`) and nothing else on it, and deactivate the selected variants. |
 
@@ -561,6 +561,26 @@ to every role not named for it:
 | orders | Send receipt | `run:receipt` | admin, support |
 | products | Publish, Unpublish (bulk) | `run:publish`, `run:unpublish` | admin |
 | variants | Deactivate (bulk) | `run:deactivate` | admin, warehouse |
+
+Each list has filters, and the admins an Export CSV button (`export`, the
+admins' alone: a file of every order and its address is not something support
+or the warehouse needs). What each role may filter by:
+
+| List | Filters | admin, support | warehouse |
+|---|---|---|---|
+| orders | status, placed (a day or a range of days), total in minor units, customer, email | all of them | status, placed, total |
+| products | published, VAT category | both | both |
+| variants | SKU, name, product, price in minor units, active (one per list column) | all of them | all of them |
+| customers | created (a day or a range) | created | none: no customers at all |
+
+The warehouse's email and customer filters are not there, and a hand-made
+`?f_email=` or `?f_customer_id=` is ignored: the same orders, the same count.
+The days are UTC (`Location` in `backoffice.New`). An export is the list's
+filters and search, in key order, with amounts in minor units (`12500`, not
+`125,00 kr`) and times in UTC; an order export has a `Customer label` column
+with the customer's address beside its id, and none of the order's secrets.
+It is refused past 10 000 rows (narrow the filters), and audited as `export`
+(see [CSV export](admin.md#csv-export)).
 
 Publishing or unpublishing the selected products rebuilds the search index
 once for all of them. If the rebuild fails the products are still changed,

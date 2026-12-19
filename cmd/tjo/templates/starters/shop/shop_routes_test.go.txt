@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"fmt"
 	"image"
 	"image/color"
@@ -1171,6 +1172,11 @@ func TestEveryAdminScreenPassesTheCSPScanForEveryRole(t *testing.T) {
 			"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer),
 			fmt.Sprintf("/admin/r/variants/new?product_id=%d&return=products%%2F%d", f.mug, f.mug),
 			"/admin/p/stock", "/admin/p/search",
+			// Filtered, with a value ignored: the filter form, the filters
+			// applied and the notice.
+			"/admin/r/orders?f_status=paid&f_created_at.from=2026-12-01&f_total_minor.to=abc&f_email=zed",
+			"/admin/r/products?f_published=1&f_vat_category=food",
+			"/admin/r/customers?f_created_at.to=2030-01-01",
 		} {
 			res := app.Get(path)
 			if res.Code != http.StatusOK && res.Code != http.StatusForbidden {
@@ -1257,11 +1263,11 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 			{fmt.Sprintf("/admin/r/products/%d/delete", f.mug), url.Values{}},
 			{fmt.Sprintf("/admin/r/variants/%d/delete", f.mugBlue), url.Values{}},
 			{fmt.Sprintf("/admin/r/orders/%d/delete", order), url.Values{}},
-			{"/admin/r/products/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mug, 10)}}},
-			{"/admin/r/variants/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}},
-			{"/admin/r/orders/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(order, 10)}}},
+			{"/admin/bulk/products", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mug, 10)}}},
+			{"/admin/bulk/variants", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(f.mugBlue, 10)}}},
+			{"/admin/bulk/orders", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(order, 10)}}},
 			{fmt.Sprintf("/admin/r/customers/%d/delete", customer), url.Values{}},
-			{"/admin/r/customers/bulk", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(customer, 10)}}},
+			{"/admin/bulk/customers", url.Values{"action": {"delete"}, "ids": {strconv.FormatInt(customer, 10)}}},
 		} {
 			if res := app.Post(del.path, del.form); res.Code == http.StatusSeeOther {
 				t.Errorf("%s: POST %s = 303", who, del.path)
@@ -1323,11 +1329,11 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 		who, path, action string
 		id                int64
 	}{
-		{"support", "/admin/r/orders/bulk", "fulfil", second},
-		{"customer", "/admin/r/orders/bulk", "fulfil", second},
-		{"support", "/admin/r/products/bulk", "unpublish", f.mug},
-		{"warehouse", "/admin/r/products/bulk", "unpublish", f.mug},
-		{"support", "/admin/r/variants/bulk", "deactivate", f.mugBlue},
+		{"support", "/admin/bulk/orders", "fulfil", second},
+		{"customer", "/admin/bulk/orders", "fulfil", second},
+		{"support", "/admin/bulk/products", "unpublish", f.mug},
+		{"warehouse", "/admin/bulk/products", "unpublish", f.mug},
+		{"support", "/admin/bulk/variants", "deactivate", f.mugBlue},
 	} {
 		login(t, app, roles[c.who])
 		if res := app.Post(c.path, url.Values{"action": {c.action}, "ids": {strconv.FormatInt(c.id, 10)}}); res.Code != http.StatusForbidden {
@@ -1342,5 +1348,209 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 	a.Shop.DB.QueryRow("SELECT active FROM product_variants WHERE id = ?", f.mugBlue).Scan(&active)
 	if !published || !active {
 		t.Errorf("a refused bulk changed the catalogue: published %v, active %v", published, active)
+	}
+}
+
+// addPlacedOrder is addOrder with its status and when it was placed.
+func addPlacedOrder(t *testing.T, s *shop.Shop, pid, email string, total int64, status shop.OrderStatus, placed time.Time) int64 {
+	t.Helper()
+	id := addOrder(t, s, pid, email, total)
+	if _, err := s.Table("orders").Where("id", "=", id).Update(context.Background(), map[string]any{
+		"status": string(status), "created_at": placed.UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// fourOrders are four orders a day apart around 2026-12-19, the first two
+// zed@kund.example's, the third with an address a spreadsheet would run.
+func fourOrders(t *testing.T, s *shop.Shop) (customer int64) {
+	t.Helper()
+	one := addPlacedOrder(t, s, "order-one", "zed@kund.example", 10000, shop.OrderPaid, time.Date(2026, 12, 18, 23, 59, 59, 0, time.UTC))
+	two := addPlacedOrder(t, s, "order-two", "zed@kund.example", 25000, shop.OrderFulfilled, time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC))
+	addPlacedOrder(t, s, "order-three", "=1+1@example.com", 500, shop.OrderPending, time.Date(2026, 12, 19, 23, 59, 59, 0, time.UTC))
+	addPlacedOrder(t, s, "order-four", "bo@kund.example", 99999, shop.OrderPaid, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
+	return addCustomer(t, s, "zed@kund.example", one, two)
+}
+
+// listedOrders are the orders a list page shows, by public id.
+func listedOrders(body string) string {
+	var out []string
+	for _, pid := range []string{"order-one", "order-two", "order-three", "order-four"} {
+		if strings.Contains(body, ">"+pid+"<") {
+			out = append(out, strings.TrimPrefix(pid, "order-"))
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// The orders list filters by status, the day it was placed (to is the
+// whole day), the total in minor units, the customer and the address, for
+// the admins and support. The warehouse filters by status, day and total:
+// an email or customer filter is ignored for it, the same rows and count
+// as none, and it is offered neither.
+func TestTheOrderFiltersWorkForEachRole(t *testing.T) {
+	app, a := newShopApp(t)
+	customer := fourOrders(t, a.Shop)
+	cid := strconv.FormatInt(customer, 10)
+
+	everyone := map[string]string{
+		"f_status=paid":                    "one,four",
+		"f_status=paid&f_status=fulfilled": "one,two,four",
+		"f_status=nosuch":                  "one,two,three,four",
+		"f_created_at=2026-12-19":          "two,three",
+		"f_created_at.from=2026-12-19&f_created_at.to=2026-12-19": "two,three",
+		"f_created_at.to=2026-12-18":                              "one",
+		"f_total_minor.from=10000&f_total_minor.to=25000":         "one,two",
+		"f_status=paid&f_total_minor.from=50000":                  "four",
+	}
+	for _, who := range []int{testAdminID, testSupportID, testWarehouseID} {
+		login(t, app, who)
+		cases := map[string]string{}
+		for q, want := range everyone {
+			cases[q] = want
+		}
+		if who == testWarehouseID {
+			cases["f_email=zed"] = "one,two,three,four"
+			cases["f_customer_id="+cid] = "one,two,three,four"
+			cases["f_email=zed&f_status=paid"] = "one,four"
+		} else {
+			cases["f_email=zed"] = "one,two"
+			cases["f_customer_id="+cid] = "one,two"
+			cases["f_email=zed&f_status=paid"] = "one"
+		}
+		for q, want := range cases {
+			res := app.Get("/admin/r/orders?" + q)
+			if res.Code != http.StatusOK {
+				t.Errorf("user %d: ?%s = %d", who, q, res.Code)
+				continue
+			}
+			if got := listedOrders(res.Body.String()); got != want {
+				t.Errorf("user %d: ?%s lists %s, want %s", who, q, got, want)
+			}
+		}
+		body := app.Get("/admin/r/orders").Body.String()
+		offered := strings.Contains(body, `name="f_email"`) || strings.Contains(body, `name="f_customer_id"`)
+		if who == testWarehouseID && offered {
+			t.Error("warehouse: the orders list offers a filter on the email or the customer")
+		}
+		if who != testWarehouseID && !offered {
+			t.Errorf("user %d: the orders list offers no email or customer filter", who)
+		}
+		if who == testWarehouseID {
+			for _, q := range []string{"f_email=zed", "f_customer_id=" + cid} {
+				filtered := app.Get("/admin/r/orders?" + q).Body.String()
+				if !strings.Contains(filtered, ">4 records<") || strings.Contains(filtered, `class="chip"`) || strings.Contains(filtered, "filter-ignored") {
+					t.Errorf("warehouse: ?%s is acknowledged, or changes the count", q)
+				}
+			}
+		}
+	}
+
+	// Products by published and VAT category, customers by the day they
+	// were created.
+	login(t, app, testAdminID)
+	addFixture(t, a.Shop)
+	if body := app.Get("/admin/r/products?f_published=0").Body.String(); !strings.Contains(body, ">Product hidden<") || strings.Contains(body, ">Product mug<") {
+		t.Error("the products list does not filter by published")
+	}
+	if body := app.Get("/admin/r/products?f_vat_category=food").Body.String(); strings.Contains(body, ">Product mug<") {
+		t.Error("the products list does not filter by VAT category")
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	if body := app.Get("/admin/r/customers?f_created_at=" + today).Body.String(); !strings.Contains(body, ">zed@kund.example<") {
+		t.Error("the customers list does not find today's customer")
+	}
+	if body := app.Get("/admin/r/customers?f_created_at.to=2000-01-01").Body.String(); strings.Contains(body, ">zed@kund.example<") {
+		t.Error("the customers list does not filter by the day")
+	}
+}
+
+// Only an admin exports: the Export button is on each list for the admins
+// alone, and the POST is a CSV for them and 403 for support and the
+// warehouse, for every resource.
+func TestOnlyAnAdminExportsAndSeesTheButton(t *testing.T) {
+	app, a := newShopApp(t)
+	addFixture(t, a.Shop)
+	fourOrders(t, a.Shop)
+
+	for _, who := range []int{testAdminID, testSupportID, testWarehouseID} {
+		login(t, app, who)
+		for _, resource := range []string{"products", "variants", "orders", "customers"} {
+			list := app.Get("/admin/r/" + resource).Body.String()
+			button := strings.Contains(list, `action="/admin/export/`+resource)
+			res := app.Post("/admin/export/"+resource, nil)
+			if who == testAdminID {
+				if !button {
+					t.Errorf("admin: the %s list has no export button", resource)
+				}
+				if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "text/csv; charset=utf-8" || res.Header().Get("Cache-Control") != "no-store" {
+					t.Errorf("admin: export %s = %d %q", resource, res.Code, res.Header().Get("Content-Type"))
+				}
+				continue
+			}
+			if button {
+				t.Errorf("user %d: the %s list has an export button", who, resource)
+			}
+			if res.Code != http.StatusForbidden || strings.Contains(res.Body.String(), "kund.example") {
+				t.Errorf("user %d: export %s = %d, want 403", who, resource, res.Code)
+			}
+		}
+	}
+}
+
+// An order export is the orders as the database holds them: totals in
+// minor units (not "125,00 kr"), the customer's address in a label column
+// beside its key, an address that starts like a formula neutralised with a
+// ', and none of the order's secrets.
+func TestAnOrderExportNeutralisesEmailsAndKeepsMinorUnits(t *testing.T) {
+	app, a := newShopApp(t)
+	fourOrders(t, a.Shop)
+	login(t, app, testAdminID)
+
+	res := app.Post("/admin/export/orders?f_created_at=2026-12-19", nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("export = %d", res.Code)
+	}
+	body := strings.TrimPrefix(res.Body.String(), "\uFEFF")
+	if strings.Contains(body, "SECRET") || strings.Contains(body, " kr") {
+		t.Error("the export carries a secret or a formatted amount")
+	}
+	records, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := map[string]int{}
+	for i, h := range records[0] {
+		col[h] = i
+	}
+	for _, h := range []string{"Public ID", "Email", "Customer", "Customer label", "Total", "Created At"} {
+		if _, ok := col[h]; !ok {
+			t.Fatalf("no %q column in %v", h, records[0])
+		}
+	}
+	if len(records) != 3 {
+		t.Fatalf("%d orders exported, want order-two and order-three", len(records)-1)
+	}
+	rows := map[string][]string{}
+	for _, r := range records[1:] {
+		rows[r[col["Public ID"]]] = r
+	}
+	two, three := rows["order-two"], rows["order-three"]
+	if two == nil || three == nil {
+		t.Fatalf("exported %v", records[1:])
+	}
+	if three[col["Email"]] != "'=1+1@example.com" {
+		t.Errorf("the address %q is not neutralised", three[col["Email"]])
+	}
+	if two[col["Total"]] != "25000" || three[col["Total"]] != "500" {
+		t.Errorf("totals %q and %q, want minor units", two[col["Total"]], three[col["Total"]])
+	}
+	if two[col["Customer label"]] != "zed@kund.example" || three[col["Customer label"]] != "" {
+		t.Errorf("customer labels %q and %q", two[col["Customer label"]], three[col["Customer label"]])
+	}
+	if two[col["Created At"]] != "2026-12-19T00:00:00Z" {
+		t.Errorf("created at %q, want RFC 3339 in UTC", two[col["Created At"]])
 	}
 }

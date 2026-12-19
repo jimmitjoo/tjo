@@ -102,8 +102,9 @@ why this costs nothing to an application that does not need it.
 The panel asks once per request, for every visible column, and uses that one
 answer on every surface that touches a column:
 
-- the list's cells, its sort (`?sort=`), its column filters (`?f_<column>=`),
-  the search box (`?q=`) and the search box's column count;
+- the list's cells, its sort (`?sort=`), its filters (`?f_<column>=`), the
+  search box (`?q=`) and the search box's column count;
+- the CSV export's columns and its filters;
 - the form's inputs, and the fields a POST may carry;
 - a has-many block on the edit screen, and a belongs-to column's labels,
   judged by the *related* resource when one is registered for that table (or
@@ -137,6 +138,18 @@ known. Record-dependent column rules are never asked per row on a list.
 
 **A column is writable only where it is readable.** The form cannot offer a
 column it may not show.
+
+**Row-level `ActionView` hides a row's content; it is not a boundary for
+counts.** A row this person may not view is left out of the list's page and
+of the export, but it is counted: in the list's total, and in the count an
+export over its limit is refused with. Filters on the columns they may read
+narrow that count too, so the count says that such rows exist, and a few
+filtered lists say what is in their readable columns (`?f_total.from=9900
+&f_total.to=9900` counting one record says one such row has that total).
+Column permissions are the confidentiality boundary on a list; a row's
+`ActionView` is not one. A policy that needs rows kept secret refuses
+`ActionList` on the resource for that person, or keeps those rows out of
+the resource's table (a view, or a separate table).
 
 ### Writes are refused, not ignored
 
@@ -223,8 +236,8 @@ passed before, is given `Resource.Row`.
 
 ## Search and filters
 
-The search box matches the searchable columns this person may read; the text
-column filters match one column. Both are
+The search box matches the searchable columns this person may read; a
+contains filter matches one column. Both are
 `database.QueryBuilder.WhereContainsAny`: one group,
 `(LOWER(a) LIKE LOWER(?) ESCAPE '!' OR ...)`, ANDed with the filters. So:
 
@@ -233,26 +246,198 @@ column filters match one column. Both are
 - it is case-insensitive on PostgreSQL, MySQL, MariaDB and SQLite alike, with
   one limit: SQLite's `LOWER` folds ASCII only, so on SQLite `Å` and `å` are
   different letters;
-- `%`, `_` and `!` in what was typed match themselves, not any text;
+- `%`, `_`, `!` and `\` in what was typed match themselves, not any text;
 - on MySQL and MariaDB the column's collation decides the rest, and the
   default ones (`utf8mb4_0900_ai_ci`, `utf8mb4_general_ci`) ignore accents
   too: `a` finds `å`, `o` finds `ö`. PostgreSQL and SQLite do not;
 - a search with no searchable column this person may read matches nothing.
 
-Number, boolean, time, select and belongs-to filters match the value exactly,
-bound as what the column holds: an integer, a plain decimal (digits, a point,
-an exponent), `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`), a time.
-On SQLite a time filter is compared as the text typed, since SQLite keeps a
-time as the text it was written as.
+### Filters
 
-A search or filter value no column can hold (a NUL byte, invalid UTF-8) is
-dropped, and so is a filter value its column cannot be compared with (`abc`
-or `1.5` for an integer, `1_0`, `0x1p2` or `NaN` for a decimal, `maybe` for a
-boolean, `yesterday` for a time), like a filter on a column the resource does
-not have: the list is the unfiltered one. PostgreSQL refuses each of them, and
-a hand-edited URL was a 500. One is left: an integer that fits 64 bits and not
-the column (`3000000000` for an `INT` on PostgreSQL) is still an error there,
-because the panel does not know the column's width.
+`Resource.Filters` lists the list's filters. Left nil, there is one for each
+column of the list (`ListColumns`, or the first `MaxListColumns`) that has a
+kind of filter; an empty, non-nil slice is none. A filter names its column
+and, optionally, its kind, label and choices:
+
+```go
+Filters: []admin.Filter{
+    {Field: "status", Choices: statuses},   // choice, with choices the column has not
+    {Field: "created_at"},                  // range of dates
+    {Field: "total_minor", Label: "Total (minor units)"},
+    {Field: "customer_id"},                 // relation
+},
+```
+
+| Kind | Derived for | URL | Matches |
+|---|---|---|---|
+| `FilterContains` | text, long text, email, URL | `f_email=ada` | contains, in any letter case, as the search does |
+| `FilterChoice` | a column with `choices=` or `Field.Choices` | `f_status=paid&f_status=fulfilled` | one of them, bound as an `IN` list |
+| `FilterRelation` | a `belongsTo` | `f_customer_id=7` | one of the keys, bound as an `IN` list |
+| `FilterBool` | a boolean | `f_published=1` or `0` | true or false, bound as a Go `bool` |
+| `FilterRange` | a number, a decimal, a time | `f_total.from=100&f_total.to=500` | between them, both included |
+
+A contains filter, like the search, takes at most `MaxTextFilterLength`
+(200) characters; a longer one is ignored, with the notice.
+
+The key and file columns get none, unless `Filters` names the key with
+`FilterRange`. A filter that cannot work (a column the resource does not
+show, a column filtered twice, a kind that does not fit the column, a choice
+filter with no choices) is an error from `Panel.Err`.
+
+A range takes `.from`, `.to`, or both; `f_total=100` is from 100 to 100.
+The column name cannot have a `.` in it, so `f_<column>.from` is never a
+column's filter. Its values:
+
+- an integer, or a plain decimal (digits, a point, an exponent), bound as a
+  number;
+- a date, `2026-12-19`, in `Config.Location` (UTC unless it says otherwise).
+  **`to` is the whole of that day:** it is bound as `< the next midnight` in
+  that location, so the day's last second is in and the next midnight is
+  out, with daylight saving taken into account;
+- a time, `2026-12-19T10:30` (what a `datetime-local` input sends), with or
+  without seconds, with a space or a `T`, in `Config.Location`; or RFC 3339
+  with its own offset. Its `to` is the whole of its minute, or its second. A
+  fraction of a second is refused, and so is year 0.
+- the ends of the calendar are no bound: the end of `9999-12-31` (year
+  10000 in UTC), and a `from` of `0001-01-01` east of UTC (year 0 in UTC).
+  Every row is after the first and before the second; a database is never
+  sent either.
+
+Times are bound in UTC: a `time.Time` on PostgreSQL, MySQL and MariaDB, and on
+SQLite the text `2006-01-02 15:04:05`. SQLite keeps a time as text and
+compares text, and that bound sorts correctly against each way a time gets
+there: `CURRENT_TIMESTAMP` (`2006-01-02 15:04:05`) and the Go driver's
+`time.Time` (`2006-01-02 15:04:05.999999999 +0000 UTC`), which is how the
+panel's own form writes one. Both are UTC; **a time an application wrote to
+SQLite in another zone, or with a `T`, compares as its text** and is not found
+by a range, and nor is one stored as Unix seconds. On PostgreSQL a `TIMESTAMP`
+(without time zone) column is compared as the wall-clock time it holds, which
+is UTC when the session's `TimeZone` is.
+
+**A value its filter cannot read is dropped, and the list says so**:
+`admin.filter_ignored` names the filter (never the value). That is `abc` or
+`1.5` for an integer, `1_0`, `0x1p2` or `NaN` for a decimal, `maybe` for a
+boolean, `yesterday` or `2026-13-45` for a date, a choice the filter does not
+offer, a NUL byte or invalid UTF-8, and a choice or relation value past
+`MaxFilterValues` (50). The other filters still apply. An empty value is no
+filter at all. One is left: an integer that fits 64 bits and not the column
+(`3000000000` for an `INT` on PostgreSQL) is still an error there, because the
+panel does not know the column's width.
+
+**A filter on a column the person may not read is ignored exactly like one on
+a column that does not exist**: not drawn, not applied, the same rows and the
+same count, and no notice, so it cannot be used to read the column from which
+rows come back. A relation filter needs `ActionList` on the related resource
+too (as its labels do); without it the filter is not there.
+
+The list shows the filters it applies, each with a link to the list without
+it, and a link that clears them all. The pager, the column headings and the
+export form keep the search and the filters, and the filter form keeps the
+sort. A range's two inputs each have their own value's type: a date beside a
+date and time stays a date input. The links say each filter canonically:
+`f_paid=yes` becomes `f_paid=1`, a key the way the database reads it, a
+range's bounds as numbers and dates.
+
+## CSV export
+
+The list has an **Export CSV** button for whoever may export the resource. It
+posts the list's query (`POST /export/<resource>?<filters, search and sort>`,
+outside `/r/<resource>/`, where `export` would be a record's key)
+and downloads the rows the list's filters and search keep, all of them rather
+than a page:
+
+```go
+admin.Resource{
+    Model: shop.Order{}, Table: "orders",
+    ExportColumns: []string{"id", "public_id", "status", "email", "total_minor", "created_at"},
+    ExportLimit:   50_000,
+}
+```
+
+**Who may export.** `ActionExport` and `ActionList`, both. `ActionExport` is
+not in `DefaultPermissions`, so `RoleAuthorizer` refuses it until the map says
+who may:
+
+```go
+permissions := admin.DefaultPermissions()
+permissions[admin.ActionExport] = auth.PermManageOrg
+```
+
+With `PolicyAuthorizer` it is the ability `"export"`. An `AuthorizerFunc` that
+refuses some actions and allows the rest grants it, like every action it does
+not name: refuse it there by name too. Without it the button is not shown and
+the POST is 403. It is a POST, so the application's CSRF middleware stands in
+front of it (the button's form carries the token), and the panel's
+cross-origin protection refuses it from another site; a link or an image
+cannot start one.
+
+**What is in the file.** The columns are `ExportColumns` (every column the
+panel shows when empty), less those this person may not read, asked once with
+`Record == nil` as on the list. The rows are the ones the filters and search
+keep, less those this person may not `ActionView`, each checked. A belongs-to
+column is followed by a `<label> label` column with the related row's label,
+when this person may read labels there (the related resource's `ActionList`
+and its label column; a row they may not view has an empty label); otherwise
+there is no label column. The heading is translated as the list's is.
+
+The values are the database's, not the screen's:
+
+- times in UTC, RFC 3339 (`2026-12-19T23:59:59Z`);
+- booleans as `true` and `false`, NULL as nothing;
+- numbers as their digits. `Field.Format` is not used: **money stays in minor
+  units**, which a spreadsheet adds up, where `125,00 kr` is text;
+- text as it is, except that a cell (or a heading) starting with `=`, `+`,
+  `-`, `@`, a tab or a carriage return gets a `'` first, so a spreadsheet does
+  not run it as a formula. `=1+1@example.com` is an address
+  `mail.ParseAddress` accepts.
+
+The file starts with a UTF-8 byte order mark (Excel reads UTF-8 without one
+as the system's code page), and is sent as `text/csv; charset=utf-8`,
+`attachment; filename="<resource>-<yyyymmdd>.csv"` (the day in
+`Config.Location`), `Cache-Control: no-store` and
+`X-Content-Type-Options: nosniff`.
+
+**Limits.** More rows than `ExportLimit` (default `DefaultExportLimit`,
+10 000; at most `MaxExportLimit`, 100 000) is a 422 that says how many match:
+the file is never cut short. They are counted before the `ActionView` check,
+as the list counts them, so the count is the list's (see Field permissions:
+it counts rows the person may not view). A panel runs at most
+`MaxConcurrentExports` (2) exports at once; a third is a 429 with
+`Retry-After`. Both are a page of the panel with the reason and a link back
+to the list as it was. Each page of the file has `ExportWriteTimeout` (2
+minutes) to reach the browser: a download that is paused longer than that
+is ended, and its slot is free for the next export.
+
+**How it is read.** 500 rows at a time by the key, `WHERE <filters> AND key >
+<last> AND key <= <largest> ORDER BY key LIMIT 500`, with the connection
+handed back between pages. `<largest>` is the largest key of the rows when the
+export begins: rows a busy table gets while it runs are not in it, so the file
+is the rows that were counted. The file is in key order, whatever the list was
+sorted by: an offset, or a sort on a column that is not unique, repeats and
+skips rows when the table changes between pages, and the key does neither. A
+time key on SQLite is the exception: the driver reads its text as a time and
+binds it back in its own format, which compares as other text than the row
+holds, so such a table is read by its `rowid` instead, and the file is in
+rowid order. A view or a table `WITHOUT ROWID` keyed by a time on SQLite has
+no rowid, and its export is a 500. The largest key and the first page are read
+before the file begins, so a database that fails there is a 500 page. Each
+page is written and flushed before the next is read; a browser that goes away
+stops the export at the next page. A database that fails after the file has
+begun breaks the connection off (`http.ErrAbortHandler`), so the browser
+reports a failed download rather than keeping one that looks whole; the error
+is logged, never sent. So does a panic after the file has begun, whatever
+recoverer the application has; a write deadline that cannot be set; a page
+that does not get past the last one; and more rows read than were counted by
+over a page (rows written below the largest key meanwhile): whatever a driver
+does to a key, the export never repeats a page until the memory runs out. The
+application's router passes the abort on: `logging.RecoveryMiddleware` is its
+only recoverer.
+
+**In the audit trail** every export is an entry: action `export`, the
+resource, no record, and `{"query": ..., "rows": ..., "columns": [...]}`
+with the query as canonical URL parameters, the number of rows sent, and the
+columns' names. It is written when the export ends, also when the browser
+went away, with what was sent by then.
 
 ## Configuring a resource
 
@@ -302,6 +487,10 @@ admin.Resource{
     DefaultDesc: true,
     PerPage:     50,
     ReadOnly:    false,
+
+    // The list's filters (nil: one per list column), and its CSV export.
+    Filters:       []admin.Filter{{Field: "status"}, {Field: "created_at"}},
+    ExportColumns: []string{"id", "title", "status", "created_at"},
 
     HasMany: []admin.HasMany{{
         Title: "Comments", Table: "comments", ForeignKey: "article_id",
@@ -574,7 +763,8 @@ action but not view the record gets the text alone, not the record's screen.
 
 ### Bulk
 
-`POST {mount}/r/{resource}/bulk` with `action=<name>` and the selected `ids`,
+`POST {mount}/bulk/{resource}` (outside `/r/{resource}/`, where `bulk` would
+be a record's key) with `action=<name>` and the selected `ids`,
 read from the body only (at most `MaxPerPage` different ids, refused with 404
 before any is looked up; each record once however often, and however it is
 spelt, it is posted):

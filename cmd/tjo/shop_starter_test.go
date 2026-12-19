@@ -267,6 +267,10 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 		"--- PASS: TestAnOrdersScreenOffersWhatItsStatusAllows",
 		"--- PASS: TestTheShopsRefusalIsSaidInItsWords",
 		"--- PASS: TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst",
+		"--- PASS: TestTheOrderFiltersWorkForEachRole",
+		"--- PASS: TestOnlyAnAdminExportsAndSeesTheButton",
+		"--- PASS: TestAnOrderExportNeutralisesEmailsAndKeepsMinorUnits",
+		"--- PASS: TestTheOrderFiltersAndExportOnEveryDatabase",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is not in the test output", want)
@@ -742,6 +746,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestAnOrdersScreenOffersWhatItsStatusAllows",
 				"--- PASS: TestTheShopsRefusalIsSaidInItsWords",
 				"--- PASS: TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst",
+				"--- PASS: TestTheOrderFiltersAndExportOnEveryDatabase",
 				"--- PASS: TestAPaymentCreatedForAnOrderCancelledMeanwhileIsNotAttached",
 				"--- PASS: TestStripeAnUnansweredCreateIsCancelledAtExpiryWithoutAskingStripe",
 				"--- PASS: TestStripeAFailedRefundLeavesTheOrderRefundable",

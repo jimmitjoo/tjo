@@ -62,6 +62,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jimmitjoo/tjo/database"
 )
@@ -109,6 +110,13 @@ type Config struct {
 	//
 	// Without it the panel relies on its cross-origin protection alone.
 	CSRFToken func(*http.Request) string
+
+	// Location is the time zone a person filters dates in: a date filter
+	// ?f_created_at.to=2026-12-19 is up to the end of that day here, and an
+	// export is named after the day it is here. Nil is UTC. The list's
+	// cells and an export's times are not converted: they are shown as the
+	// database returns them, and exported in UTC.
+	Location *time.Location
 }
 
 // Panel is a mounted admin.
@@ -139,6 +147,20 @@ type Panel struct {
 	// untypedWarned holds the resources whose rows were found unreadable as
 	// their model, so that is logged once rather than once per row.
 	untypedWarned sync.Map
+
+	// location is Config.Location, never nil.
+	location *time.Location
+
+	// exports holds a token per export running: at most
+	// MaxConcurrentExports at once.
+	exports chan struct{}
+
+	// now is the clock an export's file name is dated by.
+	now func() time.Time
+
+	// exportWriteTimeout is how long an export waits for the browser to
+	// take a page: ExportWriteTimeout.
+	exportWriteTimeout time.Duration
 }
 
 // Page is a custom screen: the half of an admin panel that is not CRUD.
@@ -194,18 +216,28 @@ func New(cfg Config) *Panel {
 		audit = NewAudit(cfg.DB, cfg.Driver)
 	}
 
+	location := cfg.Location
+	if location == nil {
+		location = time.UTC
+	}
+
 	return &Panel{
-		db:         cfg.DB,
-		dialect:    database.DialectFor(cfg.Driver),
-		sqlite:     strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
-		authorizer: authorizer,
-		title:      title,
-		actor:      cfg.Actor,
-		audit:      audit,
-		uploads:    cfg.Uploads,
-		csrfToken:  cfg.CSRFToken,
-		byName:     map[string]*Resource{},
-		byPath:     map[string]*Page{},
+		location: location,
+		exports:  make(chan struct{}, MaxConcurrentExports),
+		now:      time.Now,
+
+		exportWriteTimeout: ExportWriteTimeout,
+		db:                 cfg.DB,
+		dialect:            database.DialectFor(cfg.Driver),
+		sqlite:             strings.HasPrefix(strings.ToLower(cfg.Driver), "sqlite"),
+		authorizer:         authorizer,
+		title:              title,
+		actor:              cfg.Actor,
+		audit:              audit,
+		uploads:            cfg.Uploads,
+		csrfToken:          cfg.CSRFToken,
+		byName:             map[string]*Resource{},
+		byPath:             map[string]*Page{},
 	}
 }
 
@@ -308,11 +340,15 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux.HandleFunc("GET /r/{resource}", p.handleList)
 	mux.HandleFunc("GET /r/{resource}/new", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}", p.handleCreate)
-	mux.HandleFunc("POST /r/{resource}/bulk", p.handleBulk)
 	mux.HandleFunc("GET /r/{resource}/{id}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}/{id}", p.handleUpdate)
 	mux.HandleFunc("POST /r/{resource}/{id}/delete", p.handleDelete)
 	mux.HandleFunc("POST /r/{resource}/{id}/run/{action}", p.handleRun)
+	// What acts on a list rather than a record is outside /r/{resource}/,
+	// where its name would be a record's key: a record keyed "bulk" or
+	// "export" is saved by POST /r/{resource}/{id} like any other.
+	mux.HandleFunc("POST /bulk/{resource}", p.handleBulk)
+	mux.HandleFunc("POST /export/{resource}", p.handleExport)
 	mux.HandleFunc("GET /p/{page}", p.handlePage)
 	mux.HandleFunc("POST /p/{page}", p.handlePagePost)
 

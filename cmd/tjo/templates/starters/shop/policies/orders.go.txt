@@ -17,7 +17,8 @@ import (
 // The run: abilities are the order's actions in the panel: the warehouse
 // marks an order sent (one, or the selected ones on the list), support
 // cancels it and sends its receipt, and only an admin refunds, which is
-// money leaving. The admins do all four.
+// money leaving. The admins do all four. Only an admin exports them: a
+// file of every order and its address is not a screen anybody else needs.
 func Orders(ctx context.Context, actor authz.Actor, ability string, _ *shop.Order) bool {
 	if !staff(actor) {
 		return false
@@ -32,7 +33,7 @@ func Orders(ctx context.Context, actor authz.Actor, ability string, _ *shop.Orde
 		return actor.HasRole(shop.RoleAdmin, shop.RoleWarehouse)
 	case "run:cancel", "run:receipt":
 		return actor.HasRole(shop.RoleAdmin, shop.RoleSupport)
-	case "run:refund":
+	case "run:refund", "export":
 		return actor.HasRole(shop.RoleAdmin)
 	default:
 		return false

@@ -141,7 +141,7 @@ func TestAdminActionsPassTjoCSRF(t *testing.T) {
 		return rec.Code
 	}
 
-	row, bulk := "/admin/r/widgets/1/run/polish", "/admin/r/widgets/bulk"
+	row, bulk := "/admin/r/widgets/1/run/polish", "/admin/bulk/widgets"
 	if code := send(row, url.Values{}, ""); code != http.StatusForbidden {
 		t.Errorf("row action without a token: %d, want 403", code)
 	}
@@ -159,5 +159,71 @@ func TestAdminActionsPassTjoCSRF(t *testing.T) {
 	}
 	if len(ran) != 2 {
 		t.Errorf("ran %v, want twice", ran)
+	}
+}
+
+// An export is a POST like any other behind tjo's CSRF middleware: refused
+// without the token, and no file; with the token the list's export form
+// carries, the file (#172).
+func TestAdminExportPassesTjoCSRF(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "admin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO widgets (name) VALUES ('sprocket'), ('cog')`); err != nil {
+		t.Fatal(err)
+	}
+
+	mux, session := csrfApp(t)
+	panel := admin.New(admin.Config{
+		DB: db, Driver: "sqlite", Authorizer: admin.AllowAll,
+		CSRFToken: func(r *http.Request) string { return CSRFToken(session, r) },
+	})
+	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets"})
+	mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/r/widgets?f_name=sprock", nil)
+	req.Host = "example.test"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	form := regexp.MustCompile(`<form method="POST" action="([^"]*/export[^"]*)" class="inline">\s*<input type="hidden" name="csrf_token" value="([^"]+)">`).FindStringSubmatch(body)
+	if rec.Code != http.StatusOK || form == nil {
+		t.Fatalf("GET the list: %d, without an export form carrying the token", rec.Code)
+	}
+	action := strings.ReplaceAll(form[1], "&amp;", "&")
+	cookies := rec.Result().Cookies()
+
+	send := func(token string) *httptest.ResponseRecorder {
+		values := url.Values{}
+		if token != "" {
+			values.Set("csrf_token", token)
+		}
+		req := httptest.NewRequest(http.MethodPost, action, strings.NewReader(values.Encode()))
+		req.Host = "example.test"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if out := send(""); out.Code != http.StatusForbidden || strings.Contains(out.Body.String(), "sprocket") {
+		t.Errorf("export without a token: %d", out.Code)
+	}
+	out := send(form[2])
+	if out.Code != http.StatusOK || out.Header().Get("Content-Type") != "text/csv; charset=utf-8" {
+		t.Fatalf("export with the rendered token: %d %q", out.Code, out.Header().Get("Content-Type"))
+	}
+	if got := out.Body.String(); !strings.Contains(got, "sprocket") || strings.Contains(got, "cog") {
+		t.Errorf("the export is not the filtered list: %q", got)
 	}
 }
