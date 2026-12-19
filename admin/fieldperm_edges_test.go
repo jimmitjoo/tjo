@@ -651,3 +651,63 @@ func TestTheAuditNeverRecordsAKeyTheRowDoesNotHave(t *testing.T) {
 		}
 	})
 }
+
+// The panel's own datetime-local value ("2006-01-02T15:04", what its form
+// writes and readForm reads) is a time filter, not a value dropped as
+// unreadable.
+func TestTheFormsOwnTimeFormatIsAFilter(t *testing.T) {
+	r := &Resource{Model: Article{}, Table: "articles"}
+	cols := columns{read: map[string]bool{"id": true, "published_at": true}}
+	params := parseListParams(r, url.Values{"f_published_at": {"2026-12-19T10:30"}}, cols)
+	if params.Filters["published_at"] != "2026-12-19T10:30" {
+		t.Fatalf("filters = %v: the panel's own time format was dropped", params.Filters)
+	}
+	f, _ := r.Field("published_at")
+	v, ok := r.filterValue(f, "2026-12-19T10:30")
+	if at, isTime := v.(time.Time); !ok || !isTime || !at.Equal(time.Date(2026, 12, 19, 10, 30, 0, 0, time.UTC)) {
+		t.Errorf("filterValue = %v, %v", v, ok)
+	}
+}
+
+// A model that embeds a pointer to itself is walked once, not forever.
+type selfEmbedding struct {
+	ID int `db:"id"`
+	*selfEmbedding
+}
+
+func TestASelfEmbeddingPointerIsWalkedOnce(t *testing.T) {
+	done := make(chan []Field, 1)
+	go func() { done <- (&Resource{Model: selfEmbedding{}, Table: "x"}).Fields() }()
+	select {
+	case fs := <-done:
+		if len(fs) != 1 || fs[0].Name != "id" {
+			t.Errorf("columns = %v, want id", fs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("walking a self-embedding *T does not end")
+	}
+}
+
+// SQLite keeps a time as the text it was written as and compares text, so
+// a time filter there is bound as the text typed: bound as a time.Time it
+// is the driver's own text, which matches no row written as a literal.
+func TestSQLiteComparesATimeFilterAsTheTextTyped(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	type Event struct {
+		ID   int       `db:"id"`
+		Name string    `db:"name"`
+		At   time.Time `db:"at"`
+	}
+	mustExec(t, db, `CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, at DATETIME)`)
+	mustExec(t, db, `INSERT INTO events (name, at) VALUES ('a', '2026-12-19 00:00:00'), ('b', '2026-12-19 10:30:00')`)
+	p := New(Config{DB: db, Driver: "sqlite", Authorizer: AllowAll})
+	p.Register(Resource{Model: Event{}, Table: "events"})
+	h := p.Handler("/admin")
+	if n := rowsOf(get(t, h, "/r/events?f_at="+url.QueryEscape("2026-12-19 10:30:00")).Body.String()); n != 1 {
+		t.Errorf("f_at as stored: %d rows, want 1", n)
+	}
+}

@@ -243,3 +243,28 @@ func TestInsertReturningOnEveryDatabase(t *testing.T) {
 		}
 	})
 }
+
+// A column InsertReturning cannot vouch for is refused before anything is
+// written, on every database: "id, name" and "*" are SQL RETURNING would
+// run, and "id; DROP TABLE" is the reason the check exists.
+func TestInsertReturningRefusesAnUnusableColumnOnEveryDatabase(t *testing.T) {
+	containsDatabases(t, func(t *testing.T, db *sql.DB, dialect Dialect) {
+		ctx := context.Background()
+		count := func() (n int) {
+			db.QueryRow(`SELECT COUNT(*) FROM tjo_qb_contains`).Scan(&n)
+			return n
+		}
+		before := count()
+		for i, column := range []string{"id, name", "*", "(SELECT 1)", "id; DROP TABLE tjo_qb_contains", ""} {
+			var got any
+			err := NewQueryBuilder(db).WithDialect(dialect).Table("tjo_qb_contains").
+				InsertReturning(ctx, column, &got, map[string]any{"id": 100 + i, "name": "x", "note": "x", "kept": 1})
+			if err == nil {
+				t.Errorf("InsertReturning(%q) was accepted: %v", column, got)
+			}
+		}
+		if after := count(); after != before {
+			t.Errorf("rows %d -> %d: a refused InsertReturning wrote", before, after)
+		}
+	})
+}
