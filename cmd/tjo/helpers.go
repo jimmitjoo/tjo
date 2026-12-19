@@ -81,17 +81,17 @@ func getDSN() string {
 		// driver moved with the SQL driver: database/sqlite3 is mattn and drags
 		// cgo back in through the side door, database/sqlite is modernc. Both
 		// spellings are still accepted as a configured DB type.
+		// Keep in step with driver.go's withBusyTimeout (cmd/tjo cannot import
+		// the unexported helper). Leave foreign_keys OFF on migration
+		// connections so SQLite table rebuilds (DROP TABLE + RENAME) do not
+		// cascade-delete child rows; OpenDB enforces foreign_keys(1) for the app.
 		dsn := cfg.Config.Database.DSN(cfg.RootPath)
-		sep := "?"
-		if strings.Contains(dsn, "?") {
-			sep = "&"
-		}
-		if !strings.Contains(dsn, "busy_timeout") && !strings.Contains(dsn, "_timeout=") {
+		if !strings.Contains(dsn, "busy_timeout") {
+			sep := "?"
+			if strings.Contains(dsn, "?") {
+				sep = "&"
+			}
 			dsn += sep + "_pragma=busy_timeout(5000)"
-			sep = "&"
-		}
-		if !strings.Contains(dsn, "foreign_keys") && !strings.Contains(dsn, "_fk=") {
-			dsn += sep + "_pragma=foreign_keys(1)"
 		}
 		return "sqlite://" + dsn
 	}

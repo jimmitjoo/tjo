@@ -93,7 +93,14 @@ func (g *Tjo) Migrate() error {
 	// golang-migrate's sqlite driver only guards a single instance with an
 	// atomic.Bool (#340).
 	if dbType := strings.ToLower(g.Config.Database.Type); dbType == "sqlite" || dbType == "sqlite3" {
-		unlock, err := lockSQLiteMigrate(g.Config.Database.DSN(g.RootPath))
+		onWait := func(lockPath string) {
+			if g.Logging != nil && g.Logging.Logger != nil {
+				g.Logging.Logger.Info("waiting for sqlite migrate lock held by another process", map[string]interface{}{
+					"lock": lockPath,
+				})
+			}
+		}
+		unlock, err := lockSQLiteMigrate(g.Config.Database.DSN(g.RootPath), onWait)
 		if err != nil {
 			source.Close()
 			return err
@@ -121,7 +128,12 @@ func migrateURL(c config.DatabaseConfig, rootPath string) (string, error) {
 	switch strings.ToLower(c.Type) {
 	case "sqlite", "sqlite3":
 		// sqlite, not sqlite3: that migrate driver is the cgo one.
-		return "sqlite://" + withForeignKeys(withBusyTimeout(c.DSN(rootPath))), nil
+		// Leave foreign_keys OFF on the migration connection (SQLite's default):
+		// schema migrations that rebuild a table via CREATE/INSERT/DROP/RENAME
+		// trigger ON DELETE CASCADE on DROP TABLE when foreign_keys=ON, wiping
+		// child tables, and SQLite forbids changing foreign_keys inside a
+		// transaction. OpenDB enforces foreign_keys=ON for the application pool.
+		return "sqlite://" + withBusyTimeout(c.DSN(rootPath)), nil
 
 	case "mysql", "mariadb":
 		return "mysql://" + c.DSN(rootPath), nil

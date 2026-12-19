@@ -10,7 +10,7 @@ import (
 
 var sqliteMigrateLocks sync.Map
 
-func lockSQLiteMigrate(dsn string) (func(), error) {
+func lockSQLiteMigrate(dsn string, _ func(lockPath string)) (func(), error) {
 	path := strings.TrimSpace(dsn)
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {
 		if strings.Contains(path[idx+1:], "mode=memory") {

@@ -3,6 +3,7 @@ package tjo
 import (
 	"database/sql"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -138,8 +139,8 @@ func TestMigrateURL(t *testing.T) {
 		db   config.DatabaseConfig
 		want string
 	}{
-		{"sqlite, relative", config.DatabaseConfig{Type: "sqlite", Name: "app.db"}, "sqlite:///srv/app/data/app.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"},
-		{"sqlite, absolute", config.DatabaseConfig{Type: "sqlite3", Name: "/var/lib/app.db"}, "sqlite:///var/lib/app.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"},
+		{"sqlite, relative", config.DatabaseConfig{Type: "sqlite", Name: "app.db"}, "sqlite:///srv/app/data/app.db?_pragma=busy_timeout(5000)"},
+		{"sqlite, absolute", config.DatabaseConfig{Type: "sqlite3", Name: "/var/lib/app.db"}, "sqlite:///var/lib/app.db?_pragma=busy_timeout(5000)"},
 		{
 			"postgres",
 			config.DatabaseConfig{Type: "pgx", Host: "db", Port: 5432, User: "app", Password: "p@ss/word", Name: "shop", SSLMode: "disable"},
@@ -275,5 +276,108 @@ func TestConcurrentSQLiteMigrateAppliesEachMigrationOnce(t *testing.T) {
 			t.Fatalf("round %d: %d of 4 concurrent Migrate calls failed (first: %v); rows=%d; dirty=%v",
 				round, len(errs), first, rows, dirty)
 		}
+	}
+}
+
+// Regression (#339 review blocker A): SQLite schema changes routinely rebuild
+// a table via CREATE TABLE new / INSERT / DROP TABLE old / RENAME. With
+// foreign_keys=ON on the migration connection, DROP TABLE runs an implicit
+// DELETE that cascades and wipes child tables, and SQLite forbids turning
+// foreign_keys off inside a transaction. Migrations must keep foreign_keys off
+// so child rows survive table rebuilds while OpenDB enforces foreign_keys=ON
+// for the application's pool.
+func TestSQLiteMigrateTableRebuildPreservesChildRows(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rebuild.db")
+	dbCfg := config.DatabaseConfig{Type: "sqlite", Name: p}
+
+	mig1 := fstest.MapFS{
+		"1_init.up.sql": {Data: []byte(`
+			CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);
+			CREATE TABLE tokens (
+				id INTEGER PRIMARY KEY,
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE
+			);
+		`)},
+		"1_init.down.sql": {Data: []byte(`DROP TABLE tokens; DROP TABLE users;`)},
+	}
+	g := &Tjo{
+		Migrations: mig1,
+		RootPath:   t.TempDir(),
+		Config:     &config.Config{Database: dbCfg},
+	}
+	if err := g.Migrate(); err != nil {
+		t.Fatalf("initial Migrate: %v", err)
+	}
+
+	db, err := g.OpenDB("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, email) VALUES (1, 'a@example.com')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO tokens (id, user_id) VALUES (10, 1), (11, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	mig2 := fstest.MapFS{
+		"1_init.up.sql":   mig1["1_init.up.sql"],
+		"1_init.down.sql": mig1["1_init.down.sql"],
+		"2_rebuild_users.up.sql": {Data: []byte(`
+			CREATE TABLE users_new (id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user');
+			INSERT INTO users_new (id, email) SELECT id, email FROM users;
+			DROP TABLE users;
+			ALTER TABLE users_new RENAME TO users;
+		`)},
+		"2_rebuild_users.down.sql": {Data: []byte(`SELECT 1;`)},
+	}
+	g.Migrations = mig2
+	if err := g.Migrate(); err != nil {
+		t.Fatalf("rebuild Migrate: %v", err)
+	}
+
+	var tokens int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tokens`).Scan(&tokens); err != nil {
+		t.Fatal(err)
+	}
+	if tokens != 2 {
+		t.Fatalf("tokens after SQLite table rebuild = %d, want 2 (ON DELETE CASCADE wiped child rows during migration)", tokens)
+	}
+}
+
+// Regression (#340 review blocker B): when a SQLite database is already up to
+// date and lives in a read-only directory (0555), Migrate must still return
+// nil instead of failing to create the .migrate.lock file.
+func TestSQLiteMigrateReadOnlyDirUpToDateReturnsNil(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0555 directory permissions")
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "readonly.db")
+	dbCfg := config.DatabaseConfig{Type: "sqlite", Name: p}
+	migs := fstest.MapFS{
+		"1_init.up.sql":   {Data: []byte(`CREATE TABLE items (id INTEGER PRIMARY KEY);`)},
+		"1_init.down.sql": {Data: []byte(`DROP TABLE items;`)},
+	}
+	g := &Tjo{
+		Migrations: migs,
+		RootPath:   t.TempDir(),
+		Config:     &config.Config{Database: dbCfg},
+	}
+	if err := g.Migrate(); err != nil {
+		t.Fatalf("initial Migrate: %v", err)
+	}
+
+	// Remove any lock file created during setup and make the directory read-only.
+	_ = os.Remove(p + ".migrate.lock")
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	if err := g.Migrate(); err != nil {
+		t.Fatalf("Migrate on up-to-date SQLite DB in 0555 directory: %v, want nil", err)
 	}
 }

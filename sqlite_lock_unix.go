@@ -23,7 +23,7 @@ import (
 // separate processes, and the kernel releases it automatically if the process
 // crashes. The lock file is left in place rather than unlinked so waiters
 // never lock a deleted inode.
-func lockSQLiteMigrate(dsn string) (func(), error) {
+func lockSQLiteMigrate(dsn string, onWait func(lockPath string)) (func(), error) {
 	dbPath, ok := sqliteFilePath(dsn)
 	if !ok {
 		return func() {}, nil
@@ -32,13 +32,26 @@ func lockSQLiteMigrate(dsn string) (func(), error) {
 	lockPath := dbPath + ".migrate.lock"
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		// In a read-only directory (for example a bundled reference DB that is
+		// already up to date), nothing can write there anyway; let golang-migrate
+		// return ErrNoChange or fail if a migration actually needs to write.
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+			return func() {}, nil
+		}
 		return nil, fmt.Errorf("migrate: open sqlite lock %s: %w", lockPath, err)
 	}
 
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
+	fd := int(f.Fd())
+	err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		if onWait != nil {
+			onWait(lockPath)
+		}
+		for {
+			err = syscall.Flock(fd, syscall.LOCK_EX)
+			if !errors.Is(err, syscall.EINTR) {
+				break
+			}
 		}
 	}
 	if err != nil {
@@ -47,7 +60,7 @@ func lockSQLiteMigrate(dsn string) (func(), error) {
 	}
 
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
 }
