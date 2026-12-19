@@ -168,18 +168,24 @@ func (m TeamModel) MemberRole(ctx context.Context, teamID, userID int) (string, 
 	return members[0].Role, nil
 }
 
-// CanManageBilling reports whether userID is the team owner or holds the
-// "owner" or "admin" role on the team.
+// CanManageBilling reports whether userID may change the team's settings and
+// billing: a member holding the "owner" or "admin" role, or the team's owner
+// while still a member. owner_id alone grants nothing, so an owner whose
+// team_members row is gone is refused like anybody else who is not a member.
 func (m TeamModel) CanManageBilling(ctx context.Context, team *Team, userID int) (bool, error) {
 	if team == nil || userID == 0 {
 		return false, nil
-	}
-	if team.OwnerID == userID {
-		return true, nil
 	}
 	role, err := m.MemberRole(ctx, team.ID, userID)
 	if err != nil {
 		return false, err
 	}
-	return role == "owner" || role == "admin", nil
+	switch role {
+	case "":
+		return false, nil
+	case "owner", "admin":
+		return true, nil
+	default:
+		return team.OwnerID == userID, nil
+	}
 }
