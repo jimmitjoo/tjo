@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -24,21 +25,42 @@ import (
 
 func eachSharedCache(t *testing.T, fn func(t *testing.T, c cache.Cache)) {
 	t.Helper()
+	eachSharedCacheIn(t, false, fn)
+}
+
+// eachSharedCacheIn is eachSharedCache, with each backend's run in a synctest
+// bubble when bubble is set: timers, sleeps and the cache's clock then keep the
+// bubble's time, which stands still while a goroutine waits on the database,
+// so a TTL is not used up by a slow round trip on a loaded machine (#292).
+// The miniredis server runs outside the bubble: a goroutine waiting in Accept
+// would keep the bubble's clock from ever moving.
+func eachSharedCacheIn(t *testing.T, bubble bool, fn func(t *testing.T, c cache.Cache)) {
+	t.Helper()
+	run := func(t *testing.T, body func(t *testing.T)) {
+		if bubble {
+			synctest.Test(t, body)
+		} else {
+			body(t)
+		}
+	}
 
 	t.Run("sqlite", func(t *testing.T) {
-		dsn := "file:" + filepath.Join(t.TempDir(), "sched.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
-		db, err := sql.Open("sqlite", dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		db.SetMaxOpenConns(1)
-		t.Cleanup(func() { _ = db.Close() })
+		dir := t.TempDir()
+		run(t, func(t *testing.T) {
+			dsn := "file:" + filepath.Join(dir, "sched.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+			db, err := sql.Open("sqlite", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.SetMaxOpenConns(1)
+			t.Cleanup(func() { _ = db.Close() })
 
-		c := cache.NewSQLCache(db, cache.DialectSQLite, "sched_sqlite:")
-		if err := c.Migrate(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		fn(t, c)
+			c := cache.NewSQLCache(db, cache.DialectSQLite, "sched_sqlite:")
+			if err := c.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			fn(t, c)
+		})
 	})
 
 	t.Run("redis", func(t *testing.T) {
@@ -48,15 +70,17 @@ func eachSharedCache(t *testing.T, fn func(t *testing.T, c cache.Cache)) {
 		}
 		t.Cleanup(mr.Close)
 
-		pool := &redis.Pool{
-			MaxIdle: 10,
-			Dial: func() (redis.Conn, error) {
-				return redis.Dial("tcp", mr.Addr())
-			},
-		}
-		t.Cleanup(func() { _ = pool.Close() })
+		run(t, func(t *testing.T) {
+			pool := &redis.Pool{
+				MaxIdle: 10,
+				Dial: func() (redis.Conn, error) {
+					return redis.Dial("tcp", mr.Addr())
+				},
+			}
+			t.Cleanup(func() { _ = pool.Close() })
 
-		fn(t, &cache.RedisCache{Conn: pool, Prefix: "sched_redis:"})
+			fn(t, &cache.RedisCache{Conn: pool, Prefix: "sched_redis:"})
+		})
 	})
 
 	for _, srv := range []struct {
@@ -72,11 +96,21 @@ func eachSharedCache(t *testing.T, fn func(t *testing.T, c cache.Cache)) {
 			continue
 		}
 		t.Run(srv.name, func(t *testing.T) {
-			c := cache.NewSQLCache(testdb.Open(t, srv.driver, dsn), srv.dialect, "sched_"+srv.name+":")
-			if err := c.Migrate(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			fn(t, c)
+			// Made outside the bubble: what the first connection initialises
+			// for the process (the resolver's state) has to belong to none.
+			own := testdb.Isolate(t, srv.driver, dsn)
+			run(t, func(t *testing.T) {
+				db, err := sql.Open(srv.driver, own)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				c := cache.NewSQLCache(db, srv.dialect, "sched_"+srv.name+":")
+				if err := c.Migrate(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				fn(t, c)
+			})
 		})
 	}
 }
@@ -214,7 +248,7 @@ func TestOnOneInstanceFailsClosedWithoutLocker(t *testing.T) {
 }
 
 func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
-	eachSharedCache(t, func(t *testing.T, shared cache.Cache) {
+	eachSharedCacheIn(t, true, func(t *testing.T, shared cache.Cache) {
 		var (
 			running atomic.Int32
 			peak    atomic.Int32
@@ -255,10 +289,11 @@ func TestWithoutOverlappingPreventsConcurrentRunAndExtendsLock(t *testing.T) {
 		}
 
 		// The task outlives the overlap TTL by half again, so only automatic
-		// lock extension keeps Instance B out until A finishes. The TTL leaves
-		// each extension a round trip of tens of milliseconds to a real
-		// database on a loaded CI runner: at 120ms one slow extend lost the
-		// lock and the test hung.
+		// lock extension keeps Instance B out until A finishes. The TTL is on
+		// the bubble's clock, which does not move while a round trip to the
+		// database is under way: in real time one slow extend on a loaded CI
+		// runner used up the renewal window, at 120ms and again at 600ms
+		// (#292).
 		const ttl = 600 * time.Millisecond
 		sA := New(WithCache(shared), WithOverlapTTL(ttl))
 		sB := New(WithCache(shared), WithOverlapTTL(ttl))

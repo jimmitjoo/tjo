@@ -671,6 +671,7 @@ func (s *Scheduler) execute(ctx context.Context, e *entry, slot time.Time) {
 	var stopSlotExtend func()
 	if e.oneInstance {
 		lockCtx, cancel := context.WithTimeout(ctx, lockOpTimeout)
+		sent := time.Now()
 		slotLock, err := s.locker.Lock(lockCtx, slotLockKey(e.name, slot), s.slotTTL)
 		cancel()
 		if errors.Is(err, cache.ErrLockNotAcquired) {
@@ -683,7 +684,7 @@ func (s *Scheduler) execute(ctx context.Context, e *entry, slot time.Time) {
 		}
 		// Keep the slot lock alive if the task outlives slotTTL, and stop
 		// extending on exit without releasing it.
-		stopSlotExtend = startLockExtender(slotLock, s.slotTTL, e.name, nil)
+		stopSlotExtend = startLockExtender(slotLock, s.slotTTL, sent, e.name, nil)
 		defer stopSlotExtend()
 	}
 
@@ -717,6 +718,7 @@ func (s *Scheduler) execute(ctx context.Context, e *entry, slot time.Time) {
 				ttl = defaultOverlapTTL
 			}
 			lockCtx, cancel := context.WithTimeout(ctx, lockOpTimeout)
+			sent := time.Now()
 			lk, err := s.locker.Lock(lockCtx, overlapLockKey(e.name), ttl)
 			cancel()
 			if errors.Is(err, cache.ErrLockNotAcquired) {
@@ -728,7 +730,7 @@ func (s *Scheduler) execute(ctx context.Context, e *entry, slot time.Time) {
 				return
 			}
 			overlapLock = lk
-			stopExtend = startLockExtender(overlapLock, ttl, e.name, cancelTask)
+			stopExtend = startLockExtender(overlapLock, ttl, sent, e.name, cancelTask)
 			defer func() {
 				stopExtend()
 				relCtx, relCancel := context.WithTimeout(context.Background(), lockOpTimeout)
@@ -865,7 +867,14 @@ func (s *Scheduler) execute(ctx context.Context, e *entry, slot time.Time) {
 // non-nil (for WithoutOverlapping locks), losing the lock or failing to renew
 // it before the safety margin expires cancels the task context with
 // cache.ErrLockNotHeld so the task stops before another instance can take over.
-func startLockExtender(lk *cache.Lock, ttl time.Duration, taskName string, onLost context.CancelCauseFunc) func() {
+//
+// sent is when Lock was called, which is when the store started counting the
+// lock's TTL down. The extender used to date the lock from when Lock returned
+// and wait a full ttl/3 from there, so a Lock answered late (one slow round
+// trip under load) had its first Extend arrive after the real expiry: another
+// instance took the WithoutOverlapping lock and ran the task beside this one,
+// and the safety margin was counted from the wrong moment too (#292).
+func startLockExtender(lk *cache.Lock, ttl time.Duration, sent time.Time, taskName string, onLost context.CancelCauseFunc) func() {
 	every := ttl / 3
 	if every <= 0 {
 		return func() {}
@@ -878,8 +887,8 @@ func startLockExtender(lk *cache.Lock, ttl time.Duration, taskName string, onLos
 	go func() {
 		defer close(done)
 
-		confirmed := time.Now()
-		wait := every
+		confirmed := sent
+		wait := max(0, time.Until(confirmed.Add(every)))
 
 		for {
 			timer := time.NewTimer(wait)
