@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -43,15 +44,53 @@ func errorResult(msg string) *mcp.CallToolResult {
 	}
 }
 
+var availableModules = []string{
+	"sms",
+	"email",
+	"websocket",
+	"otel",
+	"badgercache",
+	"s3filesystem",
+	"miniofilesystem",
+}
+
+var authRoutePatternRe = regexp.MustCompile(`\.(?:Get|Post|Put|Patch|Delete)\("([^"]+)"`)
+
+// authRoutePatterns extracts the ordered, deduplicated route paths installed
+// by `tjo make auth` directly from its embedded route templates so the MCP
+// reply stays in sync with what doAuth writes (#319).
+func authRoutePatterns() []string {
+	templates := []string{
+		"templates/auth.routes.txt",
+		"templates/2fa.routes.txt",
+		"templates/social.routes.txt",
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, tpl := range templates {
+		raw, err := templateFS.ReadFile(tpl)
+		if err != nil {
+			continue
+		}
+		for _, m := range authRoutePatternRe.FindAllStringSubmatch(string(raw), -1) {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				out = append(out, m[1])
+			}
+		}
+	}
+	return out
+}
+
 func getModuleInfo(module string) string {
 	switch module {
 	case "sms":
 		return `SMS Module - Send SMS via Twilio or Vonage
 
-Add to main.go imports:
+Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/sms"
 
-Add to app.New():
+Pass to app.New() in bootstrap.go:
   sms.NewModule()
 
 Environment variables:
@@ -67,10 +106,10 @@ Usage (the module is app.Background.SMS):
 	case "email":
 		return `Email Module - Send emails via SMTP or API providers
 
-Add to main.go imports:
+Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/email"
 
-Add to app.New():
+Pass to app.New() in bootstrap.go:
   email.NewModule()
 
 Environment variables:
@@ -82,21 +121,24 @@ Environment variables:
   MAIL_FROM_ADDRESS=noreply@example.com
   MAIL_FROM_NAME=My App
 
-Usage (the module is app.Background.Mail):
-  err := app.Background.Mail.Send(ctx, tjo.MailMessage{
+Templates (created by tjo make mail / tjo_create_mail):
+  views/mail/<name>.html and views/mail/<name>.txt (with views/mail/layout.html)
+
+Usage (renders views/mail/ and sends through app.Background.Mail):
+  err := app.SendMail(ctx, tjo.MailMessage{
       To:       "user@example.com",
       Subject:  "Welcome!",
       Template: "welcome",
-      Data:     map[string]interface{}{"name": "John"},
+      Data:     map[string]any{"name": "John"},
   })`
 
 	case "websocket":
 		return `WebSocket Module - Real-time communication
 
-Add to main.go imports:
+Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/websocket"
 
-Add to app.New():
+Pass to app.New() in bootstrap.go:
   websocket.NewModule()
 
 Mount the handler in routes.go:
@@ -108,16 +150,16 @@ Usage:
   // Broadcast to all clients
   ws.(*websocket.Module).Broadcast([]byte("Hello everyone!"))
 
-  // Broadcast to room
-  ws.(*websocket.Module).BroadcastToRoom("chat:123", []byte("Hello room!"))`
+  // Broadcast to room (third argument is an optional *websocket.Client to exclude)
+  ws.(*websocket.Module).BroadcastToRoom("chat:123", []byte("Hello room!"), nil)`
 
 	case "otel":
 		return `OpenTelemetry Module - Distributed tracing
 
-Add to main.go imports:
+Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/otel"
 
-Add to app.New():
+Pass to app.New() in bootstrap.go:
   otel.NewModule(
       otel.WithServiceName("my-app"),
       otel.WithOTLPExporter("localhost:4317", true),
@@ -137,6 +179,68 @@ Usage:
 Local dev with Jaeger:
   docker run -d -p 16686:16686 -p 4317:4317 jaegertracing/all-in-one:latest
   # View traces at http://localhost:16686`
+
+	case "badgercache":
+		return `Badger Cache Module - Embedded key-value cache
+
+Add to bootstrap.go imports:
+  "github.com/jimmitjoo/tjo/cache/badgercache"
+
+Pass to app.New() in bootstrap.go:
+  badgercache.NewModule()
+
+Environment variables:
+  CACHE=badger
+
+Usage (sets app.Data.Cache):
+  err := app.Data.Cache.Set(ctx, "greeting", "hello", 300)`
+
+	case "s3filesystem":
+		return `S3 Filesystem Module - Amazon S3 object storage
+
+Add to bootstrap.go imports:
+  "github.com/jimmitjoo/tjo/filesystems/s3filesystem"
+
+Pass to app.New() in bootstrap.go:
+  s3filesystem.NewModule()
+
+Environment variables:
+  S3_KEY=xxx
+  S3_SECRET=xxx
+  S3_REGION=eu-north-1
+  S3_ENDPOINT=https://s3.eu-north-1.amazonaws.com
+  S3_BUCKET=my-bucket
+
+Usage (registered as "s3" in app.Data.Files):
+  if fs, ok := app.Data.Files.Get("s3"); ok {
+      if err := fs.Put(ctx, localPath, "uploads"); err != nil {
+          return err
+      }
+  }`
+
+	case "miniofilesystem":
+		return `MinIO Filesystem Module - S3-compatible MinIO object storage
+
+Add to bootstrap.go imports:
+  "github.com/jimmitjoo/tjo/filesystems/miniofilesystem"
+
+Pass to app.New() in bootstrap.go:
+  miniofilesystem.NewModule()
+
+Environment variables:
+  MINIO_ENDPOINT=127.0.0.1:9000
+  MINIO_ACCESS_KEY=minioadmin
+  MINIO_SECRET=minioadmin
+  MINIO_USE_SSL=false
+  MINIO_REGION=us-east-1
+  MINIO_BUCKET=my-bucket
+
+Usage (registered as "minio" in app.Data.Files):
+  if fs, ok := app.Data.Files.Get("minio"); ok {
+      if err := fs.Put(ctx, localPath, "uploads"); err != nil {
+          return err
+      }
+  }`
 
 	default:
 		return ""
@@ -282,12 +386,12 @@ func registerTools(server *mcp.Server) {
 	type EmptyArgs struct{}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tjo_setup_auth",
-		Description: "Setup complete authentication system with login, register, password reset, and 2FA support. Creates migrations, models, handlers, middleware, views, and email templates.",
+		Description: "Setup complete authentication system with login, register, password reset, 2FA, and social sign-in support. Creates migrations, models, handlers, middleware, views, and email templates.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args EmptyArgs) (*mcp.CallToolResult, any, error) {
 		if err := doAuth(); err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return textResult("Authentication system created with 2FA support. Routes added for /login, /register, /logout, /forgot-password, /reset-password, /user/security (where users turn 2FA on and off), /user/2fa/* and /2fa/*"), nil, nil
+		return textResult("Authentication system created with 2FA and social sign-in support. Routes added: " + strings.Join(authRoutePatterns(), ", ")), nil, nil
 	})
 
 	// Tool 8: Create session table
@@ -315,12 +419,12 @@ func registerTools(server *mcp.Server) {
 	// Tool 10: Create mail template
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tjo_create_mail",
-		Description: "Create a new email template (HTML and plain text)",
+		Description: "Create a new email template in views/mail/ (HTML and plain text)",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args NameArg) (*mcp.CallToolResult, any, error) {
 		if err := doMail(args.Name); err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return textResult("Created email template: " + args.Name + " (both .html.tmpl and .plain.tmpl)"), nil, nil
+		return textResult("Created email template: " + args.Name + " (" + strings.Join(mailFilePaths(args.Name), ", ") + ")"), nil, nil
 	})
 
 	// Tool 11: Setup Docker
@@ -331,20 +435,20 @@ func registerTools(server *mcp.Server) {
 		if err := doMake("docker", ""); err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return textResult("Docker configuration created (Dockerfile, docker-compose.yml, nginx.conf)"), nil, nil
+		return textResult("Docker configuration created (" + strings.Join(dockerFileNames(), ", ") + ")"), nil, nil
 	})
 
 	// Tool 12: Module info
 	type ModuleArgs struct {
-		Module string `json:"module" jsonschema_description:"Module name: sms, email, websocket, or otel"`
+		Module string `json:"module" jsonschema_description:"Module name: sms, email, websocket, otel, badgercache, s3filesystem, or miniofilesystem"`
 	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tjo_module_info",
-		Description: "Get information on how to enable a specific module (sms, email, websocket, otel)",
+		Description: "Get information on how to enable a specific module (" + strings.Join(availableModules, ", ") + ")",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ModuleArgs) (*mcp.CallToolResult, any, error) {
 		info := getModuleInfo(args.Module)
 		if info == "" {
-			return errorResult("Unknown module: " + args.Module + ". Available: sms, email, websocket, otel"), nil, nil
+			return errorResult("Unknown module: " + args.Module + ". Available: " + strings.Join(availableModules, ", ")), nil, nil
 		}
 		return textResult(info), nil, nil
 	})
