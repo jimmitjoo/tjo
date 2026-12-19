@@ -264,8 +264,16 @@ func (p *Panel) AddPage(pages ...Page) *Panel {
 	return p
 }
 
-// Err reports a registration problem, if there was one.
-func (p *Panel) Err() error { return p.registerErr }
+// Err reports a registration problem, if there was one: a resource that
+// cannot work, or a relation naming a resource the panel does not have.
+func (p *Panel) Err() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.registerErr != nil {
+		return p.registerErr
+	}
+	return p.checkLinksLocked()
+}
 
 // Audit returns the trail, so an application can migrate it, prune it, or read
 // it from a page of its own.
@@ -280,8 +288,8 @@ func (p *Panel) Audit() *Audit { return p.audit }
 func (p *Panel) Handler(mount string) http.Handler {
 	p.mu.Lock()
 	p.mount = strings.TrimSuffix(mount, "/")
-	err := p.registerErr
 	p.mu.Unlock()
+	err := p.Err()
 
 	if err != nil {
 		// Refusing to serve is the right outcome: a panel that dropped the

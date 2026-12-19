@@ -1,9 +1,11 @@
 {
+  "admin.add_resource": "Add {resource}",
   "admin.apply": "Apply",
   "admin.back": "Back",
   "admin.cancel": "Cancel",
   "admin.clear": "Clear",
   "admin.column_filters": "Column filters",
+  "admin.current_label": "Currently: {label}",
   "admin.data": "Data",
   "admin.delete": "Delete",
   "admin.delete_confirm": "Delete this {resource}? This cannot be undone.",

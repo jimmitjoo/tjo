@@ -19,7 +19,7 @@
         <label for="{{$f.Name}}">{{$.Label $.Resource $f}}{{if $f.Required}} *{{end}}</label>
 
         {{if or $f.ReadOnly $f.PrimaryKey}}
-          <div class="ro" id="{{$f.Name}}">{{display .Value}}</div>
+          <div class="ro" id="{{$f.Name}}">{{.Display}}</div>
 
         {{else if eq $f.Kind "bool"}}
           <input id="{{$f.Name}}" type="checkbox" name="{{$f.Name}}" value="true" {{if isChecked .Value}}checked{{end}}>
@@ -57,6 +57,7 @@
           <input id="{{$f.Name}}" type="text" name="{{$f.Name}}" value="{{inputValue $f .Value}}" {{if $f.Required}}required{{end}}>
         {{end}}
 
+        {{with .Current}}<div class="hint">{{.}}</div>{{end}}
         {{with index $.Problems $f.Name}}<div class="err">{{.}}</div>{{end}}
       </div>
       {{end}}
@@ -72,15 +73,19 @@
 
 {{range .Related}}
 <div class="card">
-  <h3>{{.Title}}</h3>
+  <div class="card-head">
+    <h3>{{.Title}}</h3>
+    {{if .AddURL}}<a class="btn btn-sm" href="{{.AddURL}}">{{.AddLabel}}</a>{{end}}
+  </div>
   {{if .Rows}}
   <div class="scroll"><table>
-    <thead><tr>{{range .Columns}}<th>{{.}}</th>{{end}}</tr></thead>
+    <thead><tr>{{range .Headers}}<th>{{.}}</th>{{end}}<th></th></tr></thead>
     <tbody>
-      {{$columns := .Columns}}
       {{range .Rows}}
-        {{$row := .}}
-        <tr>{{range $columns}}<td class="trunc">{{display (index $row .)}}</td>{{end}}</tr>
+        <tr>
+          {{range .Cells}}<td class="trunc">{{.}}</td>{{end}}
+          <td class="actions">{{if .URL}}<a class="btn btn-sm" href="{{.URL}}">{{if .CanUpdate}}{{$.T "admin.edit"}}{{else}}{{$.T "admin.view"}}{{end}}</a>{{end}}</td>
+        </tr>
       {{end}}
     </tbody>
   </table></div>

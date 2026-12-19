@@ -59,6 +59,17 @@ type Field struct {
 
 	// Choices turns a column into a fixed dropdown.
 	Choices []Choice
+
+	// Format renders a stored value for a person to read: a list cell, the
+	// field on a form where it is read only, and a cell of a has-many
+	// block. Money in minor units is the usual reason: 12500 is "125,00 kr".
+	//
+	// Never used for an input. What an input holds is posted back and
+	// parsed as the column's kind, so a formatted value there would be
+	// written back as text or refused. Not called for NULL, which renders
+	// empty. Set it through FieldOverrides (it has no tag), which copies
+	// it.
+	Format func(any) string
 }
 
 // Choice is one option in a select.
@@ -77,7 +88,25 @@ type BelongsTo struct {
 
 	// Label is the column to show a person. An id in a dropdown is a puzzle.
 	Label string
+
+	// Resource is the registered resource the related rows are, when it is
+	// not the one named after Table (or the first registered on it). Its
+	// permissions decide what the column shows: see Panel.Register.
+	Resource string
+
+	// Limit caps the dropdown. A table with more rows than this gets a key
+	// input instead, with the current row's label beside it. Zero means
+	// DefaultOptionsLimit.
+	Limit int
 }
+
+// DefaultOptionsLimit is how many rows a belongs-to dropdown offers before
+// it becomes a key input.
+//
+// A dropdown of every row in a million-row table is a page that never
+// finishes loading, and the honest fix for that is a picker, not a bigger
+// limit.
+const DefaultOptionsLimit = 500
 
 // HasMany describes rows in another table that point back at this one.
 type HasMany struct {
@@ -95,6 +124,26 @@ type HasMany struct {
 
 	// Limit caps how many are listed. Zero means DefaultHasManyLimit.
 	Limit int
+
+	// Resource is the registered resource the rows are, when it is not the
+	// one named after Table (or the first registered on it). With one, the
+	// block is judged by its permissions, and each row links to its screen.
+	Resource string
+
+	// OrderBy is the column the rows are ordered by before Limit cuts them,
+	// ascending unless Desc. Empty means the related resource's key,
+	// descending: the newest first. A column the person may not read is not
+	// used (the key, descending, is), because an order is a little of the
+	// column too. For a table that is not a registered resource there is no
+	// default: say OrderBy.
+	OrderBy string
+	Desc    bool
+
+	// Add shows an "Add <singular>" button that opens the related resource's
+	// create form with ForeignKey filled in, and comes back here after the
+	// save. It needs a registered related resource, and is shown only to
+	// someone who may create one and write ForeignKey.
+	Add bool
 }
 
 // DefaultHasManyLimit bounds an inline list, because "show every related row"
@@ -508,6 +557,9 @@ func merge(base, override Field) Field {
 	if len(override.Choices) > 0 {
 		base.Choices = override.Choices
 	}
+	if override.Format != nil {
+		base.Format = override.Format
+	}
 	// Booleans are taken as written: an override exists to say "no, this one
 	// is different", and a false that could not be expressed would make
 	// un-hiding a sensitive column impossible.
@@ -586,7 +638,7 @@ func (r *Resource) validate() error {
 	}
 
 	for _, h := range r.HasMany {
-		if !safeIdentifier(h.Table) || !safeIdentifier(h.ForeignKey) {
+		if !safeIdentifier(h.Table) || !safeIdentifier(h.ForeignKey) || (h.OrderBy != "" && !safeIdentifier(h.OrderBy)) {
 			return fmt.Errorf("admin: has-many on %q names an unusable identifier", r.Table)
 		}
 		for _, c := range h.Columns {

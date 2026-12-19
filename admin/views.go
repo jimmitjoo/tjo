@@ -4,6 +4,7 @@ import (
 	"embed"
 	"html/template"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -209,12 +210,33 @@ type input struct {
 	Field   Field
 	Value   any
 	Choices []Choice
+
+	// Display is the value as a field shown read only renders it: its
+	// Format, or for a belongs-to the related row's label.
+	Display string
+
+	// Current is the related row's label beside a key input, when the
+	// person may read it.
+	Current string
 }
 
 type relatedBlock struct {
 	Title   string
-	Columns []string
-	Rows    []map[string]any
+	Headers []string
+	Rows    []relatedRow
+
+	// AddURL opens the related resource's create form for this record,
+	// labelled AddLabel. Empty for no Add button.
+	AddURL   string
+	AddLabel string
+}
+
+// relatedRow is one row of a has-many block: its cells as they are shown,
+// and its screen when the block is a registered resource's.
+type relatedRow struct {
+	Cells     []string
+	URL       string
+	CanUpdate bool
 }
 
 type formPage struct {
@@ -353,17 +375,47 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 			out.HasFiles = true
 		}
 
-		if field.Relation != nil {
-			choices, listable, err := p.options(ctx, field.Relation)
+		switch {
+		case field.ReadOnly || field.PrimaryKey:
+			// Shown, not offered: no choices to load. A belongs-to shows
+			// the related row's label, when the person may read it.
+			in.Display = formatted(field, in.Value)
+			if field.Relation != nil && in.Value != nil {
+				label, err := p.labelOf(ctx, field.Relation, in.Value)
+				if err != nil {
+					return out, err
+				}
+				if label != "" {
+					in.Display = label
+				}
+			}
+
+		case field.Relation != nil:
+			choices, state, err := p.options(ctx, field.Relation)
 			if err != nil {
 				return out, err
 			}
-			if !listable {
+			switch state {
+			case optionsNotListable:
 				// The related resource may not be listed: no dropdown of its
 				// rows, a plain input for the key instead.
 				in.Field.Kind = KindText
 				in.Field.Relation = nil
-			} else {
+			case optionsOverLimit:
+				// Too many rows for a dropdown: an input for the key, and
+				// the label of the row it names now.
+				in.Field.Kind = KindText
+				in.Field.Relation = nil
+				if in.Value != nil {
+					label, err := p.labelOf(ctx, field.Relation, in.Value)
+					if err != nil {
+						return out, err
+					}
+					if label != "" {
+						in.Current = out.T("admin.current_label", "label", label)
+					}
+				}
+			default:
 				// The current value stays selectable when it is not among
 				// the choices (a row this person may not see, or past the
 				// limit), or saving the form would unlink it. readForm does
@@ -374,7 +426,8 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 				}
 				in.Choices = choices
 			}
-		} else if len(field.Choices) > 0 {
+
+		case len(field.Choices) > 0:
 			in.Choices = field.Choices
 		}
 
@@ -383,7 +436,7 @@ func (p *Panel) formPage(ctx Context, resource *Resource, record map[string]any,
 
 	if !creating {
 		for _, h := range resource.HasMany {
-			block, ok, err := p.related(ctx, h, id)
+			block, ok, err := p.related(ctx, resource, h, id)
 			if err != nil {
 				return out, err
 			}
@@ -416,6 +469,7 @@ func (p *Panel) renderFormWithProblems(w http.ResponseWriter, r *http.Request, c
 		p.fail(w, err)
 		return
 	}
+	page.withReturn(p.returnTo(r))
 
 	w.WriteHeader(http.StatusUnprocessableEntity)
 	p.render(w, r, page)
@@ -464,4 +518,25 @@ func (e Entry) Summary() string {
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// labelOf is the label of one related key, or "" where the person may not
+// read it.
+func (p *Panel) labelOf(ctx Context, rel *BelongsTo, key any) (string, error) {
+	labels, err := p.labels(ctx, rel, []any{key})
+	if err != nil {
+		return "", err
+	}
+	return labels[display(key)], nil
+}
+
+// withReturn makes the form go back to target, the record a return
+// parameter named (see returnTo): its action carries the parameter to the
+// POST, and its back and cancel links lead there.
+func (f *formPage) withReturn(target, param string) {
+	if target == "" {
+		return
+	}
+	f.Action += "?" + url.Values{"return": {param}}.Encode()
+	f.BackURL = target
 }
