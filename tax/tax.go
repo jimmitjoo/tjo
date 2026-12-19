@@ -10,6 +10,7 @@ package tax
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -118,24 +119,9 @@ func Calculate(lines []Line, opt Options) (Breakdown, error) {
 
 	for _, rate := range rates {
 		idx := groups[rate]
-		vats := make([]money.Money, len(idx))
-		var sum money.Money
-		for k, i := range idx {
-			v, err := vatOf(bases[i], rate, opt)
-			if err != nil {
-				return Breakdown{}, err
-			}
-			vats[k] = v
-			if sum, err = sum.Add(bases[i]); err != nil {
-				return Breakdown{}, err
-			}
-		}
-		if opt.PerOrder {
-			total, err := vatOf(sum, rate, opt)
-			if err != nil {
-				return Breakdown{}, err
-			}
-			spread(vats, idx, bases, total)
+		vats, err := lineVATs(bases, idx, rate, opt)
+		if err != nil {
+			return Breakdown{}, err
 		}
 
 		g := RateTotal{Rate: rate}
@@ -166,19 +152,64 @@ func vatOf(base money.Money, rate Rate, opt Options) (money.Money, error) {
 	return base.Percent(rate, opt.Rounding)
 }
 
-// spread makes line VATs (each rounded on its own) sum to total, the VAT
-// rounded once over the rate: the difference, at most an öre or so per line,
-// goes to the line with the largest base, where it matters least.
-func spread(vats []money.Money, idx []int, bases []money.Money, total money.Money) {
-	var sum int64
-	big := 0
-	for k, i := range idx {
-		sum += vats[k].Amount
-		if abs(bases[i].Amount) > abs(bases[idx[big]].Amount) {
-			big = k
+// lineVATs is the VAT of each line in idx at rate: rounded line by line, or
+// with PerOrder the VAT rounded once over the rate, shared out over them.
+func lineVATs(bases []money.Money, idx []int, rate Rate, opt Options) ([]money.Money, error) {
+	vats := make([]money.Money, len(idx))
+	if !opt.PerOrder {
+		for k, i := range idx {
+			v, err := vatOf(bases[i], rate, opt)
+			if err != nil {
+				return nil, err
+			}
+			vats[k] = v
+		}
+		return vats, nil
+	}
+
+	var sum money.Money
+	for _, i := range idx {
+		var err error
+		if sum, err = sum.Add(bases[i]); err != nil {
+			return nil, err
 		}
 	}
-	vats[big].Amount += total.Amount - sum // a few öre: cannot overflow
+	total, err := vatOf(sum, rate, opt)
+	if err != nil {
+		return nil, err
+	}
+
+	// Largest remainder. Each line gets its exact VAT rounded down, and the
+	// units still missing from total go one each to the lines that rounding
+	// took the most from, the first line on a tie. Every line then stays
+	// within a unit of its exact VAT and on its side of zero. The whole
+	// difference used to go onto the largest line, which could give a
+	// positive line negative VAT (#341).
+	den := big.NewInt(10000)
+	if opt.Inclusive {
+		den.SetInt64(10000 + rate)
+	}
+	rems := make([]int64, len(idx))
+	left := total.Amount
+	for k, i := range idx {
+		exact := new(big.Int).Mul(big.NewInt(bases[i].Amount), big.NewInt(rate))
+		q, m := exact.DivMod(exact, den, new(big.Int))    // floor, and 0 <= m < den
+		vats[k] = money.New(q.Int64(), bases[i].Currency) // |q| <= |base|
+		rems[k] = m.Int64()
+		left -= q.Int64()
+	}
+	if left < 0 || left > int64(len(idx)) {
+		return nil, fmt.Errorf("tax: %d units to share over %d lines", left, len(idx))
+	}
+	order := make([]int, len(idx))
+	for k := range order {
+		order[k] = k
+	}
+	sort.SliceStable(order, func(a, b int) bool { return rems[order[a]] > rems[order[b]] })
+	for _, k := range order[:left] {
+		vats[k].Amount++
+	}
+	return vats, nil
 }
 
 // amounts turns a base and its VAT into net, VAT and gross. Under reverse
@@ -210,11 +241,4 @@ func add(to *Amounts, a Amounts) error {
 	}
 	to.Gross, err = to.Gross.Add(a.Gross)
 	return err
-}
-
-func abs(n int64) int64 {
-	if n < 0 {
-		return -n
-	}
-	return n
 }
