@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/clientip"
 )
 
 // RateLimiter interface for different rate limiting strategies
@@ -323,82 +324,20 @@ func IPKeyFunc(r *http.Request) string {
 	return GetClientIP(r, nil)
 }
 
-// GetClientIP extracts the real client IP with optional trusted proxy validation
+// GetClientIP returns the client's address for a rate limit key.
+//
+// Without trusted proxies it is the connection's own address: headers are
+// never read. With them, and only when the connection comes from one,
+// X-Forwarded-For is walked from the right past the trusted proxies and the
+// first other address is the client; X-Real-IP is read after it, the same
+// way. The entries a client writes itself (the leftmost) are never used, and
+// a value that is not an IP is never a key (#345).
 func GetClientIP(r *http.Request, trustedProxies []string) string {
-	// If no trusted proxies defined, only use RemoteAddr for security
 	if len(trustedProxies) == 0 {
-		return extractIPFromRemoteAddr(r.RemoteAddr)
+		return clientip.Peer(r)
 	}
-	
-	// First check if the immediate connection is from a trusted proxy
-	immediateIP := extractIPFromRemoteAddr(r.RemoteAddr)
-	if !isIPTrusted(immediateIP, trustedProxies) {
-		// If not from trusted proxy, use the immediate IP
-		return immediateIP
-	}
-	
-	// Only if from trusted proxy, then check forwarded headers
-	// X-Real-IP takes precedence over X-Forwarded-For
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		if cleanIP := validateAndCleanIP(ip); cleanIP != "" {
-			return cleanIP
-		}
-	}
-	
-	if forwardedFor := r.Header.Get("X-Forwarded-For"); forwardedFor != "" {
-		// X-Forwarded-For can contain multiple IPs: "client, proxy1, proxy2"
-		// We want the leftmost (original client) IP
-		ips := strings.Split(forwardedFor, ",")
-		if len(ips) > 0 {
-			if cleanIP := validateAndCleanIP(strings.TrimSpace(ips[0])); cleanIP != "" {
-				return cleanIP
-			}
-		}
-	}
-	
-	// Fall back to remote address
-	return immediateIP
-}
-
-// extractIPFromRemoteAddr extracts IP from RemoteAddr (which includes port)
-func extractIPFromRemoteAddr(remoteAddr string) string {
-	if idx := strings.LastIndex(remoteAddr, ":"); idx != -1 {
-		return remoteAddr[:idx]
-	}
-	return remoteAddr
-}
-
-// validateAndCleanIP validates and cleans an IP address
-func validateAndCleanIP(ip string) string {
-	// Remove any whitespace
-	ip = strings.TrimSpace(ip)
-	
-	// Basic validation - reject obvious malicious patterns
-	if ip == "" || strings.Contains(ip, " ") || strings.Contains(ip, "\n") || strings.Contains(ip, "\r") {
-		return ""
-	}
-	
-	// Reject private/internal addresses that shouldn't be forwarded
-	if isPrivateOrLoopback(ip) {
-		return ""
-	}
-	
-	return ip
-}
-
-// isPrivateOrLoopback checks if IP is private, loopback, or other non-routable
-func isPrivateOrLoopback(ip string) bool {
-	// Common private/internal ranges (basic check)
-	if strings.HasPrefix(ip, "127.") ||           // Loopback
-		strings.HasPrefix(ip, "10.") ||           // Private
-		strings.HasPrefix(ip, "192.168.") ||      // Private
-		strings.HasPrefix(ip, "172.16.") ||       // Private (partial check)
-		strings.HasPrefix(ip, "169.254.") ||      // Link-local
-		ip == "localhost" ||
-		ip == "::1" {                             // IPv6 loopback
-		return true
-	}
-	return false
+	return clientip.Resolve(r, func(ip string) bool { return isIPTrusted(ip, trustedProxies) },
+		"X-Forwarded-For", "X-Real-IP")
 }
 
 // isIPTrusted checks if an IP is in the trusted proxy list

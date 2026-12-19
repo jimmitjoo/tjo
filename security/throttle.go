@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/clientip"
 )
 
 // ThrottleConfig holds IP-based throttling configuration
@@ -321,31 +323,14 @@ func (t *IPThrottler) allowSubnet(clientIP string) bool {
 // RemoteAddr is the one value a client cannot forge, so it decides whether
 // the headers are worth anything at all.
 func (t *IPThrottler) getRealIP(r *http.Request) string {
-	peer, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		peer = r.RemoteAddr
-	}
-
-	// Headers from an untrusted peer are attacker-controlled. Ignoring them
-	// is what keeps the throttle, the penalties and the blacklist meaningful.
-	if !t.isTrustedProxy(peer) {
-		return peer
-	}
-
-	for _, header := range t.config.TrustedProxyHeaders {
-		if ip := r.Header.Get(header); ip != "" {
-			// Handle comma-separated IPs (X-Forwarded-For)
-			ips := strings.Split(ip, ",")
-			for _, singleIP := range ips {
-				cleanIP := strings.TrimSpace(singleIP)
-				if t.isValidIP(cleanIP) && !t.isTrustedProxy(cleanIP) {
-					return cleanIP
-				}
-			}
-		}
-	}
-
-	return peer
+	// Headers from an untrusted peer are attacker-controlled; Resolve
+	// ignores them then, which keeps the throttle, the penalties and the
+	// blacklist meaningful.
+	// From the right, past the trusted proxies: the leftmost entries of
+	// X-Forwarded-For are what the client wrote, and taking them let one
+	// client get a fresh bucket per request, or penalise someone else's
+	// address (#345).
+	return clientip.Resolve(r, t.isTrustedProxy, t.config.TrustedProxyHeaders...)
 }
 
 // getIPStats gets or creates IP statistics
