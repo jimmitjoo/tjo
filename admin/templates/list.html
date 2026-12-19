@@ -12,7 +12,7 @@
   <form method="GET" action="{{.BaseURL}}">
     <div class="filters">
       {{if .Resource.SearchFields}}
-      <div style="flex:2 1 240px">
+      <div class="grow-2">
         <label for="q">{{.T "admin.search"}}</label>
         <input id="q" type="search" name="q" value="{{.Params.Search}}" placeholder="{{.N "admin.searchable_columns" (len .Resource.SearchFields) "count" (len .Resource.SearchFields)}}">
       </div>
@@ -20,7 +20,7 @@
       <div><button class="btn btn-primary" type="submit">{{.T "admin.search"}}</button></div>
       {{if or .Params.Search .Params.Filters}}<div><a class="btn" href="{{$.BaseURL}}">{{.T "admin.clear"}}</a></div>{{end}}
       <span class="spacer"></span>
-      <div><a class="btn" href="#column-filters" onclick="document.getElementById('column-filters').open=true;return true">{{.T "admin.filter_by_column"}}</a></div>
+      <div><a class="btn" href="#column-filters" data-opens="column-filters">{{.T "admin.filter_by_column"}}</a></div>
     </div>
 
     <!-- Per-column filters are folded away: on a wide table they are a wall of
@@ -30,7 +30,7 @@
       <div class="filters">
         {{range .Fields}}
           {{if not .PrimaryKey}}
-          <div style="flex:1 1 160px">
+          <div class="grow-1">
             <label for="f_{{.Name}}">{{$.Label $.Resource .}}</label>
             <input id="f_{{.Name}}" type="text" name="f_{{.Name}}" value="{{filterValue $ .Name}}">
           </div>
@@ -48,7 +48,7 @@
       <table>
         <thead>
           <tr>
-            {{if .CanWrite}}<th style="width:1px"><input type="checkbox" id="all" aria-label="{{.T "admin.select_all"}}"></th>{{end}}
+            {{if .CanWrite}}<th class="select"><input type="checkbox" id="all" aria-label="{{.T "admin.select_all"}}"></th>{{end}}
             {{range .Fields}}
               <th><a href="{{sortURL $ .Name}}">{{$.Label $.Resource .}} {{sortIndicator $ .Name}}</a></th>
             {{end}}
@@ -73,10 +73,10 @@
     <div class="bar">
       <span class="count">{{.T "admin.with_selected"}}</span>
       <button class="btn btn-danger" type="submit" name="action" value="delete"
-        onclick="return confirm('{{.T "admin.delete_selected_confirm"}}')">{{.T "admin.delete"}}</button>
+        data-confirm="{{.T "admin.delete_selected_confirm"}}">{{.T "admin.delete"}}</button>
       {{range .Resource.BulkActions}}
         <button class="btn" type="submit" name="action" value="{{.Name}}"
-          {{if .Confirm}}onclick="return confirm('{{.Label}} the selected records?')"{{end}}>{{.Label}}</button>
+          {{if .Confirm}}data-confirm="{{.Label}} the selected records?"{{end}}>{{.Label}}</button>
       {{end}}
     </div>
     {{end}}
@@ -94,19 +94,6 @@
   </div>
   {{end}}
 </div>
-
-<script>
-// The only script in the panel: tick every box from the header one.
-(function () {
-  var all = document.getElementById('all');
-  if (!all) return;
-  all.addEventListener('change', function () {
-    document.querySelectorAll('#bulk input[name=ids]').forEach(function (box) {
-      box.checked = all.checked;
-    });
-  });
-})();
-</script>
 
 {{template "chrome_end"}}
 {{end}}

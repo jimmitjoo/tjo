@@ -158,9 +158,14 @@ func (l localised) Dir() string { return string(l.p.Dir()) }
 type nav struct {
 	localised
 
-	Title     string
-	Mount     string
-	CSRF      string
+	Title string
+	Mount string
+	CSRF  string
+
+	// Stylesheet and Script are the panel's own files, under Mount.
+	Stylesheet string
+	Script     string
+
 	Resources []navItem
 	Pages     []navItem
 }
@@ -258,7 +263,14 @@ func (p *Panel) render(w http.ResponseWriter, r *http.Request, data page) {
 
 // navFor lists what this visitor may open.
 func (p *Panel) navFor(ctx Context) nav {
-	out := nav{localised: localised{p: i18n.From(ctx)}, Title: p.title, Mount: p.mount, CSRF: CSRFToken(ctx)}
+	out := nav{
+		localised:  localised{p: i18n.From(ctx)},
+		Title:      p.title,
+		Mount:      p.mount,
+		CSRF:       CSRFToken(ctx),
+		Stylesheet: staticURL(p.mount, "panel.css"),
+		Script:     staticURL(p.mount, "panel.js"),
+	}
 
 	for _, r := range p.Resources() {
 		if p.allow(ctx, Query{Action: ActionList, Resource: r.slug()}) != nil {

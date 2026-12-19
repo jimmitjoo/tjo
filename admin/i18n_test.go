@@ -82,9 +82,14 @@ func TestTheAdminPanelMirrorsForRightToLeft(t *testing.T) {
 		}
 
 		// The stylesheet must use logical properties, or `dir` changes the
-		// text direction and leaves the chrome where it was.
-		for _, physical := range []string{"border-right:", "border-left:", "text-align: left", "text-align: right"} {
-			if strings.Contains(body, physical) {
+		// text direction and leaves the chrome where it was. It is served,
+		// not inlined, so it is read from where the page links it.
+		css := get(t, h, "/_static/panel.css").Body.String()
+		if !strings.Contains(css, "border-inline-start") {
+			t.Fatal("the stylesheet was not served")
+		}
+		for _, physical := range []string{"border-right:", "border-left:", "text-align: left", "text-align: right", "text-align:left", "text-align:right"} {
+			if strings.Contains(body, physical) || strings.Contains(css, physical) {
 				t.Errorf("the layout still uses the physical property %q, so it does not mirror", physical)
 			}
 		}
