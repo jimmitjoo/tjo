@@ -1,15 +1,47 @@
 package v1
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
+	"${APP_NAME}/middleware"
+
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jimmitjoo/tjo/auth"
 )
+
+// ErrAccountsUnavailable is returned when the users table has not been created
+// yet (typically before `tjo make auth` and migrations have been run).
+var ErrAccountsUnavailable = errors.New("api auth: users table is unavailable")
+
+// Account extends auth.Account with the numeric ID, email and 2FA status
+// required to mint and refresh API tokens safely.
+type Account interface {
+	auth.Account
+	ID() int
+	Email() string
+	TOTPEnabled() bool
+}
+
+// RefreshStore is an optional extension of auth.AccountStore that allows
+// Refresh to re-verify that an account is still active and has not enabled 2FA.
+type RefreshStore interface {
+	ByID(ctx context.Context, id int) (Account, error)
+}
+
+// Claims aliases middleware.Claims so handlers and JWT middleware share one
+// context type.
+type Claims = middleware.Claims
 
 type AuthHandler struct {
 	JWTSecret string
+	Accounts  auth.AccountStore
 }
 
 type LoginRequest struct {
@@ -22,35 +54,213 @@ type LoginResponse struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
-type Claims struct {
-	UserID int    `json:"user_id"`
-	Email  string `json:"email"`
-	jwt.RegisteredClaims
+type sqlAccount struct {
+	id          int
+	email       string
+	password    []byte
+	active      bool
+	totpEnabled bool
 }
 
-// Login handles user authentication and returns a JWT token
+func (a *sqlAccount) AuthID() string     { return strconv.Itoa(a.id) }
+func (a *sqlAccount) PasswordHash() []byte { return a.password }
+func (a *sqlAccount) Activated() bool    { return a.active }
+func (a *sqlAccount) ID() int            { return a.id }
+func (a *sqlAccount) Email() string      { return a.email }
+func (a *sqlAccount) TOTPEnabled() bool  { return a.totpEnabled }
+
+// SQLAccountStore authenticates API logins against the users table created by
+// `tjo make auth`.
+type SQLAccountStore struct {
+	db          *sql.DB
+	placeholder string
+}
+
+// NewSQLAccountStore constructs a store backed by db. dbType selects the SQL
+// placeholder syntax ($1 for PostgreSQL, ? for SQLite and MySQL/MariaDB).
+func NewSQLAccountStore(db *sql.DB, dbType string) *SQLAccountStore {
+	placeholder := "?"
+	switch strings.ToLower(strings.TrimSpace(dbType)) {
+	case "postgres", "postgresql", "pgx":
+		placeholder = "$1"
+	}
+	return &SQLAccountStore{
+		db:          db,
+		placeholder: placeholder,
+	}
+}
+
+// ByEmail implements auth.AccountStore. A missing user returns (nil, nil) so
+// auth.Authenticate always runs its timing-equalising password check.
+func (s *SQLAccountStore) ByEmail(ctx context.Context, email string) (auth.Account, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrAccountsUnavailable
+	}
+	query := "SELECT id, email, password, user_active, totp_enabled FROM users WHERE email = " + s.placeholder
+	acc, err := s.scanOne(ctx, query, email)
+	if err != nil || acc == nil {
+		return nil, err
+	}
+	return acc, nil
+}
+
+// ByID looks up an account by primary key for token refresh validation.
+func (s *SQLAccountStore) ByID(ctx context.Context, id int) (Account, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrAccountsUnavailable
+	}
+	query := "SELECT id, email, password, user_active, totp_enabled FROM users WHERE id = " + s.placeholder
+	acc, err := s.scanOne(ctx, query, id)
+	if err != nil || acc == nil {
+		return nil, err
+	}
+	return acc, nil
+}
+
+func (s *SQLAccountStore) scanOne(ctx context.Context, query string, arg any) (*sqlAccount, error) {
+	var (
+		acc      sqlAccount
+		password string
+		active   int
+	)
+	err := s.db.QueryRowContext(ctx, query, arg).Scan(&acc.id, &acc.email, &password, &active, &acc.totpEnabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		if isMissingUsersTable(err) {
+			return nil, ErrAccountsUnavailable
+		}
+		return nil, err
+	}
+	acc.password = []byte(password)
+	acc.active = active == 1
+	return &acc, nil
+}
+
+func isMissingUsersTable(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such table") ||
+		strings.Contains(msg, "42p01") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "doesn't exist") ||
+		strings.Contains(msg, "error 1146")
+}
+
+// Login authenticates credentials against the configured account store via
+// auth.Authenticate and returns an HS256 JWT bound to the authenticated user's
+// ID. Accounts that are inactive or have two-factor authentication enabled are
+// refused so password-only API login cannot bypass either check.
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+	if len(h.JWTSecret) < middleware.MinJWTSecretLength {
+		respondWithError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+		return
+	}
+	if h.Accounts == nil {
+		respondWithError(w, http.StatusServiceUnavailable, "API authentication is not configured: run tjo make auth to create the users table")
+		return
+	}
+
 	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondWithError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	// TODO: Validate credentials against database
-	// This is a placeholder - replace with actual authentication
-	if req.Email == "" || req.Password == "" {
+	email := strings.TrimSpace(req.Email)
+	if email == "" || req.Password == "" {
 		respondWithError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 
-	// Create JWT token
-	expirationTime := time.Now().Add(24 * time.Hour)
-	claims := &Claims{
-		UserID: 1, // Replace with actual user ID
-		Email:  req.Email,
+	acc, err := auth.Authenticate(r.Context(), h.Accounts, email, req.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrAccountsUnavailable):
+			respondWithError(w, http.StatusServiceUnavailable, "API authentication requires the users table: run tjo make auth and migrate your database")
+		case errors.Is(err, auth.ErrNotActivated):
+			respondWithError(w, http.StatusUnauthorized, "Account is not activated")
+		case errors.Is(err, auth.ErrBadCredentials):
+			respondWithError(w, http.StatusUnauthorized, "Invalid credentials")
+		default:
+			respondWithError(w, http.StatusInternalServerError, "Authentication failed")
+		}
+		return
+	}
+
+	// Password-only token issuance must not bypass 2FA.
+	if tfa, ok := acc.(interface{ TOTPEnabled() bool }); ok && tfa.TOTPEnabled() {
+		respondWithError(w, http.StatusUnauthorized, "Two-factor authentication is enabled on this account")
+		return
+	}
+
+	userID, err := accountID(acc)
+	if err != nil || userID <= 0 {
+		respondWithError(w, http.StatusInternalServerError, "Authentication failed")
+		return
+	}
+	if withEmail, ok := acc.(interface{ Email() string }); ok && withEmail.Email() != "" {
+		email = withEmail.Email()
+	}
+
+	h.issueToken(w, userID, email, acc.AuthID())
+}
+
+// Refresh issues a fresh JWT for an already-authenticated caller after
+// re-checking that the account is still active and has no 2FA enabled when the
+// account store supports ID lookups.
+func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
+	if len(h.JWTSecret) < middleware.MinJWTSecretLength {
+		respondWithError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+		return
+	}
+
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok || claims.UserID <= 0 {
+		respondWithError(w, http.StatusUnauthorized, "Invalid token")
+		return
+	}
+
+	userID := claims.UserID
+	email := claims.Email
+	subject := claims.Subject
+	if subject == "" {
+		subject = strconv.Itoa(userID)
+	}
+
+	if rs, ok := h.Accounts.(RefreshStore); ok {
+		acc, err := rs.ByID(r.Context(), userID)
+		if err != nil {
+			if errors.Is(err, ErrAccountsUnavailable) {
+				respondWithError(w, http.StatusServiceUnavailable, "API authentication requires the users table: run tjo make auth and migrate your database")
+				return
+			}
+			respondWithError(w, http.StatusInternalServerError, "Authentication failed")
+			return
+		}
+		if acc == nil || !acc.Activated() || acc.TOTPEnabled() {
+			respondWithError(w, http.StatusUnauthorized, "Invalid token")
+			return
+		}
+		if acc.Email() != "" {
+			email = acc.Email()
+		}
+		subject = acc.AuthID()
+	}
+
+	h.issueToken(w, userID, email, subject)
+}
+
+func (h *AuthHandler) issueToken(w http.ResponseWriter, userID int, email, subject string) {
+	now := time.Now()
+	expirationTime := now.Add(24 * time.Hour)
+	claims := &middleware.Claims{
+		UserID: userID,
+		Email:  email,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   subject,
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
 
@@ -67,39 +277,20 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Refresh refreshes an existing JWT token
-func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
-	claims, ok := r.Context().Value("claims").(*Claims)
-	if !ok {
-		respondWithError(w, http.StatusUnauthorized, "Invalid token")
-		return
+func accountID(acc auth.Account) (int, error) {
+	if withID, ok := acc.(interface{ ID() int }); ok {
+		return withID.ID(), nil
 	}
-
-	// Create new token with extended expiration
-	expirationTime := time.Now().Add(24 * time.Hour)
-	claims.ExpiresAt = jwt.NewNumericDate(expirationTime)
-	claims.IssuedAt = jwt.NewNumericDate(time.Now())
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte(h.JWTSecret))
-	if err != nil {
-		respondWithError(w, http.StatusInternalServerError, "Could not generate token")
-		return
-	}
-
-	respondWithJSON(w, http.StatusOK, LoginResponse{
-		Token:     tokenString,
-		ExpiresAt: expirationTime.Unix(),
-	})
+	return strconv.Atoi(acc.AuthID())
 }
 
 func respondWithError(w http.ResponseWriter, code int, message string) {
 	respondWithJSON(w, code, map[string]string{"error": message})
 }
 
-func respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
+func respondWithJSON(w http.ResponseWriter, code int, payload any) {
 	response, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	w.Write(response)
+	_, _ = w.Write(response)
 }

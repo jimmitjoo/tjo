@@ -818,6 +818,29 @@ major version is 0, breaking changes may land in a minor release.
   accepts in a URL, and delete the stored spans where the backend allows it.
   Password reset tokens are short-lived and single-use; any still unused in
   that window should be treated as exposed.
+- **API starter routes, JWT authentication and CORS (`#309`)**:
+  `tjo new -t api` previously shipped without a `routes.go` (so `/api/v1/*`
+  answered 404), accepted any non-empty email/password in `AuthHandler.Login`
+  and minted a token with hardcoded `user_id: 1`, fell back to the public key
+  `"your-secret-key-change-in-production"` when `JWT_SECRET` was unset without
+  pinning the JWT signing algorithm, had a context-type mismatch that broke
+  `POST /api/v1/auth/refresh`, and reflected arbitrary `Origin` headers without
+  `Vary: Origin`. The API starter now ships a `routes.go` that mounts
+  `/api/v1/*` (keeping the markers `tjo make auth` needs) and wires
+  `AuthHandler` to `auth.Authenticate` against the `users` table (`SQLAccountStore`),
+  refusing wrong credentials, unknown emails, inactive accounts and accounts
+  with 2FA enabled (and answering 503 with a `tjo make auth` hint until the
+  `users` table exists). `JWT_SECRET` is required to be at least 32 bytes (with
+  empty `JWT_SECRET=` and `CORS_ALLOWED_ORIGINS=` added to `.env`): without it
+  the app still boots and `/api/v1/*` fails closed with 503 while logging why,
+  and `middleware.JWTAuth` pins HS256 with a required expiry. `middleware.CORS`
+  reads `CORS_ALLOWED_ORIGINS`, sends literal `*` for a wildcard without
+  reflecting `Origin` or allowing credentials, and sets `Vary: Origin`.
+  Existing API apps generated before v0.23.0 keep their own `routes-api.go`,
+  `handlers/api/v1/auth.go` and `middleware/jwt.go`: copy those files and
+  `routes.go` from a fresh API starter, set `JWT_SECRET` (at least 32 bytes)
+  and `CORS_ALLOWED_ORIGINS` in `.env`, and run `tjo make auth` if you have not
+  yet created the `users` table.
 
 ## [0.22.0] - 2026-12-18
 

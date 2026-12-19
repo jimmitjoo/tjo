@@ -2,16 +2,24 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "${APP_NAME}/handlers/api/v1"
+	"${APP_NAME}/middleware"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/jimmitjoo/tjo/api"
+	"github.com/jimmitjoo/tjo/auth"
 )
+
+const apiTestSecret = "0123456789abcdef0123456789abcdef"
 
 // A declaration next to a handler is checked by the compiler for being
 // well-formed and by nothing at all for being true. These two tests are what
@@ -24,7 +32,7 @@ import (
 // part somebody remembered.
 func TestEveryRouteIsDescribed(t *testing.T) {
 	mux := chi.NewRouter()
-	apiRoutes(mux)
+	apiRoutes(mux, nil)
 
 	for _, route := range api.Undescribed(mux) {
 		t.Errorf("%s %s has no api.Describe, so it is missing from the document",
@@ -37,11 +45,11 @@ func TestEveryRouteIsDescribed(t *testing.T) {
 //
 // It does not re-check the document against the OpenAPI specification: that is
 // asserted once, in the framework's own suite, against the same generator this
-// calls. What is worth checking here is what is specific to this project --
+// calls. What is worth checking here is what is specific to this project:
 // that every route is described, and that the handlers write what they say.
 func TestTheOpenAPIDocumentBuilds(t *testing.T) {
 	mux := chi.NewRouter()
-	apiRoutes(mux)
+	apiRoutes(mux, nil)
 
 	document, err := api.OpenAPI(mux, apiInfo)
 	if err != nil {
@@ -113,7 +121,16 @@ func TestTheResourceRoutesAnswerWhatTheyDescribe(t *testing.T) {
 // And the handlers write what they say they write. Change a response type
 // without changing its declaration and this is what fails.
 func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
-	auth := &v1.AuthHandler{JWTSecret: "test-secret"}
+	store := newStubAccountStore(t, stubAccount{
+		id:        42,
+		email:     "someone@example.com",
+		password:  "secret",
+		activated: true,
+	})
+	authHandler := &v1.AuthHandler{
+		JWTSecret: apiTestSecret,
+		Accounts:  store,
+	}
 
 	cases := []struct {
 		name    string
@@ -123,13 +140,13 @@ func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
 		call    func(http.ResponseWriter, *http.Request)
 	}{
 		{"login", loginOp, http.StatusOK,
-			request("POST", "/api/v1/auth/login", `{"email":"someone@example.com","password":"secret"}`), auth.Login},
+			request("POST", "/api/v1/auth/login", `{"email":"someone@example.com","password":"secret"}`), authHandler.Login},
 
 		// Refresh reads its claims from the context, where the JWT middleware
 		// puts them. Put them there directly: what is under test is the
 		// response the handler writes, not the middleware in front of it.
 		{"refresh", refreshOp, http.StatusOK,
-			withClaims(request("POST", "/api/v1/auth/refresh", "")), auth.Refresh},
+			withClaims(request("POST", "/api/v1/auth/refresh", ""), 42, "someone@example.com"), authHandler.Refresh},
 	}
 
 	for _, c := range cases {
@@ -138,7 +155,7 @@ func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
 			c.call(rec, c.request)
 
 			// Asserted separately from CheckResponse, which accepts any status
-			// the operation declares -- including its error ones. Without this
+			// the operation declares, including its error ones. Without this
 			// a handler that answered 400 to everything would pass.
 			if rec.Code != c.want {
 				t.Fatalf("answered %d, want %d\n\nbody: %s", rec.Code, c.want, rec.Body.String())
@@ -151,15 +168,190 @@ func TestTheHandlersMatchTheirDescriptions(t *testing.T) {
 	}
 }
 
+func TestAPIAuthAndSecurityDefaults(t *testing.T) {
+	store := newStubAccountStore(t,
+		stubAccount{id: 7, email: "alice@example.com", password: "correct-password", activated: true},
+		stubAccount{id: 8, email: "inactive@example.com", password: "correct-password", activated: false},
+		stubAccount{id: 9, email: "twofa@example.com", password: "correct-password", activated: true, totpEnabled: true},
+	)
+
+	t.Run("unset JWT_SECRET fails closed with 503", func(t *testing.T) {
+		t.Setenv("JWT_SECRET", "")
+		t.Setenv("CORS_ALLOWED_ORIGINS", "")
+
+		mux := chi.NewRouter()
+		apiRoutes(mux, store)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, request("POST", "/api/v1/auth/login", `{"email":"alice@example.com","password":"correct-password"}`))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got %d, want 503; body: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("nil account store answers 503 with make auth hint", func(t *testing.T) {
+		t.Setenv("JWT_SECRET", apiTestSecret)
+		t.Setenv("CORS_ALLOWED_ORIGINS", "")
+
+		mux := chi.NewRouter()
+		apiRoutes(mux, nil)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, request("POST", "/api/v1/auth/login", `{"email":"alice@example.com","password":"correct-password"}`))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got %d, want 503; body: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "tjo make auth") {
+			t.Fatalf("expected tjo make auth hint in body, got: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("login verifies credentials and pins HS256", func(t *testing.T) {
+		t.Setenv("JWT_SECRET", apiTestSecret)
+		t.Setenv("CORS_ALLOWED_ORIGINS", "")
+
+		mux := chi.NewRouter()
+		apiRoutes(mux, store)
+
+		for _, body := range []string{
+			`{"email":"alice@example.com","password":"wrong"}`,
+			`{"email":"unknown@example.com","password":"correct-password"}`,
+			`{"email":"inactive@example.com","password":"correct-password"}`,
+			`{"email":"twofa@example.com","password":"correct-password"}`,
+		} {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, request("POST", "/api/v1/auth/login", body))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("body %s: got %d, want 401; resp: %s", body, rec.Code, rec.Body.String())
+			}
+		}
+
+		// Valid login issues a token with user_id=7.
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, request("POST", "/api/v1/auth/login", `{"email":"alice@example.com","password":"correct-password"}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid login got %d, want 200; resp: %s", rec.Code, rec.Body.String())
+		}
+		var resp v1.LoginResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+
+		// Token works through JWTAuth and Refresh.
+		refReq := request("POST", "/api/v1/auth/refresh", "")
+		refReq.Header.Set("Authorization", "Bearer "+resp.Token)
+		refRec := httptest.NewRecorder()
+		mux.ServeHTTP(refRec, refReq)
+		if refRec.Code != http.StatusOK {
+			t.Fatalf("refresh got %d, want 200; resp: %s", refRec.Code, refRec.Body.String())
+		}
+
+		// HS384 token signed with the same secret is rejected (HS256 pinned).
+		hs384Tok, err := jwt.NewWithClaims(jwt.SigningMethodHS384, &middleware.Claims{
+			UserID: 7,
+			Email:  "alice@example.com",
+			RegisteredClaims: jwt.RegisteredClaims{
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			},
+		}).SignedString([]byte(apiTestSecret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		badAlgReq := request("GET", "/api/v1/resources", "")
+		badAlgReq.Header.Set("Authorization", "Bearer "+hs384Tok)
+		badAlgRec := httptest.NewRecorder()
+		mux.ServeHTTP(badAlgRec, badAlgReq)
+		if badAlgRec.Code != http.StatusUnauthorized {
+			t.Fatalf("HS384 token got %d, want 401", badAlgRec.Code)
+		}
+	})
+
+	t.Run("CORS obeys CORS_ALLOWED_ORIGINS and never reflects evil origin", func(t *testing.T) {
+		t.Setenv("JWT_SECRET", apiTestSecret)
+		t.Setenv("CORS_ALLOWED_ORIGINS", "*")
+
+		mux := chi.NewRouter()
+		apiRoutes(mux, store)
+
+		req := request("GET", "/api/v1/resources", "")
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("Access-Control-Allow-Origin = %q, want literal *", got)
+		}
+		if !strings.Contains(strings.Join(rec.Header().Values("Vary"), ","), "Origin") {
+			t.Fatalf("expected Vary: Origin, got %v", rec.Header().Values("Vary"))
+		}
+	})
+}
+
 func request(method, target, body string) *http.Request {
 	return httptest.NewRequest(method, target, strings.NewReader(body))
 }
 
 // withClaims puts authenticated claims in the context, as middleware.JWTAuth
 // does, so the refresh handler can be called without a token.
-func withClaims(r *http.Request) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), "claims", &v1.Claims{
-		UserID: 1,
-		Email:  "someone@example.com",
+func withClaims(r *http.Request, userID int, email string) *http.Request {
+	return r.WithContext(middleware.WithClaims(r.Context(), &middleware.Claims{
+		UserID: userID,
+		Email:  email,
 	}))
+}
+
+type stubAccount struct {
+	id          int
+	email       string
+	password    string
+	hash        []byte
+	activated   bool
+	totpEnabled bool
+}
+
+func (a *stubAccount) AuthID() string       { return strconv.Itoa(a.id) }
+func (a *stubAccount) PasswordHash() []byte { return a.hash }
+func (a *stubAccount) Activated() bool      { return a.activated }
+func (a *stubAccount) ID() int              { return a.id }
+func (a *stubAccount) Email() string        { return a.email }
+func (a *stubAccount) TOTPEnabled() bool    { return a.totpEnabled }
+
+type stubAccountStore struct {
+	byEmail map[string]*stubAccount
+	byID    map[int]*stubAccount
+}
+
+func newStubAccountStore(t *testing.T, accounts ...stubAccount) *stubAccountStore {
+	t.Helper()
+	s := &stubAccountStore{
+		byEmail: make(map[string]*stubAccount, len(accounts)),
+		byID:    make(map[int]*stubAccount, len(accounts)),
+	}
+	for _, a := range accounts {
+		acc := a
+		hash, err := auth.HashPassword(acc.password)
+		if err != nil {
+			t.Fatalf("HashPassword: %v", err)
+		}
+		acc.hash = hash
+		s.byEmail[acc.email] = &acc
+		s.byID[acc.id] = &acc
+	}
+	return s
+}
+
+func (s *stubAccountStore) ByEmail(_ context.Context, email string) (auth.Account, error) {
+	acc, ok := s.byEmail[email]
+	if !ok {
+		return nil, nil
+	}
+	return acc, nil
+}
+
+func (s *stubAccountStore) ByID(_ context.Context, id int) (v1.Account, error) {
+	acc, ok := s.byID[id]
+	if !ok {
+		return nil, nil
+	}
+	return acc, nil
 }

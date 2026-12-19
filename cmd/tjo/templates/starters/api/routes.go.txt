@@ -1,0 +1,45 @@
+package main
+
+import (
+	"net/http"
+
+	v1 "${APP_NAME}/handlers/api/v1"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/auth"
+)
+
+func (a *application) routes() *chi.Mux {
+	// Security headers, CORS and a request body cap are applied by the
+	// framework: a strict policy in production, a relaxed CSP and no HSTS when
+	// DEBUG=true, and the origins in CORS_ALLOWED_ORIGINS. Change
+	// a.App.HTTP.Security to adjust them.
+	//
+	// Middleware goes here, above the first route: chi panics on a Use after
+	// one.
+
+	// Public routes
+	a.App.HTTP.Router.Get("/", a.Handlers.Home)
+
+	// API routes. Credentials are checked against the users table created by
+	// `tjo make auth`. Without a database connection, login answers 503.
+	var accounts auth.AccountStore
+	if a.App != nil && a.App.Data != nil && a.App.Data.DB.Pool != nil {
+		dbType := a.App.Data.DB.DataType
+		if dbType == "" && a.App.Config != nil {
+			dbType = a.App.Config.Database.Type
+		}
+		accounts = v1.NewSQLAccountStore(a.App.Data.DB.Pool, dbType)
+	}
+	apiRoutes(a.App.HTTP.Router, accounts)
+
+	// Static files
+	fileServer := http.FileServer(http.Dir("./public"))
+	a.App.HTTP.Router.Handle("/public/*", http.StripPrefix("/public", fileServer))
+
+	// Mail previews at /_mail, in debug only: register samples with
+	// a.App.MailPreview. Outside debug every path under it is a 404.
+	a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())
+
+	return a.App.HTTP.Router
+}
