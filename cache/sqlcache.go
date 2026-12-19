@@ -2,7 +2,9 @@ package cache
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
@@ -86,8 +89,61 @@ func (c *SQLCache) rebind(query string) string {
 
 type cacheSchemaObject struct {
 	name    string
-	indexOn string
+	indexOn string   // the table, when this is an index
+	keysOn  string   // the table, when this is the binary collation of keys
+	keys    []string // those key columns
 	ddl     string
+}
+
+// mysqlKey is the MySQL type of a key column. Binary, so a key is the bytes
+// it was given, as on PostgreSQL and SQLite; the server's default collation
+// ignores case and accents (#354).
+const mysqlKey = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+
+// mysqlKeyChars is how many characters mysqlKey holds. MySQL counts
+// characters, not bytes. The TEXT key columns of PostgreSQL and SQLite hold
+// any key.
+const mysqlKeyChars = 191
+
+// hashed starts, after Prefix, the stored key of a key that is too long for
+// its column. The prefix is kept, so that Flush and EmptyByMatch still find
+// the row by it.
+const hashed = "sha256:"
+
+// storedKey is the key of full's row. On MySQL a key longer than the column
+// is stored under its hash, and so is a key that starts with hashed: a key
+// that spells out another key's hash would otherwise be that key.
+func (c *SQLCache) storedKey(full string) string {
+	if c.dialect != DialectMySQL ||
+		utf8.RuneCountInString(full) <= mysqlKeyChars && !strings.HasPrefix(full, c.Prefix+hashed) {
+		return full
+	}
+	sum := sha256.Sum256([]byte(full))
+	return c.Prefix + hashed + hex.EncodeToString(sum[:])
+}
+
+// binaryKeys is a table's key columns being binary, which MySQL tables made
+// before #354 are not. Other dialects compare bytes already.
+//
+// Migrate says the ALTER TABLE that converts them and never runs it.
+// Changing a column's collation rebuilds the table with ALGORITHM=COPY, which
+// blocks every write to it until the copy is done; tjo_cache can be large,
+// and Migrate runs at start.
+//
+// The ALTER can fail on MySQL 8 when two keys differ only in trailing spaces:
+// its default collation is NO PAD and utf8mb4_bin is PAD SPACE, so the two
+// become one key. It then fails with the duplicate and changes nothing.
+func binaryKeys(table string, columns ...string) cacheSchemaObject {
+	modify := make([]string, len(columns))
+	for i, column := range columns {
+		modify[i] = "MODIFY " + column + " " + mysqlKey + " NOT NULL"
+	}
+	return cacheSchemaObject{
+		name:   table + " key collation",
+		keysOn: table,
+		keys:   columns,
+		ddl:    "ALTER TABLE " + table + " " + strings.Join(modify, ", "),
+	}
 }
 
 // Migrate creates tjo_cache, tjo_cache_locks and their expiry indexes if they
@@ -109,13 +165,13 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 		)`
 	case DialectMySQL:
 		cacheTable = `CREATE TABLE IF NOT EXISTS tjo_cache (
-			cache_key  VARCHAR(191) PRIMARY KEY,
+			cache_key  ` + mysqlKey + ` PRIMARY KEY,
 			value      LONGBLOB NOT NULL,
 			expires_at DATETIME(6) NULL
 		)`
 		lockTable = `CREATE TABLE IF NOT EXISTS tjo_cache_locks (
-			lock_key   VARCHAR(191) PRIMARY KEY,
-			owner      VARCHAR(191) NOT NULL,
+			lock_key   ` + mysqlKey + ` PRIMARY KEY,
+			owner      ` + mysqlKey + ` NOT NULL,
 			expires_at DATETIME(6) NOT NULL
 		)`
 	default:
@@ -133,8 +189,10 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 
 	objects := []cacheSchemaObject{
 		{name: "tjo_cache", ddl: cacheTable},
+		binaryKeys("tjo_cache", "cache_key"),
 		{name: "tjo_cache_expires", indexOn: "tjo_cache", ddl: `CREATE INDEX tjo_cache_expires ON tjo_cache (expires_at)`},
 		{name: "tjo_cache_locks", ddl: lockTable},
+		binaryKeys("tjo_cache_locks", "lock_key", "owner"),
 		{name: "tjo_cache_locks_expires", indexOn: "tjo_cache_locks", ddl: `CREATE INDEX tjo_cache_locks_expires ON tjo_cache_locks (expires_at)`},
 	}
 
@@ -144,6 +202,12 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 			return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, err)
 		}
 		if exists {
+			continue
+		}
+		if o.keysOn != "" {
+			// Said, never run: see binaryKeys.
+			slog.Warn("cache: the key columns of this table ignore case and accents, so different keys can be taken for one; run the ddl once, at a quiet moment",
+				"table", o.keysOn, "ddl", o.ddl)
 			continue
 		}
 		if _, failed := c.db.ExecContext(ctx, o.ddl); failed != nil {
@@ -165,8 +229,20 @@ func (c *SQLCache) schemaHas(ctx context.Context, o cacheSchemaObject) (bool, er
 	var (
 		query string
 		args  []any
+		want  = 1
 	)
 	switch {
+	case o.keysOn != "" && c.dialect != DialectMySQL:
+		return true, nil
+	case o.keysOn != "":
+		query = `SELECT COUNT(*) FROM information_schema.columns
+		         WHERE table_schema = DATABASE() AND table_name = ? AND collation_name = 'utf8mb4_bin'
+		           AND column_name IN (?` + strings.Repeat(", ?", len(o.keys)-1) + `)`
+		args = []any{o.keysOn}
+		for _, k := range o.keys {
+			args = append(args, k)
+		}
+		want = len(o.keys)
 	case c.dialect == DialectPostgres:
 		query, args = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, []any{o.name}
 	case c.dialect == DialectMySQL && o.indexOn != "":
@@ -185,24 +261,17 @@ func (c *SQLCache) schemaHas(ctx context.Context, o cacheSchemaObject) (bool, er
 	if err := c.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return false, err
 	}
-	return n > 0, nil
+	return n >= want, nil
 }
 
+// Has is Get without the value, so that the two agree on which row is key's
+// (#354).
 func (c *SQLCache) Has(ctx context.Context, key string) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	var one int
-	err := c.db.QueryRowContext(ctx, c.rebind(
-		`SELECT 1 FROM tjo_cache WHERE cache_key = ? AND (expires_at IS NULL OR expires_at > ?)`),
-		c.Prefix+key, c.clock()).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
+	_, err := c.Get(ctx, key)
+	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	return err == nil, err
 }
 
 func (c *SQLCache) Get(ctx context.Context, key string) (any, error) {
@@ -213,7 +282,7 @@ func (c *SQLCache) Get(ctx context.Context, key string) (any, error) {
 	var raw []byte
 	err := c.db.QueryRowContext(ctx, c.rebind(
 		`SELECT value FROM tjo_cache WHERE cache_key = ? AND (expires_at IS NULL OR expires_at > ?)`),
-		fullKey, c.clock()).Scan(&raw)
+		c.storedKey(fullKey), c.clock()).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -225,7 +294,14 @@ func (c *SQLCache) Get(ctx context.Context, key string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decoded[fullKey], nil
+	// The row can be another key's: on a MySQL table made before #354, one
+	// that differs only in case or accents. It holds no value under ours, and
+	// that is a miss, never the other key's value.
+	value, ok := decoded[fullKey]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return value, nil
 }
 
 func (c *SQLCache) Set(ctx context.Context, key string, value any, ttl ...int) error {
@@ -253,7 +329,7 @@ func (c *SQLCache) Set(ctx context.Context, key string, value any, ttl ...int) e
 		         ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`
 	}
 
-	_, err = c.db.ExecContext(ctx, c.rebind(query), fullKey, encoded, expiresAt)
+	_, err = c.db.ExecContext(ctx, c.rebind(query), c.storedKey(fullKey), encoded, expiresAt)
 	return err
 }
 
@@ -261,7 +337,7 @@ func (c *SQLCache) Forget(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM tjo_cache WHERE cache_key = ?`), c.Prefix+key)
+	_, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM tjo_cache WHERE cache_key = ?`), c.storedKey(c.Prefix+key))
 	return err
 }
 
@@ -269,46 +345,73 @@ func (c *SQLCache) EmptyByMatch(ctx context.Context, pattern string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fullPattern := c.Prefix + pattern
-
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if c.Prefix != "" {
-		rows, err = c.db.QueryContext(ctx, c.rebind(`SELECT cache_key FROM tjo_cache WHERE cache_key LIKE ? ESCAPE '!'`), escapeLikePrefix(c.Prefix)+"%")
-	} else {
-		rows, err = c.db.QueryContext(ctx, `SELECT cache_key FROM tjo_cache`)
-	}
+	toDelete, err := c.matching(ctx, c.Prefix+pattern)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-
-	var toDelete []string
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			return err
-		}
-		matched, err := path.Match(fullPattern, k)
-		if err != nil {
-			return err
-		}
-		if matched {
-			toDelete = append(toDelete, k)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
 	for _, k := range toDelete {
 		if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM tjo_cache WHERE cache_key = ?`), k); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// matching returns the stored keys of the rows whose key matches pattern. A
+// hashed row's key does not show the key, and an invalidation that missed it
+// would leave the stale value it was meant to remove. So those rows alone are
+// read, and matched by the key their entry holds.
+func (c *SQLCache) matching(ctx context.Context, pattern string) ([]string, error) {
+	query := `SELECT cache_key, CASE WHEN cache_key LIKE ? ESCAPE '!' THEN value END FROM tjo_cache`
+	args := []any{escapeLikePrefix(c.Prefix+hashed) + "%"}
+	if c.Prefix != "" {
+		query += ` WHERE cache_key LIKE ? ESCAPE '!'`
+		args = append(args, escapeLikePrefix(c.Prefix)+"%")
+	}
+	rows, err := c.db.QueryContext(ctx, c.rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var found []string
+	for rows.Next() {
+		var (
+			stored string
+			raw    []byte
+		)
+		if err := rows.Scan(&stored, &raw); err != nil {
+			return nil, err
+		}
+		key, err := rowKey(stored, raw)
+		if err != nil {
+			return nil, err
+		}
+		matched, err := path.Match(pattern, key)
+		if err != nil {
+			return nil, err
+		}
+		if matched {
+			found = append(found, stored)
+		}
+	}
+	return found, rows.Err()
+}
+
+// rowKey is the key a row was set for: its stored key, or, when its value
+// was read because the row is hashed, the one key of its entry.
+func rowKey(stored string, raw []byte) (string, error) {
+	if raw == nil {
+		return stored, nil
+	}
+	entry, err := Decode(string(raw))
+	if err != nil {
+		return "", err
+	}
+	for key := range entry {
+		return key, nil
+	}
+	return stored, nil
 }
 
 func (c *SQLCache) Flush(ctx context.Context) error {
@@ -344,8 +447,8 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 		return nil, err
 	}
 
-	fullKey := c.Prefix + key
-	if err := c.acquire(ctx, fullKey, token, ttl); err != nil {
+	stored := c.storedKey(c.Prefix + key)
+	if err := c.acquire(ctx, stored, token, ttl); err != nil {
 		return nil, err
 	}
 
@@ -358,7 +461,7 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 			}
 			res, err := c.db.ExecContext(rctx, c.rebind(
 				`DELETE FROM tjo_cache_locks WHERE lock_key = ? AND owner = ?`),
-				fullKey, tok)
+				stored, tok)
 			if err != nil {
 				return err
 			}
@@ -381,7 +484,7 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 			now := c.clock()
 			res, err := c.db.ExecContext(ectx, c.rebind(
 				`UPDATE tjo_cache_locks SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?`),
-				now.Add(newTTL), fullKey, tok, now)
+				now.Add(newTTL), stored, tok, now)
 			if err != nil {
 				return err
 			}
@@ -406,25 +509,26 @@ const lockTries = 3
 // it gave up.
 const lockCleanupTimeout = time.Second
 
-// acquire takes fullKey for token, or returns ErrLockNotAcquired when another
-// token holds a live row. A deadlock, lock wait timeout, serialization failure
-// or busy database is retried, as InnoDB raises them when callers race on one
-// key and a holder releases it (#417); any other error returns at once.
+// acquire takes the lock row stored for token, or returns ErrLockNotAcquired
+// when another token holds a live row. A deadlock, lock wait timeout,
+// serialization failure or busy database is retried, as InnoDB raises them
+// when callers race on one key and a holder releases it (#417); any other
+// error returns at once.
 //
 // When acquire returns an error after a write that may have applied, it
 // deletes the row if it holds our token, so the lock does not wait out its
 // TTL with nobody to release it.
-func (c *SQLCache) acquire(ctx context.Context, fullKey, token string, ttl time.Duration) error {
+func (c *SQLCache) acquire(ctx context.Context, stored, token string, ttl time.Duration) error {
 	mayHaveWritten := false
 	for try := 1; ; try++ {
-		wrote, err := c.tryAcquireSQLLock(ctx, fullKey, token, ttl)
+		wrote, err := c.tryAcquireSQLLock(ctx, stored, token, ttl)
 		mayHaveWritten = mayHaveWritten || wrote
 		if err == nil || errors.Is(err, ErrLockNotAcquired) {
 			return err
 		}
 		if !sqlerr.Transient(err) || try == lockTries || c.backoff(ctx) != nil {
 			if mayHaveWritten {
-				c.deleteOwnLock(ctx, fullKey, token)
+				c.deleteOwnLock(ctx, stored, token)
 			}
 			return err
 		}
@@ -443,16 +547,16 @@ func (c *SQLCache) acquire(ctx context.Context, fullKey, token string, ttl time.
 // longer holds our token. Comparing expires_at with the time of the read-back
 // instead reported a Lock whose answer came after its TTL as held by someone
 // else, with its own row left in the table (#448).
-func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, fullKey, token string, ttl time.Duration) (wrote bool, err error) {
+func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, stored, token string, ttl time.Duration) (wrote bool, err error) {
 	now := c.clock()
-	query, args := c.lockUpsert(fullKey, token, now, now.Add(ttl))
+	query, args := c.lockUpsert(stored, token, now, now.Add(ttl))
 	if _, err := c.db.ExecContext(ctx, query, args...); err != nil {
 		return sqlerr.Transient(err), err
 	}
 
 	var owner string
 	err = c.db.QueryRowContext(ctx, c.rebind(
-		`SELECT owner FROM tjo_cache_locks WHERE lock_key = ?`), fullKey).Scan(&owner)
+		`SELECT owner FROM tjo_cache_locks WHERE lock_key = ?`), stored).Scan(&owner)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// Released by its holder or swept since the write: not ours.
@@ -471,18 +575,18 @@ func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, fullKey, token string,
 // the assignments run left to right, so both conditions read the old
 // expires_at. The values are passed again rather than through VALUES(), which
 // MySQL 8.0.20 deprecates and whose replacement MariaDB does not have.
-func (c *SQLCache) lockUpsert(fullKey, token string, now, expiresAt time.Time) (string, []any) {
+func (c *SQLCache) lockUpsert(stored, token string, now, expiresAt time.Time) (string, []any) {
 	if c.dialect == DialectMySQL {
 		return `INSERT INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES (?, ?, ?)
 			ON DUPLICATE KEY UPDATE
 				owner = IF(expires_at <= ?, ?, owner),
 				expires_at = IF(expires_at <= ?, ?, expires_at)`,
-			[]any{fullKey, token, expiresAt, now, token, now, expiresAt}
+			[]any{stored, token, expiresAt, now, token, now, expiresAt}
 	}
 	return c.rebind(`INSERT INTO tjo_cache_locks (lock_key, owner, expires_at) VALUES (?, ?, ?)
 		ON CONFLICT (lock_key) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
 		WHERE tjo_cache_locks.expires_at <= ?`),
-		[]any{fullKey, token, expiresAt, now}
+		[]any{stored, token, expiresAt, now}
 }
 
 // backoff waits 5 to 25 ms before the next try, jittered so that callers who
@@ -503,11 +607,11 @@ func (c *SQLCache) backoff(ctx context.Context) error {
 
 // deleteOwnLock is best effort: the caller's context may be what ended, and
 // if the delete fails too the row expires after its TTL.
-func (c *SQLCache) deleteOwnLock(ctx context.Context, fullKey, token string) {
+func (c *SQLCache) deleteOwnLock(ctx context.Context, stored, token string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockCleanupTimeout)
 	defer cancel()
 	_, _ = c.db.ExecContext(ctx, c.rebind(
-		`DELETE FROM tjo_cache_locks WHERE lock_key = ? AND owner = ?`), fullKey, token)
+		`DELETE FROM tjo_cache_locks WHERE lock_key = ? AND owner = ?`), stored, token)
 }
 
 // Sweep deletes expired rows from tjo_cache and tjo_cache_locks.
