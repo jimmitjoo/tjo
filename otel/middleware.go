@@ -112,11 +112,9 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 		semconv.HTTPURL(sanitizeURL(r)),
 		semconv.HTTPScheme(scheme(r)),
 		semconv.NetHostName(r.Host),
+		// The path only: http.target is the request target, query included,
+		// in the conventions, and a query carries secrets (see sanitizeURL).
 		semconv.HTTPTarget(r.URL.Path),
-	}
-
-	if r.URL.RawQuery != "" {
-		attrs = append(attrs, attribute.String("http.query", r.URL.RawQuery))
 	}
 
 	if userAgent := r.UserAgent(); userAgent != "" {
@@ -134,12 +132,19 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 	return attrs
 }
 
-// sanitizeURL returns a URL string safe for logging (no sensitive query params).
+// sanitizeURL returns the request URL without its query, for a span that is
+// exported to a collector, often a third party's. Secrets travel in query
+// strings: Klarna's notification token, password reset tokens, signatures on
+// download links. No part of the query is kept, not even its keys, because a
+// bare key (/confirm?<token>) is a value too. Spans used to carry the raw
+// query as http.query beside this sanitised URL (#273); nothing else in this
+// package may put r.URL.RawQuery or r.RequestURI on a span.
 func sanitizeURL(r *http.Request) string {
 	u := *r.URL
-	// Clear potentially sensitive query parameters
 	u.RawQuery = ""
+	u.ForceQuery = false
 	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String()
 }
 
