@@ -72,7 +72,7 @@ branch and there will not be one at this size.
 
 | Version | Security fixes |
 |---|---|
-| Latest minor line (currently `v0.22.x`) | Yes |
+| Latest minor line (currently `v0.23.x`) | Yes |
 | Earlier minor lines | No (upgrade) |
 
 Users of v0.7.0 and earlier should upgrade urgently. v0.8.0 fixes an unpatchable
