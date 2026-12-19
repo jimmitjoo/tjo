@@ -43,8 +43,9 @@ link, err := disk.TemporaryURL(ctx, "invoices/2026/receipt.pdf", time.Hour)
 S3 and MinIO presign a GET. The local disk signs the link with the secret
 given to `WithURLs` and serves it from `Handler`: a changed path or expiry,
 or an expired link, answers 403. Expiry is judged by the application's clock
-(`clock.Now`), so tests can move past it with tjotest's `Travel`. Each backend
-implements `filesystems.TemporaryURLs`.
+(`clock.Now`), so tests can move past it with tjotest's `Travel`. `localfs`,
+`s3filesystem` and `miniofilesystem` implement `filesystems.TemporaryURLs`;
+`memfs` (in-memory for tests) does not.
 
 ## In tests
 

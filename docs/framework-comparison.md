@@ -57,6 +57,7 @@ here, fails.
 - `Vector search in query builder`
 - `MCP server`
 - `Template Engine`
+- `Asset Pipeline`
 - `Hot Reload`
 - `WebDAV`
 - `OpenTelemetry`
@@ -66,18 +67,18 @@ here, fails.
 
 ### Rows that are read rather than asserted
 
-Everything else. Three kinds, and they are different:
+Everything else. Two kinds, and they are different:
 
 - **Other frameworks' rows** are checked by reading their repository trees, on
   the dates above. No test can assert them offline, and scraping their
   documentation sites would be checking marketing rather than source.
-- **`Asset Pipeline`** is true because the skeleton repository ships a Tailwind
-  build, and a test here cannot see another repository. A check that reached
-  across repositories would fail for reasons unrelated to the change under
-  test.
-- **Editorial rows** — "is Buffalo's ORM good", "is Encore comparable at all" —
+- **Editorial rows** ("is Buffalo's ORM good", "is Encore comparable at all")
   are judgement, and a generated comparison table would be one nobody stands
   behind.
+
+`Asset Pipeline` used to belong here when the skeleton lived in another
+repository; the skeleton is now embedded in `cmd/tjo/skeleton`, so
+`comparison_test.go` asserts it directly.
 
 ### Keeping the landscape table current
 
@@ -107,9 +108,7 @@ does. It is in the release checklist instead.
 | [Fuego](https://github.com/go-fuego/fuego) | 1,785 | 2026-12-15 | OpenAPI-first, newer |
 
 **Revel is in the tables below and should be read as a historical column.** It
-has not been pushed since October 2023. It is also, along with Iris, one of the
-two frameworks that beat Tjo on i18n — which says more about how long Tjo has
-gone without i18n than it does about Revel.
+has not been pushed since October 2023.
 
 **GoFr, GoFrame and Encore were added to the tables below on 2026-08-05**, each
 checked against its source tree rather than its marketing:
@@ -117,8 +116,8 @@ checked against its source tree rather than its marketing:
 - **GoFrame** is the closest comparator to Tjo in philosophy and the one that
   makes the most rows uncomfortable. `os/gcron`, `os/gsession`, `os/gcache`,
   `database/gdb` with eleven drivers, `net/goai` for OpenAPI generation,
-  `contrib/rpc/grpcx`, and **`i18n/gi18n`** — it has had the
-  internationalisation Tjo does not, for years.
+  `contrib/rpc/grpcx`, and `i18n/gi18n` (mature internationalisation, which Tjo
+  only added later).
 - **GoFr** is API-first and observability-first: `pkg/gofr/http/middleware` has
   rate limiting, OAuth, API-key and basic auth; `pkg/gofr/rbac` has roles;
   `pkg/gofr/migration` has migrations; `datasource/` supports fifteen-plus
@@ -137,12 +136,12 @@ point of re-checking.
 
 | Aspect | Tjo | Gin | Echo | Fiber | Buffalo | Beego | Revel | Iris | GoFr | GoFrame | Encore |
 |--------|----------|-----|------|-------|---------|-------|-------|------|-----|---------|--------|
-| **GitHub Stars** | New | 89.0k | 32.6k | 40.0k | 8.4k | 32.4k | 13.2k | 25.6k |
-| **Type** | Full-stack | Minimalist | Minimalist | Minimalist | Full-stack | Full-stack | Full-stack | Feature-rich |
-| **Philosophy** | Laravel for Go | Express for Go | Balanced | Express for Go | Rails for Go | Django for Go | Play for Go | All-in-one |
-| **Go Version** | 1.26+ | 1.20+ | 1.18+ | 1.25+ | Latest 2 | 1.20+ | 1.18+ | 1.20+ |
-| **HTTP Engine** | net/http (Chi) | net/http | net/http | fasthttp | net/http | net/http | net/http | net/http |
-| **Last push** | Active | 2026-08-04 | 2026-08-04 | 2026-08-05 | 2026-03-21 | 2026-07-28 | **2023-10-28** | 2026-07-27 |
+| **GitHub Stars** | New | 89.7k | 32.9k | 41.1k | 8.4k | 32.5k | 13.2k | 25.5k | 20.7k | 13.3k | 12.9k |
+| **Type** | Full-stack | Minimalist | Minimalist | Minimalist | Full-stack | Full-stack | Full-stack | Feature-rich | Microservice | Full-stack | Infra-from-code |
+| **Philosophy** | Laravel for Go | Express for Go | Balanced | Express for Go | Rails for Go | Django for Go | Play for Go | All-in-one | Observability-first | Batteries-included | Declarative cloud |
+| **Go Version** | 1.26+ | 1.20+ | 1.18+ | 1.25+ | Latest 2 | 1.20+ | 1.18+ | 1.20+ | 1.22+ | 1.20+ | 1.21+ |
+| **HTTP Engine** | net/http (Chi) | net/http | net/http | fasthttp | net/http | net/http | net/http | net/http | net/http | net/http | net/http (httprouter) |
+| **Last push** | Active | 2026-12-14 | 2026-12-12 | 2026-12-18 | 2026-03-21 | 2026-12-14 | **2023-10-28** | 2026-12-01 | 2026-12-18 | 2026-12-16 | 2026-12-18 |
 
 ---
 
@@ -281,9 +280,9 @@ point of re-checking.
 
 | Feature | Tjo | Gin | Echo | Fiber | Buffalo | Beego | Revel | Iris | GoFr | GoFrame | Encore |
 |---------|----------|-----|------|-------|---------|-------|-------|------|-----|---------|--------|
-| gzip | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| brotli | No | No | No | No | No | No | No | Yes |
-| snappy/s2 | No | No | No | No | No | No | No | Yes |
+| gzip | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Unchecked | Unchecked | Unchecked |
+| brotli | No | No | No | No | No | No | No | Yes | Unchecked | Unchecked | Unchecked |
+| snappy/s2 | No | No | No | No | No | No | No | Yes | Unchecked | Unchecked | Unchecked |
 
 ---
 
@@ -432,7 +431,7 @@ point of re-checking.
 | **Full-stack with email/SMS/jobs** | Tjo (alone in this class) |
 | **Built-in security** | Tjo or Iris |
 | **Largest community/support** | Gin |
-| **AI-assisted development** | Tjo (alone) |
+| **AI-assisted development** | Tjo or GoFr |
 | **Most features without ORM** | Iris |
 | **Legacy/Play Framework background** | Revel |
 
@@ -440,17 +439,14 @@ point of re-checking.
 
 ## Tjo's Unique Selling Points
 
-Features **only Tjo has** compared to all others:
+Features **only Tjo has** in the tables above (every other framework column is `No`):
 
-1. **MCP Integration** - AI can build your app (no one else has this)
-2. **Email + SMS built-in** - SendGrid, Mailgun, Twilio, Vonage
-3. **OpenTelemetry native** - Not a plugin
-4. **XSS Prevention** - Bluemonday built-in
-5. **S3/MinIO integration** - File storage built-in
-6. **Health checks** - Production-ready
-7. **Badger cache** - Embedded caching without Redis
-8. **Docker generator** - `tjo make docker`
-9. **Query Builder + Multi-DB** - Without heavy ORM
+1. **2FA (TOTP) and Passkeys / WebAuthn** - Built-in, replay-checked TOTP and WebAuthn ceremonies
+2. **Transactional enqueue and durable job steps / workflows** - Enqueue inside a SQL transaction and resume multi-step workflows across retries
+3. **Email (API) and SMS built-in** - SendGrid, Mailgun, Twilio, Vonage
+4. **Vector search in query builder** - pgvector and sqlite-vec directly in the fluent query builder
+5. **Agent Skills bundle** - Ready-made skill docs alongside the MCP server
+6. **MinIO integration** - First-class MinIO filesystem driver alongside local disk and S3
 
 ---
 

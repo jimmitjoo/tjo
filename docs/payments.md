@@ -192,7 +192,7 @@ so a rows-only production role boots cleanly once tables exist.
 | Provider | Intents | Confirm | FetchIntent | Manual capture | Cancel | Partial refund | Saved methods | Currencies | Webhooks |
 |---|---|---|---|---|---|---|---|---|---|
 | `stripe` | Yes | Yes | Yes | Yes | Yes | Yes (sync) | Yes | Multi-currency | `Stripe-Signature` (`webhook.StripeVerifier`) |
-| `klarna` | Yes (session) | Yes (auth token -> order) | Yes | Yes | Yes | Yes (sync) | No (`ErrUnsupported`) | Multi-currency | HMAC (`webhook.HMACVerifier`) |
+| `klarna` | Yes (session) | Yes (auth token -> order) | Yes | Yes | Yes | Yes (sync) | No (`ErrUnsupported`) | Multi-currency | Order Management GET + optional `WithKlarnaNotificationToken` (unsigned notifications) |
 | `swish` | Yes (payment request) | No (`ErrUnsupported`) | Yes | No (`ErrUnsupported`) | Yes | Yes (async callback) | No (`ErrUnsupported`) | `SEK` only | Callback token / custom verifier + mTLS GET verification |
 | `fake` | Yes | Yes | Yes | Yes | Yes | Yes (sync) | Yes | Multi-currency | `X-Tjo-Signature` (`webhook.HMACVerifier`) |
 

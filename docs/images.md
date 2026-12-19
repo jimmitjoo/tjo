@@ -84,14 +84,15 @@ if app.HTTP.Render.Funcs == nil {
 maps.Copy(app.HTTP.Render.Funcs, images.TemplateFuncs(app.Server.URL+"/media", variants...))
 ```
 
-Then render `<picture>` / `srcset` markup in templates:
+Then render `<picture>` / `srcset` markup in templates (`Render.Page` wraps
+your handler's value in `render.TemplateData`, reached as `.Data`):
 
 ```html
 <picture>
-    <source type="image/webp" srcset="{{imgSrcset .Product.ImageKey "webp"}}" sizes="(max-width: 768px) 100vw, 640px">
-    <img src="{{imgURL .Product.ImageKey "card_jpg"}}"
-         srcset="{{imgSrcset .Product.ImageKey "jpeg"}}"
-         alt="{{.Product.Name}}"
+    <source type="image/webp" srcset="{{imgSrcset .Data.Product.ImageKey "webp"}}" sizes="(max-width: 768px) 100vw, 640px">
+    <img src="{{imgURL .Data.Product.ImageKey "card_jpg"}}"
+         srcset="{{imgSrcset .Data.Product.ImageKey "jpeg"}}"
+         alt="{{.Data.Product.Name}}"
          loading="lazy">
 </picture>
 ```

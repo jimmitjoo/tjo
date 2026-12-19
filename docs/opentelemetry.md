@@ -143,11 +143,11 @@ tracedDB := otel.WrapDB(db, "postgres", "myapp")
 // All queries are now traced
 rows, err := tracedDB.Query(ctx, "SELECT * FROM users WHERE active = ?", true)
 
-// Transactions are traced as a single span
+// Begin starts a db.transaction span; each tx.Exec / tx.Query also emits its own db.tx.* span
 tx, err := tracedDB.Begin(ctx)
 tx.Exec(ctx, "UPDATE users SET last_login = NOW() WHERE id = ?", userID)
 tx.Exec(ctx, "INSERT INTO login_history (user_id) VALUES (?)", userID)
-tx.Commit() // Span ends here
+tx.Commit() // Transaction span ends here
 ```
 
 ### Traced Operations
@@ -158,6 +158,7 @@ tx.Commit() // Span ends here
 | `QueryRow` | `db.query_row` | db.system, db.statement |
 | `Exec` | `db.insert/update/delete` | db.system, db.statement, db.rows_affected |
 | `Begin/Commit/Rollback` | `db.transaction` | db.transaction.status |
+| `tx.Query` / `tx.Exec` | `db.tx.query`, `db.tx.insert/update/delete` | db.system, db.statement, db.operation |
 | `Prepare` | `db.prepare` | db.statement |
 
 ---
