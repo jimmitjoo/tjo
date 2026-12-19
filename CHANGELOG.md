@@ -486,6 +486,18 @@ major version is 0, breaking changes may land in a minor release.
   A walk that repeats a refund, gets an empty page that claims more, or runs
   past 50 pages is an error, so Reconcile and the refund retry fail instead
   of taking a short list as complete.
+- **Turning 2FA on or off no longer ends on a 404 (#254)**: the 2FA handlers
+  and pages that `tjo make auth` writes sent people to `/user/settings`,
+  which no generated app has, after 2FA was turned off, when it was already
+  on or off, and from every Cancel and "I have saved them" link. `make auth`
+  now also writes `/user/security` (`UserSecurity`, `views/user-security.html`,
+  translated with `security.*` keys), a page that says whether 2FA is on and
+  links to turning it on or off, and every one of those redirects and links
+  goes there, with its message shown. It also writes `handlers/totp_test.go`,
+  which turns 2FA on and off through the router and follows each redirect
+  and link to a page that answers. An app that already ran `make auth` adds
+  the route and the view by hand, or points its own redirects somewhere it
+  has.
 - **`logging.RecoveryMiddleware` broke off nothing (#172)**: it recovered a
   handler's `panic(http.ErrAbortHandler)` and wrote a 500 into a body that
   had begun, so an admin export the database failed in the middle of ended
