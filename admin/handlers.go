@@ -313,6 +313,13 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		p.fail(w, err)
 		return
 	}
+	if staleBulkForm(r, resource) {
+		// The bulk form moved to /bulk/{resource}; a page from before
+		// posts it here, to the record keyed "bulk", and saving that
+		// would blank every field it has.
+		p.badForm(w, ctx, errors.New("a bulk form posted to a record's form"))
+		return
+	}
 
 	if len(problems) > 0 {
 		p.renderFormWithProblems(w, r, ctx, resource, values, id, problems)
@@ -737,4 +744,21 @@ func (l listPage) queryString(overrides map[string]string) string {
 		return ""
 	}
 	return "?" + q.Encode()
+}
+
+// staleBulkForm reports a POST to a record that is the bulk form's: ids or
+// an action, and none of the resource's own fields.
+func staleBulkForm(r *http.Request, resource *Resource) bool {
+	if !r.PostForm.Has("ids") && !r.PostForm.Has("action") {
+		return false
+	}
+	for _, f := range resource.Fields() {
+		if r.PostForm.Has(f.Name) {
+			return false
+		}
+		if r.MultipartForm != nil && len(r.MultipartForm.File[f.Name]) > 0 {
+			return false
+		}
+	}
+	return true
 }

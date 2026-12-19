@@ -317,6 +317,8 @@ major version is 0, breaking changes may land in a minor release.
   (#172)**, not `/r/{resource}/bulk`, where `bulk` is also a record's key: a
   record keyed `bulk` could not be saved from its form. The panel's own form
   moves with it; a script that posts bulk actions by hand changes its URL.
+  A form still posted to the old URL (`ids` or `action` and none of the
+  resource's fields) is a 400, not an update of the record keyed `bulk`.
   The export is `POST {mount}/export/{resource}` for the same reason.
 - **Admin list filters are the resource's filters (#172)**: `?f_<column>=`
   used to filter by any column the person could read, by equality for
