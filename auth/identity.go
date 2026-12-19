@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -252,10 +253,15 @@ func (s *SQLIdentityStore) Migrate(ctx context.Context) error {
 			PRIMARY KEY (provider, subject)
 		)`
 	case DialectMySQL:
+		// The keys compare byte for byte. An OIDC subject is case
+		// sensitive (Microsoft's pairwise ones are base64url), and the
+		// server's default collation is not: one person's sign-in resolved
+		// to another's account, and linking one deleted the other's
+		// identity (#353).
 		ddl = `CREATE TABLE IF NOT EXISTS ` + s.table + ` (
-			provider       VARCHAR(64) NOT NULL,
-			subject        VARCHAR(191) NOT NULL,
-			account_id     VARCHAR(191) NOT NULL,
+			provider       ` + identityKeyColumns["provider"] + ` NOT NULL,
+			subject        ` + identityKeyColumns["subject"] + ` NOT NULL,
+			account_id     ` + identityKeyColumns["account_id"] + ` NOT NULL,
 			email          VARCHAR(191) NOT NULL DEFAULT '',
 			email_verified BOOLEAN NOT NULL DEFAULT FALSE,
 			name           VARCHAR(191) NOT NULL DEFAULT '',
@@ -287,7 +293,54 @@ func (s *SQLIdentityStore) Migrate(ctx context.Context) error {
 	); err != nil {
 		return fmt.Errorf("auth: migrate identities: %w", err)
 	}
+	if s.dialect == DialectMySQL {
+		if err := s.makeKeysCaseSensitive(ctx); err != nil {
+			return fmt.Errorf("auth: migrate identities: %w", err)
+		}
+	}
 	return nil
+}
+
+// identityKeyColumns are the MySQL types of the columns an identity is
+// looked up by.
+var identityKeyColumns = map[string]string{
+	"provider":   "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+	"subject":    "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+	"account_id": "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+}
+
+// makeKeysCaseSensitive converts a table made before #353, whose key
+// columns took the server's case-insensitive collation. Every pair of rows
+// that differed before still differs byte for byte, so the primary key and
+// the unique index cannot collide; the ALTER is one atomic statement, and a
+// Migrate that runs again finds the columns converted and does nothing.
+func (s *SQLIdentityStore) makeKeysCaseSensitive(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT column_name, COALESCE(collation_name, '')
+		FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND table_name = ?`, s.table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var modify []string
+	for rows.Next() {
+		var column, collation string
+		if err := rows.Scan(&column, &collation); err != nil {
+			return err
+		}
+		if typ, ok := identityKeyColumns[strings.ToLower(column)]; ok && collation != "utf8mb4_bin" {
+			modify = append(modify, "MODIFY "+strings.ToLower(column)+" "+typ+" NOT NULL")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(modify) == 0 {
+		return nil
+	}
+	sort.Strings(modify)
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE `+s.table+` `+strings.Join(modify, ", "))
+	return err
 }
 
 // IdentityBySubject implements IdentityStore.
