@@ -70,6 +70,7 @@ type klarnaFake struct {
 	placeLose    int  // place the order, then answer 504
 	placeRefuse  int  // answer 400 without acting
 	refundRefuse int  // answer 403 without acting
+	cancelDown   int  // answer 503 without acting
 	captureDown  bool // answer captures 503 without acting
 	// placeGate, when set, holds every placement until it is closed (at
 	// most 10 seconds), so that two can be under way at once.
@@ -250,6 +251,10 @@ func (f *klarnaFake) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, klarnaErr("INVALID_AUTHORIZATION_TOKEN", "the authorization token is not valid"))
 		return
 	case kind == "captures" && f.captureDown:
+		writeJSON(w, 503, klarnaErr("SERVICE_UNAVAILABLE", "down"))
+		return
+	case kind == "cancel" && f.cancelDown > 0:
+		f.cancelDown--
 		writeJSON(w, 503, klarnaErr("SERVICE_UNAVAILABLE", "down"))
 		return
 	case kind == "refunds" && f.refundRefuse > 0:

@@ -82,8 +82,10 @@ major version is 0, breaking changes may land in a minor release.
   placement answer is resolved with that token, sent again by the
   customer's click, a notification or the next sweep, and one Klarna
   refuses while its session shows an order goes to review instead of
-  wedging. A stop after the capture (`FRAUD_RISK_STOPPED`) sends the order
-  to review so it is not shipped, and an authorization for an order no
+  wedging, as does a pending order whose session shows an order and that
+  keeps no token. A stop after the capture (`FRAUD_RISK_STOPPED`) sends the
+  order to review so it is not shipped, a stop before it cancels the
+  authorization at Klarna and the order, and an authorization for an order no
   longer pending, or not the order's payment, is cancelled, never
   captured. Notifications arrive at `/webhooks/klarna` with
   `KLARNA_NOTIFICATION_TOKEN`. Tested against a Klarna fake with fault

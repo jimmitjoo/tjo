@@ -218,7 +218,12 @@ cards or off-session payments, and the shop needs none.
   the order: do not ship it") and cannot be marked sent. The notification
   itself is the instruction: the payment is captured and done, and Klarna
   may not show the stop as the order's fraud status. Refund it from the
-  panel once Klarna says so.
+  panel once Klarna says so. A stop that comes before the capture (Klarna
+  accepted the order, and the shop's capture failed or never ran) cancels
+  the authorization at Klarna, never capturing it, and cancels the order
+  with its stock back. Klarna sends the notification once, so if Klarna
+  does not take the cancel, the notification fails and the webhook tries
+  it again.
 - **An authorization that expires** without a capture (Klarna's order
   `EXPIRED`, for instance while captures kept failing) cancels the order and
   returns its stock at the next sweep.
@@ -240,19 +245,27 @@ cards or off-session payments, and the shop needs none.
   Klarna order. A new token is taken only once the kept one is known to
   have placed nothing.
 - **The kept token is sent again soon.** Klarna honours a token for an
-  hour after it was authorized. The customer's next click sends it, Klarna's
-  notification for an order the shop has not recorded sends it at once,
-  and otherwise the sweep sends it a minute after it was kept, long before
-  the order's hold runs out.
+  hour after it was authorized. The customer's next click sends it, and a
+  minute after it was kept, Klarna's notification for an order the shop has
+  not recorded sends it, and so does the sweep, long before the order's
+  hold runs out. Within that minute the first send may still be under way,
+  so neither sends it (a notification then fails, and the webhook tries it
+  again).
 - **A refusal is judged by the session.** A token Klarna refuses placed
   nothing if the session says so (`incomplete`): the customer is told no
-  Klarna order was placed, and can authorize again. If the session says an
-  order was placed (`complete`) that the shop never heard of, the kept
+  Klarna order was placed, and can authorize again. Only the token's own
+  first send knows that at once: a later send of it refused within its
+  first minute may have been refused while the first was still under way,
+  which may yet place an order, so the token is kept and judged later.
+  Any other session status (`complete`, or one that does not say) means an
+  order may have been placed that the shop never heard of, and the kept
   token was the shop's only way to it: the order goes to `needs_review`
   with its stock back ("Klarna placed an order we could not confirm: check
-  the Klarna portal for session <id>"), and is not tried again. That Klarna
-  order is never captured, so the customer is not charged; cancel it in
-  the portal, or let its authorization run out.
+  the Klarna portal for session <id>"), and is not tried again. So does a
+  pending order whose session says so with no kept token at all, at the end
+  of its hold, instead of holding its stock for good. That Klarna order is
+  never captured, so the customer is not charged; cancel it in the portal,
+  or let its authorization run out.
 - **Cancelling** an order whose Klarna session has no order yet asks Klarna
   nothing (a session moves no money). A Klarna order is cancelled at Klarna
   only once Klarna has rejected it; one that is authorized is captured

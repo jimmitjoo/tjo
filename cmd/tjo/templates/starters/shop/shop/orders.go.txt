@@ -745,6 +745,15 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 		return ErrOrderState // in review: its Klarna order cannot be confirmed
 	}
 	in, err := s.Payments.Reconcile(ctx, o.PaymentIntentID)
+	if errors.Is(err, payments.ErrInvalidState) && o.PaymentToken == "" && s.klarnaSession(ctx, o) {
+		// Klarna's session may have an order the shop never recorded, and
+		// no kept token can find it: holding the stock would last for
+		// good. A person looks.
+		if err := s.unconfirmable(ctx, o, err); err != nil {
+			return err
+		}
+		return ErrOrderState
+	}
 	if errors.Is(err, payments.ErrNotFound) && s.driver == "fake" {
 		// The fake driver keeps its payments in memory and has lost this
 		// one in a restart. Nobody can pay it any more.
