@@ -8,9 +8,9 @@ import (
 	"github.com/jimmitjoo/tjo/authz"
 )
 
-// Variants: every role reads them; an admin creates and edits them; the
-// warehouse switches one on or off (active) and changes nothing else on it,
-// its price least of all. Nobody deletes.
+// Variants: every role reads them; an admin creates, edits and exports
+// them; the warehouse switches one on or off (active) and changes nothing
+// else on it, its price least of all. Nobody deletes.
 //
 // The warehouse is allowed the update itself, so it can open the form and
 // save it, and refused every column but active, so the form offers only
@@ -22,7 +22,7 @@ func Variants(ctx context.Context, actor authz.Actor, ability string, _ *shop.Va
 	switch {
 	case reading(ability):
 		return staff(actor)
-	case ability == "create":
+	case ability == "create", ability == "export":
 		return actor.HasRole(shop.RoleAdmin)
 	case ability == "update":
 		if actor.HasRole(shop.RoleAdmin) {

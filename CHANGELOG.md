@@ -288,6 +288,14 @@ major version is 0, breaking changes may land in a minor release.
   rows at a time by key, so the file is in key order, stops when the browser
   goes away, breaks the connection off if the database fails midway, and a
   panel runs two at once (a third is 429).
+- **Shop starter filters and exports (#172)**: orders filter by status,
+  the day they were placed, total in minor units, customer and email;
+  products by published and VAT category; variants by their list's columns;
+  customers by the day they were created. The warehouse's order filters are
+  status, day and total: the email and the customer are not its to read, and
+  a hand-made filter on either is ignored. Only the admins export (orders,
+  products, variants, customers), in minor units, an order's customer with
+  its address beside it; support and the warehouse get no button and a 403.
 
 ### Changed
 

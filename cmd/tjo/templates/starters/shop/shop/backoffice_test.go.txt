@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"${APP_NAME}/handlers/backoffice"
 	"${APP_NAME}/shop"
@@ -522,5 +523,78 @@ func TestTheCatalogueBulkActionsThatTakeThingsOffSaleAskFirst(t *testing.T) {
 	}
 	if page := o.get(t, staffAdmin, "/admin/r/variants"); !asks(page, "deactivate") {
 		t.Error("deactivating variants does not ask first")
+	}
+}
+
+// placeOrderAt stores an order as checkout would leave it, with its status
+// and the time it was placed, for the list's filters.
+func placeOrderAt(t *testing.T, s *shop.Shop, pid, email string, total int64, status shop.OrderStatus, at time.Time) int64 {
+	t.Helper()
+	id, err := s.Table("orders").InsertGetID(context.Background(), map[string]any{
+		"public_id": pid, "checkout_key": "ck-" + pid, "status": string(status), "email": email,
+		"currency": "SEK", "total_minor": total, "vat_minor": total / 5,
+		"expires_at": at.Add(30 * time.Minute).UnixMilli(), "created_at": at.UTC(), "updated_at": at.UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// The orders list's filters on every database the shop runs on: created_at
+// is a TIMESTAMP on PostgreSQL and MySQL and text on SQLite, and a day's
+// "to" is the whole of it on all of them. The warehouse's email filter is
+// ignored. An admin's export of the same query is the same orders, in
+// minor units, the formula-shaped address neutralised; nobody else's is.
+func TestTheOrderFiltersAndExportOnEveryDatabase(t *testing.T) {
+	s := newShop(t)
+	o := newOffice(t, s)
+	placeOrderAt(t, s, "order-one", "zed@kund.example", 10000, shop.OrderPaid, time.Date(2026, 12, 18, 23, 59, 59, 0, time.UTC))
+	placeOrderAt(t, s, "order-two", "zed@kund.example", 25000, shop.OrderFulfilled, time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC))
+	placeOrderAt(t, s, "order-three", "=1+1@example.com", 500, shop.OrderPending, time.Date(2026, 12, 19, 23, 59, 59, 0, time.UTC))
+	placeOrderAt(t, s, "order-four", "bo@kund.example", 99999, shop.OrderPaid, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
+
+	listed := func(body string) string {
+		var out []string
+		for _, pid := range []string{"order-one", "order-two", "order-three", "order-four"} {
+			if strings.Contains(body, ">"+pid+"<") {
+				out = append(out, strings.TrimPrefix(pid, "order-"))
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	for q, want := range map[string]string{
+		"f_created_at=2026-12-19":                         "two,three",
+		"f_created_at.from=2026-12-20":                    "four",
+		"f_created_at.to=2026-12-18":                      "one",
+		"f_status=paid&f_status=pending":                  "one,three,four",
+		"f_total_minor.from=10000&f_total_minor.to=25000": "one,two",
+		"f_email=ZED":                                     "one,two",
+	} {
+		if got := listed(o.get(t, staffAdmin, "/admin/r/orders?"+q)); got != want {
+			t.Errorf("admin: ?%s lists %s, want %s", q, got, want)
+		}
+	}
+	if got := listed(o.get(t, staffWarehouse, "/admin/r/orders?f_email=zed&f_status=paid")); got != "one,four" {
+		t.Errorf("warehouse: ?f_email=zed&f_status=paid lists %s, want one,four", got)
+	}
+
+	res := o.post(staffAdmin, "/admin/r/orders/export?f_created_at=2026-12-19")
+	if res.Code != http.StatusOK {
+		t.Fatalf("admin: export = %d", res.Code)
+	}
+	body := res.Body.String()
+	for _, want := range []string{"order-two", ",25000,", "order-three", ",'=1+1@example.com,", ",500,"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the export does not have %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "order-one") || strings.Contains(body, "order-four") || strings.Contains(body, " kr") {
+		t.Errorf("the export is not the filtered orders in minor units:\n%s", body)
+	}
+	for _, who := range []int{staffSupport, staffWarehouse} {
+		if res := o.post(who, "/admin/r/orders/export"); res.Code != http.StatusForbidden {
+			t.Errorf("user %d: export = %d, want 403", who, res.Code)
+		}
 	}
 }

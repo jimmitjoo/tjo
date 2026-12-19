@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"${APP_NAME}/policies"
 	"${APP_NAME}/shop"
@@ -115,6 +116,10 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		},
 		Uploads:   imageUploader(s),
 		CSRFToken: opts.CSRFToken,
+		// The days the date filters mean. UTC, as the database's times
+		// are; a shop that wants its own days says time.LoadLocation's
+		// here (and embeds time/tzdata if its servers have no zoneinfo).
+		Location: time.UTC,
 	})
 
 	// Amounts are minor units in the database and money on the screen, in
@@ -129,6 +134,7 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			Model:       shop.Product{},
 			Table:       "products",
 			ListColumns: []string{"id", "name", "slug", "vat_category", "published"},
+			Filters:     []admin.Filter{{Field: "published"}, {Field: "vat_category"}},
 			// Add opens a new variant with the product filled in, and the
 			// save comes back here.
 			HasMany: []admin.HasMany{{
@@ -180,6 +186,16 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			RowActions:  orderActions(s),
 			Status:      orderStatus(s),
 			ListColumns: []string{"id", "public_id", "status", "email", "total_minor", "created_at"},
+			// The total is filtered in minor units, as the database holds
+			// it. The customer filter needs customers, so the warehouse has
+			// none, and no email filter either: neither is its to read.
+			Filters: []admin.Filter{
+				{Field: "status", Kind: admin.FilterChoice, Choices: orderStatuses()},
+				{Field: "created_at", Label: "Placed"},
+				{Field: "total_minor", Label: "Total in minor units"},
+				{Field: "customer_id"},
+				{Field: "email"},
+			},
 			FieldOverrides: map[string]admin.Field{
 				"total_minor": {Label: "Total", Format: price},
 				"vat_minor":   {Label: "VAT", Format: price},
@@ -199,6 +215,7 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 			Model:       shop.Customer{},
 			Table:       "customers",
 			ListColumns: []string{"id", "email", "created_at"},
+			Filters:     []admin.Filter{{Field: "created_at", Label: "Created"}},
 			HasMany: []admin.HasMany{{
 				Title:      "Orders",
 				Table:      "orders",
@@ -216,6 +233,20 @@ func New(s *shop.Shop, opts Options) (*admin.Panel, error) {
 		return nil, err
 	}
 	return panel, nil
+}
+
+// orderStatuses are the statuses an order can have, for the orders list's
+// status filter.
+func orderStatuses() []admin.Choice {
+	var out []admin.Choice
+	for _, st := range []shop.OrderStatus{
+		shop.OrderPending, shop.OrderPaid, shop.OrderFulfilled,
+		shop.OrderCancelled, shop.OrderRefunded, shop.OrderNeedsReview,
+	} {
+		label := strings.ReplaceAll(string(st), "_", " ")
+		out = append(out, admin.Choice{Value: string(st), Label: strings.ToUpper(label[:1]) + label[1:]})
+	}
+	return out
 }
 
 // formatMinor renders an amount in minor units as the shop shows money, in
