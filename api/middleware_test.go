@@ -147,13 +147,17 @@ func TestCORS(t *testing.T) {
 		requestOrigin  string
 		method         string
 		wantAllow      bool
+		wantOrigin     string // "" means the request's own origin
 	}{
 		{
+			// "*", never the request's origin: that came with
+			// credentials (#348).
 			name:           "wildcard allows all",
 			allowedOrigins: []string{"*"},
 			requestOrigin:  "https://example.com",
 			method:         "GET",
 			wantAllow:      true,
+			wantOrigin:     "*",
 		},
 		{
 			name:           "specific origin allowed",
@@ -175,6 +179,7 @@ func TestCORS(t *testing.T) {
 			requestOrigin:  "https://example.com",
 			method:         "OPTIONS",
 			wantAllow:      true,
+			wantOrigin:     "*",
 		},
 	}
 
@@ -192,8 +197,12 @@ func TestCORS(t *testing.T) {
 
 			allowOrigin := w.Header().Get("Access-Control-Allow-Origin")
 			if tt.wantAllow {
-				if allowOrigin != tt.requestOrigin {
-					t.Errorf("CORS() Allow-Origin = %v, want %v", allowOrigin, tt.requestOrigin)
+				want := tt.wantOrigin
+				if want == "" {
+					want = tt.requestOrigin
+				}
+				if allowOrigin != want {
+					t.Errorf("CORS() Allow-Origin = %v, want %v", allowOrigin, want)
 				}
 				
 				if tt.method == "OPTIONS" && w.Code != http.StatusNoContent {
