@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -104,13 +106,67 @@ func TestRenderedPagesPassProductionCSP(t *testing.T) {
 	for _, v := range csphtml.Check(index.Body.String()) {
 		t.Errorf("the profiler index violates production CSP: %s", v)
 	}
-	// Relative, as its other links are, and resolving to the panel's
-	// stylesheet wherever the panel is mounted.
-	if !strings.Contains(index.Body.String(), `<link rel="stylesheet" href="../../_static/panel.css">`) {
-		t.Error("the profiler index does not link the panel's stylesheet")
-	}
-	if css := get(t, mux, "/admin/_static/panel.css"); css.Code != http.StatusOK {
-		t.Errorf("the stylesheet the index links resolves to /admin/_static/panel.css, which answers %d", css.Code)
+}
+
+// The profiler index links the panel's stylesheet relatively, as its other
+// links are: resolved against the page's own URL, at every mount, it is the
+// stylesheet the same router serves. And /p/pprof, without the slash those
+// relative links need, redirects to the slashed page under the mount, not
+// to the stripped path, which is outside it.
+func TestTheProfilerIndexResolvesUnderAnyMount(t *testing.T) {
+	stylesheet := regexp.MustCompile(`<link rel="stylesheet" href="([^"]+)">`)
+
+	for _, mount := range []string{"", "/admin", "/a/b"} {
+		t.Run("mount="+mount, func(t *testing.T) {
+			panel := admin.New(admin.Config{Authorizer: allowProfiling{}})
+			panel.AddPage(Pages(Config{Profiler: true})...)
+			mux := http.NewServeMux()
+			if mount == "" {
+				mux.Handle("/", panel.Handler("/"))
+			} else {
+				mux.Handle(mount+"/", http.StripPrefix(mount, panel.Handler(mount)))
+			}
+			serve := func(target *url.URL) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, httptest.NewRequest("GET", target.String(), nil))
+				return rec
+			}
+
+			page, _ := url.Parse("http://example.test" + mount + "/p/pprof")
+			rec := serve(page)
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("GET %s: %d, want a redirect", page.Path, rec.Code)
+			}
+			location, err := url.Parse(rec.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			page = page.ResolveReference(location)
+			if page.Path != mount+"/p/pprof/" {
+				t.Fatalf("GET %s redirects to %s, want %s", mount+"/p/pprof", page.Path, mount+"/p/pprof/")
+			}
+
+			for _, query := range []string{"", "?debug=1"} {
+				target, _ := url.Parse(page.String() + query)
+				index := serve(target)
+				if index.Code != http.StatusOK {
+					t.Fatalf("GET %s: %d", target, index.Code)
+				}
+				m := stylesheet.FindStringSubmatch(index.Body.String())
+				if m == nil {
+					t.Fatalf("GET %s links no stylesheet", target)
+				}
+				href, err := url.Parse(strings.ReplaceAll(m[1], "&amp;", "&"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				css := serve(target.ResolveReference(href))
+				if css.Code != http.StatusOK || css.Header().Get("Content-Type") != "text/css; charset=utf-8" {
+					t.Errorf("the stylesheet %s links resolves to %s: %d %q",
+						target, target.ResolveReference(href).Path, css.Code, css.Header().Get("Content-Type"))
+				}
+			}
+		})
 	}
 }
 
