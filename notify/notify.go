@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/internal/safehttp"
 	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/sms"
 	"golang.org/x/text/language"
 )
 
@@ -171,7 +173,11 @@ func (n *Notifier) Send(ctx context.Context, to Recipient, note Notification) er
 	}
 	var errs []error
 	for _, ch := range note.Channels(to) {
-		if err := n.deliver(ctx, ch, to, note); err != nil {
+		key, err := randomKey()
+		if err != nil {
+			return err
+		}
+		if err := n.deliver(ctx, ch, to, note, key); err != nil {
 			errs = append(errs, fmt.Errorf("notify: %s: %w", ch, err))
 		}
 	}
@@ -233,11 +239,34 @@ func (n *Notifier) deliverJob(ctx context.Context, job *jobs.Job) error {
 	if err := json.Unmarshal([]byte(str("recipient")), &to); err != nil {
 		return err
 	}
-	return n.deliver(ctx, str("channel"), to, ptr.Elem().Interface().(Notification))
+	// The job's id survives its retries, in the memory queue and in SQLQueue,
+	// so a receiver sees the same key on each attempt of one delivery.
+	ch := str("channel")
+	err := n.deliver(ctx, ch, to, ptr.Elem().Interface().(Notification), job.ID+":"+ch)
+	if ch == SMS && errors.Is(err, sms.ErrOutcomeUnknown) {
+		// The provider may have sent it, and has no idempotency key: a retry
+		// may send the customer the same text twice. Not the number or the
+		// text in the log.
+		slog.Warn("notify: SMS outcome unknown, not retried",
+			"job", job.ID, "type", str("type"), "error", err)
+		return nil
+	}
+	return err
+}
+
+// randomKey is 32 hex characters from crypto/rand: a stored notification's
+// id, and the Idempotency-Key of a delivery that has no job.
+func randomKey() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // deliver sends one channel, with text rendered in the recipient's language.
-func (n *Notifier) deliver(ctx context.Context, ch string, to Recipient, note Notification) error {
+// key is the delivery's Idempotency-Key, sent with a webhook.
+func (n *Notifier) deliver(ctx context.Context, ch string, to Recipient, note Notification, key string) error {
 	// Always the recipient's language, never the request's: a Swedish admin
 	// shipping an English customer's order sends English, and Send and Queue
 	// (whose worker has no request) agree. A missing or malformed locale is
@@ -278,7 +307,7 @@ func (n *Notifier) deliver(ctx context.Context, ch string, to Recipient, note No
 			return missing(note, "ToWebhook")
 		}
 		url, body := m.ToWebhook(ctx, to)
-		return n.post(ctx, url, body)
+		return n.post(ctx, url, body, key)
 	default:
 		return fmt.Errorf("unknown channel %q", ch)
 	}
@@ -288,7 +317,7 @@ func missing(note Notification, method string) error {
 	return fmt.Errorf("%T names the channel but has no %s method", note, method)
 }
 
-func (n *Notifier) post(ctx context.Context, url string, body any) error {
+func (n *Notifier) post(ctx context.Context, url string, body any, key string) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -298,6 +327,7 @@ func (n *Notifier) post(ctx context.Context, url string, body any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
 	res, err := n.client.Do(req)
 	if err != nil {
 		return err
@@ -388,13 +418,13 @@ func (n *Notifier) store(ctx context.Context, to Recipient, typ string, data map
 	if err != nil {
 		return err
 	}
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	id, err := randomKey()
+	if err != nil {
 		return err
 	}
 	_, err = n.db.ExecContext(ctx, n.rebind(
 		`INSERT INTO tjo_notifications (id, recipient_id, type, data, created_at) VALUES (?, ?, ?, ?, ?)`),
-		hex.EncodeToString(b[:]), to.ID, typ, string(body), time.Now().UTC())
+		id, to.ID, typ, string(body), time.Now().UTC())
 	return err
 }
 

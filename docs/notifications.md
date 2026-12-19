@@ -48,6 +48,21 @@ notification is JSON-encoded into the job, so its fields must be exported and
 the type registered with `notify.Register` in every process that runs
 workers.
 
+**When the answer is lost.** A provider can do the work and the answer still
+never arrive: a timeout or a reset after the request was written.
+- **SMS:** the SMS providers report that as `sms.ErrOutcomeUnknown`, and so
+  does a `504` from the provider's gateway. Twilio and Vonage take no
+  idempotency key, so a queued SMS with that outcome is **not retried**: it
+  is logged as `notify: SMS outcome unknown, not retried` (with the job id,
+  not the number or the text) and the job completes. A queued SMS is sent at
+  most once. One that surely did not go out (a failed dial, or an error
+  answer from the provider) is retried as before. `n.Send` returns the error,
+  so `errors.Is(err, sms.ErrOutcomeUnknown)` lets the caller decide.
+- **Webhooks:** a webhook is retried, and every POST carries an
+  `Idempotency-Key` header so the receiver can drop a delivery it already
+  has. A queued delivery's key is `<job id>:webhook` and is the same on each
+  retry; `n.Send` uses a new random key per call.
+
 **Language.** Text is rendered with the recipient's `Locale`, so `t` in the
 mail template and `i18n.From(ctx)` in `ToSMS` speak the recipient's language,
 not the language of the request that caused the notification.
