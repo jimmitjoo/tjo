@@ -166,7 +166,7 @@ Keep commits focused - one logical change per commit.
 
 ### Review Process
 
-1. A maintainer will review your PR within a few days
+1. A maintainer will usually review your PR within a day
 2. Address any feedback or requested changes
 3. Once approved, your PR will be merged
 4. Your contribution will be included in the next release
@@ -180,6 +180,17 @@ Contributions written with AI tools (Codex, Claude, Copilot, Cursor and others) 
 - **Show the test failing first.** A bug fix needs a regression test that fails without the fix. Say that you saw it fail.
 - **You own it.** A person is responsible for the PR and answers review comments. Read the diff yourself before you ask for review.
 - **One issue at a time.** Do not open a PR for an issue someone is already working on. Comment on the issue first if it is not clear.
+
+### Inactive Pull Requests
+
+We review fast and ship often, so a pull request cannot wait long for its author:
+
+- **You have 24 hours** to address requested changes, or to say in the PR that you are on it. This applies to AI-assisted PRs in particular.
+- **After that, a maintainer finishes the PR.** If "Allow edits by maintainers" is on, we push the fixes to your branch and merge it. Otherwise we continue from your commits in a new PR, which keeps you as the author of them, and close yours with a link to it.
+- **A security or release-blocking fix** may be taken over sooner. We say so in the review.
+- **An approved draft** with green CI may be marked ready and merged by a maintainer after the same 24 hours.
+
+A PR is only closed without its work being used when it is no longer needed, for example because the issue was fixed another way. We say why when we close it.
 
 ## Good First Issues
 
