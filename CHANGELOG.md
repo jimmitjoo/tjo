@@ -124,6 +124,59 @@ major version is 0, breaking changes may land in a minor release.
     apps upgrading from v0.22.0 should port `handlers/billing/billing.go` from
     the updated starter; teams without a stored `cus_` ID begin automatic
     renewal after their next checkout.
+- **`database.QueryBuilder.WhereContainsAny` (#172)**: `WhereContainsAny(columns,
+  needle)` keeps the rows where any of the columns contains the needle, in any
+  letter case: one group, `(LOWER(a) LIKE LOWER(?) ESCAPE '!' OR ...)`, ANDed
+  with the rest of the query, with the needle's `%`, `_` and `!` matching
+  themselves. No columns match no rows. Tested on SQLite, PostgreSQL, MySQL
+  and MariaDB; SQLite's `LOWER` folds ASCII only.
+- **A `Field` hook in `tjo make policy` (#172)**: the generated policy's `Can`
+  asks `Field(ctx, actor, ability, field, subject)` first when the question is
+  about one column (`authz.FieldFrom(ctx)`), and `Field` allows every column
+  until the application says otherwise. Its comment states the admin panel's
+  contract: lists ask without a record.
+- **Shop starter staff roles (#172)**: the admin panel's staff come from
+  `SHOP_ADMIN_USER_IDS`, `SHOP_SUPPORT_USER_IDS` and `SHOP_WAREHOUSE_USER_IDS`
+  (an id in two lists stops the app), and a generated `policies` package says
+  what each role may do, through `admin.PolicyAuthorizer`: every role reads;
+  only an admin edits products and variants and refunds; support cancels
+  orders and sends receipts; the warehouse marks orders sent, keeps the stock
+  and switches a variant's `active` and nothing else on it, and does not see
+  customers' email anywhere. Deletes stay refused for everyone.
+  `backoffice.Authorizer` is replaced by `backoffice.Actor` and
+  `backoffice.Gate`. Existing shops keep their own `handlers/backoffice`; to
+  adopt the roles, copy `policies/`, `shop.Config.Role` and the backoffice
+  changes from a new shop.
+
+### Changed
+
+- **Admin: a POST carrying a column the person may not write is refused
+  (#172)**: 403, and nothing is written, on create and on update. It used to
+  be dropped and the rest of the form saved. Not writable is the authorizer,
+  a `readonly` field, the primary key, a hidden column or a `ReadOnly`
+  resource; the panel's own forms never post one. A client that posts extra
+  columns must stop. The form is read from the request body only, not the
+  URL's query string. A select value outside its `choices`, and a belongs-to
+  key naming no row the person may see, are now 422 instead of written.
+- **`authz.PolicyFor` refuses a `Resource` whose `Record` is not its type
+  (#172)**: it used to call the policy with the zero value of the type.
+  `Resource` without a `Record` is still passed the zero value; register the
+  policy for `*T` to be given `nil` there. `authz.Resource` gains `Row`.
+- **`admin.PolicyAuthorizer` passes the typed record (#172)**:
+  `authz.Resource.Record` is now a pointer to a value of the resource's
+  `Model`, filled from the row by `db` tag (`admin.Query.Model`), and the row
+  as a map moved to `Resource.Row`. A policy for `authz.Resource` that read
+  `Record.(map[string]any)` reads `Row` instead. A row that cannot fill the
+  model (a column missing, a value that does not fit) is passed as the map,
+  which a typed policy refuses, and is logged once per resource.
+- **Admin: has-many blocks and belongs-to labels follow the related resource
+  (#172)**: when a registered resource matches the related table, its
+  `ActionList`, its per-row `ActionView` and its column permissions decide
+  what the block and the labels show; without `ActionList` there is no block,
+  and a belongs-to is a plain key input. The has-many lookup now finds a
+  resource by its table, not only by a name equal to the table.
+- **Admin: search and text filters are case-insensitive contains (#172)**,
+  with `%` and `_` taken as text, on every database.
 
 ### Fixed
 
@@ -146,6 +199,16 @@ major version is 0, breaking changes may land in a minor release.
   one hung call leaves room for a retry, and `WithIdempotencyLockTTL` raises
   values under 1s to 1s: 2ns gave a renewal interval of 0, and the lock was
   never renewed.
+- **Admin search overrode the filters (#172)**: the search box was appended
+  as `filter AND a LIKE ? OR b LIKE ?`, so every row matching a later search
+  column came back whatever the filters said (prerelease E5). It is one group
+  ANDed with them now. It was also case-sensitive on PostgreSQL only (E20).
+- **Admin audit on PostgreSQL recorded creates with an empty record id
+  (#172)**: the id came from `sql.Result.LastInsertId`, which pgx does not
+  implement, so `Audit.For` never found a created record's entry (E7). An
+  integer `id` key now comes back from `InsertGetID`.
+- **The admin package's tests run on MySQL and MariaDB (#172)** as well as
+  SQLite and PostgreSQL, with `TJO_TEST_MYSQL_DSN` and `TJO_TEST_MARIADB_DSN`.
 - **Admin panel and ops dashboard under the production CSP (#253)**: with
   `DEBUG=false` the framework sends `script-src 'self'; style-src 'self'`,
   which refused the panel's inline `<style>`, so it rendered unstyled, and
@@ -255,6 +318,29 @@ major version is 0, breaking changes may land in a minor release.
 
 ### Security
 
+- **Admin field permissions leaked through filters, sort, search, has-many
+  blocks, belongs-to labels and the history (#172)**: a column the authorizer
+  refused was dropped from the list and the form, but stayed a column filter
+  (`?f_<column>=`), a sort key (`?sort=`) and a search column (`?q=`), so
+  narrowing the list read it out a character at a time; the edit screen's
+  has-many block printed the related table's refused columns and rows, the
+  history printed the before and after values of refused fields, and
+  belongs-to labels were read with no check. The panel now asks once per
+  request which columns may be read and written and uses that answer on every
+  surface; list surfaces ask with a nil `Record`. Found in the prerelease
+  hunt (item 1.2), with repros that failed on SQLite, PostgreSQL, MySQL and
+  MariaDB.
+- **`admin.PolicyAuthorizer` judged an empty record (#172)**: it passed the
+  row as a map, which `authz.PolicyFor` could not convert, so the policy was
+  called with the zero value of its type and every negative rule failed open:
+  "an editor may delete an article unless it is published" let the editor
+  delete the published one through the panel. The policy is now given the
+  record as its type, and a record of another type is refused.
+- **Shop starter showed order secrets in the admin panel (#172)**: the order
+  screen rendered `checkout_key`, `payment_intent_id`, `receipt_claim` and
+  `payment_token`, and `checkout_key` was searchable. They are
+  `admin:"hidden"` on `shop.Order`. In an existing shop, add the tag to
+  those four fields.
 - **SaaS starter dashboard team routes (`#235`)**: `TeamDashboard` (`GET /team/{team}`) and `Settings` (`GET /team/{team}/settings`) in generated SaaS apps now require an authenticated session (`userID`) before slug lookup and enforce `Models.Teams.IsMember` (`403 Forbidden` for non-members), and `UpdateSettings` (`POST /team/{team}/settings`) enforces owner/admin role plus CSRF. Unauthenticated HTML redirects in both dashboard and billing handlers now target `/login` (matching `tjo make auth`) instead of `/auth/login` (which collided with `/auth/{provider}`). Existing apps generated from `v0.22.0` or earlier keep their own `handlers/dashboard/dashboard.go` and `handlers/billing/billing.go` (unmodified apps returned 500 on team dashboard/settings because `views/dashboard/team.html` and `settings.html` were absent, but adding those views exposes team data without a session). Patch existing SaaS apps by adding session `userID` and `Models.Teams.IsMember(ctx, team.ID, userID)` checks to `TeamDashboard` and `Settings`, adding `Models.Teams.CanManageBilling(ctx, team, userID)` to any settings mutation handler, and updating `/auth/login` redirects to `/login`.
 - **Tracing exported the query string of every request (#273)**: with
   `OTEL_ENABLED=true`, the request span carried the raw query as `http.query`,
