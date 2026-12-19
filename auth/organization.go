@@ -40,6 +40,10 @@ var (
 	// invitations, for the same reason ErrInvalidReset covers three cases:
 	// distinguishing them lets someone probe which invitations exist.
 	ErrInvitationInvalid = errors.New("auth: invalid or expired invitation")
+
+	// ErrLastOwner is returned when removing a member would leave an
+	// organization with no owner.
+	ErrLastOwner = errors.New("auth: cannot remove the last owner")
 )
 
 // Role is a named set of permissions within an organization.
@@ -145,8 +149,16 @@ type OrganizationStore interface {
 	// state nothing else here handles.
 	AddMember(ctx context.Context, m *Membership) error
 
-	// RemoveMember deletes a membership.
-	RemoveMember(ctx context.Context, orgID, accountID string) error
+	// RemoveMemberUnlessLastOwner atomically deletes the membership for
+	// (orgID, accountID), returning ErrLastOwner if the member is the
+	// organization's last RoleOwner, and ErrNotAMember if no such membership
+	// exists.
+	//
+	// Invariant: any future store method that demotes or replaces a member's
+	// role must serialize against the same organization's owner rows so a
+	// concurrent demote and removal cannot strand the organization with zero
+	// owners.
+	RemoveMemberUnlessLastOwner(ctx context.Context, orgID, accountID string) error
 
 	// SaveInvitation persists an invitation. Only the hash is stored.
 	SaveInvitation(ctx context.Context, inv *Invitation) error
@@ -213,30 +225,23 @@ func AcceptInvitation(ctx context.Context, store OrganizationStore, plainToken, 
 	return store.AcceptInvitation(ctx, HashResetToken(plainToken), accountID, email, now)
 }
 
-// RemoveMember removes someone, refusing to remove the last owner.
+// RemoveMember removes someone, atomically refusing to remove the last owner.
 //
 // An organization with no owner cannot be administered, cannot be deleted, and
 // cannot have a new owner appointed -- it is stranded, and recovering it is a
 // support ticket against the database. Refusing is cheaper than the recovery
 // procedure.
+//
+// Returns ErrNotAMember when accountID does not belong to orgID, and an error
+// wrapping ErrLastOwner when removing accountID would leave orgID with no
+// owner.
 func RemoveMember(ctx context.Context, store OrganizationStore, orgID, accountID string) error {
-	m, err := store.MembershipOf(ctx, orgID, accountID)
-	if err != nil {
-		return err
-	}
-	if m == nil {
+	if orgID == "" || accountID == "" {
 		return ErrNotAMember
 	}
-
-	if m.Role == RoleOwner {
-		owners, err := store.CountOwners(ctx, orgID)
-		if err != nil {
-			return err
-		}
-		if owners <= 1 {
-			return fmt.Errorf("auth: cannot remove the last owner of %s", orgID)
-		}
+	err := store.RemoveMemberUnlessLastOwner(ctx, orgID, accountID)
+	if err == ErrLastOwner {
+		return fmt.Errorf("%w of %s", ErrLastOwner, orgID)
 	}
-
-	return store.RemoveMember(ctx, orgID, accountID)
+	return err
 }

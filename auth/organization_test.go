@@ -62,10 +62,26 @@ func (s *orgStore) AddMember(_ context.Context, m *Membership) error {
 	return nil
 }
 
-func (s *orgStore) RemoveMember(_ context.Context, orgID, accountID string) error {
+func (s *orgStore) RemoveMemberUnlessLastOwner(_ context.Context, orgID, accountID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.members, mk(orgID, accountID))
+	k := mk(orgID, accountID)
+	m, ok := s.members[k]
+	if !ok {
+		return ErrNotAMember
+	}
+	if m.Role == RoleOwner {
+		owners := 0
+		for _, member := range s.members {
+			if member.OrganizationID == orgID && member.Role == RoleOwner {
+				owners++
+			}
+		}
+		if owners <= 1 {
+			return ErrLastOwner
+		}
+	}
+	delete(s.members, k)
 	return nil
 }
 
@@ -173,7 +189,9 @@ func TestAuthorizeReflectsRemovalImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store.RemoveMember(ctx, "org-1", "u1")
+	if err := RemoveMember(ctx, store, "org-1", "u1"); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := Authorize(ctx, store, DefaultPermissions(), "org-1", "u1", PermManageMembers); !errors.Is(err, ErrNotAMember) {
 		t.Errorf("a removed member was still authorized: %v", err)
@@ -315,8 +333,11 @@ func TestCannotRemoveTheLastOwner(t *testing.T) {
 	store.AddMember(ctx, &Membership{OrganizationID: "org-1", AccountID: "owner", Role: RoleOwner})
 	store.AddMember(ctx, &Membership{OrganizationID: "org-1", AccountID: "member", Role: RoleMember})
 
-	if err := RemoveMember(ctx, store, "org-1", "owner"); err == nil {
-		t.Error("the last owner was removed, stranding the organization")
+	if err := RemoveMember(ctx, store, "org-1", "owner"); !errors.Is(err, ErrLastOwner) {
+		t.Errorf("RemoveMember(last owner) = %v, want ErrLastOwner", err)
+	}
+	if err := RemoveMember(ctx, store, "org-1", "stranger"); !errors.Is(err, ErrNotAMember) {
+		t.Errorf("RemoveMember(stranger) = %v, want ErrNotAMember", err)
 	}
 
 	// A member can go.
@@ -328,6 +349,68 @@ func TestCannotRemoveTheLastOwner(t *testing.T) {
 	store.AddMember(ctx, &Membership{OrganizationID: "org-1", AccountID: "owner2", Role: RoleOwner})
 	if err := RemoveMember(ctx, store, "org-1", "owner"); err != nil {
 		t.Errorf("removing an owner with a co-owner failed: %v", err)
+	}
+}
+
+type countOwnersBarrierStore struct {
+	*orgStore
+	wg    *sync.WaitGroup
+	calls int
+	mu    sync.Mutex
+}
+
+func (s *countOwnersBarrierStore) CountOwners(ctx context.Context, orgID string) (int, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	n, err := s.orgStore.CountOwners(ctx, orgID)
+	s.wg.Done()
+	s.wg.Wait()
+	return n, err
+}
+
+// Two concurrent RemoveMember calls for the organization's two owners must
+// never both succeed and leave the organization with zero owners (#367).
+func TestConcurrentRemoveMemberCannotStrandOrganization(t *testing.T) {
+	ctx := context.Background()
+	base := newOrgStore()
+	_ = base.AddMember(ctx, &Membership{OrganizationID: "org-1", AccountID: "o1", Role: RoleOwner})
+	_ = base.AddMember(ctx, &Membership{OrganizationID: "org-1", AccountID: "o2", Role: RoleOwner})
+
+	var barrier sync.WaitGroup
+	barrier.Add(2)
+	store := &countOwnersBarrierStore{orgStore: base, wg: &barrier}
+
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i, id := range []string{"o1", "o2"} {
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			errs[idx] = RemoveMember(ctx, store, "org-1", id)
+		}(i, id)
+	}
+	wg.Wait()
+
+	if store.calls != 0 {
+		t.Errorf("RemoveMember called CountOwners %d times; want 0 (must enforce atomically in store)", store.calls)
+	}
+	var succeeded, lastOwner int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, ErrLastOwner):
+			lastOwner++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if succeeded != 1 || lastOwner != 1 {
+		t.Errorf("outcomes: succeeded=%d, lastOwner=%d (errs=%v); want 1 and 1", succeeded, lastOwner, errs)
+	}
+	if n, err := base.CountOwners(ctx, "org-1"); err != nil || n != 1 {
+		t.Fatalf("two concurrent RemoveMember calls left the organization with %d owners (err=%v); want 1", n, err)
 	}
 }
 

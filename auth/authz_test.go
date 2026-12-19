@@ -55,7 +55,15 @@ func TestActorForOrganizationPopulatesRoleAndScopes(t *testing.T) {
 	}
 
 	// Removing membership revokes access on the next lookup immediately.
-	if err := store.RemoveMember(ctx, "org-1", "u-owner"); err != nil {
+	// Add a co-owner first so removing u-owner respects the last-owner invariant.
+	if err := store.AddMember(ctx, &Membership{
+		OrganizationID: "org-1",
+		AccountID:      "u-co-owner",
+		Role:           RoleOwner,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveMember(ctx, store, "org-1", "u-owner"); err != nil {
 		t.Fatal(err)
 	}
 	revoked, err := ActorForOrganization(ctx, store, perms, "org-1", "u-owner")

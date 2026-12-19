@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
 	"github.com/jimmitjoo/tjo/clock"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
 
 // SQLOrganizationStore is an OrganizationStore over database/sql supporting
@@ -210,12 +212,151 @@ func (s *SQLOrganizationStore) insertMemberSQL() string {
 	return s.rebind(`INSERT INTO ` + s.membershipsTable + ` (organization_id, account_id, role, joined_at) VALUES (?, ?, ?, ?) ON CONFLICT (organization_id, account_id) DO NOTHING`)
 }
 
-// RemoveMember deletes the membership for (orgID, accountID).
-func (s *SQLOrganizationStore) RemoveMember(ctx context.Context, orgID, accountID string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(
+// RemoveMemberUnlessLastOwner atomically deletes the membership for
+// (orgID, accountID), refusing with ErrLastOwner if the member is the
+// organization's last RoleOwner, and returning ErrNotAMember if no such
+// membership exists (#367).
+func (s *SQLOrganizationStore) RemoveMemberUnlessLastOwner(ctx context.Context, orgID, accountID string) error {
+	if orgID == "" || accountID == "" {
+		return ErrNotAMember
+	}
+	if s.dialect == DialectSQLite {
+		return s.removeMemberSQLite(ctx, orgID, accountID)
+	}
+
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := range maxAttempts {
+		err := s.removeMemberTx(ctx, orgID, accountID)
+		if err == nil || !sqlerr.Transient(err) || ctx.Err() != nil {
+			return err
+		}
+		lastErr = err
+		// Short jittered backoff before retrying a transient deadlock or
+		// serialization conflict, honoring ctx cancellation.
+		delay := time.Duration(attempt+1)*2*time.Millisecond + time.Duration(rand.IntN(3))*time.Millisecond
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+// removeMemberSQLite executes one autocommit conditional DELETE. SQLite
+// acquires its write lock (respecting busy_timeout) before evaluating the
+// WHERE clause and subquery, so concurrent removals serialize without write
+// skew and without a BEGIN DEFERRED read-to-write upgrade deadlock.
+func (s *SQLOrganizationStore) removeMemberSQLite(ctx context.Context, orgID, accountID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM `+s.membershipsTable+`
+		 WHERE organization_id = ?
+		   AND account_id = ?
+		   AND (
+		     role <> ?
+		     OR (SELECT COUNT(*) FROM `+s.membershipsTable+` WHERE organization_id = ? AND role = ?) > 1
+		   )`,
+		orgID, accountID, string(RoleOwner), orgID, string(RoleOwner))
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+
+	// Follow-up read only picks which error (ErrLastOwner vs ErrNotAMember) to
+	// report; the safety invariant was already enforced atomically by DELETE.
+	m, err := s.MembershipOf(ctx, orgID, accountID)
+	if err != nil {
+		return err
+	}
+	if m != nil && m.Role == RoleOwner {
+		return ErrLastOwner
+	}
+	return ErrNotAMember
+}
+
+// removeMemberTx locks the organization's owner rows and target row in one
+// transaction on PostgreSQL, MySQL 8.4, and MariaDB 11 before deleting.
+func (s *SQLOrganizationStore) removeMemberTx(ctx context.Context, orgID, accountID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// SELECT ... FOR UPDATE must stay the first statement of the transaction:
+	// an earlier plain SELECT would take a snapshot under MySQL REPEATABLE
+	// READ and cause MariaDB 11 to fail the locking read or DELETE with
+	// error 1020. ORDER BY account_id ensures deterministic lock order on
+	// PostgreSQL (where LockRows sits above Sort) and matches the InnoDB
+	// PRIMARY KEY (organization_id, account_id) scan.
+	rows, err := tx.QueryContext(ctx, s.rebind(
+		`SELECT account_id, role
+		 FROM `+s.membershipsTable+`
+		 WHERE organization_id = ? AND (role = ? OR account_id = ?)
+		 ORDER BY account_id
+		 FOR UPDATE`),
+		orgID, string(RoleOwner), accountID)
+	if err != nil {
+		return err
+	}
+
+	var (
+		owners     int
+		found      bool
+		targetRole Role
+	)
+	for rows.Next() {
+		var acc, role string
+		if err := rows.Scan(&acc, &role); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if Role(role) == RoleOwner {
+			owners++
+		}
+		if acc == accountID {
+			found = true
+			targetRole = Role(role)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	if !found {
+		return ErrNotAMember
+	}
+	if targetRole == RoleOwner && owners <= 1 {
+		return ErrLastOwner
+	}
+
+	res, err := tx.ExecContext(ctx, s.rebind(
 		`DELETE FROM `+s.membershipsTable+` WHERE organization_id = ? AND account_id = ?`),
 		orgID, accountID)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotAMember
+	}
+	return tx.Commit()
 }
 
 // SaveInvitation persists an invitation. Only the hash is stored; PlainText is
