@@ -294,13 +294,19 @@ func (l *RedisLimiter) Reset(key string) {
 }
 ```
 
-**Usage:**
+**Usage:** give it to `api.New`. It is used instead of the process-local
+`TokenBucket` that `RateLimitPerMin` builds, and every request is keyed by
+the client's address:
 ```go
 apiHandler := api.New(&api.APIConfig{
-    Version: "v1",
+    Version:     "v1",
+    RateLimiter: &mylimiter.RedisLimiter{},
 })
-apiHandler.RateLimiter = &mylimiter.RedisLimiter{}
 ```
+
+`apiHandler.RateLimiter` can also be assigned after `New`. The middleware
+reads it on every request. Assign it before the server starts, and set it to
+nil to turn limiting off. Before v0.23.0 an assigned limiter was never used.
 
 ---
 
