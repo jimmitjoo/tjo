@@ -33,6 +33,7 @@ const (
 
 	defaultIdempotencyTTL             = 24 * time.Hour
 	defaultIdempotencyLockTTL         = 30 * time.Second
+	minIdempotencyLockTTL             = time.Second
 	defaultIdempotencyConcurrentWait  = 5 * time.Second
 	defaultIdempotencyMaxRequestBody  = 1 << 20 // 1 MiB
 	defaultIdempotencyMaxResponseBody = 1 << 20 // 1 MiB
@@ -78,10 +79,13 @@ func WithIdempotencyTTL(d time.Duration) IdempotencyOption {
 
 // WithIdempotencyLockTTL sets the TTL of the in-flight distributed lock.
 // Running handlers renew the lock automatically before expiry. Defaults to 30s.
+// A positive value under 1s is raised to 1s: the lock is renewed every third
+// of its TTL, and a TTL of a few nanoseconds made that interval 0, so the lock
+// was never renewed and expired at once (#247).
 func WithIdempotencyLockTTL(d time.Duration) IdempotencyOption {
 	return func(c *idempotencyConfig) {
 		if d > 0 {
-			c.lockTTL = d
+			c.lockTTL = max(d, minIdempotencyLockTTL)
 		}
 	}
 }
@@ -853,7 +857,10 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 				return
 			}
 
-			opTimeout := remaining
+			// Each attempt gets at most half of the time left, so one that
+			// hangs leaves room for another. Given all of it, a single hung
+			// call used up the budget and the handler was cancelled (#247).
+			opTimeout := remaining / 2
 			if opTimeout > idempotencySaveTimeout {
 				opTimeout = idempotencySaveTimeout
 			}

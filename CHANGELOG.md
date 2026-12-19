@@ -137,7 +137,10 @@ major version is 0, breaking changes may land in a minor release.
   lock is now kept until it expires, whether the handler succeeds, fails or
   panics, so a retry inside the TTL gets 409. A cacheable response is still
   stored when the store takes it, and is then replayed, but never over a
-  response that a later request had already stored.
+  response that a later request had already stored. Each renewal attempt now
+  gets at most half of the time left, so one hung call leaves room for a
+  retry, and `WithIdempotencyLockTTL` raises values under 1s to 1s: 2ns gave
+  a renewal interval of 0, and the lock was never renewed.
 - **Admin panel and ops dashboard under the production CSP (#253)**: with
   `DEBUG=false` the framework sends `script-src 'self'; style-src 'self'`,
   which refused the panel's inline `<style>`, so it rendered unstyled, and

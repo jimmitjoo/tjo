@@ -90,7 +90,8 @@ exactly-once guarantees are required across store outages and partitions.
 
 - `WithIdempotencyTTL(d)`: how long stored responses are kept (default `24h`).
 - `WithIdempotencyLockTTL(d)`: distributed lock TTL while a handler runs;
-  automatically extended before expiry (default `30s`).
+  automatically extended before expiry (default `30s`). Values under `1s` are
+  raised to `1s`, the shortest TTL the lock can be renewed within.
 - `WithIdempotencyConcurrentWait(d)`: how long a concurrent duplicate waits
   before returning `409 Conflict`; pass `0` for immediate `409` (default `5s`).
 - `WithIdempotencyMethods(methods...)`: HTTP methods intercepted (default `POST`).

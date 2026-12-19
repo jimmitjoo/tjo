@@ -1122,6 +1122,106 @@ func TestIdempotencyKeepsLockAfterRenewerGivesUp(t *testing.T) {
 	}
 }
 
+// A lock TTL too small to renew (2ns gave a renewal interval of 0, and the
+// renewer never started) is raised to the 1s minimum (#247).
+func TestIdempotencyLockTTLHasAMinimum(t *testing.T) {
+	for _, d := range []time.Duration{2, time.Millisecond, 999 * time.Millisecond} {
+		cfg := &idempotencyConfig{lockTTL: defaultIdempotencyLockTTL}
+		WithIdempotencyLockTTL(d)(cfg)
+		if cfg.lockTTL != time.Second {
+			t.Errorf("WithIdempotencyLockTTL(%v) = %v, want 1s", d, cfg.lockTTL)
+		}
+	}
+
+	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			w.WriteHeader(http.StatusCreated)
+		}, WithIdempotencyLockTTL(2), WithIdempotencyConcurrentWait(0))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.ServeHTTP(httptest.NewRecorder(), authPost("/orders", `{}`, "tiny-ttl", "alice"))
+		}()
+		<-entered
+		time.Sleep(50 * time.Millisecond)
+
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, authPost("/orders", `{}`, "tiny-ttl", "alice"))
+		close(release)
+		<-done
+		if rec.Code != http.StatusConflict || calls.Load() != 1 {
+			t.Fatalf("duplicate while the first runs = (%d, calls=%d), want (409, 1)", rec.Code, calls.Load())
+		}
+	})
+}
+
+// hangFirstExtend is a redis connection on which the first lock renewal never
+// answers, as on a link that drops a reply.
+type hangFirstExtend struct {
+	redis.Conn
+	hung *atomic.Bool
+}
+
+func (c *hangFirstExtend) DoContext(ctx context.Context, cmd string, args ...any) (any, error) {
+	if cmd == "EVAL" && len(args) > 0 {
+		if script, ok := args[0].(string); ok && strings.Contains(script, "PEXPIRE") && c.hung.CompareAndSwap(false, true) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
+	return c.Conn.(redis.ConnWithContext).DoContext(ctx, cmd, args...)
+}
+
+func (c *hangFirstExtend) ReceiveContext(ctx context.Context) (any, error) {
+	return c.Conn.(redis.ConnWithContext).ReceiveContext(ctx)
+}
+
+// One renewal attempt that hangs must leave time for another. Each attempt
+// was given all the time left before the renewer gives up, so a single hung
+// call used it up and the handler was cancelled with a healthy store (#247).
+func TestIdempotencyRenewalSurvivesOneHungAttempt(t *testing.T) {
+	mr := miniredis.RunT(t)
+	var hung atomic.Bool
+	pool := &redis.Pool{Dial: func() (redis.Conn, error) {
+		c, err := redis.Dial("tcp", mr.Addr())
+		if err != nil {
+			return nil, err
+		}
+		return &hangFirstExtend{Conn: c, hung: &hung}, nil
+	}}
+	t.Cleanup(func() { _ = pool.Close() })
+	store := &cache.RedisCache{Conn: pool, Prefix: "hung:"}
+
+	// TTL 2s: the first renewal is due at 667ms with 1s left before the
+	// renewer gives up at 1667ms. A hung attempt given all of it times out
+	// exactly then; given half, it times out at 1167ms and the retry succeeds.
+	r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(1800 * time.Millisecond):
+		case <-r.Context().Done():
+			t.Errorf("handler cancelled after one hung renewal: %v", context.Cause(r.Context()))
+		}
+		w.WriteHeader(http.StatusCreated)
+	}, WithIdempotencyLockTTL(2*time.Second))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, authPost("/orders", `{}`, "hung-1", "alice"))
+	if !hung.Load() {
+		t.Fatal("no renewal attempt hung; the test did not exercise the retry")
+	}
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+}
+
 // Regression tests for PR #203 security and reliability review:
 // - Empty caller (no authz.Actor and no WithIdempotencyCaller) must fail closed
 //   with 400 rather than sharing an "anon" scope across cookie-session users.
