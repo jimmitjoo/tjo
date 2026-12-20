@@ -1,4 +1,4 @@
-.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint lint-workflows docs comparison-check bench
+.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint lint-workflows docs comparison-check bench api-inventory
 
 # Get version from git tag (exact match), fallback to "dev"
 VERSION := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
@@ -56,6 +56,10 @@ bench:
 ## docs: builds and verifies the static documentation site into dist/docs
 docs:
 	@go run ./scripts/docsite -in docs -out dist/docs -verify
+
+## api-inventory: inventories all public packages and pre-v1.0 API review findings (#178)
+api-inventory:
+	@go run ./scripts/apireview
 
 ## cover: open coverage in browser
 cover:
