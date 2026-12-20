@@ -91,18 +91,26 @@ Conflict` reload, `in.Middleware` stops before `Share` runs so the flash
 survives the full-page reload.
 
 `tjo` uses session-backed CSRF tokens via `X-CSRF-Token` rather than a readable
-`XSRF-TOKEN` cookie. Share `csrf_token` as an `inertia.Always` prop and attach
-it in Inertia's `router.on('before', ...)` hook so login, logout, and 2FA
-rotations (`tjo.RotateCSRFToken`) propagate automatically:
+`XSRF-TOKEN` cookie. Wrap `csrf_token`, `flash`, and `errors` in
+`inertia.AlwaysFunc` inside `inertia.Share` so they are evaluated only when a
+handler actually calls `Render` (a redirecting route never consumes a flash or
+error, and a handler that calls `tjo.RotateCSRFToken` before rendering directly
+ships the newly rotated token):
 
 ```go
 r.Group(func(ir chi.Router) {
     ir.Use(in.Middleware)
     ir.Use(inertia.Share(func(req *http.Request) inertia.Props {
         return inertia.Props{
-            "csrf_token": inertia.Always(tjo.CSRFToken(app.HTTP.Session, req)),
-            "flash":      inertia.Always(app.HTTP.Session.PopString(req.Context(), "flash")),
-            "errors":     inertia.Always(popSessionErrors(app.HTTP.Session, req)),
+            "csrf_token": inertia.AlwaysFunc(func(context.Context) (any, error) {
+                return tjo.CSRFToken(app.HTTP.Session, req), nil
+            }),
+            "flash": inertia.AlwaysFunc(func(ctx context.Context) (any, error) {
+                return app.HTTP.Session.PopString(ctx, "flash"), nil
+            }),
+            "errors": inertia.AlwaysFunc(func(ctx context.Context) (any, error) {
+                return popSessionErrors(app.HTTP.Session, ctx), nil
+            }),
         }
     }))
 
@@ -166,11 +174,13 @@ keys.
   ordinary visits). Targets containing CR, LF, or NUL fail with
   `inertia.ErrBadHeaderValue`.
 - **Validation errors**: `validate.Errors` is `map[string]string` and marshals
-  directly as Inertia's `errors` object. On a direct render carrying
-  `X-Inertia-Error-Bag`, `Adapter.Render` automatically nests non-empty
-  `props["errors"]` under that bag name (leaving empty errors as `{}`). Across
-  a PRG redirect (`POST` -> `303` -> `GET`), read `inertia.ErrorBag(r)` in the
-  `POST` handler when flashing errors into the session.
+  directly as Inertia's `errors` object. On a validation failure across PRG
+  (`POST` -> `303` -> `GET`), flash the **flat** `validate.Errors` into the
+  session and redirect `303`: the browser keeps `X-Inertia-Error-Bag` on the
+  followed `GET`, where `Adapter.Render` nests non-empty `props["errors"]`
+  under that bag name once (leaving empty errors as `{}`). Only read
+  `inertia.ErrorBag(r)` on `POST` if your session store explicitly keys
+  multiple bags apart without using `Render`'s nesting.
 
 ## CSP and Vite dev note
 

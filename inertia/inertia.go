@@ -18,6 +18,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/httpheader"
 	"github.com/jimmitjoo/tjo/render"
+	"github.com/jimmitjoo/tjo/validate"
 )
 
 const (
@@ -264,10 +265,8 @@ func (a *Adapter) RenderStatus(w http.ResponseWriter, r *http.Request, status in
 	}
 
 	if bag := ErrorBag(r); bag != "" {
-		if errs, ok := resolved["errors"]; ok && errs != nil {
-			if b, mErr := json.Marshal(errs); mErr == nil && len(b) > 0 && string(b) != "{}" && string(b) != "null" {
-				resolved["errors"] = map[string]any{bag: errs}
-			}
+		if errs, ok := resolved["errors"]; ok && !isEmptyErrors(errs) {
+			resolved["errors"] = map[string]any{bag: errs}
 		}
 	}
 
@@ -301,9 +300,28 @@ func (a *Adapter) RenderStatus(w http.ResponseWriter, r *http.Request, status in
 		Data:     viewDataFromContext(r.Context()),
 	}
 	if err := a.renderer.Page(sw, r, a.rootView, rootData); err != nil {
-		return a.failed(component, err)
+		if a.renderer.OnError == nil {
+			return a.failed(component, err)
+		}
+		return err
 	}
 	return nil
+}
+
+func isEmptyErrors(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch m := v.(type) {
+	case validate.Errors:
+		return len(m) == 0
+	case map[string]string:
+		return len(m) == 0
+	case map[string]any:
+		return len(m) == 0
+	default:
+		return false
+	}
 }
 
 type statusWriter struct {

@@ -688,6 +688,128 @@ func TestErrorBagsAndValidateErrors(t *testing.T) {
 	}
 }
 
+func TestErrorBagAcrossReal303RedirectNestsOnce(t *testing.T) {
+	in, err := inertia.New(inertia.Config{
+		Render:   newTestRenderer(t, testRootView),
+		RootView: "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var flashed validate.Errors
+
+	router := chi.NewRouter()
+	router.Use(in.Middleware)
+	router.Use(inertia.Share(func(*http.Request) inertia.Props {
+		return inertia.Props{
+			"errors": inertia.AlwaysFunc(func(context.Context) (any, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				out := flashed
+				flashed = nil
+				if out == nil {
+					return validate.Errors{}, nil
+				}
+				return out, nil
+			}),
+		}
+	}))
+	router.Post("/users", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		flashed = validate.Errors{"name": "required"}
+		mu.Unlock()
+		http.Redirect(w, r, "/users/new", http.StatusSeeOther)
+	})
+	router.Get("/users/new", func(w http.ResponseWriter, r *http.Request) {
+		_ = in.Render(w, r, "Users/New", nil)
+	})
+
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/users", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Inertia", "true")
+	req.Header.Set("X-Inertia-Error-Bag", "createUser")
+
+	// Default http.Client follows the 303 redirect and preserves author headers
+	// on the same-origin GET, matching browser fetch/XHR behavior.
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /users: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("final status = %d, want 200", resp.StatusCode)
+	}
+	var p inertia.Page
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		t.Fatalf("decode page: %v", err)
+	}
+	errsMap, ok := p.Props["errors"].(map[string]any)
+	if !ok {
+		t.Fatalf("errors = %#v, want nested map", p.Props["errors"])
+	}
+	bagMap, ok := errsMap["createUser"].(map[string]any)
+	if !ok || bagMap["name"] != "required" {
+		t.Fatalf("errors after 303 = %#v, want single-nested createUser.name=required", errsMap)
+	}
+}
+
+func TestSharedAlwaysFuncIsDeferredUntilRender(t *testing.T) {
+	in, err := inertia.New(inertia.Config{
+		Render:   newTestRenderer(t, testRootView),
+		RootView: "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var popCalls atomic.Int32
+	router := chi.NewRouter()
+	router.Use(in.Middleware)
+	router.Use(inertia.Share(func(*http.Request) inertia.Props {
+		return inertia.Props{
+			"flash": inertia.AlwaysFunc(func(context.Context) (any, error) {
+				popCalls.Add(1)
+				return "saved", nil
+			}),
+		}
+	}))
+	router.Get("/bounce", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/land", http.StatusSeeOther)
+	})
+	router.Get("/land", func(w http.ResponseWriter, r *http.Request) {
+		_ = in.Render(w, r, "Land", nil)
+	})
+
+	// A request that redirects without calling Render must never invoke AlwaysFunc.
+	req := httptest.NewRequest(http.MethodGet, "/bounce", nil)
+	req.Header.Set("X-Inertia", "true")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("GET /bounce = %d, want 303", rec.Code)
+	}
+	if popCalls.Load() != 0 {
+		t.Fatalf("AlwaysFunc ran %d times on a redirecting request, want 0", popCalls.Load())
+	}
+
+	// The page that actually renders invokes AlwaysFunc once.
+	req = httptest.NewRequest(http.MethodGet, "/land", nil)
+	req.Header.Set("X-Inertia", "true")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if popCalls.Load() != 1 {
+		t.Fatalf("AlwaysFunc ran %d times after /land, want 1", popCalls.Load())
+	}
+}
+
 func TestLocationExternalRedirectAndHeaderInjection(t *testing.T) {
 	// Inertia visit -> 409 with X-Inertia-Location and Vary.
 	req := httptest.NewRequest(http.MethodPost, "/checkout", nil)
@@ -758,10 +880,15 @@ func TestRenderStatusAndAtomicRootFailure(t *testing.T) {
 		t.Fatalf("RenderStatus JSON code = %d, want 404", rec.Code)
 	}
 
-	// Missing root view fails atomically without writing anything.
+	// Missing root view fails atomically without writing anything, and notifies
+	// OnError only once even when both Render.OnError and Adapter.OnError are set.
+	var onErrCalls atomic.Int32
+	sharedRenderer := newTestRenderer(t, testRootView)
+	sharedRenderer.OnError = func(string, error) { onErrCalls.Add(1) }
 	badIn, err := inertia.New(inertia.Config{
-		Render:   newTestRenderer(t, testRootView),
+		Render:   sharedRenderer,
 		RootView: "does-not-exist",
+		OnError:  func(string, error) { onErrCalls.Add(1) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -772,6 +899,9 @@ func TestRenderStatusAndAtomicRootFailure(t *testing.T) {
 	}
 	if rec.Body.Len() != 0 {
 		t.Fatalf("missing RootView wrote %d bytes", rec.Body.Len())
+	}
+	if onErrCalls.Load() != 1 {
+		t.Fatalf("root view error invoked OnError %d times, want 1", onErrCalls.Load())
 	}
 }
 
