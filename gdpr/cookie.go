@@ -37,6 +37,10 @@ type CookieConfig struct {
 	// MaxAge is how long an answer counts; 180 days when zero.
 	MaxAge time.Duration
 
+	// Insecure leaves Secure off the cookie, for development over plain
+	// HTTP; follow the session cookie's COOKIE_SECURE.
+	Insecure bool
+
 	// Consents, with Subject, keeps a signed-in visitor's answer as proof
 	// (GDPR article 7(1)). Subject returns the visitor's ID, or "" for one
 	// who is not signed in, whose answer is only the cookie.
@@ -163,7 +167,7 @@ func (c *CookieConsent) Handler() http.Handler {
 		}
 		http.SetCookie(w, &http.Cookie{
 			Name: CookieName, Value: c.sign(allowed), Path: "/",
-			MaxAge: int(c.cfg.MaxAge / time.Second), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+			MaxAge: int(c.cfg.MaxAge / time.Second), HttpOnly: true, Secure: !c.cfg.Insecure, SameSite: http.SameSiteLaxMode,
 		})
 		http.Redirect(w, r, localPath(r.PostFormValue("return_to")), http.StatusSeeOther)
 	})

@@ -278,3 +278,13 @@ func TestCookieConsentAllowsOnlyWhatItAsksAbout(t *testing.T) {
 		t.Errorf("asked=%v allowed=%v; want analytics only", asked, allowed)
 	}
 }
+
+// Insecure drops Secure from the cookie, for development over plain HTTP,
+// where a browser that does not count the host as secure would drop it.
+func TestCookieConsentInsecureForPlainHTTP(t *testing.T) {
+	cc := newCookieConsent(t, 1, func(c *gdpr.CookieConfig) { c.Insecure = true })
+	cookies := answer(t, cc, url.Values{"choice": {"all"}}).Cookies()
+	if len(cookies) != 1 || cookies[0].Secure || !cookies[0].HttpOnly {
+		t.Fatalf("cookies %+v; want one HttpOnly cookie without Secure", cookies)
+	}
+}

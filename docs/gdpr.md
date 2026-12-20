@@ -200,7 +200,9 @@ if gdpr.Allowed(r.Context(), "analytics") {
   version and the time.
   - **The cookie is signed** with a key derived from the application's `KEY`.
     It is `HttpOnly`, `Secure` and `SameSite=Lax`, and lasts 180 days unless
-    `MaxAge` says otherwise.
+    `MaxAge` says otherwise. The skeleton sets `Insecure` from
+    `COOKIE_SECURE`, as the session cookie does, for development over plain
+    HTTP.
   - **A cookie that does not verify counts as no answer:** the visitor is
     asked again, and nothing is allowed. So does one that has expired, or one
     that answered an older `Version`.

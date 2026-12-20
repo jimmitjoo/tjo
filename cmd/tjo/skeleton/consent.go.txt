@@ -35,6 +35,7 @@ func (a *application) cookieConsent() http.Handler {
 		Purposes: []string{"analytics"},
 		Version:  1,
 		Secret:   secret,
+		Insecure: !a.App.Config.Cookie.Secure, // COOKIE_SECURE, as the session's
 	})
 	if err != nil {
 		log.Fatal(err)
