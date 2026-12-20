@@ -24,3 +24,7 @@ func SetRefundClaimed(s *Shop, fn func()) { s.refundClaimed = fn }
 // SetCancelling has fn run in CancelOrder between reading an order without
 // a payment and cancelling it.
 func SetCancelling(s *Shop, fn func()) { s.cancelling = fn }
+
+// SetSearchRead has fn run between reading the products and applying them
+// to the search index.
+func SetSearchRead(s *Shop, fn func()) { s.searchRead = fn }

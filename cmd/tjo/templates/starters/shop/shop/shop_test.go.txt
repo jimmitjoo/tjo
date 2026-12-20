@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -595,8 +596,16 @@ type countingSearch struct {
 	search.Driver
 	mu      sync.Mutex
 	indexed int
+	deleted int
 	// down makes every write to the index fail.
 	down bool
+}
+
+func (c *countingSearch) Delete(ctx context.Context, index string, ids ...string) error {
+	c.mu.Lock()
+	c.deleted++
+	c.mu.Unlock()
+	return c.Driver.Delete(ctx, index, ids...)
 }
 
 func (c *countingSearch) Index(ctx context.Context, index string, docs ...search.Document) error {
@@ -646,8 +655,14 @@ func TestSetPublishedReindexesOnce(t *testing.T) {
 	if err != nil || len(found) != 1 || found[0].ID != honey {
 		t.Errorf("after unpublishing jam: %v, %v; want honey only", found, err)
 	}
-	if err := s.SetPublished(ctx, nil, true); err != nil || counting.indexed != 2 {
-		t.Errorf("publishing nothing: %v, index written %d times, want no write", err, counting.indexed)
+	// Only the bulk's own products are synced: unpublishing jam removes it
+	// and writes no document, where a rebuild would write honey again.
+	if counting.indexed != 1 {
+		t.Errorf("unpublishing jam wrote the index %d times in all, want still once", counting.indexed)
+	}
+	indexed, deleted := counting.indexed, counting.deleted
+	if err := s.SetPublished(ctx, nil, true); err != nil || counting.indexed != indexed || counting.deleted != deleted {
+		t.Errorf("publishing nothing: %v, %d writes and %d deletes, want neither", err, counting.indexed-indexed, counting.deleted-deleted)
 	}
 
 	// An index that cannot be rebuilt is ErrReindex, and the products
@@ -687,5 +702,120 @@ func TestDeactivateVariantsTakesThemOffSale(t *testing.T) {
 	}
 	if n, _ := s.Inventory.OnHand(ctx, shop.StockKey(blue)); n != 3 {
 		t.Errorf("the deactivated variant's stock is %d, want it kept at 3", n)
+	}
+}
+
+// searchFinds reports whether a search for q finds the product id.
+func searchFinds(t *testing.T, s *shop.Shop, q string, id int64) bool {
+	t.Helper()
+	found, err := s.SearchProducts(context.Background(), q, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range found {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// onceInSearchRead runs fn once, in the window between a sync's read of the
+// products and its write to the index.
+func onceInSearchRead(t *testing.T, s *shop.Shop, fn func()) {
+	t.Cleanup(func() { shop.SetSearchRead(s, nil) })
+	shop.SetSearchRead(s, func() {
+		shop.SetSearchRead(s, nil)
+		fn()
+	})
+}
+
+// A change to the catalogue that lands while another caller is between
+// reading the products and writing the index is not undone by that
+// caller's older read: a product just published stays findable (#301). It
+// holds for two bulk actions on different products, for a rebuild against
+// a bulk action, and for two bulk actions on one product.
+func TestAChangeDuringASearchSyncIsNotUndone(t *testing.T) {
+	ctx := context.Background()
+	t.Run("two bulks on different products", func(t *testing.T) {
+		s := newShop(t)
+		p := addProduct(t, s, "honey", "food", false)
+		q := addProduct(t, s, "honey-jam", "food", true)
+		if _, err := s.Reindex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		onceInSearchRead(t, s, func() {
+			if err := s.SetPublished(ctx, []int64{p}, true); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := s.SetPublished(ctx, []int64{q}, false); err != nil {
+			t.Fatal(err)
+		}
+		if !searchFinds(t, s, "honey", p) {
+			t.Error("the product published meanwhile is not found")
+		}
+		if searchFinds(t, s, "honey", q) {
+			t.Error("the product unpublished is found")
+		}
+	})
+	t.Run("a rebuild against a bulk", func(t *testing.T) {
+		s := newShop(t)
+		p := addProduct(t, s, "honey", "food", false)
+		onceInSearchRead(t, s, func() {
+			if err := s.SetPublished(ctx, []int64{p}, true); err != nil {
+				t.Error(err)
+			}
+		})
+		if _, err := s.Reindex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !searchFinds(t, s, "honey", p) {
+			t.Error("the product published during the rebuild is not found")
+		}
+	})
+	t.Run("two bulks on one product", func(t *testing.T) {
+		s := newShop(t)
+		p := addProduct(t, s, "honey", "food", true)
+		if _, err := s.Reindex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		onceInSearchRead(t, s, func() {
+			if err := s.SetPublished(ctx, []int64{p}, true); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := s.SetPublished(ctx, []int64{p}, false); err != nil {
+			t.Fatal(err)
+		}
+		if !searchFinds(t, s, "honey", p) {
+			t.Error("the product published last is not found")
+		}
+	})
+}
+
+// A product of the bulk's that is deleted while the index is written is
+// removed from the index, not left in it as last read.
+func TestAProductDeletedDuringASearchSyncLeavesTheIndex(t *testing.T) {
+	ctx := context.Background()
+	s := newShop(t)
+	p := addProduct(t, s, "honey", "food", true)
+	if _, err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	onceInSearchRead(t, s, func() {
+		execSQL(t, s, "DELETE FROM products WHERE id = ?", p)
+	})
+	if err := s.SetPublished(ctx, []int64{p}, true); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Search.Search(ctx, shop.SearchIndex, search.Query{Text: "honey", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range res.Hits {
+		if h.ID == strconv.FormatInt(p, 10) {
+			t.Error("the deleted product is still in the index")
+		}
 	}
 }
