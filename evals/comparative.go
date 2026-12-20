@@ -1440,8 +1440,14 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 		}
 		cmd := exec.Command(cli, "new", "app", "-d", "sqlite")
 		cmd.Dir = parentDir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("tjo new app: %w\n%s", err, out)
+		out, newErr := cmd.CombinedOutput()
+		// The CLI's go.mod pins the last released tjo, so from a checkout
+		// with packages that release lacks its own go mod tidy fails before
+		// the replace below points at the checkout. Everything else is
+		// written by then: add the replace and tidy here instead.
+		tidyLeft := newErr != nil && strings.Contains(string(out), "go mod tidy failed")
+		if newErr != nil && !tidyLeft {
+			return fmt.Errorf("tjo new app: %w\n%s", newErr, out)
 		}
 		if root, err := repoRoot(); err == nil {
 			// Copy the framework module into parentDir without evals/ (or .git/dist/site)
@@ -1456,6 +1462,13 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 				updated := string(mod) + "\nreplace github.com/jimmitjoo/tjo => " + modCopyDir + "\n"
 				_ = os.WriteFile(goModPath, []byte(updated), 0o644)
 			}
+			if tidyLeft {
+				tidy := exec.Command("go", "mod", "tidy")
+				tidy.Dir = appDir
+				if out, err := tidy.CombinedOutput(); err != nil {
+					return fmt.Errorf("go mod tidy against the checkout: %w\n%s", err, out)
+				}
+			}
 			if skills {
 				src := filepath.Join(root, "skills", "tjo")
 				dst := filepath.Join(appDir, ".claude", "skills", "tjo")
@@ -1463,6 +1476,8 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 					return err
 				}
 			}
+		} else if tidyLeft {
+			return fmt.Errorf("tjo new app: %w\n%s", newErr, out)
 		}
 		return nil
 

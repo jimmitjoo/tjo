@@ -148,11 +148,20 @@ and optional `-skills`) and once in an empty Go module (`go mod init app`) with
 free choice of standard library or third-party packages.
 
 ```bash
-# Pass a non-interactive edit permission flag for your agent CLI in a sandbox
+# The agent runs in a container that sees only its arm (evals/sandbox)
+docker build -t tjo-evalbox evals/sandbox
 go run ./evals -compare -cli ./dist/tjo \
-  -agent 'claude -p --permission-mode acceptEdits' \
-  -label 'Claude Code / claude-opus' -out evals/results
+  -agent "$(pwd)/evals/sandbox/agent.sh --model claude-opus-5-5" \
+  -label 'Claude Code 2.1.353 / claude-opus-5-5' -out evals/results
 ```
+
+Run the agent in the sandbox, not on the host. An agent on the host can read
+this checkout, `evals/` and its hidden checks included, and anything else in
+your home directory. `evals/sandbox/agent.sh` runs `claude -p` in a container
+that mounts only the arm's directory (the app, the sanitized tjo copy and the
+arm's module cache, at the same absolute path so the `replace` resolves) and a
+copy of the Claude login made for that run. Inside, it may run any command,
+which is what building and testing an application takes.
 
 Both arms receive the same framework-agnostic task prompt and are never shown
 the hidden failure-case checks. The `tjo` arm's local `go.mod` replace points

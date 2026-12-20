@@ -88,3 +88,50 @@ func TestSanitizedModuleCopyKeepsDocsAndNotTheEvals(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The tjo arm is scaffolded by the CLI under test, whose go.mod pins the last
+// released tjo. From a checkout with packages that release lacks, the CLI's
+// own go mod tidy fails before the arm's replace points at the checkout. The
+// setup then adds the replace and tidies itself, so the arm builds against
+// the checkout it measures (#469).
+func TestTjoArmSetupBuildsAgainstTheCheckoutBeforeARelease(t *testing.T) {
+	cli := filepath.Join(t.TempDir(), "tjo")
+	script := `#!/bin/sh
+mkdir -p app
+cat > app/go.mod <<'MOD'
+module app
+
+go 1.26.0
+
+require github.com/jimmitjoo/tjo v0.0.1
+MOD
+cat > app/main.go <<'SRC'
+package main
+
+import _ "github.com/jimmitjoo/tjo/gdpr"
+
+func main() {}
+SRC
+echo "go mod tidy failed in app: exit status 1" >&2
+exit 1
+`
+	if err := os.WriteFile(cli, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	if err := defaultSetupComparativeArm(ArmTjo, "probe", cli, parent, false); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	mod, err := os.ReadFile(filepath.Join(parent, "app", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mod), "replace github.com/jimmitjoo/tjo => "+filepath.Join(parent, "tjo-module")) {
+		t.Fatalf("go.mod has no replace to the sanitized copy:\n%s", mod)
+	}
+	build := exec.Command("go", "build", "./...")
+	build.Dir = filepath.Join(parent, "app")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("the arm does not build: %v\n%s", err, out)
+	}
+}
