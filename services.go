@@ -150,6 +150,14 @@ type CronRun struct {
 
 // ScheduleCron adds a named cron job that can be unscheduled later.
 // Returns the entry ID and any error from adding the job.
+//
+// fn runs inside this process, in the server's local time, with no lock: with
+// several instances, every instance runs it on every tick.
+//
+// Deprecated: use app.Schedule.Add, which takes the same five-field
+// expression and runs it in UTC. Pass scheduler.OnOneInstance() to run a tick
+// once across instances; that needs a shared cache (CACHE=database or
+// CACHE=redis), and without one Add returns scheduler.ErrNoLocker.
 func (b *BackgroundService) ScheduleCron(name, expr string, fn func()) (cron.EntryID, error) {
 	b.cronMu.Lock()
 	defer b.cronMu.Unlock()
@@ -243,6 +251,9 @@ func (b *BackgroundService) CronStatus() []CronRun {
 }
 
 // UnscheduleCron removes a named cron job. Returns true if the job was found and removed.
+//
+// Deprecated: use app.Schedule.Remove, for a task added with
+// app.Schedule.Add.
 func (b *BackgroundService) UnscheduleCron(name string) bool {
 	b.cronMu.Lock()
 	defer b.cronMu.Unlock()

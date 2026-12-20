@@ -3,6 +3,9 @@ package tjo
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"strings"
@@ -168,5 +171,48 @@ func TestBadgerModuleBesideRedisSessionsStarts(t *testing.T) {
 	}
 	if app.Data.Cache != cache.Cache(m) {
 		t.Errorf("Data.Cache = %T, want the module's", app.Data.Cache)
+	}
+}
+
+// Background.ScheduleCron runs fn with a cron inside each process, in local
+// time and with no lock, so every instance runs it on every tick. Its doc
+// said nothing of that, and someone leaving the deprecated Jobs.ScheduleCron
+// (#363) could land on it and keep the behaviour they were leaving (#498).
+func TestBackgroundScheduleCronIsDeprecatedForTheScheduler(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "services.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := map[string]string{}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Doc == nil || fn.Recv == nil || len(fn.Recv.List) != 1 {
+			continue
+		}
+		if star, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
+			if id, ok := star.X.(*ast.Ident); ok && id.Name == "BackgroundService" {
+				docs[fn.Name.Name] = fn.Doc.Text()
+			}
+		}
+	}
+	for name, replacement := range map[string]string{"ScheduleCron": "app.Schedule.Add", "UnscheduleCron": "app.Schedule.Remove"} {
+		doc := docs[name]
+		var deprecated string
+		for _, para := range strings.Split(doc, "\n\n") {
+			if strings.HasPrefix(para, "Deprecated: ") {
+				deprecated = para
+			}
+		}
+		if deprecated == "" {
+			t.Errorf("%s has no \"Deprecated: \" paragraph in its doc comment:\n%s", name, doc)
+			continue
+		}
+		if !strings.Contains(deprecated, replacement) {
+			t.Errorf("%s's deprecation does not name %s:\n%s", name, replacement, deprecated)
+		}
+	}
+	if doc := docs["ScheduleCron"]; !strings.Contains(doc, "every instance") || !strings.Contains(doc, "OnOneInstance") || !strings.Contains(doc, "UTC") {
+		t.Errorf("ScheduleCron's doc should say it runs on every instance, and that app.Schedule runs in UTC and once with OnOneInstance:\n%s", doc)
 	}
 }
