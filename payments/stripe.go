@@ -385,6 +385,13 @@ const maxStripeRefundPages = 50
 // must not fall back to treating what it has as the whole list.
 var errStripeRefundListIncomplete = errors.New("payments/stripe: refund list incomplete")
 
+// errStripeRefundListPageCap reports that the refund list exceeded
+// maxStripeRefundPages. It wraps errStripeRefundListIncomplete so Reconcile
+// and refund-retry reconciliation still fail closed, while webhook
+// disambiguation recognizes the failure as deterministic and falls back to the
+// webhook payload with a warning instead of retrying forever (#386).
+var errStripeRefundListPageCap = fmt.Errorf("%w: page cap exceeded", errStripeRefundListIncomplete)
+
 // listStripeRefunds reads every refund of a PaymentIntent, newest first, from
 // GET /v1/refunds?payment_intent=...&limit=100, following starting_after until
 // has_more is false. A page that repeats a refund, comes back empty while
@@ -423,7 +430,7 @@ func (d *StripeDriver) listStripeRefunds(ctx context.Context, providerIntentID s
 		}
 		startingAfter = list.Data[len(list.Data)-1].ID
 	}
-	return nil, fmt.Errorf("%w: more than %d pages of refunds for %s", errStripeRefundListIncomplete, maxStripeRefundPages, providerIntentID)
+	return nil, fmt.Errorf("%w: more than %d pages of refunds for %s", errStripeRefundListPageCap, maxStripeRefundPages, providerIntentID)
 }
 
 // FindPendingIntent performs a strictly read-only lookup for an unresolved
@@ -686,6 +693,7 @@ func (d *StripeDriver) ParseWebhook(_ context.Context, ev *webhook.InboundEvent)
 					FailureMessage:   sr.FailureReason,
 				})
 			}
+			upd.RefundsTruncated = ch.Refunds.HasMore
 		} else {
 			totalRef := fromStripeAmount(ch.AmountRefunded, ch.Currency)
 			upd.TotalRefundedAmount = &totalRef

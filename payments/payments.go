@@ -460,6 +460,7 @@ type WebhookUpdate struct {
 	FailureCode         string
 	FailureMessage      string
 	Refunds             []WebhookRefund // individual refunds reported in the event
+	RefundsTruncated    bool            // true when Refunds is only a partial page (e.g. Stripe charge.refunded with refunds.has_more); Manager fetches the full list via FetchIntent, falling back to the embedded page with a warning if the driver does not support listing, returns a permanent error, or hits the deterministic page cap (which may under-count until Reconcile)
 	TotalRefundedAmount *int64          // cumulative refunded minor units when no individual Refunds are present
 }
 
@@ -2103,14 +2104,32 @@ func (m *Manager) ApplyWebhook(ctx context.Context, driverName string, ev *webho
 	if err != nil {
 		return err
 	}
-	// When a total-only refund snapshot (e.g. Stripe charge.refunded without
-	// expanded refunds.data, removed from the charge object in API version
-	// 2022-11-15) arrives for an intent that has previously failed/canceled
-	// provider refunds, the cumulative total alone cannot distinguish a stale
-	// snapshot (N1) from a fresh total after Stripe lowered amount_refunded
-	// and a new out-of-band refund occurred (#231). Disambiguate via
-	// FetchIntent's authoritative per-refund list outside the SQL transaction.
-	if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
+	// When a webhook embeds only a partial page of refunds (e.g. Stripe
+	// charge.refunded on older API versions with refunds.has_more: true),
+	// fetch the authoritative full refund list via FetchIntent outside the SQL
+	// transaction so older refunds whose events were lost are not under-counted
+	// (#386). Checked before the failing-refund branch so one fetch covers both.
+	// If FetchIntent falls back (unsupported driver, permanent provider error,
+	// or the deterministic page cap), the embedded page is applied with a
+	// warning log and may under-count until a later Reconcile.
+	if upd.RefundsTruncated {
+		pi, ok, fetchErr := m.fetchIntentForRefundDisambiguation(ctx, d, intent)
+		if fetchErr != nil {
+			return fmt.Errorf("payments: fetch full refund list for truncated webhook via FetchIntent: %w", fetchErr)
+		}
+		if ok && len(pi.Refunds) > 0 {
+			upd.Refunds = mergeRefundUpdates(pi.Refunds, upd.Refunds)
+			upd.TotalRefundedAmount = nil
+			upd.RefundsTruncated = false
+		}
+	} else if len(upd.Refunds) == 0 && upd.TotalRefundedAmount != nil {
+		// When a total-only refund snapshot (e.g. Stripe charge.refunded without
+		// expanded refunds.data, removed from the charge object in API version
+		// 2022-11-15) arrives for an intent that has previously failed/canceled
+		// provider refunds, the cumulative total alone cannot distinguish a stale
+		// snapshot (N1) from a fresh total after Stripe lowered amount_refunded
+		// and a new out-of-band refund occurred (#231). Disambiguate via
+		// FetchIntent's authoritative per-refund list outside the SQL transaction.
 		hasFailed, fErr := m.hasFailedProviderRefund(ctx, intent.ID)
 		if fErr != nil {
 			return fErr
@@ -2171,14 +2190,44 @@ func (m *Manager) fetchIntentForRefundDisambiguation(ctx context.Context, d Driv
 		if errors.Is(fetchErr, ErrUnsupported) {
 			return ProviderIntent{}, false, nil
 		}
-		if isPermanentProviderError(fetchErr) {
-			m.logger.Warn("payments: permanent FetchIntent error while disambiguating refund webhook; falling back to local total",
+		if isPermanentProviderError(fetchErr) || errors.Is(fetchErr, errStripeRefundListPageCap) {
+			m.logger.Warn("payments: permanent FetchIntent error while disambiguating refund webhook; falling back to webhook payload",
 				"provider", intent.Provider, "intent_id", intent.ID, "error", fetchErr)
 			return ProviderIntent{}, false, nil
 		}
 		return ProviderIntent{}, false, fetchErr
 	}
 	return pi, true, nil
+}
+
+// mergeRefundUpdates combines an authoritative FetchIntent refund list with
+// refunds carried in a webhook, deduplicating by ProviderRefundID with the
+// fetched entry winning. Any webhook refund whose ProviderRefundID is absent
+// from fetched is appended so eventual-consistency lag never drops it.
+// Applying both without deduplication would let a stale webhook entry run
+// after the fresher fetched status inside applyUpdate (#386).
+func mergeRefundUpdates(fetched, embedded []WebhookRefund) []WebhookRefund {
+	out := make([]WebhookRefund, 0, len(fetched)+len(embedded))
+	seen := make(map[string]struct{}, len(fetched))
+	for _, r := range fetched {
+		if r.ProviderRefundID != "" {
+			if _, dup := seen[r.ProviderRefundID]; dup {
+				continue
+			}
+			seen[r.ProviderRefundID] = struct{}{}
+		}
+		out = append(out, r)
+	}
+	for _, r := range embedded {
+		if r.ProviderRefundID != "" {
+			if _, dup := seen[r.ProviderRefundID]; dup {
+				continue
+			}
+			seen[r.ProviderRefundID] = struct{}{}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 func hasFailingRefund(refunds []WebhookRefund) bool {
