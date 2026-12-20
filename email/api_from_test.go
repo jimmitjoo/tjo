@@ -97,10 +97,15 @@ func TestTheAPIDriversSendTheSenderWithItsName(t *testing.T) {
 				http.DefaultTransport = capture // nothing in this package runs in parallel
 				defer func() { http.DefaultTransport = saved }()
 
+				apiURL := map[string]string{
+					"mailgun":   "https://api.mailgun.test/v3",
+					"sendgrid":  "https://api.sendgrid.test",
+					"sparkpost": "https://api.sparkpost.test",
+				}[driver]
 				m := &Mail{
 					Templates: "./testdata/email", Domain: "example.com",
 					From: tc.defFrom, FromName: tc.defName,
-					API: driver, APIKey: "test-key", APIUrl: "https://sparkpost.test",
+					API: driver, APIKey: "test-key", APIUrl: apiURL,
 				}
 				err := m.Send(Message{From: tc.msgFrom, FromName: tc.msgName, To: "customer@example.com", Subject: "Kvitto", HTML: "<p>Tack</p>", Text: "Tack"})
 				if err != nil {

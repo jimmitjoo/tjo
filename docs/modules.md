@@ -161,7 +161,13 @@ MAIL_DOMAIN=example.com
 # API Provider (alternative to SMTP)
 MAILER_API=mailgun  # mailgun, sendgrid, sparkpost
 MAILER_KEY=your_api_key
+# Provider base URL (US or EU):
+#   mailgun:   https://api.mailgun.net/v3  or  https://api.eu.mailgun.net/v3
+#   sendgrid:  https://api.sendgrid.com    or  https://api.eu.sendgrid.com
+#   sparkpost: https://api.sparkpost.com   or  https://api.eu.sparkpost.com/api/v1
 MAILER_URL=https://api.mailgun.net/v3
+# Optional API send timeout (default 10s, covers uploading attachments and response)
+MAILER_TIMEOUT=10s
 
 # Templates directory
 EMAIL_TEMPLATES=./email

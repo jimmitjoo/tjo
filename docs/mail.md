@@ -66,16 +66,21 @@ Where the name ends up depends on the transport:
 |---|---|
 | SMTP | `"Name" <address>`, RFC 2047 encoded when the name is not ASCII, so `MAIL_FROM_NAME=Åsa Öberg` works as it is |
 | `sendgrid` | name and address |
-| `sparkpost` | name and address; the driver refuses to send without a name, so set `MAIL_FROM_NAME` |
+| `sparkpost` | name and address |
 | `mailgun` | `"Name" <address>` as one value, encoded like SMTP's |
 
 ## When a provider refuses
 
-A mail API that answers with a status outside 2xx makes the send an error, an
+A mail API that answers with a status outside 2xx (or a SparkPost 200 whose
+`results.total_accepted_recipients` is not 1) makes the send an error, an
 `*email.APIError` with the provider, the status, the start of its answer and
-its `Retry-After`. The API key is never part of it. `Retryable()` is true for
-429 and 5xx, where the same mail may go through later, and false for the rest
-(a revoked key, a message the provider refuses):
+its `Retry-After`. Occurrences of the API key and recipient address in the
+provider's error body are replaced with `[redacted]` before truncation so logs
+never carry credentials or addresses. `Retryable()` is true for 429 and 5xx,
+where the same mail may go through later, and false for the rest (a revoked
+key, a message the provider refuses). Note that a 5xx from a proxy (such as
+502 or 504) can still be ambiguous if the provider already accepted the mail,
+and none of the three mail APIs take an idempotency key:
 
 ```go
 var apiErr *email.APIError
@@ -83,6 +88,13 @@ if errors.As(err, &apiErr) && apiErr.Retryable() {
 	// try again after apiErr.RetryAfter, or let the queue do it
 }
 ```
+
+If the request reached the provider (`WroteRequest`) and the answer was then
+lost (timeout, cancelled context, or dropped connection), `Send` never retries
+the `POST` automatically and wraps the error in `email.ErrOutcomeUnknown`
+(keeping `ctx.Err()` or `*url.Error` in the chain) so callers can avoid sending
+the same email twice. API sends default to a 10 second timeout (configurable
+via `MAILER_TIMEOUT` or `Mail.Timeout`, covering both upload and response).
 
 Before v0.23.0 a SendGrid refusal was reported as sent: its SDK returns a
 4xx or 5xx without an error. Mailgun and SparkPost already returned one.

@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	apimail "github.com/ainsleyclark/go-mail"
 )
 
 func TestMail_SendSMTPMessage(t *testing.T) {
@@ -229,7 +227,7 @@ func TestAPIAttachmentsReachTheTransmission(t *testing.T) {
 	if err := os.WriteFile(f, []byte("%PDF-1.7"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tx := &apimail.Transmission{}
+	tx := &apiTransmission{}
 	if err := (&Mail{}).addAPIAttachments(Message{Attachments: []string{f}}, tx); err != nil {
 		t.Fatal(err)
 	}

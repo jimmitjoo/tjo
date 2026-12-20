@@ -3,12 +3,14 @@ package email
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/jimmitjoo/tjo"
-	"os"
-	"strconv"
 )
 
 // Module implements the tjo.Module interface for email functionality.
@@ -57,9 +59,11 @@ type Config struct {
 	FromName string
 
 	// API provider settings (alternative to SMTP)
-	API    string
-	APIKey string
-	APIURL string
+	API        string
+	APIKey     string
+	APIURL     string
+	Timeout    time.Duration
+	rawTimeout string // MAILER_TIMEOUT from env, validated in Initialize
 }
 
 // Option is a function that configures the email module
@@ -84,9 +88,10 @@ func NewModule(opts ...Option) *Module {
 			// .env ships and the framework's own config reads. The module
 			// used to read a different set, so registering it gave you two
 			// mail paths configured by two spellings of the same setting.
-			API:    os.Getenv("MAILER_API"),
-			APIKey: os.Getenv("MAILER_KEY"),
-			APIURL: os.Getenv("MAILER_URL"),
+			API:        os.Getenv("MAILER_API"),
+			APIKey:     os.Getenv("MAILER_KEY"),
+			APIURL:     os.Getenv("MAILER_URL"),
+			rawTimeout: os.Getenv("MAILER_TIMEOUT"),
 		},
 	}
 
@@ -171,6 +176,22 @@ func (m *Module) Initialize(app *tjo.Tjo) error {
 		c.Templates = filepath.Join(app.RootPath, "email")
 	}
 
+	if c.Timeout == 0 && c.rawTimeout != "" {
+		d, err := time.ParseDuration(c.rawTimeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("email: invalid MAILER_TIMEOUT %q: must be a positive duration (e.g. 10s)", c.rawTimeout)
+		}
+		c.Timeout = d
+	}
+	if c.Timeout < 0 {
+		return fmt.Errorf("email: invalid mail timeout %v: must be positive", c.Timeout)
+	}
+	if c.API != "" && c.API != "smtp" && c.APIURL != "" {
+		if _, err := normalizeAPIURL(c.API, c.APIURL, c.Domain); err != nil {
+			return err
+		}
+	}
+
 	m.Mail = &Mail{
 		Templates:  c.Templates,
 		Host:       c.Host,
@@ -184,6 +205,7 @@ func (m *Module) Initialize(app *tjo.Tjo) error {
 		API:        c.API,
 		APIKey:     c.APIKey,
 		APIUrl:     c.APIURL,
+		Timeout:    c.Timeout,
 		Jobs:       make(chan Message, 20),
 		Results:    make(chan Result, 20),
 	}
@@ -245,10 +267,7 @@ func (m *Module) Shutdown(ctx context.Context) error {
 // Send sends an email message using the configured provider, and is what
 // makes the module a tjo.Mailer.
 func (m *Module) Send(ctx context.Context, msg Message) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return m.Mail.Send(msg)
+	return m.Mail.SendContext(ctx, msg)
 }
 
 var _ tjo.Mailer = (*Module)(nil)

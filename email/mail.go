@@ -2,19 +2,20 @@ package email
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	htmltemplate "html/template"
-	"io/ioutil"
 	"log/slog"
+	"net/http"
 	netmail "net/mail"
-	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
-	apimail "github.com/ainsleyclark/go-mail"
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/httpclient"
 	"github.com/vanng822/go-premailer/premailer"
 	mail "github.com/xhit/go-simple-mail/v2"
 	"golang.org/x/net/idna"
@@ -35,6 +36,15 @@ type Mail struct {
 	API        string
 	APIKey     string
 	APIUrl     string
+	// Timeout bounds an API send (including uploading attachments and reading
+	// the response). Zero defaults to 10s. Read once on the first API send;
+	// changes after that have no effect unless HTTPClient is replaced.
+	Timeout time.Duration
+	// HTTPClient overrides the default httpclient.New client used for API sends.
+	HTTPClient *http.Client
+
+	clientOnce    sync.Once
+	defaultClient *http.Client
 }
 
 // Message is one email. It is the framework's tjo.MailMessage, so a message
@@ -60,7 +70,7 @@ type Result struct {
 func (m *Mail) ListenForMail() {
 	for msg := range m.Jobs {
 		r := Result{Success: true}
-		if err := m.Send(msg); err != nil {
+		if err := m.SendContext(context.Background(), msg); err != nil {
 			slog.Error("email: queued message not sent", "error", err)
 			r = Result{Error: err}
 		}
@@ -72,23 +82,52 @@ func (m *Mail) ListenForMail() {
 }
 
 func (m *Mail) Send(msg Message) error {
-	var err error
-	if m.API != "" && m.APIKey != "" && m.APIUrl != "" && m.API != "smtp" {
-		// TODO: err = m.SendAPI(msg)
-		return m.ChooseAPI(msg)
-	} else {
-		err = m.SendSMTPMessage(msg)
+	return m.SendContext(context.Background(), msg)
+}
+
+// SendContext sends msg using the configured API provider or SMTP, honoring
+// ctx cancellation and deadlines on API sends (#383).
+func (m *Mail) SendContext(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return err
+	if m.API != "" && m.APIKey != "" && m.APIUrl != "" && m.API != "smtp" {
+		return m.chooseAPI(ctx, msg)
+	}
+	return m.SendSMTPMessage(msg)
 }
 
 func (m *Mail) ChooseAPI(msg Message) error {
+	return m.chooseAPI(context.Background(), msg)
+}
+
+func (m *Mail) chooseAPI(ctx context.Context, msg Message) error {
 	switch m.API {
 	case "mailgun", "sparkpost", "sendgrid":
-		return m.SendUsingAPI(msg, m.API)
+		return m.sendUsingAPI(ctx, msg, m.API)
 	default:
 		return fmt.Errorf("API %s is not supported", m.API)
 	}
+}
+
+func (m *Mail) apiClient() *http.Client {
+	if m.HTTPClient != nil {
+		return m.HTTPClient
+	}
+	m.clientOnce.Do(func() {
+		timeout := m.Timeout
+		if timeout <= 0 {
+			timeout = defaultAPITimeout
+		}
+		// Zero retries on POST: none of SendGrid, SparkPost, or Mailgun take an
+		// idempotency key, so retrying a timed-out or 5xx POST risks sending the
+		// email twice (#383).
+		m.defaultClient = httpclient.New(
+			httpclient.WithTimeout(timeout),
+			httpclient.WithRetries(0),
+		)
+	})
+	return m.defaultClient
 }
 
 // withSender fills an empty From and FromName from the defaults, which the
@@ -221,27 +260,20 @@ func isGroup(s string) bool {
 }
 
 func (m *Mail) SendUsingAPI(msg Message, transport string) error {
-	msg, err := m.withSender(msg)
+	return m.sendUsingAPI(context.Background(), msg, transport)
+}
+
+func (m *Mail) sendUsingAPI(ctx context.Context, msg Message, transport string) error {
+	endpoint, err := normalizeAPIURL(transport, m.APIUrl, m.Domain)
 	if err != nil {
 		return err
 	}
 
-	cfg := apimail.Config{
-		URL:         m.APIUrl,
-		APIKey:      m.APIKey,
-		Domain:      m.Domain,
-		FromAddress: msg.From,
-		FromName:    msg.FromName,
+	msg, err = m.withSender(msg)
+	if err != nil {
+		return err
 	}
-	// go-mail's mailgun driver sends FromAddress as the whole From and has no
-	// name of its own, so it gets the name formatted in, as SMTP's header
-	// does. sendgrid and sparkpost send FromName beside the address and
-	// would show it twice.
-	if transport == "mailgun" {
-		cfg.FromAddress = (&netmail.Address{Name: msg.FromName, Address: msg.From}).String()
-	}
-
-	driver, err := apimail.NewClient(transport, cfg)
+	toAddr, toName, err := parseRecipient(msg.To)
 	if err != nil {
 		return err
 	}
@@ -255,51 +287,38 @@ func (m *Mail) SendUsingAPI(msg Message, transport string) error {
 		return err
 	}
 
-	tx := &apimail.Transmission{
-		Recipients: []string{msg.To},
-		Subject:    msg.Subject,
-		HTML:       formattedMessage,
-		PlainText:  plainTextMessage,
+	tx := &apiTransmission{
+		From:      msg.From,
+		FromName:  msg.FromName,
+		To:        toAddr,
+		ToName:    toName,
+		Subject:   msg.Subject,
+		HTML:      formattedMessage,
+		PlainText: plainTextMessage,
 	}
 
 	// add attachments
-	err = m.addAPIAttachments(msg, tx)
+	if err := m.addAPIAttachments(msg, tx); err != nil {
+		return err
+	}
+
+	req, err := buildAPIRequest(ctx, transport, endpoint, m.APIKey, tx)
 	if err != nil {
 		return err
 	}
 
-	resp, err := driver.Send(tx)
-	if err != nil {
-		return err
-	}
-	// sendgrid-go returns a 4xx or 5xx as a response and a nil error, so the
-	// status is the only sign the mail was refused (#318).
-	return checkAPIResponse(transport, resp)
+	redactValues := recipientRedactValues(msg.To, toAddr, toName)
+	return doAPIRequest(ctx, m.apiClient(), transport, m.APIKey, redactValues, req)
 }
 
 // addAPIAttachments takes the transmission by pointer: given a copy, the
 // attachments never reached the one that is sent (#224).
-func (m *Mail) addAPIAttachments(msg Message, tx *apimail.Transmission) error {
-	if len(msg.Attachments) > 0 {
-		var attachments []apimail.Attachment
-
-		for _, attachment := range msg.Attachments {
-			var attach apimail.Attachment
-			content, err := ioutil.ReadFile(attachment)
-			if err != nil {
-				return err
-			}
-
-			fileName := filepath.Base(attachment)
-			attach.Bytes = content
-			attach.Filename = fileName
-			attachments = append(attachments, attach)
-
-		}
-
-		tx.Attachments = attachments
+func (m *Mail) addAPIAttachments(msg Message, tx *apiTransmission) error {
+	attachments, err := readAPIAttachments(msg.Attachments)
+	if err != nil {
+		return err
 	}
-
+	tx.Attachments = attachments
 	return nil
 }
 
