@@ -66,7 +66,7 @@ that failed runs it again.
 The framework ships sources for what it stores itself:
 
 ```go
-sessions, err := gdpr.Sessions(app.Session, "userID")
+sessions, err := gdpr.Sessions(app.HTTP.Session, "userID")
 if err != nil {
 	return err
 }
