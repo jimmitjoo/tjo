@@ -48,6 +48,12 @@ var (
 	// transaction back, re-read state, and retry: unlike ErrStale, the row
 	// may still be in the from state.
 	ErrConflict = errors.New("statemachine: concurrent transaction conflict")
+	// ErrNotUnique is returned when the id matches more than one row:
+	// Config.ID names a column that is not unique. On PostgreSQL and SQLite
+	// the rows are already moved in the transaction when this is known, so
+	// the caller must roll the transaction back; on MySQL and MariaDB
+	// nothing was written. No history is recorded and no hook runs.
+	ErrNotUnique = errors.New("statemachine: the id matches more than one row")
 )
 
 // Config says where the state lives.
@@ -135,6 +141,12 @@ func (m *Machine[S]) Can(from, to S) bool { return m.edges[from][to] }
 
 // Transition moves row id from from to to in tx and records it in
 // tjo_state_history. On any error, roll tx back.
+//
+// The history, and the hooks, get the id as the row stores it, which can
+// differ from id: a case variant on MySQL's and MariaDB's case-insensitive
+// collations, a trailing space under MariaDB's PAD SPACE, or "05" for the
+// integer 5 (#359). Guards run before anything is read and see id as given.
+// An id that matches more than one row is ErrNotUnique.
 func (m *Machine[S]) Transition(ctx context.Context, tx *sql.Tx, id string, from, to S) error {
 	t := Transition[S]{ID: id, From: from, To: to}
 	if !m.Can(from, to) {
@@ -145,23 +157,14 @@ func (m *Machine[S]) Transition(ctx context.Context, tx *sql.Tx, id string, from
 			return err
 		}
 	}
-	res, err := tx.ExecContext(ctx, m.rebind(fmt.Sprintf(
-		`UPDATE %s SET %s = ? WHERE %s = ? AND %s = ?`, m.cfg.Table, m.cfg.State, m.cfg.ID, m.cfg.State)),
-		string(to), id, string(from))
+	stored, err := m.move(ctx, tx, id, from, to)
 	if err != nil {
-		if sqlerr.Transient(err) {
-			return fmt.Errorf("%w: %w", ErrConflict, err)
-		}
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		return fmt.Errorf("%w: %s %s is no longer %s", ErrStale, m.cfg.Entity, id, from)
-	}
+	t.ID = stored
 	if _, err := tx.ExecContext(ctx, m.rebind(
 		`INSERT INTO tjo_state_history (entity, entity_id, from_state, to_state, created_at) VALUES (?, ?, ?, ?, ?)`),
-		m.cfg.Entity, id, string(from), string(to), m.now().UnixMilli()); err != nil {
+		m.cfg.Entity, stored, string(from), string(to), m.now().UnixMilli()); err != nil {
 		if sqlerr.Transient(err) {
 			return fmt.Errorf("%w: %w", ErrConflict, err)
 		}
@@ -173,6 +176,92 @@ func (m *Machine[S]) Transition(ctx context.Context, tx *sql.Tx, id string, from
 		}
 	}
 	return nil
+}
+
+// move is the compare and set: it moves the one row whose key matches id
+// from from to to, and returns its id as stored.
+//
+// PostgreSQL and SQLite do it in one statement, UPDATE ... RETURNING, so a
+// deferred SQLite transaction keeps its conflict behaviour. MariaDB has no
+// UPDATE ... RETURNING (MDEV-5092) and MySQL none at all, so there a locking
+// read finds and locks the rows first, and the UPDATE with the same
+// predicate moves them.
+func (m *Machine[S]) move(ctx context.Context, tx *sql.Tx, id string, from, to S) (string, error) {
+	update := fmt.Sprintf(`UPDATE %s SET %s = ? WHERE %s = ? AND %s = ?`, m.cfg.Table, m.cfg.State, m.cfg.ID, m.cfg.State)
+	stale := func() error { return fmt.Errorf("%w: %s %s is no longer %s", ErrStale, m.cfg.Entity, id, from) }
+	notUnique := func() error {
+		return fmt.Errorf("%w: %s %s (is %s.%s unique?)", ErrNotUnique, m.cfg.Entity, id, m.cfg.Table, m.cfg.ID)
+	}
+
+	if m.cfg.Dialect != jobs.DialectMySQL {
+		ids, err := m.storedIDs(ctx, tx, update+fmt.Sprintf(` RETURNING CAST(%s AS TEXT)`, m.cfg.ID), string(to), id, string(from))
+		switch {
+		case err != nil:
+			return "", err
+		case len(ids) == 0:
+			return "", stale()
+		case len(ids) > 1:
+			return "", notUnique()
+		}
+		return ids[0], nil
+	}
+
+	ids, err := m.storedIDs(ctx, tx, fmt.Sprintf(`SELECT %s FROM %s WHERE %s = ? AND %s = ? LIMIT 2 FOR UPDATE`,
+		m.cfg.ID, m.cfg.Table, m.cfg.ID, m.cfg.State), id, string(from))
+	switch {
+	case err != nil:
+		return "", err
+	case len(ids) == 0:
+		return "", stale()
+	case len(ids) > 1:
+		return "", notUnique()
+	}
+	res, err := tx.ExecContext(ctx, m.rebind(update), string(to), id, string(from))
+	if err != nil {
+		return "", conflict(err)
+	}
+	// from != to, so matched and changed rows are the same count with or
+	// without clientFoundRows. Under READ COMMITTED a row inserted after the
+	// read is not locked by it, so the count is checked again here.
+	n, err := res.RowsAffected()
+	switch {
+	case err != nil:
+		return "", err
+	case n == 0:
+		return "", stale()
+	case n > 1:
+		return "", notUnique()
+	}
+	return ids[0], nil
+}
+
+// storedIDs runs query and returns the ids it yields.
+func (m *Machine[S]) storedIDs(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, m.rebind(query), args...)
+	if err != nil {
+		return nil, conflict(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, conflict(err)
+	}
+	return ids, nil
+}
+
+// conflict marks a transient database error as ErrConflict.
+func conflict(err error) error {
+	if sqlerr.Transient(err) {
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	}
+	return err
 }
 
 // MigrateHistory creates tjo_state_history, shared by every machine and told
