@@ -125,12 +125,10 @@ func (a *Audit) Record(ctx context.Context, e Entry) error {
 
 // Recent returns the most recent entries visible under ctx, newest first.
 // Under a single-tenant context only that tenant's entries are returned.
+// Non-positive limit defaults to 100 (matching activity.Log.Recent).
 func (a *Audit) Recent(ctx context.Context, limit int) ([]Entry, error) {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 20
 	}
 	entries, err := a.log.Recent(ctx, limit)
 	if err != nil {
@@ -141,13 +139,11 @@ func (a *Audit) Recent(ctx context.Context, limit int) ([]Entry, error) {
 
 // ForTenant returns the most recent entries belonging to tenantID, newest
 // first. Under a single-tenant context for another tenant it returns
-// activity.ErrTenantMismatch.
+// activity.ErrTenantMismatch. Non-positive limit defaults to 100 (matching
+// activity.Log.ForTenant).
 func (a *Audit) ForTenant(ctx context.Context, tenantID string, limit int) ([]Entry, error) {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 20
 	}
 	entries, err := a.log.ForTenant(ctx, tenantID, limit)
 	if err != nil {

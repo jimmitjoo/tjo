@@ -227,6 +227,24 @@ func TestActivityMigrateUpgradesLegacyTableWithoutDataLoss(t *testing.T) {
 			t.Fatalf("second Migrate on upgraded table: %v", err)
 		}
 
+		// Verify the tenant index exists on every engine (including SQLite).
+		idxName := table + "_tenant"
+		var (
+			idxCount int
+			idxErr   error
+		)
+		switch e.Kind {
+		case testdb.KindPostgres:
+			idxErr = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, idxName).Scan(&idxCount)
+		case testdb.KindMySQL:
+			idxErr = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`, table, idxName).Scan(&idxCount)
+		default:
+			idxErr = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&idxCount)
+		}
+		if idxErr != nil || idxCount == 0 {
+			t.Fatalf("expected tenant index %s to exist after Migrate: count=%d err=%v", idxName, idxCount, idxErr)
+		}
+
 		// Legacy row survives with empty Tenant, visible unscoped and hidden from scoped tenant readers.
 		all, err := log.For(ctx, "orders", "99", 10)
 		if err != nil || len(all) != 1 || all[0].Actor != "user:old" || all[0].Tenant != "" {
