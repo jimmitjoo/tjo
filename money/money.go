@@ -12,12 +12,14 @@
 package money
 
 import (
+	"cmp"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -295,8 +297,11 @@ func divRound(a, b, d int64, r Rounding) (int64, bool) {
 	return q.Int64(), q.IsInt64()
 }
 
-// Allocate splits m by ratios without losing a minor unit: each part is
-// rounded down and the remainder goes one unit at a time to the first parts.
+// Allocate splits m by ratios without losing a minor unit using the
+// largest-remainder method: each part is rounded toward zero and the remaining
+// units go one at a time to the parts with the largest fractional remainder
+// (|amount * ratio mod total|), breaking ties in order and skipping zero
+// ratios. Every part stays strictly within one minor unit of its exact share.
 // Use it to spread a discount or shipping over order lines.
 func (m Money) Allocate(ratios ...int64) ([]Money, error) {
 	var total int64
@@ -312,24 +317,56 @@ func (m Money) Allocate(ratios ...int64) ([]Money, error) {
 	if total == 0 {
 		return nil, errors.New("money: ratios sum to zero")
 	}
+
+	type partRemainder struct {
+		index int
+		rem   *big.Int // |amount * ratio mod total|, strictly positive
+	}
+
+	bigAmount := big.NewInt(m.Amount)
+	bigTotal := big.NewInt(total)
 	parts := make([]Money, len(ratios))
+	order := make([]partRemainder, 0, len(ratios))
 	var given int64
+
 	for i, r := range ratios {
-		share, _ := divRound(m.Amount, r, total, Down) // |share| <= |m.Amount|
-		parts[i] = Money{Amount: share, Currency: m.Currency}
-		given += share
-	}
-	left := m.Amount - given
-	step := int64(1)
-	if left < 0 {
-		step = -1
-	}
-	for i := 0; left != 0; i = (i + 1) % len(parts) {
-		if ratios[i] == 0 {
+		if r == 0 {
+			parts[i] = Money{Amount: 0, Currency: m.Currency}
 			continue
 		}
-		parts[i].Amount += step
-		left -= step
+		num := new(big.Int).Mul(bigAmount, big.NewInt(r))
+		q, rem := new(big.Int).QuoRem(num, bigTotal, new(big.Int))
+		share := q.Int64() // |share| <= |m.Amount|, always fits int64
+		parts[i] = Money{Amount: share, Currency: m.Currency}
+		given += share
+		if rem.Sign() != 0 {
+			rem.Abs(rem)
+			order = append(order, partRemainder{index: i, rem: rem})
+		}
+	}
+
+	left := m.Amount - given
+	if left == 0 {
+		return parts, nil
+	}
+
+	slices.SortFunc(order, func(a, b partRemainder) int {
+		if c := b.rem.Cmp(a.rem); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.index, b.index)
+	})
+
+	step := int64(1)
+	count := int(left)
+	if left < 0 {
+		step = -1
+		count = int(-left)
+	}
+	// |left| = |sum(rem_i)| / total < len(order), so count <= len(order) holds
+	// unconditionally and every bumped part receives at most one unit.
+	for i := 0; i < count; i++ {
+		parts[order[i].index].Amount += step
 	}
 	return parts, nil
 }
