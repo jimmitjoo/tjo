@@ -108,7 +108,7 @@ func Vector(embedding []float32) string {
 // The embedding is a bound parameter, not interpolated. It arrives from a model
 // and is therefore data.
 func (qb *QueryBuilder) Nearest(column string, embedding []float32, distance Distance) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in Nearest: %q", column)
 		return qb
 	}
@@ -139,7 +139,7 @@ func (qb *QueryBuilder) Nearest(column string, embedding []float32, distance Dis
 // threshold is in the units of the chosen distance, so it is not portable
 // between them: cosine distance runs 0 to 2, L2 is unbounded.
 func (qb *QueryBuilder) NearestWithin(column string, embedding []float32, distance Distance, threshold float64) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in NearestWithin: %q", column)
 		return qb
 	}
