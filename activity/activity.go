@@ -205,10 +205,48 @@ func (l *Log) For(ctx context.Context, subject, subjectID string, limit int) ([]
 	if limit <= 0 {
 		limit = 100
 	}
+	return l.entries(ctx, "for", `subject = ? AND subject_id = ? ORDER BY at DESC, id DESC LIMIT `+fmt.Sprint(limit), subject, subjectID)
+}
+
+// ByActor returns every entry actor made, newest first: what the log holds
+// about a person as the one who acted, for a data-access request (GDPR
+// article 15).
+func (l *Log) ByActor(ctx context.Context, actor string) ([]Entry, error) {
+	return l.entries(ctx, "by actor", `actor = ? ORDER BY at DESC, id DESC`, actor)
+}
+
+// About returns every entry about one subject, newest first. Unlike For it
+// has no limit, because a data-access request is answered in full.
+func (l *Log) About(ctx context.Context, subject, subjectID string) ([]Entry, error) {
+	return l.entries(ctx, "about", `subject = ? AND subject_id = ? ORDER BY at DESC, id DESC`, subject, subjectID)
+}
+
+// ReplaceActor puts with in place of actor in every entry actor made, for
+// an erasure (GDPR article 17): what was done, and when, is kept, and who
+// did it is replaced by a pseudonym.
+func (l *Log) ReplaceActor(ctx context.Context, actor, with string) error {
+	if _, err := l.db.ExecContext(ctx, l.bind(`UPDATE `+l.table+` SET actor = ? WHERE actor = ?`), with, actor); err != nil {
+		return fmt.Errorf("activity: replace actor: %w", err)
+	}
+	return nil
+}
+
+// Redact removes the changed values from every entry about one subject:
+// for the erasure of the person the subject is, whose old and new values
+// the changes hold. What was done, by whom and when is kept.
+func (l *Log) Redact(ctx context.Context, subject, subjectID string) error {
+	if _, err := l.db.ExecContext(ctx, l.bind(`UPDATE `+l.table+` SET changes = NULL WHERE subject = ? AND subject_id = ?`), subject, subjectID); err != nil {
+		return fmt.Errorf("activity: redact: %w", err)
+	}
+	return nil
+}
+
+// entries returns the entries matching rest, which follows WHERE.
+func (l *Log) entries(ctx context.Context, op, rest string, args ...any) ([]Entry, error) {
 	rows, err := l.db.QueryContext(ctx, l.bind(`SELECT at, actor, action, subject, subject_id, request_id, changes FROM `+l.table+
-		` WHERE subject = ? AND subject_id = ? ORDER BY at DESC, id DESC LIMIT `+fmt.Sprint(limit)), subject, subjectID)
+		` WHERE `+rest), args...)
 	if err != nil {
-		return nil, fmt.Errorf("activity: for: %w", err)
+		return nil, fmt.Errorf("activity: %s: %w", op, err)
 	}
 	defer rows.Close()
 	var out []Entry
@@ -217,18 +255,18 @@ func (l *Log) For(ctx context.Context, subject, subjectID string, limit int) ([]
 		var at int64
 		var actor, requestID, changes sql.NullString
 		if err := rows.Scan(&at, &actor, &e.Action, &e.Subject, &e.SubjectID, &requestID, &changes); err != nil {
-			return nil, fmt.Errorf("activity: for: %w", err)
+			return nil, fmt.Errorf("activity: %s: %w", op, err)
 		}
 		e.At, e.Actor, e.RequestID = time.UnixMilli(at).UTC(), actor.String, requestID.String
 		if changes.String != "" {
 			if err := json.Unmarshal([]byte(changes.String), &e.Changes); err != nil {
-				return nil, fmt.Errorf("activity: for: decode changes: %w", err)
+				return nil, fmt.Errorf("activity: %s: decode changes: %w", op, err)
 			}
 		}
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("activity: for: %w", err)
+		return nil, fmt.Errorf("activity: %s: %w", op, err)
 	}
 	return out, nil
 }

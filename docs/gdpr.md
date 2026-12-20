@@ -112,6 +112,15 @@ if err := registry.Register(
     If you must delete it instead, register a `gdpr.NewTable` on
     `tjo_admin_audit` with `gdpr.Delete`.
 
+- **`gdpr.Activity(log, subjects...)`** covers the activity log
+  (`*activity.Log`), as `AdminAudit` covers the audit trail. `subjects` are the
+  activity subjects whose subject ID is the person's ID, such as `"user"`.
+  - **The export** includes what the person did, by ID or email, and what was
+    done to their record.
+  - **The erasure** keeps both: `gdpr.Pseudonym` replaces the actor, and the
+    changed values about the person are removed.
+  - **The log uses** `(*activity.Log).ByActor`, `About`, `ReplaceActor` and
+    `Redact`.
 - **`gdpr.Auth(gdpr.AuthStores{...})`** covers the stores of package `auth`.
   Pass only the ones you use (`Resets`, `Identities`, `Orgs` and `Passkeys`);
   a nil store is skipped.
@@ -258,6 +267,5 @@ data goes. If a table must be deleted outright, register it with
 
 The rest of #175 adds:
 
-- **A source for the activity log.**
 - **A cookie consent banner** in the skeleton, recording into `Consents` for a
   visitor who is signed in.

@@ -39,7 +39,8 @@ func (s notifications[N]) Erase(ctx context.Context, sub Subject) error {
 	return s.n.Forget(ctx, sub.ID)
 }
 
-// AuditTrail is what AdminAudit needs: *admin.Audit.
+// AuditTrail is what AdminAudit and Activity need: *admin.Audit and
+// *activity.Log.
 type AuditTrail[E any] interface {
 	ByActor(ctx context.Context, actor string) ([]E, error)
 	About(ctx context.Context, resource, recordID string) ([]E, error)
@@ -61,15 +62,26 @@ type AuditTrail[E any] interface {
 // changed values, which described them. An application that must delete
 // the entries instead registers a Table with Delete.
 func AdminAudit[E any](trail AuditTrail[E], resources ...string) Source {
-	return adminAudit[E]{trail: trail, resources: resources}
+	return trailSource[E]{name: "admin_audit", trail: trail, resources: resources}
 }
 
-type adminAudit[E any] struct {
+// Activity is the source for the activity log (*activity.Log), and works
+// as AdminAudit does: subjects are the activity subjects whose subject ID
+// is the person's ID, such as "user". The erasure keeps the entries, for
+// the same reason, with the person removed.
+func Activity[E any](log AuditTrail[E], subjects ...string) Source {
+	return trailSource[E]{name: "activity", trail: log, resources: subjects}
+}
+
+// trailSource is a log of who did what, to what: the admin audit trail or
+// the activity log.
+type trailSource[E any] struct {
+	name      string
 	trail     AuditTrail[E]
 	resources []string
 }
 
-func (adminAudit[E]) Name() string { return "admin_audit" }
+func (s trailSource[E]) Name() string { return s.name }
 
 type auditExport[E any] struct {
 	By    []E            `json:"by_you"`
@@ -84,7 +96,7 @@ func actors(sub Subject) []string {
 	return []string{sub.ID}
 }
 
-func (s adminAudit[E]) Export(ctx context.Context, sub Subject) (any, error) {
+func (s trailSource[E]) Export(ctx context.Context, sub Subject) (any, error) {
 	out := auditExport[E]{By: []E{}, About: map[string][]E{}}
 	for _, a := range actors(sub) {
 		by, err := s.trail.ByActor(ctx, a)
@@ -106,7 +118,7 @@ func (s adminAudit[E]) Export(ctx context.Context, sub Subject) (any, error) {
 	return out, nil
 }
 
-func (s adminAudit[E]) Erase(ctx context.Context, sub Subject) error {
+func (s trailSource[E]) Erase(ctx context.Context, sub Subject) error {
 	for _, r := range s.resources {
 		if err := s.trail.Redact(ctx, r, sub.ID); err != nil {
 			return fmt.Errorf("%s: %w", r, err)
