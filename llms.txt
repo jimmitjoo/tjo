@@ -64,7 +64,7 @@ appear in generated code because the training data predates them.
 - [Filesystems](https://github.com/jimmitjoo/tjo/blob/main/docs/filesystems.md): local, in-memory, S3 and MinIO storage
 - [Framework comparison](https://github.com/jimmitjoo/tjo/blob/main/docs/framework-comparison.md): how Tjo compares with other Go web frameworks
 - [Frontend assets](https://github.com/jimmitjoo/tjo/blob/main/docs/frontend.md): Vite manifest tags, htmx headers and block rendering
-- [GDPR](https://github.com/jimmitjoo/tjo/blob/main/docs/gdpr.md): data export and erasure requests as jobs, a registry of personal-data sources, tables of your own, sessions, notifications, the admin audit trail, the auth stores
+- [GDPR](https://github.com/jimmitjoo/tjo/blob/main/docs/gdpr.md): data export and erasure requests as jobs, a registry of personal-data sources, tables of your own, sessions, notifications, the admin audit trail, the auth stores, consent records
 - [HTTP client](https://github.com/jimmitjoo/tjo/blob/main/docs/http-client.md): resilient outbound client with SSRF guards and fakes
 - [i18n](https://github.com/jimmitjoo/tjo/blob/main/docs/i18n.md): translations, plural rules and RTL support
 - [Idempotency](https://github.com/jimmitjoo/tjo/blob/main/docs/idempotency.md): idempotency keys for HTTP mutations
