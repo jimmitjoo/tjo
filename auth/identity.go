@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
 
 // Linking a provider identity to an account.
@@ -370,7 +373,45 @@ func (s *SQLIdentityStore) LinkIdentity(ctx context.Context, accountID string, i
 		return errors.New("auth: linking an identity with no provider or subject")
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	// A deadlock or a key a concurrent link committed between our deletes
+	// and our insert is tried again from the start: on the retry the deletes
+	// see that row, and the call ends as it would have run alone (#377).
+	const maxAttempts = 10
+	for attempt := 1; ; attempt++ {
+		err := s.linkIdentityOnce(ctx, accountID, identity)
+		if err == nil || attempt == maxAttempts || ctx.Err() != nil ||
+			!(sqlerr.Transient(err) || sqlerr.UniqueViolation(err)) {
+			return err
+		}
+		if onLinkRetry != nil {
+			onLinkRetry(err)
+		}
+		// A few milliseconds, more each time and jittered, so the calls that
+		// collided do not collide again in step.
+		pause := time.Duration(attempt) * time.Duration(1+mathrand.IntN(4)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+		}
+	}
+}
+
+// onLinkRetry, when set by a test, is told of each error LinkIdentity tries
+// again after.
+var onLinkRetry func(error)
+
+// linkIdentityOnce is one attempt of LinkIdentity, in a transaction of its
+// own.
+func (s *SQLIdentityStore) linkIdentityOnce(ctx context.Context, accountID string, identity *Identity) error {
+	// READ COMMITTED on MySQL and MariaDB: under REPEATABLE READ the deletes
+	// that find nothing, as on every first link, take gap locks, and two
+	// links inserting into the same gap deadlocked (1213).
+	var opts *sql.TxOptions
+	if s.dialect == DialectMySQL {
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("auth: link identity: %w", err)
 	}

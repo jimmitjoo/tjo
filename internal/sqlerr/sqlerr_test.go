@@ -62,3 +62,38 @@ func TestTransient(t *testing.T) {
 		})
 	}
 }
+
+func TestUniqueViolation(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"mysql duplicate key", mysqlErr(1062, "23000"), true},
+		{"mysql duplicate key wrapped", fmt.Errorf("auth: %w", mysqlErr(1062, "23000")), true},
+		{"postgres unique violation", &pgconn.PgError{Code: "23505"}, true},
+		{"postgres wrapped", fmt.Errorf("auth: %w", &pgconn.PgError{Code: "23505"}), true},
+		{"modernc sqlite unique", errors.New("constraint failed: UNIQUE constraint failed: t.a (2067)"), true},
+		{"modernc sqlite primary key", errors.New("constraint failed: UNIQUE constraint failed: t.a, t.b (1555)"), true},
+		{"old sqlite primary key", errors.New("PRIMARY KEY must be unique"), true},
+
+		{"nil", nil, false},
+		{"plain error", errors.New("boom"), false},
+		{"mysql deadlock", mysqlErr(1213, "40001"), false},
+		{"mysql number that only starts with 1062", mysqlErr(10620, "HY000"), false},
+		{"mysql foreign key", mysqlErr(1452, "23000"), false},
+		{"postgres foreign key", &pgconn.PgError{Code: "23503"}, false},
+		{"postgres not null", &pgconn.PgError{Code: "23502"}, false},
+		{"postgres text without the code", &pgconn.PgError{Code: "XX000", Message: "duplicate key value violates unique constraint"}, false},
+		{"sqlite not null", errors.New("constraint failed: NOT NULL constraint failed: t.a (1299)"), false},
+		{"sqlite foreign key", errors.New("constraint failed: FOREIGN KEY constraint failed (787)"), false},
+		{"cancelled", context.Canceled, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UniqueViolation(tc.err); got != tc.want {
+				t.Errorf("UniqueViolation(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}

@@ -39,6 +39,28 @@ func Transient(err error) bool {
 	return mysqlNumber(msg, "1213", "1205", "1020") || sqliteBusy(msg)
 }
 
+// UniqueViolation reports an insert or update refused because a row with the
+// same key exists: MySQL and MariaDB 1062, PostgreSQL SQLSTATE 23505, and
+// SQLite's UNIQUE or PRIMARY KEY constraint. Other constraints (foreign key,
+// not null, check) are not one.
+//
+// A store that deletes a key and then inserts it gets one when a concurrent
+// call committed the same key in between, and trying it again then replaces
+// that row, as the call would have done had it run alone.
+func UniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var st interface{ SQLState() string } // pgconn.PgError
+	if errors.As(err, &st) {
+		return st.SQLState() == "23505"
+	}
+	msg := err.Error()
+	return mysqlNumber(msg, "1062") ||
+		strings.Contains(msg, "UNIQUE constraint failed") ||
+		strings.Contains(msg, "PRIMARY KEY must be unique")
+}
+
 // mysqlNumber reports whether msg carries one of the error numbers, as
 // go-sql-driver/mysql writes them: "Error 1213 (40001): ..." or, without a
 // SQLSTATE, "Error 1213: ...". Matching the text keeps the driver out of
