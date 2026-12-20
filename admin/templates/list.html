@@ -114,7 +114,7 @@
         <tbody>
           {{range .Rows}}
           <tr>
-            {{if $.Selectable}}<td>{{if .Selectable}}<input type="checkbox" name="ids" value="{{.ID}}" aria-label="Select {{.ID}}">{{end}}</td>{{end}}
+            {{if $.Selectable}}<td>{{if .Selectable}}<input type="checkbox" name="ids" value="{{.ID}}" aria-label="{{$.T "admin.select_row" "id" .ID}}">{{end}}</td>{{end}}
             {{range .Cells}}<td class="trunc">{{.}}</td>{{end}}
             <td class="actions">
               {{if .CanUpdate}}<a class="btn btn-sm" href="{{$.BaseURL}}/{{.ID}}">{{$.T "admin.edit"}}</a>{{else}}<a class="btn btn-sm" href="{{$.BaseURL}}/{{.ID}}">{{$.T "admin.view"}}</a>{{end}}

@@ -486,8 +486,12 @@ func (p *Panel) badForm(w http.ResponseWriter, ctx context.Context, err error) {
 }
 
 // fail reports a server-side problem without leaking the query that caused it.
+// fail answers a request that could not be served with a plain 500, and
+// logs the error. Its text can carry a query, a table's name or a row's data,
+// so it never goes on the page (#300).
 func (p *Panel) fail(w http.ResponseWriter, err error) {
-	http.Error(w, "admin: "+err.Error(), http.StatusInternalServerError)
+	slog.Error("admin: a request failed", "error", err)
+	http.Error(w, "500 internal server error", http.StatusInternalServerError)
 }
 
 func (p *Panel) url(parts ...string) string {
