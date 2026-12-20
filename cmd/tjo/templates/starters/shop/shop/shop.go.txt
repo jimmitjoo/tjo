@@ -263,6 +263,10 @@ type Shop struct {
 	// between reading an order without a payment and cancelling it: the
 	// window a payment is attached and paid in.
 	cancelling func()
+	// searchRead, set only by tests (export_test.go), runs in syncSearch
+	// between reading the products and applying them to the search index:
+	// the window another caller's change lands in (#301).
+	searchRead func()
 }
 
 // New builds a Shop on db, whose DATABASE_TYPE is dbType. jm runs the image

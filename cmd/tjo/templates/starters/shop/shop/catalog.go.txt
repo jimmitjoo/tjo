@@ -220,12 +220,91 @@ func (s *Shop) SearchProducts(ctx context.Context, q string, limit int) ([]*Prod
 // Reindex rebuilds the search index from the products table: published
 // products are indexed, the rest removed. It returns how many were indexed.
 func (s *Shop) Reindex(ctx context.Context) (int, error) {
-	products, err := database.All[*Product](ctx, s.Table("products").OrderBy("id", "ASC"))
+	return s.syncSearch(ctx, nil)
+}
+
+// SetPublished publishes or unpublishes the products with these ids, the
+// admin panel's bulk action, and then brings them up to date in the search
+// index once for all of them, not once a product: the storefront's search
+// follows without a trip to the Search index page. A failed update of the
+// index is ErrReindex, with the products changed.
+func (s *Shop) SetPublished(ctx context.Context, ids []int64, published bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := s.Table("products").WhereIn("id", anys(ids)).
+		Update(ctx, map[string]any{"published": published, "updated_at": s.now().UTC()}); err != nil {
+		return err
+	}
+	if _, err := s.syncSearch(ctx, ids); err != nil {
+		return fmt.Errorf("%w: %v", ErrReindex, err)
+	}
+	return nil
+}
+
+// searchSyncRounds bounds syncSearch: each round but the first follows a
+// change another caller made while this one wrote the index.
+const searchSyncRounds = 5
+
+// syncSearch makes the search index hold the products with these ids, or
+// every product when there are none, as the table has them: published ones
+// indexed, the rest removed. It returns how many it indexed.
+//
+// Another caller can change a product between this one's read and its
+// write, and this write would then put the product back as it was read:
+// a product just published, removed from the search (#301). So after
+// writing, the products are read again, and written again if they
+// changed. Whichever caller writes a product last reads it after that
+// write, so it sees the change and writes it, and the index ends as the
+// table is. That holds across instances, with no lock.
+func (s *Shop) syncSearch(ctx context.Context, ids []int64) (int, error) {
+	read := func() ([]*Product, error) {
+		q := s.Table("products").OrderBy("id", "ASC")
+		if len(ids) > 0 {
+			q = q.WhereIn("id", anys(ids))
+		}
+		return database.All[*Product](ctx, q)
+	}
+	products, err := read()
 	if err != nil {
 		return 0, err
 	}
+	if s.searchRead != nil {
+		s.searchRead()
+	}
+	for round := 1; ; round++ {
+		indexed, err := s.writeSearch(ctx, ids, products)
+		if err != nil {
+			return 0, err
+		}
+		again, err := read()
+		if err != nil {
+			return 0, err
+		}
+		if sameInSearch(products, again) {
+			return indexed, nil
+		}
+		if round == searchSyncRounds {
+			return 0, errors.New("shop: the products kept changing while the search index was written; rebuild it from the Search index page")
+		}
+		products = again
+	}
+}
+
+// writeSearch indexes the published products and removes the rest, and
+// removes any of ids no longer in the table: a product deleted since.
+func (s *Shop) writeSearch(ctx context.Context, ids []int64, products []*Product) (int, error) {
 	var docs []search.Document
 	var hidden []string
+	read := make(map[int64]bool, len(products))
+	for _, p := range products {
+		read[p.ID] = true
+	}
+	for _, id := range ids {
+		if !read[id] {
+			hidden = append(hidden, strconv.FormatInt(id, 10))
+		}
+	}
 	for _, p := range products {
 		id := strconv.FormatInt(p.ID, 10)
 		if !p.Published {
@@ -245,23 +324,18 @@ func (s *Shop) Reindex(ctx context.Context) (int, error) {
 	return len(docs), nil
 }
 
-// SetPublished publishes or unpublishes the products with these ids, the
-// admin panel's bulk action, and then rebuilds the search index once for
-// all of them, not once a product: the storefront's search follows without
-// a trip to the Search index page. A failed rebuild is ErrReindex, with the
-// products changed.
-func (s *Shop) SetPublished(ctx context.Context, ids []int64, published bool) error {
-	if len(ids) == 0 {
-		return nil
+// sameInSearch reports whether two reads of the products, in id order,
+// would be written to the search index alike.
+func sameInSearch(a, b []*Product) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	if _, err := s.Table("products").WhereIn("id", anys(ids)).
-		Update(ctx, map[string]any{"published": published, "updated_at": s.now().UTC()}); err != nil {
-		return err
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Published != b[i].Published || a[i].Name != b[i].Name || a[i].Description != b[i].Description {
+			return false
+		}
 	}
-	if _, err := s.Reindex(ctx); err != nil {
-		return fmt.Errorf("%w: %v", ErrReindex, err)
-	}
-	return nil
+	return true
 }
 
 // DeactivateVariants takes the variants with these ids off sale, the admin
