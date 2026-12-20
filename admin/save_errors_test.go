@@ -1,9 +1,7 @@
 package admin
 
 import (
-	"bytes"
 	"database/sql"
-	"log/slog"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -34,10 +32,7 @@ func TestASaveThatFailsShowsNoDatabaseText(t *testing.T) {
 	mustExec(t, db, `CREATE TRIGGER no_insert BEFORE INSERT ON authors BEGIN SELECT RAISE(ABORT, '`+marker+`'); END`)
 	mustExec(t, db, `CREATE TRIGGER no_update BEFORE UPDATE ON authors BEGIN SELECT RAISE(ABORT, '`+marker+`'); END`)
 
-	var logged bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logged := captureSlog(t)
 
 	h := testPanel(db, "sqlite", AllowAll).Handler("/admin")
 

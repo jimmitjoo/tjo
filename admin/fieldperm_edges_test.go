@@ -234,10 +234,27 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
+func (l *lockedBuffer) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b.Reset()
+}
+
+// captureSlog sends the default logger to a buffer until the test ends. The
+// buffer holds each record's level, message and attributes, and not its
+// time: tests search it for values that must not be logged, and the time's
+// digits can spell one ("7.25" in 02:20:07.251, #431).
 func captureSlog(t *testing.T) *lockedBuffer {
 	buf := &lockedBuffer{}
 	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})))
 	t.Cleanup(func() { slog.SetDefault(old) })
 	return buf
 }

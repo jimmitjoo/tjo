@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -248,10 +247,7 @@ func TestWhenIsAskedOnThePost(t *testing.T) {
 func TestOnlyAProblemsTextIsShown(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
 		seed(t, db, driver)
-		var logged bytes.Buffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
-		t.Cleanup(func() { slog.SetDefault(previous) })
+		logged := captureSlog(t)
 
 		fail := func(id string) error {
 			switch id {
@@ -1131,10 +1127,7 @@ func TestTheDocumentedAuthorizersRefuseActions(t *testing.T) {
 // in the log once per action, so a bulk action that stopped working after
 // the upgrade is not a mystery.
 func TestRoleAuthorizerLogsAnUnmappedActionOnce(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(old)
+	logs := captureSlog(t)
 
 	bg := Context{Context: context.Background()}
 	signedIn := func(Context) (string, string, error) { return "org", "acct", nil }
