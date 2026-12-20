@@ -71,10 +71,11 @@ func TestNotificationsAnswersForTheRecipient(t *testing.T) {
 	})
 }
 
-// The audit trail exports what the subject did and what was done to their
-// record; the erasure keeps both under the pseudonym, without the values
-// that described the subject.
-func TestAdminAuditKeepsWhatHappenedWithoutWho(t *testing.T) {
+// The admin panel's audit trail is an Activity source like the activity
+// log: it exports what the subject did and what was done to their record,
+// and the erasure keeps both under the pseudonym, without the values that
+// described the subject.
+func TestTheAdminAuditIsAnActivitySource(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
 		db := e.Open(t)
 		table := fmt.Sprintf("tjo_admin_audit_g%d", time.Now().UnixNano()%1_000_000_000)
@@ -94,7 +95,7 @@ func TestAdminAuditKeepsWhatHappenedWithoutWho(t *testing.T) {
 			}
 		}
 
-		src := gdpr.AdminAudit(audit, "users")
+		src := gdpr.Activity(audit, "users")
 		got, err := src.Export(ctx, gdpr.Subject{ID: "7"})
 		if err != nil {
 			t.Fatal(err)
@@ -119,7 +120,7 @@ func TestAdminAuditKeepsWhatHappenedWithoutWho(t *testing.T) {
 
 // The panel's actor is whatever the application's Actor returns, and the
 // admin guide's example returns the email: the trail is searched for both.
-func TestAdminAuditFindsAnActorRecordedByEmail(t *testing.T) {
+func TestTheAdminAuditFindsAnActorRecordedByEmail(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
 		db := e.Open(t)
 		table := fmt.Sprintf("tjo_admin_audit_m%d", time.Now().UnixNano()%1_000_000_000)
@@ -135,7 +136,7 @@ func TestAdminAuditFindsAnActorRecordedByEmail(t *testing.T) {
 			}
 		}
 		ada := gdpr.Subject{ID: "7", Email: "ada@example.com"}
-		src := gdpr.AdminAudit(audit)
+		src := gdpr.Activity(audit)
 		got, err := src.Export(ctx, ada)
 		if err != nil {
 			t.Fatal(err)

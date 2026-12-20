@@ -77,8 +77,8 @@ if err != nil {
 if err := registry.Register(
 	sessions,
 	authData,
-	gdpr.Notifications(notifier),            // a *notify.Notifier
-	gdpr.AdminAudit(panel.Audit(), "users"), // the panel's audit trail
+	gdpr.Notifications(notifier),        // a *notify.Notifier
+	gdpr.Activity(log, "user", "users"), // an *activity.Log, with the panel's audit trail
 ); err != nil {
 	return err
 }
@@ -96,31 +96,22 @@ if err := registry.Register(
 - **`gdpr.Notifications(notifier)`** covers the database channel. The export
   includes every notification, read or not, and erasure deletes them. They are
   `(*notify.Notifier).All` and `Forget`, which you can also call directly.
-- **`gdpr.AdminAudit(audit, resources...)`** covers the admin panel's audit
-  trail.
+- **`gdpr.Activity(log, subjects...)`** covers the activity log
+  (`*activity.Log`), which holds the admin panel's audit trail too.
   - **An entry is the person's if its actor is their ID, or their email** when
-    `Jobs.Resolve` gives one. The actor is whatever the panel's `Actor`
+    `Jobs.Resolve` gives one. The panel's actor is whatever its `Actor`
     returns, and the admin guide's example returns the email.
   - **The export includes the entries the person made,** and the entries about
-    their own record in each of `resources`: the admin resources whose record
-    ID is the person's ID, such as `"users"`.
+    their own record in each of `subjects`: the activity subjects and admin
+    resources whose ID is the person's ID, such as `"user"` and `"users"`.
   - **Erasure keeps the entries, and removes the person.** The entries the
     person made keep what was done, with `gdpr.Pseudonym` in place of the
     actor. The entries about their record keep what was done and when, without
     the changed values, which held their old email or name.
-  - **The trail is kept for accountability,** which is a legitimate interest.
-    `admin.Audit` stores its entries in `tjo_activity` (so when you already
-    register `gdpr.Activity` on that log, it covers admin entries too). If you
-    must delete the table's rows instead, register a `gdpr.NewTable` on
-    `tjo_activity` with `gdpr.Delete`.
-
-- **`gdpr.Activity(log, subjects...)`** covers the activity log
-  (`*activity.Log`), as `AdminAudit` covers the audit trail. `subjects` are the
-  activity subjects whose subject ID is the person's ID, such as `"user"`.
-  - **The export** includes what the person did, by ID or email, and what was
-    done to their record.
-  - **The erasure** keeps both: `gdpr.Pseudonym` replaces the actor, and the
-    changed values about the person are removed.
+  - **The log is kept for accountability,** which is a legitimate interest.
+    `admin.Audit` writes to the same log, so this one source covers the
+    panel's entries too. If you must delete the entries instead, register a
+    `gdpr.NewTable` on `tjo_activity` with `gdpr.Delete`.
   - **The log uses** `(*activity.Log).ByActor`, `About`, `ReplaceActor` and
     `Redact`.
 - **`gdpr.Auth(gdpr.AuthStores{...})`** covers the stores of package `auth`.
