@@ -49,7 +49,7 @@ Open http://localhost:16686 to see your traces in Jaeger UI.
 | `OTEL_SERVICE_VERSION` | Service version | Optional |
 | `OTEL_ENVIRONMENT` | Deployment environment | Optional |
 | `OTEL_EXPORTER` | Exporter type: `otlp`, `none` | `otlp` |
-| `OTEL_SEMCONV_STABILITY_OPT_IN` | Set to `http/dup` to emit legacy v1.24 HTTP span attributes alongside stable semconv names | Optional |
+| `OTEL_SEMCONV_STABILITY_OPT_IN` | Comma-separated opt-in tokens (`http/dup`, `database/dup`) to emit legacy v1.24 HTTP or database span attributes alongside stable v1.43 names during migration | Optional |
 | `OTEL_ENDPOINT` | Collector endpoint | Required |
 | `OTEL_INSECURE` | Disable TLS | `false` |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` |
@@ -180,13 +180,13 @@ tx.Commit() // Transaction span ends here
 
 | Method | Span Name | Attributes |
 |--------|-----------|------------|
-| `Query` | `db.query` | db.system, db.statement |
-| `QueryRow` | `db.query_row` | db.system, db.statement |
-| `Exec` | `db.insert/update/delete` | db.system, db.statement, db.rows_affected |
-| `Begin/Commit/Rollback` | `db.transaction` | db.transaction.status |
-| `tx.Query` | `db.tx.query` | db.system, db.statement |
-| `tx.Exec` | `db.tx.insert/update/delete` | db.system, db.statement, db.operation |
-| `Prepare` | `db.prepare` | db.statement |
+| `Query` | `db.query` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when query starts with `SELECT`/`INSERT`/`UPDATE`/`DELETE`) |
+| `QueryRow` | `db.query_row` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when query starts with `SELECT`/`INSERT`/`UPDATE`/`DELETE`) |
+| `Exec` | `db.insert/update/delete` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized), `db.rows_affected` |
+| `Begin/Commit/Rollback` | `db.transaction` | `db.system.name`, `db.namespace`, `db.transaction.status` |
+| `tx.Query` | `db.tx.query` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized) |
+| `tx.Exec` | `db.tx.insert/update/delete` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized) |
+| `Prepare` | `db.prepare` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized) |
 
 ---
 
@@ -350,24 +350,27 @@ services:
 
 ## Semantic Conventions
 
-Tjo follows OpenTelemetry semantic conventions for attributes:
+Tjo follows OpenTelemetry semantic conventions (v1.43.0) for attributes. Set
+`OTEL_SEMCONV_STABILITY_OPT_IN=http/dup,database/dup` while migrating existing
+dashboards and alerts to emit legacy v1.24 names alongside the stable names.
 
 ### HTTP Spans
 
 | Attribute | Example |
 |-----------|---------|
-| `http.method` | `GET` |
+| `http.request.method` | `GET` |
 | `http.route` | `/api/users/{id}` |
-| `http.status_code` | `200` |
+| `http.response.status_code` | `200` |
 | `http.duration_ms` | `45.2` |
-| `net.host.name` | `api.example.com` |
-| `net.sock.peer.addr` | `10.0.0.5` |
+| `url.scheme` | `https` |
+| `server.address` | `api.example.com` |
+| `network.peer.address` | `10.0.0.5` |
 
 The span name is the method and chi's matched route pattern (`GET /api/users/{id}`),
 falling back to the HTTP method alone (`GET`) when no route matched. Raw request
 paths (`http.target`, `http.url`) and query strings are not exported on server
 spans, so path parameters, tokens, and 404 probes neither leak secrets nor blow
-up span cardinality. `net.sock.peer.addr` records the direct socket peer from
+up span cardinality. `network.peer.address` records the direct socket peer from
 `r.RemoteAddr` without trusting spoofable `X-Forwarded-For` or `X-Real-IP`
 headers, and `otel.RecordError` strips URL credentials, query strings, and
 fragments (for example from `*url.Error`) before writing to the span.
@@ -376,10 +379,10 @@ fragments (for example from `*url.Error`) before writing to the span.
 
 | Attribute | Example |
 |-----------|---------|
-| `db.system` | `postgres` |
-| `db.name` | `myapp` |
-| `db.statement` | `SELECT * FROM users` |
-| `db.operation` | `select` |
+| `db.system.name` | `postgresql` |
+| `db.namespace` | `myapp` |
+| `db.query.text` | `SELECT * FROM users` |
+| `db.operation.name` | `SELECT` |
 | `db.rows_affected` | `5` |
 
 ---
