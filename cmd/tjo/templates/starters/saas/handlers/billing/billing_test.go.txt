@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/logging"
+	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
@@ -55,6 +58,9 @@ type fakeStripeServer struct {
 	offSessionMode        string // "", "decline", "processing", "500_charged", "429"
 	onOffSession          func() // optional hook invoked before answering off-session create
 	beforeOffSessionResp  func(piID, metaKey string)
+	onGetIntent           func(id string) // optional hook invoked on GET /v1/payment_intents/{id}
+	onRefund              func()          // optional hook invoked on POST /v1/refunds
+	getIntentCalls        []string
 	failNextRefund500     bool
 	listHasMoreAlways     bool
 	missingCustomers      map[string]bool
@@ -241,7 +247,11 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 			fs.nextRefund++
 			refID := fmt.Sprintf("re_stripe_%d", fs.nextRefund)
 			amt, _ := strconv.ParseInt(r.FormValue("amount"), 10, 64)
+			hook := fs.onRefund
 			fs.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":             refID,
 				"amount":         amt,
@@ -270,8 +280,13 @@ func newFakeStripeServer(t *testing.T) *fakeStripeServer {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/payment_intents/"):
 			id := strings.TrimPrefix(r.URL.Path, "/v1/payment_intents/")
 			fs.mu.Lock()
+			fs.getIntentCalls = append(fs.getIntentCalls, id)
+			hook := fs.onGetIntent
 			obj, ok := fs.intents[id]
 			fs.mu.Unlock()
+			if hook != nil {
+				hook(id)
+			}
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "no such payment_intent"}})
@@ -352,6 +367,23 @@ func (fs *fakeStripeServer) lastConfirmReturnURL() string {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return fs.lastReturnURL
+}
+
+func (fs *fakeStripeServer) takeGetIntentCalls() []string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	out := append([]string(nil), fs.getIntentCalls...)
+	fs.getIntentCalls = nil
+	return out
+}
+
+func (fs *fakeStripeServer) setIntentSucceeded(piID string, amount int64) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if obj, ok := fs.intents[piID]; ok {
+		obj["status"] = "succeeded"
+		obj["amount_received"] = amount
+	}
 }
 
 func waitWebhookProcessed(t *testing.T, db *sql.DB, providerEventID string) {
@@ -2751,4 +2783,341 @@ func TestOrphanRenewalWithLostWebhookIsRefundedBySweep(t *testing.T) {
 	if sub.ActiveIntentID == r.ID {
 		t.Fatalf("the refunded renewal %s is the active intent: sub=%+v", r.ID, sub)
 	}
+}
+
+func seedActiveProTeamForOrphanSweep(t *testing.T, app *tjotest.App, h *billing.Handlers, team *data.Team) string {
+	t.Helper()
+	ctx := context.Background()
+	loginAs(t, app, 1)
+	code, out := subscribeJSON(t, app, "pro", "orphan-sweep-seed")
+	if code != http.StatusOK {
+		t.Fatalf("seed subscribe pro = %d: %v", code, out)
+	}
+	in1, err := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+		`{"id":"evt_orphan_seed","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_seed"}}}`,
+		in1.ProviderID,
+	)))
+	if res.Code != http.StatusAccepted {
+		t.Fatalf("seed webhook = %d", res.Code)
+	}
+	waitWebhookProcessed(t, app.Data.DB.Pool, "evt_orphan_seed")
+	sub, err := h.Models.Subscriptions.GetByTeam(ctx, team.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub.StripeCustomerID
+}
+
+func seedOrphanRenewals(t *testing.T, app *tjotest.App, h *billing.Handlers, stripeSrv *fakeStripeServer, teamID int, customerID string, nonRenewals, renewals int) []payments.Intent {
+	t.Helper()
+	ctx := context.Background()
+	stripeSrv.mu.Lock()
+	stripeSrv.offSessionMode = "processing"
+	stripeSrv.mu.Unlock()
+
+	for i := 0; i < nonRenewals; i++ {
+		app.Travel(time.Second)
+		if _, err := h.Payments.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+			Amount:         money.New(4900, "USD"),
+			CustomerID:     customerID,
+			Reference:      fmt.Sprintf("team:%d:plan:pro", teamID),
+			IdempotencyKey: fmt.Sprintf("non-renewal:%d", i),
+		}); err != nil {
+			t.Fatalf("seed non-renewal %d: %v", i, err)
+		}
+	}
+
+	seeded := make([]payments.Intent, 0, renewals)
+	for i := 0; i < renewals; i++ {
+		app.Travel(time.Second)
+		in, err := h.Payments.CreateIntent(ctx, "stripe", payments.CreateIntentRequest{
+			Amount:         money.New(4900, "USD"),
+			CustomerID:     customerID,
+			MethodID:       "pm_seed",
+			OffSession:     true,
+			Reference:      fmt.Sprintf("team:%d:plan:pro", teamID),
+			IdempotencyKey: fmt.Sprintf("orphan-renewal:%d", i),
+			Metadata: map[string]string{
+				"team_id":               strconv.Itoa(teamID),
+				"plan_id":               "pro",
+				"renewal":               "true",
+				"base_active_intent_id": "pi_superseded",
+			},
+		})
+		if err != nil {
+			t.Fatalf("seed orphan renewal %d: %v", i, err)
+		}
+		seeded = append(seeded, *in)
+	}
+	return seeded
+}
+
+func providerIDs(intents []payments.Intent) []string {
+	out := make([]string, len(intents))
+	for i, in := range intents {
+		out[i] = in.ProviderID
+	}
+	return out
+}
+
+// Regression (#526): pin orphan renewal pagination past one 100-row page and
+// verify that the cursor does not reset, wraps around once without skipping
+// the start cursor or double-reconciling, and reconciles every stuck renewal
+// within a bounded number of ticks.
+func TestOrphanRenewalSweepPagesPastOnePageAndWrapsWithoutStarvation(t *testing.T) {
+	t.Run("more_than_one_page_no_starvation_and_no_cursor_reset", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, _, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		cusID := seedActiveProTeamForOrphanSweep(t, app, h, team)
+		// 60 non-renewals + 115 orphan renewals = 175 unsettled rows (>1 page of 100).
+		// Tick 1 crosses the 100-row page boundary inside one sweep; Tick 2 proves the
+		// cursor does not reset; Tick 3 reconciles the tail past row 100 and wraps once.
+		renewals := seedOrphanRenewals(t, app, h, stripeSrv, team.ID, cusID, 60, 115)
+		tail := renewals[len(renewals)-1]
+		stripeSrv.setIntentSucceeded(tail.ProviderID, 4900)
+
+		app.Travel(20 * time.Minute)
+		stripeSrv.takeGetIntentCalls()
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 1 ExpireOverdue: %v", err)
+		}
+		got1 := stripeSrv.takeGetIntentCalls()
+		want1 := providerIDs(renewals[0:50])
+		if !slices.Equal(got1, want1) {
+			t.Fatalf("tick 1 reconciled %d intents (%v...), want 50 (%v...)", len(got1), got1[:min(3, len(got1))], want1[:3])
+		}
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 2 ExpireOverdue: %v", err)
+		}
+		got2 := stripeSrv.takeGetIntentCalls()
+		want2 := providerIDs(renewals[50:100])
+		if !slices.Equal(got2, want2) {
+			t.Fatalf("tick 2 reconciled %d intents (%v...), want 50 (%v...) (cursor reset?)", len(got2), got2[:min(3, len(got2))], want2[:3])
+		}
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 3 ExpireOverdue: %v", err)
+		}
+		got3 := stripeSrv.takeGetIntentCalls()
+		want3 := append(providerIDs(renewals[100:115]), providerIDs(renewals[0:35])...)
+		if !slices.Equal(got3, want3) {
+			t.Fatalf("tick 3 reconciled %d intents (first=%v last=%v), want 50 (tail 15 + wrap 35)", len(got3), got3[:min(3, len(got3))], got3[max(0, len(got3)-3):])
+		}
+
+		// The tail renewal past row 100 settled and was refunded once.
+		reconciledTail, err := h.Payments.GetIntent(ctx, tail.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reconciledTail.Status != payments.StatusSucceeded {
+			t.Fatalf("tail renewal status = %s, want succeeded", reconciledTail.Status)
+		}
+		stripeSrv.mu.Lock()
+		refunds := stripeSrv.refundCalls
+		stripeSrv.mu.Unlock()
+		if refunds != 1 {
+			t.Fatalf("tail renewal refunds = %d, want 1", refunds)
+		}
+	})
+
+	t.Run("wrap_reconciles_start_cursor_and_stops_once_around", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, _, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		cusID := seedActiveProTeamForOrphanSweep(t, app, h, team)
+		// Seed 55 renewals: the first 45 settle on tick 1 so tick 1 stops at cap 50
+		// with cursor = renewals[49], leaving 10 unsettled renewals (45..54) for tick 2.
+		renewals := seedOrphanRenewals(t, app, h, stripeSrv, team.ID, cusID, 0, 55)
+		for i := 0; i < 45; i++ {
+			stripeSrv.setIntentSucceeded(renewals[i].ProviderID, 4900)
+		}
+
+		app.Travel(20 * time.Minute)
+		stripeSrv.takeGetIntentCalls()
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 1 ExpireOverdue: %v", err)
+		}
+		if got1 := stripeSrv.takeGetIntentCalls(); len(got1) != 50 {
+			t.Fatalf("tick 1 reconciled %d intents, want 50", len(got1))
+		}
+
+		// Now mark renewals[49] (the exact start cursor for tick 2) succeeded at Stripe.
+		// Tick 2 has budget for all 10 remaining unsettled renewals: it reconciles
+		// 50..54, wraps once, reconciles 45..49 (including start!), and stops before
+		// revisiting 50.
+		startIntent := renewals[49]
+		stripeSrv.setIntentSucceeded(startIntent.ProviderID, 4900)
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 2 ExpireOverdue: %v", err)
+		}
+		got2 := stripeSrv.takeGetIntentCalls()
+		want2 := append(providerIDs(renewals[50:55]), providerIDs(renewals[45:50])...)
+		if !slices.Equal(got2, want2) {
+			t.Fatalf("tick 2 reconciled %v, want %v (every remaining renewal once, including start cursor)", got2, want2)
+		}
+
+		afterStart, err := h.Payments.GetIntent(ctx, startIntent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterStart.Status != payments.StatusSucceeded {
+			t.Fatalf("start cursor renewal %s status = %s, want succeeded after wrap", startIntent.ID, afterStart.Status)
+		}
+	})
+}
+
+// Regression (#526): a sweep tick whose context is cancelled stops at once
+// without reconciling or advancing the cursor past the rest of its page, and
+// without logging spurious shutdown errors.
+func TestOrphanRenewalSweepStopsImmediatelyOnCancelledContext(t *testing.T) {
+	t.Run("cancel_after_first_intent_stops_page_and_preserves_cursor", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, _, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		cusID := seedActiveProTeamForOrphanSweep(t, app, h, team)
+		// 105 renewals: page 1 holds 0..99, page 2 holds 100..104.
+		// Mark renewals[0] succeeded so its Reconcile finishes cleanly and triggers
+		// a refund; cancel the tick context inside that refund callback so ctx is
+		// cancelled right between renewals[0] and renewals[1].
+		renewals := seedOrphanRenewals(t, app, h, stripeSrv, team.ID, cusID, 0, 105)
+		stripeSrv.setIntentSucceeded(renewals[0].ProviderID, 4900)
+		app.Travel(20 * time.Minute)
+		stripeSrv.takeGetIntentCalls()
+
+		var logBuf bytes.Buffer
+		app.Logging.Logger = logging.New(logging.Config{
+			Level:  logging.ErrorLevel,
+			Writer: &logBuf,
+		})
+
+		tickCtx, cancel := context.WithCancel(ctx)
+		stripeSrv.mu.Lock()
+		stripeSrv.onRefund = func() {
+			cancel()
+		}
+		stripeSrv.mu.Unlock()
+		_, _ = h.ExpireOverdue(tickCtx)
+		stripeSrv.mu.Lock()
+		stripeSrv.onRefund = nil
+		stripeSrv.mu.Unlock()
+
+		got1 := stripeSrv.takeGetIntentCalls()
+		if want1 := []string{renewals[0].ProviderID}; !slices.Equal(got1, want1) {
+			t.Fatalf("cancelled tick reconciled %v, want only %v", got1, want1)
+		}
+		if logOut := logBuf.String(); strings.Contains(logOut, "orphan renewal") || strings.Contains(logOut, "unsettled intents") {
+			t.Fatalf("cancelled tick logged spurious orphan sweep errors:\n%s", logOut)
+		}
+
+		// Next live tick must resume immediately at renewals[1], not skip past page 1 (renewals[100]).
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 2 ExpireOverdue: %v", err)
+		}
+		got2 := stripeSrv.takeGetIntentCalls()
+		want2 := providerIDs(renewals[1:51])
+		if !slices.Equal(got2, want2) {
+			t.Fatalf("tick 2 after cancel started at %v, want %v (cancelled tick advanced cursor past unvisited page)", got2[:min(3, len(got2))], want2[:3])
+		}
+	})
+
+	t.Run("cancel_during_reconcile_retries_intent_on_next_tick", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, _, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		cusID := seedActiveProTeamForOrphanSweep(t, app, h, team)
+		renewals := seedOrphanRenewals(t, app, h, stripeSrv, team.ID, cusID, 0, 105)
+		app.Travel(20 * time.Minute)
+		stripeSrv.takeGetIntentCalls()
+
+		var logBuf bytes.Buffer
+		app.Logging.Logger = logging.New(logging.Config{
+			Level:  logging.ErrorLevel,
+			Writer: &logBuf,
+		})
+
+		tickCtx, cancel := context.WithCancel(ctx)
+		stripeSrv.mu.Lock()
+		stripeSrv.onGetIntent = func(string) {
+			cancel()
+		}
+		stripeSrv.mu.Unlock()
+		_, _ = h.ExpireOverdue(tickCtx)
+		stripeSrv.mu.Lock()
+		stripeSrv.onGetIntent = nil
+		stripeSrv.mu.Unlock()
+
+		got1 := stripeSrv.takeGetIntentCalls()
+		if want1 := []string{renewals[0].ProviderID}; !slices.Equal(got1, want1) {
+			t.Fatalf("cancelled tick fetched %v, want only %v", got1, want1)
+		}
+		if logOut := logBuf.String(); strings.Contains(logOut, "orphan renewal") || strings.Contains(logOut, "unsettled intents") {
+			t.Fatalf("cancelled tick logged spurious orphan sweep errors:\n%s", logOut)
+		}
+
+		// Because renewals[0]'s Reconcile was aborted by cancellation, tick 2 must
+		// retry renewals[0] first rather than skipping it or page 1.
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("tick 2 ExpireOverdue: %v", err)
+		}
+		got2 := stripeSrv.takeGetIntentCalls()
+		want2 := providerIDs(renewals[0:50])
+		if !slices.Equal(got2, want2) {
+			t.Fatalf("tick 2 after mid-reconcile cancel started at %v, want %v", got2[:min(3, len(got2))], want2[:3])
+		}
+	})
+
+	t.Run("already_cancelled_context_does_no_work", func(t *testing.T) {
+		stripeSrv := newFakeStripeServer(t)
+		app, h, _, team := setupBillingApp(t, stripeSrv)
+		ctx := context.Background()
+		app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+		cusID := seedActiveProTeamForOrphanSweep(t, app, h, team)
+		renewals := seedOrphanRenewals(t, app, h, stripeSrv, team.ID, cusID, 0, 5)
+		app.Travel(20 * time.Minute)
+		stripeSrv.takeGetIntentCalls()
+
+		var logBuf bytes.Buffer
+		app.Logging.Logger = logging.New(logging.Config{
+			Level:  logging.ErrorLevel,
+			Writer: &logBuf,
+		})
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _ = h.ExpireOverdue(canceledCtx)
+
+		if got := stripeSrv.takeGetIntentCalls(); len(got) != 0 {
+			t.Fatalf("already-cancelled tick reconciled %v, want none", got)
+		}
+		if logOut := logBuf.String(); strings.Contains(logOut, "orphan renewal") || strings.Contains(logOut, "unsettled intents") {
+			t.Fatalf("already-cancelled tick logged spurious orphan sweep errors:\n%s", logOut)
+		}
+
+		if _, err := h.ExpireOverdue(ctx); err != nil {
+			t.Fatalf("live tick ExpireOverdue: %v", err)
+		}
+		got2 := stripeSrv.takeGetIntentCalls()
+		want2 := providerIDs(renewals)
+		if !slices.Equal(got2, want2) {
+			t.Fatalf("live tick after cancelled tick reconciled %v, want %v", got2, want2)
+		}
+	})
 }

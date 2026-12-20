@@ -142,6 +142,8 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 		"--- PASS: TestCanManageBillingTakesTheRoleOnly",
 		"--- PASS: TestDashboardTeamRoutesRequireAuthAndMembership",
 		"--- PASS: TestBillingEndToEndThroughRouter",
+		"--- PASS: TestOrphanRenewalSweepPagesPastOnePageAndWrapsWithoutStarvation",
+		"--- PASS: TestOrphanRenewalSweepStopsImmediatelyOnCancelledContext",
 	} {
 		if !strings.Contains(testOut, want) {
 			t.Errorf("generated saas tests did not report %q", want)
