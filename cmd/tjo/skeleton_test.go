@@ -47,7 +47,6 @@ func TestExtractSkeleton(t *testing.T) {
 
 	// Expected files including dotfiles, stripped .go files, templates, Makefiles and assets.
 	wantFiles := []string{
-		".air.toml",
 		".env.example",
 		".gitignore",
 		"LICENSE",
@@ -83,8 +82,8 @@ func TestExtractSkeleton(t *testing.T) {
 		}
 	}
 
-	// Replaced assets must not linger in the extracted skeleton (#447).
-	for _, removed := range []string{"public/images/tjo-logo.webp", "public/ico/favicon.png"} {
+	// Replaced assets and removed Air config must not linger in the extracted skeleton (#447, #397).
+	for _, removed := range []string{".air.toml", "public/images/tjo-logo.webp", "public/ico/favicon.png"} {
 		if _, err := os.Stat(filepath.Join(dest, filepath.FromSlash(removed))); err == nil {
 			t.Errorf("removed asset %s still present in extracted skeleton", removed)
 		}

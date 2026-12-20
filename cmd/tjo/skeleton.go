@@ -23,7 +23,7 @@ var skeletonFS embed.FS
 // Go source files are stored with a .go.txt suffix so `go build ./...` does
 // not treat the skeleton as part of this module; extractSkeleton strips .txt
 // when writing them out. The `all:` prefix ensures dotfiles (.gitignore,
-// .env.example, .air.toml) are included.
+// .env.example) are included.
 func extractSkeleton(destDir string) error {
 	if _, err := os.Stat(destDir); err == nil {
 		return fmt.Errorf("destination %q already exists", destDir)

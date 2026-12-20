@@ -12,7 +12,7 @@ import (
 )
 
 func setup(arg1, arg2 string) {
-	if arg1 != "new" && arg1 != "version" && arg1 != "help" {
+	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" {
 		err := godotenv.Load()
 		if err != nil {
 			exitGracefully(err)
@@ -110,7 +110,7 @@ func helpText() string {
 	  -t, --template <name>      - use starter template (default, blog, api, saas, shop)
 	  -d, --db <type>            - configure database (postgres, mysql, mariadb, sqlite)
 	run                          - run the application
-	run --watch (-w)             - run with hot-reload (uses air)
+	run --watch (-w)             - run with built-in hot-reload watcher
 	mcp                          - start MCP server for AI assistants
 	migrate, migrate up [n|all]  - runs all migrations up (or n steps)
 	migrate down [n]             - runs the last migration down (or n steps)
