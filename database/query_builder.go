@@ -626,13 +626,15 @@ func (qb *QueryBuilder) WhereNotNull(column string) *QueryBuilder {
 	return qb
 }
 
+// validJoinCondition is identifier.identifier = identifier.identifier, joined
+// by AND or OR. It is compiled once: compiling it on every Join was about a
+// quarter of a simple join lookup (#295).
+var validJoinCondition = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*(\s+(AND|OR)\s+[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
+
 // isValidJoinCondition validates a JOIN ON condition
 // Allows patterns like "table1.col = table2.col" or "t1.id = t2.foreign_id"
 func isValidJoinCondition(on string) bool {
-	// Basic pattern: identifier.identifier = identifier.identifier
-	// Also allow AND/OR combinations
-	joinPattern := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*(\s+(AND|OR)\s+[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
-	return joinPattern.MatchString(on)
+	return validJoinCondition.MatchString(on)
 }
 
 // Join adds an INNER JOIN
