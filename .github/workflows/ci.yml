@@ -288,8 +288,12 @@ jobs:
       matrix:
         include:
           - { pkg: ./database, target: FuzzCursorDecode }
+          - { pkg: ./gdpr, target: FuzzCookieConsentRead }
+          - { pkg: ./gdpr, target: FuzzLocalPathRedirect }
           - { pkg: ./images, target: FuzzReadEXIFOrientation }
           - { pkg: ./internal/clientip, target: FuzzResolve }
+          - { pkg: ./internal/jsonstrict, target: FuzzDecodeRequest }
+          - { pkg: ./money, target: FuzzParse }
           - { pkg: ./urlsigner, target: FuzzSigner }
           - { pkg: ./validate, target: FuzzDecodeBody }
           - { pkg: ./validate, target: FuzzDecodeValues }
