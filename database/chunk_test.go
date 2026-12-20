@@ -365,19 +365,19 @@ func TestChunkReportsReadErrorAcrossDatabases(t *testing.T) {
 
 // Regression (#373): ChunkByID stops once a chunk returns fewer than size rows
 // instead of issuing an extra empty trailing query.
-type countingDB struct {
+type queryCountingDB struct {
 	DB
 	queries int
 }
 
-func (c *countingDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+func (c *queryCountingDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	c.queries++
 	return c.DB.QueryContext(ctx, query, args...)
 }
 
 func TestChunkByIDStopsOnPartialChunk(t *testing.T) {
 	db := chunkTable(t, 3)
-	cdb := &countingDB{DB: db}
+	cdb := &queryCountingDB{DB: db}
 	calls := 0
 	err := newQueryBuilderWithDB(cdb, db).Table("tjo_qb_chunk").Select("id", "name").
 		ChunkByID(context.Background(), 2, "id", func(rows *sql.Rows) bool {
