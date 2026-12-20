@@ -26,7 +26,7 @@ func TestEveryFuzzTargetRunsInCI(t *testing.T) {
 		t.Fatal("ci.yml has no fuzz matrix: `- { pkg: ./x, target: FuzzY }` lines")
 	}
 
-	fuzz := regexp.MustCompile(`(?m)^func (Fuzz\w+)\(f \*testing\.F\)`)
+	fuzz := regexp.MustCompile(`(?m)^func (Fuzz\w+)\(\w+ \*testing\.F\)`)
 	found := map[string]bool{}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
