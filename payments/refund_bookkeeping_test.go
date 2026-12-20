@@ -37,6 +37,7 @@ type bookkeepingEnv struct {
 	onCapture func(w http.ResponseWriter, r *http.Request)
 	onConfirm func(w http.ResponseWriter, r *http.Request, n int)
 	initial   string
+	mgrOpts   []payments.ManagerOption
 }
 
 func bkWriteJSON(w http.ResponseWriter, code int, v any) {
@@ -107,7 +108,7 @@ func newBookkeepingEnv(t *testing.T, eng testEngine, client *http.Client, setup 
 		client = &http.Client{}
 	}
 	e.db = eng.open(t)
-	mgr, err := payments.NewManager(e.db, eng.dialect)
+	mgr, err := payments.NewManager(e.db, eng.dialect, e.mgrOpts...)
 	if err != nil {
 		t.Fatal(err)
 	}

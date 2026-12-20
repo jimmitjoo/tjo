@@ -1,17 +1,23 @@
 package payments_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/jimmitjoo/tjo/internal/testdb"
+	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/payments"
 )
 
@@ -629,4 +635,417 @@ func TestStripeFetchIntentRejectsABadFinalPage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func forAllTestDBEngines(t *testing.T, fn func(t *testing.T, eng testEngine)) {
+	t.Helper()
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		var dialect jobs.Dialect
+		switch e.Kind {
+		case testdb.KindPostgres:
+			dialect = jobs.DialectPostgres
+		case testdb.KindMySQL:
+			dialect = jobs.DialectMySQL
+		default:
+			dialect = jobs.DialectSQLite
+		}
+		fn(t, testEngine{
+			name:    e.Name,
+			dialect: dialect,
+			open:    func(t *testing.T) *sql.DB { return e.Open(t) },
+		})
+	})
+}
+
+// Issue #386: on older Stripe API versions, a charge.refunded webhook can
+// embed only the 10 newest refunds with has_more: true. Manager must fetch
+// the full refund list via FetchIntent rather than treating the embedded page
+// as the entire list and under-counting older refunds whose events were lost.
+func TestStripeTruncatedChargeRefundedWebhookFetchesAllRefunds(t *testing.T) {
+	forAllTestDBEngines(t, func(t *testing.T, eng testEngine) {
+		p := &stripeRefundPager{}
+		e := newPagerEnv(t, eng, p, nil)
+		ctx := context.Background()
+
+		// 10 newest refunds of 10 (sum 100) + 5 older refunds of 60 (sum 300) = 400 total.
+		newest := make([]map[string]any, 10)
+		for i := range newest {
+			newest[i] = pagerRefund(fmt.Sprintf("re_new_%02d", i), 10, "succeeded", e.piID)
+		}
+		older := make([]map[string]any, 5)
+		for i := range older {
+			older[i] = pagerRefund(fmt.Sprintf("re_old_%02d", i), 60, "succeeded", e.piID)
+		}
+		all := append(append([]map[string]any(nil), newest...), older...)
+		p.set(all...)
+
+		chargeObj := map[string]any{
+			"payment_intent":  e.piID,
+			"currency":        "sek",
+			"amount_refunded": 400,
+			"refunds": map[string]any{
+				"object":   "list",
+				"data":     newest,
+				"has_more": true,
+			},
+		}
+		e.mustHook("charge.refunded", chargeObj)
+
+		if got := e.refunded(); got != 400 {
+			t.Fatalf("RefundedAmount = %d, want 400 (10 newest = 100 + 5 older = 300)", got)
+		}
+		rows, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 15 {
+			t.Fatalf("refund rows = %d, want 15", len(rows))
+		}
+		if n := len(p.listCalls()); n != 1 {
+			t.Errorf("list calls = %d, want 1", n)
+		}
+
+		// Duplicate delivery of the same webhook stays idempotent with no double-counting.
+		e.mustHook("charge.refunded", chargeObj)
+		if got := e.refunded(); got != 400 {
+			t.Errorf("after replay: RefundedAmount = %d, want 400", got)
+		}
+		rows, err = e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 15 {
+			t.Errorf("after replay: refund rows = %d, want 15", len(rows))
+		}
+	})
+}
+
+// Non-truncated embedded refund page (has_more: false) applies directly
+// without calling FetchIntent or GET /v1/refunds (#386).
+func TestStripeNonTruncatedChargeRefundedWebhookMakesNoFetchCall(t *testing.T) {
+	forAllTestDBEngines(t, func(t *testing.T, eng testEngine) {
+		p := &stripeRefundPager{}
+		var getCalls atomic.Int32
+		e := newPagerEnv(t, eng, p, func(e *bookkeepingEnv) {
+			origGet := e.onGet
+			e.onGet = func(w http.ResponseWriter, r *http.Request) {
+				getCalls.Add(1)
+				origGet(w, r)
+			}
+		})
+		ctx := context.Background()
+
+		refunds := dashboardRefunds(e.piID, 10, 10)
+		p.set(refunds...)
+		e.mustHook("charge.refunded", map[string]any{
+			"payment_intent":  e.piID,
+			"currency":        "sek",
+			"amount_refunded": 100,
+			"refunds": map[string]any{
+				"object":   "list",
+				"data":     refunds,
+				"has_more": false,
+			},
+		})
+		if got := e.refunded(); got != 100 {
+			t.Fatalf("RefundedAmount = %d, want 100", got)
+		}
+		rows, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 10 {
+			t.Fatalf("refund rows = %d, want 10", len(rows))
+		}
+		if got := getCalls.Load(); got != 0 {
+			t.Errorf("GET /v1/payment_intents calls = %d, want 0", got)
+		}
+		if got := len(p.listCalls()); got != 0 {
+			t.Errorf("GET /v1/refunds calls = %d, want 0", got)
+		}
+	})
+}
+
+// Issue #386 review: merging FetchIntent with the embedded webhook page must
+// deduplicate by ProviderRefundID with the fetched status winning (a stale
+// webhook pending/succeeded entry must never overwrite or run after the
+// fresher fetched entry), while still preserving an embedded refund absent
+// from FetchIntent due to eventual-consistency lag.
+func TestStripeTruncatedChargeRefundedWebhookDeduplicatesFetchedOverStaleWebhook(t *testing.T) {
+	forAllTestDBEngines(t, func(t *testing.T, eng testEngine) {
+		p := &stripeRefundPager{}
+		e := newPagerEnv(t, eng, p, nil)
+		ctx := context.Background()
+
+		// Pre-create re_existing as pending locally.
+		e.mustHook("refund.created", pagerRefund("re_existing", 50, "pending", e.piID))
+
+		// Authoritative state on Stripe: 12 refunds total (so FetchIntent walks /v1/refunds).
+		// - re_new_pending is succeeded on Stripe (webhook carries stale pending)
+		// - re_existing is succeeded on Stripe (webhook carries stale pending)
+		// - re_failed is failed on Stripe (webhook carries stale succeeded)
+		// - 9 other succeeded refunds of 10 each = 90
+		fetched := []map[string]any{
+			pagerRefund("re_new_pending", 40, "succeeded", e.piID),
+			pagerRefund("re_existing", 50, "succeeded", e.piID),
+			pagerRefund("re_failed", 70, "failed", e.piID),
+		}
+		for i := range 9 {
+			fetched = append(fetched, pagerRefund(fmt.Sprintf("re_other_%02d", i), 10, "succeeded", e.piID))
+		}
+		p.set(fetched...)
+
+		// Stale embedded page in charge.refunded:
+		// re_new_pending=pending, re_existing=pending, re_failed=succeeded,
+		// re_webhook_only=succeeded (not yet returned by FetchIntent), plus 6 of re_other_*.
+		embedded := []map[string]any{
+			pagerRefund("re_new_pending", 40, "pending", e.piID),
+			pagerRefund("re_existing", 50, "pending", e.piID),
+			pagerRefund("re_failed", 70, "succeeded", e.piID),
+			pagerRefund("re_webhook_only", 30, "succeeded", e.piID),
+		}
+		for i := range 6 {
+			embedded = append(embedded, pagerRefund(fmt.Sprintf("re_other_%02d", i), 10, "succeeded", e.piID))
+		}
+
+		e.mustHook("charge.refunded", map[string]any{
+			"payment_intent":  e.piID,
+			"currency":        "sek",
+			"amount_refunded": 210,
+			"refunds": map[string]any{
+				"object":   "list",
+				"data":     embedded,
+				"has_more": true,
+			},
+		})
+
+		// Expected active sum: 40 + 50 + 9*10 + 30 = 210 (re_failed=70 excluded).
+		if got := e.refunded(); got != 210 {
+			t.Fatalf("RefundedAmount = %d, want 210", got)
+		}
+		rows, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byProv := make(map[string]payments.Refund, len(rows))
+		for _, r := range rows {
+			byProv[r.ProviderRefundID] = r
+		}
+		if len(byProv) != 13 {
+			t.Fatalf("refund rows = %d, want 13", len(byProv))
+		}
+		if got := byProv["re_new_pending"].Status; got != payments.RefundStatusSucceeded {
+			t.Errorf("re_new_pending status = %q, want succeeded", got)
+		}
+		if got := byProv["re_existing"].Status; got != payments.RefundStatusSucceeded {
+			t.Errorf("re_existing status = %q, want succeeded", got)
+		}
+		if got := byProv["re_failed"].Status; got != payments.RefundStatusFailed {
+			t.Errorf("re_failed status = %q, want failed", got)
+		}
+		if got := byProv["re_webhook_only"].Status; got != payments.RefundStatusSucceeded {
+			t.Errorf("re_webhook_only status = %q, want succeeded", got)
+		}
+	})
+}
+
+// Transient FetchIntent errors (500, 429, and non-cap incomplete pagination)
+// fail closed on a truncated charge.refunded webhook so Stripe retries instead
+// of accepting the partial embedded page and under-counting (#386).
+func TestStripeTruncatedChargeRefundedWebhookFailsClosedOnTransientFetchError(t *testing.T) {
+	cases := []struct {
+		name  string
+		serve func(p *stripeRefundPager, fail *atomic.Bool) http.HandlerFunc
+	}{
+		{
+			name: "500",
+			serve: func(p *stripeRefundPager, fail *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if fail.Load() {
+						bkWriteJSON(w, 500, map[string]any{"error": map[string]any{"type": "api_error", "message": "temporary outage"}})
+						return
+					}
+					p.serveList(w, r)
+				}
+			},
+		},
+		{
+			name: "429",
+			serve: func(p *stripeRefundPager, fail *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if fail.Load() {
+						w.Header().Set("Retry-After", "2")
+						bkWriteJSON(w, 429, map[string]any{"error": map[string]any{"type": "rate_limit_error", "message": "too many requests"}})
+						return
+					}
+					p.serveList(w, r)
+				}
+			},
+		},
+		{
+			name: "empty page with has_more",
+			serve: func(p *stripeRefundPager, fail *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if fail.Load() {
+						bkWriteJSON(w, 200, map[string]any{"object": "list", "data": []any{}, "has_more": true})
+						return
+					}
+					p.serveList(w, r)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forAllTestDBEngines(t, func(t *testing.T, eng testEngine) {
+				p := &stripeRefundPager{}
+				var fail atomic.Bool
+				fail.Store(true)
+				e := newPagerEnv(t, eng, p, func(e *bookkeepingEnv) {
+					e.onList = tc.serve(p, &fail)
+				})
+				ctx := context.Background()
+
+				newest := make([]map[string]any, 10)
+				for i := range newest {
+					newest[i] = pagerRefund(fmt.Sprintf("re_new_%02d", i), 10, "succeeded", e.piID)
+				}
+				older := make([]map[string]any, 5)
+				for i := range older {
+					older[i] = pagerRefund(fmt.Sprintf("re_old_%02d", i), 60, "succeeded", e.piID)
+				}
+				p.set(append(append([]map[string]any(nil), newest...), older...)...)
+
+				chargeObj := map[string]any{
+					"payment_intent":  e.piID,
+					"currency":        "sek",
+					"amount_refunded": 400,
+					"refunds": map[string]any{
+						"object":   "list",
+						"data":     newest,
+						"has_more": true,
+					},
+				}
+
+				if err := e.hook("charge.refunded", chargeObj); err == nil {
+					t.Fatal("truncated webhook succeeded while FetchIntent failed, want error for retry")
+				}
+				if got := e.refunded(); got != 0 {
+					t.Fatalf("after failed webhook: RefundedAmount = %d, want 0", got)
+				}
+				rows, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != 0 {
+					t.Fatalf("after failed webhook: refund rows = %d, want 0", len(rows))
+				}
+
+				// Once the provider recovers, redelivery records all 15 refunds.
+				fail.Store(false)
+				e.mustHook("charge.refunded", chargeObj)
+				if got := e.refunded(); got != 400 {
+					t.Fatalf("after recovery: RefundedAmount = %d, want 400", got)
+				}
+				rows, err = e.mgr.ListRefunds(ctx, e.intent.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != 15 {
+					t.Fatalf("after recovery: refund rows = %d, want 15", len(rows))
+				}
+			})
+		})
+	}
+}
+
+// Issue #386 review: hitting the 50-page cap in listStripeRefunds is
+// deterministic and must fall back to the embedded webhook page with a warning
+// instead of failing every Stripe retry forever, while Reconcile still fails
+// closed on the same endless list.
+func TestStripeTruncatedChargeRefundedWebhookFallsBackOnPageCap(t *testing.T) {
+	forAllTestDBEngines(t, func(t *testing.T, eng testEngine) {
+		p := &stripeRefundPager{}
+		var (
+			logMu  sync.Mutex
+			logBuf bytes.Buffer
+			calls  atomic.Int32
+		)
+		logger := slog.New(slog.NewTextHandler(&syncBuffer{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		e := newPagerEnv(t, eng, p, func(e *bookkeepingEnv) {
+			e.mgrOpts = []payments.ManagerOption{payments.WithLogger(logger)}
+			e.onList = func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if n > pagerCallLimit {
+					bkWriteJSON(w, 400, map[string]any{"error": map[string]any{"type": "invalid_request_error", "message": "runaway refund walk"}})
+					return
+				}
+				bkWriteJSON(w, 200, map[string]any{
+					"object":   "list",
+					"data":     []map[string]any{pagerRefund(fmt.Sprintf("re_cap_%05d", n), 1, "succeeded", e.piID)},
+					"has_more": true,
+				})
+			}
+		})
+		ctx := context.Background()
+
+		newest := make([]map[string]any, 10)
+		for i := range newest {
+			newest[i] = pagerRefund(fmt.Sprintf("re_emb_%02d", i), 10, "succeeded", e.piID)
+		}
+		// Seed 11 refunds on the pager so servePI reports has_more: true and triggers listStripeRefunds.
+		p.set(append(append([]map[string]any(nil), newest...), pagerRefund("re_extra", 50, "succeeded", e.piID))...)
+
+		chargeObj := map[string]any{
+			"payment_intent":  e.piID,
+			"currency":        "sek",
+			"amount_refunded": 150,
+			"refunds": map[string]any{
+				"object":   "list",
+				"data":     newest,
+				"has_more": true,
+			},
+		}
+
+		if err := e.hook("charge.refunded", chargeObj); err != nil {
+			t.Fatalf("webhook on deterministic page cap failed: %v, want fallback with warning", err)
+		}
+		if got := calls.Load(); got != 50 {
+			t.Errorf("list calls = %d, want 50 (maxStripeRefundPages)", got)
+		}
+		if got := e.refunded(); got != 100 {
+			t.Errorf("after page-cap fallback: RefundedAmount = %d, want 100 (embedded page)", got)
+		}
+		rows, err := e.mgr.ListRefunds(ctx, e.intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 10 {
+			t.Errorf("after page-cap fallback: refund rows = %d, want 10", len(rows))
+		}
+		logMu.Lock()
+		logged := logBuf.String()
+		logMu.Unlock()
+		if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "page cap") {
+			t.Errorf("expected WARN log mentioning page cap, got: %q", logged)
+		}
+
+		// Reconcile must still fail closed on the exact same endless list.
+		if _, err := e.mgr.Reconcile(ctx, e.intent.ID); err == nil {
+			t.Error("Reconcile succeeded past the page cap, want fail-closed error")
+		}
+	})
+}
+
+type syncBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
 }
