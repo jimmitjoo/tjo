@@ -40,6 +40,7 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/i18n":                true,
 	modulePath + "/internal/clientip":   true,
 	modulePath + "/internal/jsonstrict": true,
+	modulePath + "/internal/pglock":     true,
 	modulePath + "/internal/sqlerr":     true,
 	modulePath + "/jobs":                true,
 	modulePath + "/logging":             true,

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/pglock"
 )
 
 // ErrNoJob is returned by TryPop when the queue is empty.
@@ -407,7 +409,42 @@ func mysqlTypes(table string, columns ...mysqlColumn) schemaObject {
 //
 // So: look, create only what is missing, and when creating fails look again,
 // because the usual reason is that another instance has just done it.
+//
+// On Postgres looking again is not enough: the loser of a CREATE TABLE IF NOT
+// EXISTS race failed with 42710 and still did not find the winner's table
+// (#486). So there, what is missing is created under pglock, one instance at a
+// time, each finding what the one before it made. A start on a complete
+// schema finds nothing missing and takes no lock.
 func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...schemaObject) error {
+	if dialect != DialectPostgres || !anyMissing(ctx, db, dialect, objects) {
+		return ensureObjects(ctx, db, dialect, objects)
+	}
+	var failed error
+	err := pglock.Do(ctx, db, pglock.JobsSchema, func(q pglock.Querier) error {
+		failed = ensureObjects(ctx, q, dialect, objects)
+		return failed
+	})
+	if failed != nil {
+		return failed
+	}
+	if err != nil {
+		return fmt.Errorf("jobs: migrate: %w", err)
+	}
+	return nil
+}
+
+// anyMissing reports whether an object is missing, or could not be looked
+// for: either way ensureObjects has work to do.
+func anyMissing(ctx context.Context, db pglock.Querier, dialect Dialect, objects []schemaObject) bool {
+	for _, o := range objects {
+		if exists, err := schemaHas(ctx, db, dialect, o); err != nil || !exists {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureObjects(ctx context.Context, db pglock.Querier, dialect Dialect, objects []schemaObject) error {
 	for _, o := range objects {
 		exists, err := schemaHas(ctx, db, dialect, o)
 		if err != nil {
@@ -446,7 +483,7 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 
 // schemaHas reports whether a table, column or index exists, by reading the
 // catalogue, which any role that can use the table may do.
-func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject) (bool, error) {
+func schemaHas(ctx context.Context, db pglock.Querier, dialect Dialect, o schemaObject) (bool, error) {
 	var (
 		query string
 		args  []any
