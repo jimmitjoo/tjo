@@ -19,6 +19,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -181,6 +182,10 @@ type ddlObject struct {
 // table exists, and re-checks after an error so concurrent boots on a fresh
 // database all succeed.
 func (in *Inbound) Migrate(ctx context.Context) error {
+	key, collation, err := keyType(ctx, in.db, in.dialect)
+	if err != nil {
+		return err
+	}
 	var table string
 	switch in.dialect {
 	case jobs.DialectPostgres:
@@ -199,13 +204,13 @@ func (in *Inbound) Migrate(ctx context.Context) error {
 			updated_at        TIMESTAMPTZ NOT NULL
 		)`
 	case jobs.DialectMySQL:
-		// Binary collation on provider and provider_event_id prevents case- or
-		// accent-insensitive collisions (e.g. evt_AbC vs evt_abc) on MySQL and
-		// MariaDB. LONGBLOB stores arbitrary raw bytes without UTF-8 or NUL errors.
+		// An exact collation on provider and provider_event_id prevents case-,
+		// accent- or trailing-space-insensitive collisions (e.g. evt_AbC vs
+		// evt_abc) on MySQL and MariaDB (#444). LONGBLOB stores arbitrary raw bytes without UTF-8 or NUL errors.
 		table = `CREATE TABLE tjo_inbound_webhooks (
 			id                VARCHAR(191) PRIMARY KEY,
-			provider          VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-			provider_event_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+			provider          ` + key + ` NOT NULL,
+			provider_event_id ` + key + ` NOT NULL,
 			event_type        TEXT NOT NULL,
 			headers           MEDIUMTEXT NOT NULL,
 			payload           LONGBLOB NOT NULL,
@@ -247,7 +252,33 @@ func (in *Inbound) Migrate(ctx context.Context) error {
 		},
 	}
 
-	return ensureSchema(ctx, in.db, in.dialect, objects)
+	if err := ensureSchema(ctx, in.db, in.dialect, objects); err != nil {
+		return err
+	}
+	// A table made before #444 is said how to convert, never converted.
+	return adviseKeys(ctx, in.db, in.dialect, collation,
+		sqlkeys.Table{Name: "tjo_inbound_webhooks", Columns: []sqlkeys.Column{{Name: "provider", Size: 191}, {Name: "provider_event_id", Size: 191}}})
+}
+
+// keyType is the MySQL type of a key column, and its collation: exact, so
+// keys compare as on the other databases (#444). Both are "" elsewhere.
+func keyType(ctx context.Context, db *sql.DB, dialect jobs.Dialect) (typ, collation string, err error) {
+	if dialect != jobs.DialectMySQL {
+		return "", "", nil
+	}
+	if collation, err = sqlkeys.Collation(ctx, db); err != nil {
+		return "", "", fmt.Errorf("webhook: migrate: %w", err)
+	}
+	return sqlkeys.Type(collation, 191), collation, nil
+}
+
+// adviseKeys logs, on MySQL, the ALTER that converts key columns an older
+// version made.
+func adviseKeys(ctx context.Context, db *sql.DB, dialect jobs.Dialect, collation string, tables ...sqlkeys.Table) error {
+	if dialect != jobs.DialectMySQL {
+		return nil
+	}
+	return sqlkeys.Advise(ctx, db, "webhook", collation, tables...)
 }
 
 // ensureSchema makes every object exist, for Inbound and Outbound: it looks

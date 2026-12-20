@@ -22,6 +22,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/httpclient"
 	"github.com/jimmitjoo/tjo/internal/safehttp"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -444,6 +445,10 @@ func (o *Outbound) rebind(query string) string {
 // indexes when missing. Checks the catalogue first so Postgres rows-only roles
 // and concurrent startups succeed cleanly.
 func (o *Outbound) Migrate(ctx context.Context) error {
+	key, collation, err := keyType(ctx, o.db, o.dialect)
+	if err != nil {
+		return err
+	}
 	var endpointsDDL, deliveriesDDL string
 	switch o.dialect {
 	case jobs.DialectPostgres:
@@ -479,8 +484,8 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 		)`
 	case jobs.DialectMySQL:
 		endpointsDDL = `CREATE TABLE tjo_webhook_endpoints (
-			id                         VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-			subscriber_id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+			id                         ` + key + ` PRIMARY KEY,
+			subscriber_id              ` + key + ` NOT NULL,
 			url                        TEXT NOT NULL,
 			secret                     TEXT NOT NULL,
 			previous_secret            TEXT NULL,
@@ -494,9 +499,9 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 			updated_at                 DATETIME(6) NOT NULL
 		)`
 		deliveriesDDL = `CREATE TABLE tjo_webhook_deliveries (
-			id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-			endpoint_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-			subscriber_id   VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+			id              ` + key + ` PRIMARY KEY,
+			endpoint_id     ` + key + ` NOT NULL,
+			subscriber_id   ` + key + ` NOT NULL,
 			event_type      TEXT NOT NULL,
 			payload         LONGBLOB NOT NULL,
 			status          VARCHAR(32) NOT NULL,
@@ -561,7 +566,14 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 		},
 	}
 
-	return ensureSchema(ctx, o.db, o.dialect, objects)
+	if err := ensureSchema(ctx, o.db, o.dialect, objects); err != nil {
+		return err
+	}
+	// Tables made before #444 are said how to convert, never converted.
+	key191 := func(name string) sqlkeys.Column { return sqlkeys.Column{Name: name, Size: 191} }
+	return adviseKeys(ctx, o.db, o.dialect, collation,
+		sqlkeys.Table{Name: "tjo_webhook_endpoints", Columns: []sqlkeys.Column{key191("id"), key191("subscriber_id")}},
+		sqlkeys.Table{Name: "tjo_webhook_deliveries", Columns: []sqlkeys.Column{key191("id"), key191("endpoint_id"), key191("subscriber_id")}})
 }
 
 // CreateEndpoint registers a subscriber's outbound webhook endpoint.

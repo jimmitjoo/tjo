@@ -154,8 +154,10 @@ and report every finding in the first round, not only the blockers.
    reservation or mark something failed until the provider has confirmed
    absence, or a settle window has passed.
 4. **Four databases.** SQLite, PostgreSQL, MySQL 8.4 and MariaDB 11. No
-   `INSERT IGNORE`; keys that must be case sensitive use `utf8mb4_bin`; always
-   check `rows.Err()`; no `CREATE INDEX IF NOT EXISTS` (MySQL rejects it).
+   `INSERT IGNORE`; a MySQL key column is `internal/sqlkeys` (a NO PAD
+   binary collation: `utf8mb4_bin` ignores trailing spaces), never a
+   collation written by hand; always check `rows.Err()`; no
+   `CREATE INDEX IF NOT EXISTS` (MySQL rejects it).
 5. **Strict fakes.** A fake provider checks method, path, API version and
    amounts against the provider's documentation, and the tests make it lose
    answers, time out, answer 5xx and deliver webhooks twice and out of order.

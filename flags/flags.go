@@ -36,6 +36,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -160,10 +161,14 @@ func (s *Set) SetClock(now func() time.Time) {
 
 // Migrate creates tjo_flags if it is missing.
 func (s *Set) Migrate(ctx context.Context) error {
-	key := "VARCHAR(191)"
+	key, collation := "VARCHAR(191)", ""
 	if s.dialect == jobs.DialectMySQL {
-		// Binary, so names compare as on the other databases.
-		key = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+		// Exact, so names compare as on the other databases (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, s.db); err != nil {
+			return fmt.Errorf("flags: migrate: %w", err)
+		}
+		key = sqlkeys.Type(collation, 191)
 	}
 	ddl := `CREATE TABLE tjo_flags (
 		name ` + key + ` NOT NULL PRIMARY KEY,
@@ -180,6 +185,14 @@ func (s *Set) Migrate(ctx context.Context) error {
 			return fmt.Errorf("flags: migrate: %w", err)
 		}
 		return nil
+	}
+	if s.dialect == jobs.DialectMySQL {
+		if err := create(s.db); err != nil {
+			return err
+		}
+		// A table made before #444 is said how to convert, never converted.
+		return sqlkeys.Advise(ctx, s.db, "flags", collation,
+			sqlkeys.Table{Name: "tjo_flags", Columns: []sqlkeys.Column{{Name: "name", Size: 191}}})
 	}
 	if s.dialect != jobs.DialectPostgres {
 		return create(s.db)

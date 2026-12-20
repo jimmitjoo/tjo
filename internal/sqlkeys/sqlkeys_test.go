@@ -124,3 +124,49 @@ func TestOnTheServer(t *testing.T) {
 		}
 	})
 }
+
+// Advise says the ALTER for an old table, says nothing for a converted one or
+// one that is not there, and changes nothing itself.
+func TestAdvise(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		if e.Kind != testdb.KindMySQL {
+			return
+		}
+		db := e.Open(t)
+		ctx := context.Background()
+		c, err := Collation(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE adv (k VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, n VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tables := []Table{
+			{Name: "adv", Columns: []Column{{Name: "k", Size: 191}, {Name: "n", Size: 64, Null: true}}},
+			{Name: "missing_adv", Columns: []Column{{Name: "k", Size: 191}}},
+		}
+		var said []string
+		say := func(table, ddl string) { said = append(said, table+": "+ddl) }
+		if err := advise(ctx, db, c, say, tables...); err != nil {
+			t.Fatal(err)
+		}
+		want := "adv: " + Modify("adv", c, Column{Name: "k", Size: 191}, Column{Name: "n", Size: 64, Null: true})
+		if len(said) != 1 || said[0] != want {
+			t.Fatalf("said %q, want %q", said, want)
+		}
+		if bad, _ := Inexact(ctx, db, "adv", "k", "n"); len(bad) != 2 {
+			t.Errorf("Advise changed the table: %v", bad)
+		}
+		if _, err := db.Exec(Modify("adv", c, Column{Name: "k", Size: 191}, Column{Name: "n", Size: 64, Null: true})); err != nil {
+			t.Fatal(err)
+		}
+		said = nil
+		if err := advise(ctx, db, c, say, tables...); err != nil || len(said) != 0 {
+			t.Errorf("a converted table: said %q, %v", said, err)
+		}
+		// A column that is not there is an error, not silence.
+		if err := advise(ctx, db, c, say, Table{Name: "adv", Columns: []Column{{Name: "nope", Size: 1}}}); err == nil {
+			t.Error("a column that is not there: no error")
+		}
+	})
+}
