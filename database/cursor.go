@@ -22,6 +22,12 @@ import (
 // found before any query runs.
 var ErrInvalidCursor = errors.New("database: invalid cursor")
 
+// ErrCursorTooLong is returned by CursorPaginate when a row's sort values
+// make a cursor longer than the 8 KiB it decodes. It is an error on the page
+// that would issue the cursor, so an application can fall back to Paginate
+// there, rather than on the request that would bring it back.
+var ErrCursorTooLong = errors.New("database: the sort values make a cursor too long")
+
 // SortKey is one column of a cursor's order.
 type SortKey struct {
 	Column string
@@ -195,6 +201,16 @@ func (c *Cursors) encode(s cursorState) string {
 	return base64.RawURLEncoding.EncodeToString(append(payload, c.mac(payload)...))
 }
 
+// issue encodes s, or returns ErrCursorTooLong for a cursor decode would
+// refuse: the next request would fail.
+func (c *Cursors) issue(s cursorState) (string, error) {
+	cursor := c.encode(s)
+	if len(cursor) > maxCursorLen {
+		return "", fmt.Errorf("%w: %d bytes, and a cursor is at most %d: sort on shorter columns", ErrCursorTooLong, len(cursor), maxCursorLen)
+	}
+	return cursor, nil
+}
+
 func (c *Cursors) decode(cursor, fingerprint string, n int) (cursorState, error) {
 	if len(cursor) > maxCursorLen {
 		return cursorState{}, ErrInvalidCursor
@@ -324,12 +340,7 @@ func CursorPaginate[T any](ctx context.Context, c *Cursors, qb *QueryBuilder, cu
 				return "", err
 			}
 		}
-		cursor := c.encode(cursorState{fingerprint: fp, prev: prev, values: vs})
-		// decode refuses a longer one, so the next request would fail.
-		if len(cursor) > maxCursorLen {
-			return "", fmt.Errorf("database: the sort values make a cursor of %d bytes, and one may be at most %d: sort on shorter columns", len(cursor), maxCursorLen)
-		}
-		return cursor, nil
+		return c.issue(cursorState{fingerprint: fp, prev: prev, values: vs})
 	}
 	// Forward, there is a next page when the extra row came, and a previous
 	// one when this page came from a cursor. Back, the other way round.

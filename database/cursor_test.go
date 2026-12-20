@@ -495,10 +495,12 @@ func TestCursorKeepsASortValueThatIsNotUTF8(t *testing.T) {
 	}
 
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		// A PostgreSQL text value is always valid UTF-8, so the key there is
+		// bytea, which docs/query-builder.md says a cursor does not support.
 		column := "TEXT"
 		switch e.Kind {
 		case testdb.KindPostgres:
-			t.Skip("a PostgreSQL text value is always valid UTF-8")
+			column = "BYTEA"
 		case testdb.KindMySQL:
 			column = "VARBINARY(16)"
 		}
@@ -509,16 +511,30 @@ func TestCursorKeepsASortValueThatIsNotUTF8(t *testing.T) {
 		// Rows 2 and 3 sort after "\xef\xbf\xbd", the U+FFFD that a lossy
 		// cursor would turn the key of row 1 into.
 		for id, k := range map[int64]string{1: "\xff\x01", 2: "\xf0", 3: "\xef\xc0", 4: "\x7f"} {
-			if _, err := db.Exec(d.rebind(`INSERT INTO cursor_keys (id, k) VALUES (?, ?)`), id, k); err != nil {
+			var v any = k
+			if e.Kind == testdb.KindPostgres {
+				v = []byte(k)
+			}
+			if _, err := db.Exec(d.rebind(`INSERT INTO cursor_keys (id, k) VALUES (?, ?)`), id, v); err != nil {
 				t.Fatal(err)
 			}
 		}
 		qb := func() *QueryBuilder { return newQueryBuilderWithDB(db, db).WithDialect(d) }
 		ids, err := walkKeys(t, qb, 1)
-		if err != nil {
-			t.Fatal(err)
+		want := []int64{4, 3, 2, 1}
+		if !slices.Equal(ids, want[:min(len(ids), len(want))]) {
+			t.Fatalf("the walk gave rows %v, want %v or the start of it", ids, want)
 		}
-		if want := []int64{4, 3, 2, 1}; !slices.Equal(ids, want) {
+		switch {
+		case e.Kind == testdb.KindPostgres:
+			// Not supported, but never a wrong page: the value is bound as
+			// text, which PostgreSQL refuses.
+			if err == nil {
+				t.Errorf("a bytea key walked as %v with no error: say so in docs/query-builder.md", ids)
+			}
+		case err != nil:
+			t.Fatal(err)
+		case len(ids) != len(want):
 			t.Errorf("the walk gave rows %v, want %v", ids, want)
 		}
 	})
@@ -542,8 +558,61 @@ func TestCursorTooLongIsAnErrorWhereItIsIssued(t *testing.T) {
 		if err == nil {
 			t.Fatalf("the walk gave rows %v with no error, from cursors of 7000-byte values", ids)
 		}
-		if errors.Is(err, ErrInvalidCursor) || len(ids) != 0 {
+		if !errors.Is(err, ErrCursorTooLong) || len(ids) != 0 {
 			t.Errorf("got rows %v, then %v; want the first page to fail", ids, err)
 		}
 	})
+}
+
+// A cursor of exactly maxCursorLen bytes is issued, since decode takes it,
+// and one byte more is ErrCursorTooLong (#623).
+func TestCursorOfExactlyTheLimitIsIssued(t *testing.T) {
+	at := func(n int) cursorState {
+		return cursorState{fingerprint: "f", values: []any{strings.Repeat("a", n), int64(1)}}
+	}
+	n := 0
+	for len(testCursors.encode(at(n+1))) <= maxCursorLen {
+		n++
+	}
+	if got := len(testCursors.encode(at(n))); got != maxCursorLen {
+		t.Fatalf("no value makes a cursor of exactly %d bytes (closest %d)", maxCursorLen, got)
+	}
+	cursor, err := testCursors.issue(at(n))
+	if err != nil {
+		t.Fatalf("a cursor of %d bytes: %v", len(cursor), err)
+	}
+	if _, err := testCursors.decode(cursor, "f", 2); err != nil {
+		t.Fatalf("an issued cursor of %d bytes does not decode: %v", len(cursor), err)
+	}
+	if _, err := testCursors.issue(at(n + 1)); !errors.Is(err, ErrCursorTooLong) {
+		t.Fatalf("a cursor of %d bytes: %v, want ErrCursorTooLong", len(testCursors.encode(at(n+1))), err)
+	}
+}
+
+// A cursor issued in this format decodes to the same position in every
+// later release: a change to the format must keep this one (#623). It holds
+// one value of each tag, "x" being a string that is not valid UTF-8.
+func TestCursorFormatIsStable(t *testing.T) {
+	const issued = "eyJmIjoiZWExMzc4NjdjMWI4NjdmMyIsInAiOnRydWUsInYiOltbImkiLCItNyJdLFsidSIsIjciXSxbImYiLCIxLjUiXSxbInMiLCJhZGEiXSxbImIiLCJ0cnVlIl0sWyJ0IiwiMjAyNi0xMi0yMFQxMjowMDowMC4xMjM0NTY3ODlaIl0sWyJ4IiwiWWY5aSJdXX1k7DTyR8q3ms8ro3nLFeZ5"
+	want := []any{int64(-7), uint64(7), 1.5, "ada", true, time.Date(2026, 12, 20, 12, 0, 0, 123456789, time.UTC), "a\xffb"}
+	fp := cursorFingerprint("posts", []SortKey{{Column: "a"}})
+	got, err := testCursors.decode(issued, fp, len(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.prev || len(got.values) != len(want) {
+		t.Fatalf("decoded as %+v", got)
+	}
+	for i := range want {
+		if w, ok := want[i].(time.Time); ok {
+			if g, _ := got.values[i].(time.Time); !g.Equal(w) {
+				t.Errorf("value %d = %v, want %v", i, got.values[i], w)
+			}
+		} else if got.values[i] != want[i] {
+			t.Errorf("value %d = %#v, want %#v", i, got.values[i], want[i])
+		}
+	}
+	if again := testCursors.encode(got); again != issued {
+		t.Errorf("encoding it again gives\n%s\nwant\n%s", again, issued)
+	}
 }
