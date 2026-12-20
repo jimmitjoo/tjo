@@ -13,6 +13,7 @@ import (
 	"${APP_NAME}/middleware"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jimmitjoo/tjo/api"
 	"github.com/jimmitjoo/tjo/auth"
 )
 
@@ -153,23 +154,23 @@ func isMissingUsersTable(err error) bool {
 // refused so password-only API login cannot bypass either check.
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	if len(h.JWTSecret) < middleware.MinJWTSecretLength {
-		respondWithError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+		respondWithError(w, r, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
 		return
 	}
 	if h.Accounts == nil {
-		respondWithError(w, http.StatusServiceUnavailable, "API authentication is not configured: run tjo make auth to create the users table")
+		respondWithError(w, r, http.StatusServiceUnavailable, "API authentication is not configured: run tjo make auth to create the users table")
 		return
 	}
 
 	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid request body")
+		respondWithError(w, r, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	email := strings.TrimSpace(req.Email)
 	if email == "" || req.Password == "" {
-		respondWithError(w, http.StatusUnauthorized, "Invalid credentials")
+		respondWithError(w, r, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 
@@ -177,33 +178,33 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAccountsUnavailable):
-			respondWithError(w, http.StatusServiceUnavailable, "API authentication requires the users table: run tjo make auth and migrate your database")
+			respondWithError(w, r, http.StatusServiceUnavailable, "API authentication requires the users table: run tjo make auth and migrate your database")
 		case errors.Is(err, auth.ErrNotActivated):
-			respondWithError(w, http.StatusUnauthorized, "Account is not activated")
+			respondWithError(w, r, http.StatusUnauthorized, "Account is not activated")
 		case errors.Is(err, auth.ErrBadCredentials):
-			respondWithError(w, http.StatusUnauthorized, "Invalid credentials")
+			respondWithError(w, r, http.StatusUnauthorized, "Invalid credentials")
 		default:
-			respondWithError(w, http.StatusInternalServerError, "Authentication failed")
+			respondWithError(w, r, http.StatusInternalServerError, "Authentication failed")
 		}
 		return
 	}
 
 	// Password-only token issuance must not bypass 2FA.
 	if tfa, ok := acc.(interface{ TOTPEnabled() bool }); ok && tfa.TOTPEnabled() {
-		respondWithError(w, http.StatusUnauthorized, "Two-factor authentication is enabled on this account")
+		respondWithError(w, r, http.StatusUnauthorized, "Two-factor authentication is enabled on this account")
 		return
 	}
 
 	userID, err := accountID(acc)
 	if err != nil || userID <= 0 {
-		respondWithError(w, http.StatusInternalServerError, "Authentication failed")
+		respondWithError(w, r, http.StatusInternalServerError, "Authentication failed")
 		return
 	}
 	if withEmail, ok := acc.(interface{ Email() string }); ok && withEmail.Email() != "" {
 		email = withEmail.Email()
 	}
 
-	h.issueToken(w, userID, email, acc.AuthID())
+	h.issueToken(w, r, userID, email, acc.AuthID())
 }
 
 // Refresh issues a fresh JWT for an already-authenticated caller after
@@ -211,13 +212,13 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 // account store supports ID lookups.
 func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	if len(h.JWTSecret) < middleware.MinJWTSecretLength {
-		respondWithError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+		respondWithError(w, r, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
 		return
 	}
 
 	claims, ok := middleware.ClaimsFromContext(r.Context())
 	if !ok || claims.UserID <= 0 {
-		respondWithError(w, http.StatusUnauthorized, "Invalid token")
+		respondWithError(w, r, http.StatusUnauthorized, "Invalid token")
 		return
 	}
 
@@ -232,14 +233,14 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		acc, err := rs.ByID(r.Context(), userID)
 		if err != nil {
 			if errors.Is(err, ErrAccountsUnavailable) {
-				respondWithError(w, http.StatusServiceUnavailable, "API authentication requires the users table: run tjo make auth and migrate your database")
+				respondWithError(w, r, http.StatusServiceUnavailable, "API authentication requires the users table: run tjo make auth and migrate your database")
 				return
 			}
-			respondWithError(w, http.StatusInternalServerError, "Authentication failed")
+			respondWithError(w, r, http.StatusInternalServerError, "Authentication failed")
 			return
 		}
 		if acc == nil || !acc.Activated() || acc.TOTPEnabled() {
-			respondWithError(w, http.StatusUnauthorized, "Invalid token")
+			respondWithError(w, r, http.StatusUnauthorized, "Invalid token")
 			return
 		}
 		if acc.Email() != "" {
@@ -248,10 +249,10 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		subject = acc.AuthID()
 	}
 
-	h.issueToken(w, userID, email, subject)
+	h.issueToken(w, r, userID, email, subject)
 }
 
-func (h *AuthHandler) issueToken(w http.ResponseWriter, userID int, email, subject string) {
+func (h *AuthHandler) issueToken(w http.ResponseWriter, r *http.Request, userID int, email, subject string) {
 	now := time.Now()
 	expirationTime := now.Add(24 * time.Hour)
 	claims := &middleware.Claims{
@@ -267,7 +268,7 @@ func (h *AuthHandler) issueToken(w http.ResponseWriter, userID int, email, subje
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	tokenString, err := token.SignedString([]byte(h.JWTSecret))
 	if err != nil {
-		respondWithError(w, http.StatusInternalServerError, "Could not generate token")
+		respondWithError(w, r, http.StatusInternalServerError, "Could not generate token")
 		return
 	}
 
@@ -284,8 +285,21 @@ func accountID(acc auth.Account) (int, error) {
 	return strconv.Atoi(acc.AuthID())
 }
 
-func respondWithError(w http.ResponseWriter, code int, message string) {
-	respondWithJSON(w, code, map[string]string{"error": message})
+func respondWithError(w http.ResponseWriter, r *http.Request, code int, message string) {
+	_ = api.ErrorFor(w, r, code, problemCode(code), message, nil)
+}
+
+func problemCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "BAD_REQUEST"
+	case http.StatusUnauthorized:
+		return "UNAUTHORIZED"
+	case http.StatusServiceUnavailable:
+		return "SERVICE_UNAVAILABLE"
+	default:
+		return "INTERNAL_ERROR"
+	}
 }
 
 func respondWithJSON(w http.ResponseWriter, code int, payload any) {

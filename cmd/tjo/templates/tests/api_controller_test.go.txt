@@ -91,6 +91,10 @@ func Test$CONTROLLERNAME$ControllerErrorsMatchTheirDescriptions(t *testing.T) {
 				t.Fatalf("answered %d, want %d\n\nbody: %s", rec.Code, c.want, rec.Body.String())
 			}
 
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+				t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+			}
+
 			if err := api.CheckResponse(c.op, rec.Code, rec.Body.Bytes()); err != nil {
 				t.Fatalf("%v\n\nbody: %s", err, rec.Body.String())
 			}

@@ -2,12 +2,12 @@ package middleware
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jimmitjoo/tjo/api"
 )
 
 // MinJWTSecretLength is the minimum byte length required for HMAC-SHA256 JWT
@@ -42,7 +42,7 @@ func RequireJWTSecret(jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if len(jwtSecret) < MinJWTSecretLength {
-				writeJSONError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+				writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "API is not configured: set JWT_SECRET to at least 32 bytes")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -56,19 +56,19 @@ func JWTAuth(jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if len(jwtSecret) < MinJWTSecretLength {
-				writeJSONError(w, http.StatusServiceUnavailable, "API is not configured: set JWT_SECRET to at least 32 bytes")
+				writeProblem(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "API is not configured: set JWT_SECRET to at least 32 bytes")
 				return
 			}
 
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
-				writeJSONError(w, http.StatusUnauthorized, "Missing authorization header")
+				writeProblem(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Missing authorization header")
 				return
 			}
 
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) != 2 || parts[0] != "Bearer" || strings.TrimSpace(parts[1]) == "" {
-				writeJSONError(w, http.StatusUnauthorized, "Invalid authorization header format")
+				writeProblem(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid authorization header format")
 				return
 			}
 
@@ -89,7 +89,7 @@ func JWTAuth(jwtSecret string) func(http.Handler) http.Handler {
 			)
 
 			if err != nil || token == nil || !token.Valid || claims.UserID <= 0 {
-				writeJSONError(w, http.StatusUnauthorized, "Invalid or expired token")
+				writeProblem(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid or expired token")
 				return
 			}
 
@@ -173,9 +173,6 @@ func ensureVaryOrigin(h http.Header) {
 	h.Add("Vary", "Origin")
 }
 
-func writeJSONError(w http.ResponseWriter, code int, message string) {
-	body, _ := json.Marshal(map[string]string{"error": message})
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_, _ = w.Write(body)
+func writeProblem(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	_ = api.ErrorFor(w, r, status, code, message, nil)
 }

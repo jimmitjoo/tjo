@@ -2,7 +2,6 @@
 
 export interface EnvelopeOfTSOrder {
   data?: TSOrder;
-  error?: ErrorInfo;
   meta?: Meta;
   success: boolean;
   timestamp: number;
@@ -10,20 +9,6 @@ export interface EnvelopeOfTSOrder {
 
 export interface EnvelopeOfTSOrderList {
   data?: TSOrder[];
-  error?: ErrorInfo;
-  meta?: Meta;
-  success: boolean;
-  timestamp: number;
-}
-
-export interface ErrorInfo {
-  code: string;
-  details?: { [key: string]: unknown };
-  message: string;
-}
-
-export interface ErrorResponse {
-  error?: ErrorInfo;
   meta?: Meta;
   success: boolean;
   timestamp: number;
@@ -36,6 +21,18 @@ export interface Meta {
   total?: number;
   total_pages?: number;
   version?: string;
+}
+
+export interface ProblemDetails {
+  code?: string;
+  detail?: string;
+  details?: { [key: string]: unknown };
+  errors?: ValidationError[];
+  instance?: string;
+  request_id?: string;
+  status: number;
+  title: string;
+  type: string;
 }
 
 export interface TSAddress {
@@ -74,8 +71,14 @@ export interface TSOrderLine {
   sku: string;
 }
 
-/** Standard error envelope returned by api.Problem and api.Error. */
-export type Problem = ErrorResponse;
+export interface ValidationError {
+  field: string;
+  message: string;
+  value?: string;
+}
+
+/** RFC 9457 Problem Details error object returned by api.Problem and api.Error. */
+export type Problem = ProblemDetails;
 
 export interface Paths {
   /** List orders */

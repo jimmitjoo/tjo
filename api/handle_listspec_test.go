@@ -73,12 +73,15 @@ func TestHandleMapsListSpecErrorTo400ThroughRouter(t *testing.T) {
 				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tc.wantCode, rec.Body.String())
 			}
 			if tc.wantCode == http.StatusBadRequest {
-				var body api.Response
+				if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
+					t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+				}
+				var body api.ProblemDetails
 				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 					t.Fatalf("unmarshal 400 body: %v", err)
 				}
-				if body.Error == nil || body.Error.Code != "INVALID_LIST_PARAM" {
-					t.Fatalf("error = %+v, want INVALID_LIST_PARAM", body.Error)
+				if body.Code != "INVALID_LIST_PARAM" || body.Status != http.StatusBadRequest {
+					t.Fatalf("problem = %+v, want INVALID_LIST_PARAM", body)
 				}
 			}
 		})

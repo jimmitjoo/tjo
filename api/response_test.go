@@ -173,25 +173,25 @@ func TestError(t *testing.T) {
 				t.Errorf("Error() status = %v, want %v", w.Code, tt.status)
 			}
 
-			var got Response
+			if ct := w.Header().Get("Content-Type"); ct != problemJSONContentType {
+				t.Errorf("Error() Content-Type = %q, want %q", ct, problemJSONContentType)
+			}
+
+			var got ProblemDetails
 			if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
 				t.Fatalf("Failed to decode response: %v", err)
 			}
 
-			if got.Success {
-				t.Errorf("Error() Success = true, want false")
+			if got.Type != defaultProblemType || got.Title != http.StatusText(tt.status) || got.Status != tt.status {
+				t.Errorf("Error() RFC 9457 fields = %+v, want type=%q title=%q status=%d", got, defaultProblemType, http.StatusText(tt.status), tt.status)
 			}
 
-			if got.Error == nil {
-				t.Fatal("Error() Error = nil, want error info")
+			if got.Code != tt.code {
+				t.Errorf("Error() Code = %v, want %v", got.Code, tt.code)
 			}
 
-			if got.Error.Code != tt.code {
-				t.Errorf("Error() Error.Code = %v, want %v", got.Error.Code, tt.code)
-			}
-
-			if got.Error.Message != tt.message {
-				t.Errorf("Error() Error.Message = %v, want %v", got.Error.Message, tt.message)
+			if got.Detail != tt.message {
+				t.Errorf("Error() Detail = %v, want %v", got.Detail, tt.message)
 			}
 		})
 	}
@@ -213,27 +213,24 @@ func TestValidationErrors(t *testing.T) {
 		t.Errorf("ValidationErrors() status = %v, want %v", w.Code, http.StatusBadRequest)
 	}
 
-	var got Response
+	if ct := w.Header().Get("Content-Type"); ct != problemJSONContentType {
+		t.Errorf("ValidationErrors() Content-Type = %q, want %q", ct, problemJSONContentType)
+	}
+
+	var got ProblemDetails
 	if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
 
-	if got.Error.Code != "VALIDATION_ERROR" {
-		t.Errorf("ValidationErrors() Error.Code = %v, want VALIDATION_ERROR", got.Error.Code)
+	if got.Code != "VALIDATION_ERROR" {
+		t.Errorf("ValidationErrors() Code = %v, want VALIDATION_ERROR", got.Code)
 	}
 
-	if got.Error.Details == nil {
-		t.Fatal("ValidationErrors() Error.Details = nil, want validation errors")
+	if len(got.Errors) != 2 {
+		t.Fatalf("ValidationErrors() Errors count = %v, want 2", len(got.Errors))
 	}
-
-	validationErrors, ok := got.Error.Details["validation_errors"]
-	if !ok {
-		t.Fatal("ValidationErrors() missing validation_errors in details")
-	}
-
-	errList, ok := validationErrors.([]interface{})
-	if !ok || len(errList) != 2 {
-		t.Errorf("ValidationErrors() validation_errors count = %v, want 2", len(errList))
+	if got.Errors[0].Field != "email" || got.Errors[1].Field != "age" {
+		t.Errorf("ValidationErrors() Errors = %+v", got.Errors)
 	}
 }
 
@@ -246,10 +243,10 @@ func TestHelperFunctions(t *testing.T) {
 			t.Errorf("NotFound() status = %v, want %v", w.Code, http.StatusNotFound)
 		}
 
-		var got Response
+		var got ProblemDetails
 		json.NewDecoder(w.Body).Decode(&got)
-		if got.Error.Code != "NOT_FOUND" {
-			t.Errorf("NotFound() Error.Code = %v, want NOT_FOUND", got.Error.Code)
+		if got.Code != "NOT_FOUND" || got.Status != http.StatusNotFound {
+			t.Errorf("NotFound() problem = %+v, want NOT_FOUND", got)
 		}
 	})
 
@@ -261,10 +258,10 @@ func TestHelperFunctions(t *testing.T) {
 			t.Errorf("Unauthorized() status = %v, want %v", w.Code, http.StatusUnauthorized)
 		}
 
-		var got Response
+		var got ProblemDetails
 		json.NewDecoder(w.Body).Decode(&got)
-		if got.Error.Message != "Unauthorized" {
-			t.Errorf("Unauthorized() default message = %v, want Unauthorized", got.Error.Message)
+		if got.Detail != "Unauthorized" {
+			t.Errorf("Unauthorized() default detail = %v, want Unauthorized", got.Detail)
 		}
 	})
 
@@ -285,10 +282,10 @@ func TestHelperFunctions(t *testing.T) {
 			t.Errorf("InternalServerError() status = %v, want %v", w.Code, http.StatusInternalServerError)
 		}
 
-		var got Response
+		var got ProblemDetails
 		json.NewDecoder(w.Body).Decode(&got)
-		if got.Error.Message != "Internal server error" {
-			t.Errorf("InternalServerError() default message = %v", got.Error.Message)
+		if got.Detail != "Internal server error" {
+			t.Errorf("InternalServerError() default detail = %v, want Internal server error", got.Detail)
 		}
 	})
 
@@ -358,36 +355,42 @@ func TestWithPagination(t *testing.T) {
 }
 
 // An error with details could not be written as XML: encoding/xml cannot
-// marshal the map in ErrorInfo.Details, so XML returned an error and the
+// marshal the map in ProblemDetails.Details, so XML returned an error and the
 // client got a status line and a cut-off body (staticcheck SA1026, #333).
 func TestXMLErrorWithDetails(t *testing.T) {
-	withError := func(r *Response) {
-		r.Error = &ErrorInfo{
-			Code:    "VALIDATION_ERROR",
-			Message: "Validation failed",
-			Details: map[string]interface{}{
-				"validation_errors": []ValidationError{{Field: "email", Message: "is required"}},
-				"attempt":           2,
-			},
-		}
-	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept", "application/problem+xml")
 	w := httptest.NewRecorder()
-	if err := XML(w, http.StatusBadRequest, nil, withError); err != nil {
-		t.Fatalf("XML() error = %v", err)
+	err := WriteProblemFor(w, req, ProblemDetails{
+		Status: http.StatusBadRequest,
+		Code:   "VALIDATION_ERROR",
+		Detail: "Validation failed",
+		Errors: []ValidationError{{Field: "email", Message: "is required"}},
+		Details: map[string]any{
+			"zebra":   "last",
+			"attempt": 2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteProblemFor() error = %v", err)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != problemXMLContentType {
+		t.Fatalf("Content-Type = %q, want %q", ct, problemXMLContentType)
 	}
 	body := w.Body.String()
 	for _, want := range []string{
+		`xmlns="urn:ietf:rfc:7807"`,
 		"<code>VALIDATION_ERROR</code>",
 		`<detail name="attempt">2</detail>`,
-		`<detail name="validation_errors">`,
-		"email",
-		"is required",
+		`<detail name="zebra">last</detail>`,
+		"<field>email</field>",
+		"<message>is required</message>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("XML body lacks %q:\n%s", want, body)
 		}
 	}
-	if strings.Index(body, `name="attempt"`) > strings.Index(body, `name="validation_errors"`) {
+	if strings.Index(body, `name="attempt"`) > strings.Index(body, `name="zebra"`) {
 		t.Errorf("details are not in key order:\n%s", body)
 	}
 }
@@ -422,7 +425,9 @@ func TestErrorForAcceptNegotiationThroughRouter(t *testing.T) {
 		{name: "no accept header defaults to JSON", accept: nil, wantXML: false},
 		{name: "wildcard defaults to JSON", accept: []string{"*/*"}, wantXML: false},
 		{name: "application/json", accept: []string{"application/json"}, wantXML: false},
+		{name: "application/problem+json", accept: []string{"application/problem+json"}, wantXML: false},
 		{name: "application/xml", accept: []string{"application/xml"}, wantXML: true},
+		{name: "application/problem+xml", accept: []string{"application/problem+xml"}, wantXML: true},
 		{name: "application/xml with charset param", accept: []string{"application/xml; charset=utf-8"}, wantXML: true},
 		{name: "text/xml and application/xml", accept: []string{"text/xml, application/xml"}, wantXML: true},
 		{name: "text/xml only", accept: []string{"text/xml"}, wantXML: true},
@@ -454,32 +459,35 @@ func TestErrorForAcceptNegotiationThroughRouter(t *testing.T) {
 			}
 
 			if tc.wantXML {
-				if ct := rec.Header().Get("Content-Type"); ct != "application/xml" {
-					t.Fatalf("Content-Type = %q, want application/xml", ct)
+				if ct := rec.Header().Get("Content-Type"); ct != problemXMLContentType {
+					t.Fatalf("Content-Type = %q, want %q", ct, problemXMLContentType)
 				}
 				body := rec.Body.String()
-				for _, want := range []string{"<error>", "<code>INVALID_ID</code>", "<message>The id must be a number.</message>", `<detail name="field">id</detail>`} {
+				for _, want := range []string{`xmlns="urn:ietf:rfc:7807"`, "<code>INVALID_ID</code>", "<detail>The id must be a number.</detail>", `<detail name="field">id</detail>`} {
 					if !strings.Contains(body, want) {
 						t.Errorf("XML body missing %q:\n%s", want, body)
 					}
 				}
 				var decoded struct {
-					XMLName xml.Name `xml:"Response"`
-					Success bool     `xml:"success"`
+					XMLName xml.Name `xml:"urn:ietf:rfc:7807 problem"`
+					Status  int      `xml:"status"`
 				}
 				if err := xml.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
 					t.Fatalf("XML response did not parse: %v\n%s", err, body)
 				}
-			} else {
-				if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
-					t.Fatalf("Content-Type = %q, want application/json", ct)
+				if decoded.Status != http.StatusBadRequest {
+					t.Errorf("XML status = %d, want 400", decoded.Status)
 				}
-				var got Response
+			} else {
+				if ct := rec.Header().Get("Content-Type"); ct != problemJSONContentType {
+					t.Fatalf("Content-Type = %q, want %q", ct, problemJSONContentType)
+				}
+				var got ProblemDetails
 				if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 					t.Fatalf("JSON response did not parse: %v\n%s", err, rec.Body.String())
 				}
-				if got.Error == nil || got.Error.Code != "INVALID_ID" {
-					t.Fatalf("JSON error = %+v, want INVALID_ID", got.Error)
+				if got.Code != "INVALID_ID" || got.Status != http.StatusBadRequest {
+					t.Fatalf("JSON problem = %+v, want INVALID_ID", got)
 				}
 			}
 		})
@@ -494,11 +502,11 @@ func TestErrorForAcceptNegotiationThroughRouter(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d, want 400", rec.Code)
 		}
-		if ct := rec.Header().Get("Content-Type"); ct != "application/xml" {
-			t.Fatalf("Content-Type = %q, want application/xml", ct)
+		if ct := rec.Header().Get("Content-Type"); ct != problemXMLContentType {
+			t.Fatalf("Content-Type = %q, want %q", ct, problemXMLContentType)
 		}
 		body := rec.Body.String()
-		for _, want := range []string{"<error>", "<code>VALIDATION_ERROR</code>", `<detail name="validation_errors">`, "<field>name</field>"} {
+		for _, want := range []string{`xmlns="urn:ietf:rfc:7807"`, "<code>VALIDATION_ERROR</code>", "<errors>", "<field>name</field>"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("ValidationErrorsFor XML body missing %q:\n%s", want, body)
 			}
@@ -513,8 +521,8 @@ func TestErrorIgnoresResponseAcceptHeader(t *testing.T) {
 	if err := Error(w, http.StatusBadRequest, "BAD", "bad", nil); err != nil {
 		t.Fatalf("Error: %v", err)
 	}
-	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
-		t.Fatalf("Content-Type = %q, want application/json", ct)
+	if ct := w.Header().Get("Content-Type"); ct != problemJSONContentType {
+		t.Fatalf("Content-Type = %q, want %q", ct, problemJSONContentType)
 	}
 }
 
@@ -534,8 +542,8 @@ func TestAPIMiddlewareNegotiatesXMLErrors(t *testing.T) {
 		req.Header.Set("Accept", "application/xml")
 		rec := httptest.NewRecorder()
 		a.Router.ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/xml" {
-			t.Fatalf("got (%d, %q), want (404, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != problemXMLContentType {
+			t.Fatalf("got (%d, %q), want (404, %s)", rec.Code, rec.Header().Get("Content-Type"), problemXMLContentType)
 		}
 	})
 
@@ -544,8 +552,8 @@ func TestAPIMiddlewareNegotiatesXMLErrors(t *testing.T) {
 		req.Header.Set("Accept", "application/xml")
 		rec := httptest.NewRecorder()
 		a.Router.ServeHTTP(rec, req)
-		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Content-Type") != "application/xml" {
-			t.Fatalf("got (%d, %q), want (405, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Content-Type") != problemXMLContentType {
+			t.Fatalf("got (%d, %q), want (405, %s)", rec.Code, rec.Header().Get("Content-Type"), problemXMLContentType)
 		}
 	})
 
@@ -555,8 +563,8 @@ func TestAPIMiddlewareNegotiatesXMLErrors(t *testing.T) {
 		req.Header.Set("Accept", "text/xml, application/xml")
 		rec := httptest.NewRecorder()
 		a.Router.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnsupportedMediaType || rec.Header().Get("Content-Type") != "application/xml" {
-			t.Fatalf("got (%d, %q), want (415, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		if rec.Code != http.StatusUnsupportedMediaType || rec.Header().Get("Content-Type") != problemXMLContentType {
+			t.Fatalf("got (%d, %q), want (415, %s)", rec.Code, rec.Header().Get("Content-Type"), problemXMLContentType)
 		}
 	})
 
@@ -566,8 +574,8 @@ func TestAPIMiddlewareNegotiatesXMLErrors(t *testing.T) {
 		req.Header.Set("Accept", "application/xml")
 		rec := httptest.NewRecorder()
 		a.Router.ServeHTTP(rec, req)
-		if rec.Code != http.StatusInternalServerError || rec.Header().Get("Content-Type") != "application/xml" {
-			t.Fatalf("got (%d, %q), want (500, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		if rec.Code != http.StatusInternalServerError || rec.Header().Get("Content-Type") != problemXMLContentType {
+			t.Fatalf("got (%d, %q), want (500, %s)", rec.Code, rec.Header().Get("Content-Type"), problemXMLContentType)
 		}
 	})
 }

@@ -114,19 +114,16 @@ func TestAnAPIRequestThatFailsValidationIs422WithTheField(t *testing.T) {
 		t.Fatalf("status = %d, want 422: %s", res.Code, res.Body.String())
 	}
 
-	var body struct {
-		Error struct {
-			Code    string `json:"code"`
-			Details struct {
-				ValidationErrors []api.ValidationError `json:"validation_errors"`
-			} `json:"details"`
-		} `json:"error"`
+	if ct := res.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+		t.Fatalf("Content-Type = %q, want application/problem+json", ct)
 	}
-	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+
+	var problem api.ProblemDetails
+	if err := json.Unmarshal(res.Body.Bytes(), &problem); err != nil {
 		t.Fatal(err)
 	}
-	errs := body.Error.Details.ValidationErrors
-	if body.Error.Code != "VALIDATION_ERROR" || len(errs) != 1 || errs[0].Field != "email" {
+	if problem.Status != http.StatusUnprocessableEntity || problem.Code != "VALIDATION_ERROR" ||
+		len(problem.Errors) != 1 || problem.Errors[0].Field != "email" {
 		t.Fatalf("body = %s", res.Body.String())
 	}
 }

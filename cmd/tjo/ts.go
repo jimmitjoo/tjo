@@ -142,9 +142,9 @@ func generateTypeScript(doc *api.Document, source string) (string, error) {
 	if _, clash := doc.Components.Schemas["Paths"]; clash {
 		return "", errors.New(`make ts: component schema "Paths" conflicts with the generated Paths operation map; rename the schema or Go type`)
 	}
-	_, hasErrResp := doc.Components.Schemas["ErrorResponse"]
-	if _, clash := doc.Components.Schemas["Problem"]; clash && hasErrResp {
-		return "", errors.New(`make ts: component schema "Problem" conflicts with the generated Problem alias for ErrorResponse; rename the schema or Go type`)
+	_, hasProblemDetails := doc.Components.Schemas["ProblemDetails"]
+	if _, clash := doc.Components.Schemas["Problem"]; clash && hasProblemDetails {
+		return "", errors.New(`make ts: component schema "Problem" conflicts with the generated Problem alias for ProblemDetails; rename the schema or Go type`)
 	}
 
 	var b strings.Builder
@@ -170,11 +170,11 @@ func generateTypeScript(doc *api.Document, source string) (string, error) {
 		}
 	}
 
-	// 2. api.Problem error response alias when the document defines tjo's ErrorResponse.
-	if hasErrResp {
+	// 2. RFC 9457 Problem Details alias when the document defines tjo's ProblemDetails.
+	if hasProblemDetails {
 		b.WriteByte('\n')
-		b.WriteString("/** Standard error envelope returned by api.Problem and api.Error. */\n")
-		b.WriteString("export type Problem = ErrorResponse;\n")
+		b.WriteString("/** RFC 9457 Problem Details error object returned by api.Problem and api.Error. */\n")
+		b.WriteString("export type Problem = ProblemDetails;\n")
 	}
 
 	// 3. Paths map: "METHOD /path" -> { params, query, body, response }.

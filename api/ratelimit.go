@@ -306,7 +306,7 @@ func RateLimitMiddleware(limiter RateLimiter, keyFunc func(*http.Request) string
 			if err != nil {
 				if !allowed {
 					w.Header().Set("Retry-After", "1")
-					Error(w, http.StatusServiceUnavailable, "RATE_LIMIT_UNAVAILABLE",
+					ErrorFor(w, r, http.StatusServiceUnavailable, "RATE_LIMIT_UNAVAILABLE",
 						"Rate limiting is unavailable. Please try again shortly.", nil)
 					return
 				}
@@ -331,7 +331,7 @@ func RateLimitMiddleware(limiter RateLimiter, keyFunc func(*http.Request) string
 					// security.DefaultSecurityLogger.LogRateLimitExceeded(r, info.Limit, time.Duration(info.RetryAfter) * time.Second)
 				}
 
-				Error(w, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED",
+				ErrorFor(w, r, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED",
 					"Rate limit exceeded. Please try again later.",
 					map[string]interface{}{
 						"limit":       info.Limit,

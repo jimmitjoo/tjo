@@ -75,35 +75,19 @@ type Op struct {
 	Params []Parameter
 
 	// Errors are the other status codes this operation returns. They are
-	// described with the error envelope this package writes.
+	// described as RFC 9457 ProblemDetails (application/problem+json).
 	Errors []int
 
 	Deprecated bool
 }
 
-// Envelope is what JSON writes: the standard response with a typed payload.
-//
-// It exists so an operation can declare the body that is really on the wire
-// without restating five fields. The JSON is identical to Response's; only the
-// data field is typed.
+// Envelope is what JSON writes: the standard success response with a typed
+// payload. The JSON is identical to Response's; only the data field is typed.
 type Envelope[T any] struct {
-	Success   bool       `json:"success"`
-	Data      T          `json:"data,omitempty"`
-	Error     *ErrorInfo `json:"error,omitempty"`
-	Meta      *Meta      `json:"meta,omitempty"`
-	Timestamp int64      `json:"timestamp"`
-}
-
-// ErrorResponse is what Error writes: the envelope with no data field.
-//
-// A type of its own rather than Envelope[struct{}], because an error body
-// genuinely has no data field and a component called "EnvelopeOfstruct" is not
-// a name anybody wants in a generated client.
-type ErrorResponse struct {
-	Success   bool       `json:"success"`
-	Error     *ErrorInfo `json:"error,omitempty"`
-	Meta      *Meta      `json:"meta,omitempty"`
-	Timestamp int64      `json:"timestamp"`
+	Success   bool  `json:"success"`
+	Data      T     `json:"data,omitempty"`
+	Meta      *Meta `json:"meta,omitempty"`
+	Timestamp int64 `json:"timestamp"`
 }
 
 // described is a handler carrying its own description.
@@ -452,14 +436,13 @@ func buildOperation(op Op, method, pattern string, schemas *schemaSet, ids map[s
 	}
 	operation.Responses[fmt.Sprint(status)] = success
 
-	// The error envelope is this package's, so every operation describes it the
-	// same way and a client generator produces one error type rather than one
-	// per endpoint.
-	errorSchema := schemas.schemaFor(ErrorResponse{})
+	// Error responses use RFC 9457 ProblemDetails so every operation shares one
+	// standard error schema (application/problem+json).
+	errorSchema := schemas.schemaFor(ProblemDetails{})
 	for _, code := range op.Errors {
 		operation.Responses[fmt.Sprint(code)] = &Response3{
 			Description: http.StatusText(code),
-			Content:     map[string]MediaType{"application/json": {Schema: errorSchema}},
+			Content:     map[string]MediaType{problemJSONContentType: {Schema: errorSchema}},
 		}
 	}
 
@@ -563,10 +546,8 @@ func CheckResponse(op Op, status int, body []byte) error {
 			return fmt.Errorf("api: the handler answered %d, and the operation declares %d%s",
 				status, expected, declaredErrors(op))
 		}
-		// A declared error response carries the error envelope rather than the
-		// success type, and its shape is this package's rather than the
-		// application's.
-		return checkAgainst(ErrorResponse{}, body, "error response")
+		// A declared error response carries an RFC 9457 ProblemDetails object.
+		return checkAgainst(ProblemDetails{}, body, "error response")
 	}
 
 	if op.Response == nil {

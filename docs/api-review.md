@@ -184,28 +184,16 @@ runtime dependencies and warrant pre-v1.0 review:
 
 ### Decision A: `api/` Error Format (`success/error` Envelope vs RFC 9457 Problem Details)
 
-Raised in #149 and tracked in #178: typed handlers (`api.Handle`) currently
-serialize errors with the existing `api.Response` envelope
-(`{"success": false, "error": {"code": "...", "message": "...", "details": {...}}, "timestamp": ...}`),
-even though the helper is already named `api.Problem` / `api.ProblemError`.
+**Resolved: Option 2 (RFC 9457 Problem Details, `application/problem+json` and
+`application/problem+xml`)**.
 
-- **Option 1 (Keep the `success/error` envelope)**:
-  - Pros: zero churn across `api.Response`, `api.Error`, `api.ErrorFor`,
-    `api.ValidationErrors`, `api.Handle`, `api/openapi.go`, XML negotiation, and
-    the `api` starter template.
-  - Cons: bespoke error JSON shape instead of an IETF standard; `api.Problem`
-    name suggests RFC 9457 without emitting `application/problem+json`.
-- **Option 2 (Move `api/` as a whole to RFC 9457 `application/problem+json` before v1.0)**:
-  - Pros: standard `type`/`title`/`status`/`detail`/`instance` + extension
-    fields (`code`, `errors`) with `Content-Type: application/problem+json`
-    (and `application/problem+xml`), matching OpenAPI tooling and `api.Problem`.
-  - Cons: breaking change for every existing `api` consumer and OpenAPI schema
-    (must be done now before v1.0, never after).
-
-**Recommendation**: decide explicitly between Option 1 and Option 2 before
-starting Phase 2. If Option 2 is chosen, do it in one dedicated PR covering
-`api/`, `api/openapi.go`, `cmd/tjo/templates/` (`api` starter), and
-`docs/openapi.md` + `tjo upgrade` notes.
+Raised in #149 and tracked in #178: package `api` now emits RFC 9457
+`api.ProblemDetails` across `WriteProblem`, `WriteProblemFor`, `Error`,
+`ErrorFor`, `ValidationErrors`, `ValidationErrorsFor`, `Invalid`, `Handle`,
+`api` middleware, `api/openapi.go`, `tjo make ts` (`Problem = ProblemDetails`),
+and the `api` starter template. Success responses keep `api.Response` /
+`api.Envelope[T]`; `ErrorInfo`, `ErrorResponse`, and `Response.Error` were
+removed.
 
 ### Decision B: `tjo.New` Functional Options vs Struct Field Hooks
 

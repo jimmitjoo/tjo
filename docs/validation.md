@@ -67,8 +67,9 @@ if errors.As(err, &invalid) {
 }
 ```
 
-The body uses the API's error envelope, with
-`error.details.validation_errors` as a list of `{field, message}`. Malformed
+The body is an RFC 9457 Problem Details object (`application/problem+json`,
+`api.ProblemDetails`) with `status: 422`, `code: "VALIDATION_ERROR"`, and
+top-level `errors` as a list of `{field, message}`. Malformed
 JSON, a duplicate key or a body over 1 MB wraps `validate.ErrBadRequest`:
 answer 400. Unknown fields are ignored, so a newer client keeps working
 against an older server.
