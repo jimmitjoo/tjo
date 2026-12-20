@@ -292,6 +292,14 @@ func (s *Scheduler) parseExpr(expr string) (cron.Schedule, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The parser takes a CRON_TZ= or TZ= prefix, but schedules run in UTC. In
+	// a zone with summer time, a tick in the hour the clocks go back fires
+	// twice, and OnOneInstance cannot stop it: the two ticks are different
+	// seconds (#362). Without a prefix the parser leaves time.Local, which
+	// Next reads as the zone of the time it is given, UTC.
+	if spec, ok := sched.(*cron.SpecSchedule); ok && spec.Location != time.Local && spec.Location != time.UTC {
+		return nil, fmt.Errorf("scheduler: %q names the time zone %s, but schedules run in UTC: write the time in UTC and leave out CRON_TZ= or TZ=", expr, spec.Location)
+	}
 	if cd, ok := sched.(cron.ConstantDelaySchedule); ok {
 		return alignedDelaySchedule{delay: cd.Delay}, nil
 	}
