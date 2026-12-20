@@ -635,6 +635,11 @@ func (c *idempotencyConfig) finishAfterGiveUp(lk *cache.Lock, lockKey, resKey st
 // from now: it renews lk, or takes the key anew if lk has expired or was lost.
 // It reports false if the lock could not be had, because another request
 // holds it or the store did not answer.
+//
+// A Lock whose answer is lost leaves no lock behind (#616), so after one that
+// failed without saying another request holds the key, it tries once more.
+// Giving up there left the key neither locked nor stored, and a retry ran the
+// handler a second time.
 func (c *idempotencyConfig) reclaimLock(lk *cache.Lock, lockKey string) (*cache.Lock, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), idempotencySaveTimeout)
 	defer cancel()
@@ -642,6 +647,9 @@ func (c *idempotencyConfig) reclaimLock(lk *cache.Lock, lockKey string) (*cache.
 		return lk, true
 	}
 	fresh, err := c.locker.Lock(ctx, lockKey, c.lockTTL)
+	if err != nil && !errors.Is(err, cache.ErrLockNotAcquired) && ctx.Err() == nil {
+		fresh, err = c.locker.Lock(ctx, lockKey, c.lockTTL)
+	}
 	if err != nil {
 		return nil, false
 	}

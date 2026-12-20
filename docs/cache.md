@@ -65,6 +65,14 @@ unique owner token so `Extend` and `Release` are fenced: if a lock expires and
 another worker acquires it, the stale caller receives `cache.ErrLockNotHeld`
 and never releases or extends the new holder's lock.
 
+A `Lock` that returns an error leaves no lock of its own behind, so the key
+is never held until its TTL by a token nobody has. When the context ends
+while the lock is being written, `Lock` waits up to a second more for the
+store's answer; if it got the lock, it gives it back and returns the
+context's error. When an answer is lost all the same (the store did not
+answer in time, or the connection broke), `Lock` deletes the key if it holds
+its own token.
+
 ```go
 func runExclusive(ctx context.Context, locker cache.Locker, key string, work func(context.Context) error) error {
 	lk, err := locker.Lock(ctx, key, 30*time.Second)

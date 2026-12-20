@@ -796,6 +796,9 @@ type outageBackend struct {
 	up       func() // the store answers again
 	loseLock func() // every lock disappears, as on a flush or an eviction
 	advance  func(time.Duration)
+	// cutLockWrite makes the next write that takes a lock apply and lose its
+	// answer, as when the caller's context ends while it runs (#616).
+	cutLockWrite func()
 }
 
 // flakyStore fails writes or one read on demand, and can run code right after
@@ -837,7 +840,14 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 			runMiniredisInRealTime(t, mr)
 			advance = time.Sleep
 		}
-		pool := &redis.Pool{Dial: func() (redis.Conn, error) { return redis.Dial("tcp", mr.Addr()) }}
+		var cut atomic.Bool
+		pool := &redis.Pool{Dial: func() (redis.Conn, error) {
+			conn, err := redis.Dial("tcp", mr.Addr())
+			if err != nil {
+				return nil, err
+			}
+			return &cutLockConn{Conn: conn, cut: &cut}, nil
+		}}
 		t.Cleanup(func() { _ = pool.Close() })
 		rc := &cache.RedisCache{Conn: pool, Prefix: "outage:"}
 		fn(t, &outageBackend{
@@ -852,7 +862,8 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 					}
 				}
 			},
-			advance: advance,
+			advance:      advance,
+			cutLockWrite: func() { cut.Store(true) },
 		})
 	})
 
@@ -860,10 +871,13 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 		if driver != "sqlite" {
 			dsn = testdb.Isolate(t, driver, dsn)
 		}
-		db, err := sql.Open(driver, dsn)
+		base, err := sql.Open(driver, dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var cut atomic.Bool
+		db := sql.OpenDB(cutLockConnector{drv: base.Driver(), dsn: dsn, cut: &cut})
+		_ = base.Close()
 		// One connection, so holding it makes the store unreachable to the
 		// middleware: its calls wait until their deadline, as on a hung link.
 		db.SetMaxOpenConns(1)
@@ -920,7 +934,8 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 					t.Errorf("lose lock: %v", err)
 				}
 			},
-			advance: advance,
+			advance:      advance,
+			cutLockWrite: func() { cut.Store(true) },
 		})
 	}
 
@@ -1169,6 +1184,159 @@ func TestIdempotencyLostLockCheckAndStoreAreNotInterleaved(t *testing.T) {
 				retry.Code, retry.Body.String(), retry.Header().Get(IdempotencyReplayedHeader))
 		}
 	})
+}
+
+// The renewer takes a lost lock back and the store applies the write, but
+// the answer is lost: its context ended while the write ran. The lock was
+// then a row or key with a token nobody held, so the request could neither
+// renew it nor take the key: it skipped the check for a stored response and
+// stored nothing, and once that lock expired a retry ran the handler again.
+// TestIdempotencyLostLockCheckAndStoreAreNotInterleaved failed so on a
+// loaded PostgreSQL, about once in fifteen runs (#616).
+//
+// The renewer gives up, which cancels the handler, and then takes the lock
+// back, so the test waits for that Lock before it lets the handler finish:
+// otherwise the handler can finish first, and the Lock whose answer is lost
+// is finishAfterGiveUp's (TestIdempotencyLostLockReclaimWhoseAnswerIsLost-
+// StillStores). CI found that order on a loaded runner.
+func TestIdempotencyLostLockRetakeWhoseAnswerIsLostStillStores(t *testing.T) {
+	eachIdempotencyOutageBackend(t, false, func(t *testing.T, b *outageBackend) {
+		locks := &stepLocker{Locker: b.locker, done: make(chan lockCall, 16)}
+		b.locker = locks
+		aEntered, aCancelled, aProceed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		r := outageRouter(b, func(w http.ResponseWriter, req *http.Request) {
+			if calls.Add(1) == 1 {
+				close(aEntered)
+				<-req.Context().Done()
+				close(aCancelled)
+				<-aProceed
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"payment":"A"}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"payment":"B"}`))
+		})
+
+		aDone := make(chan struct{})
+		go func() { defer close(aDone); outagePost(r, "lost-answer") }()
+		<-aEntered
+		b.cutLockWrite()
+		b.loseLock()
+		waitClosed(t, aCancelled, "A to be cancelled")
+		if err := locks.waitFor(t, 2); err == nil {
+			t.Fatal("the renewer's retake had its answer: the cut did not land on it")
+		}
+		var checked atomic.Bool
+		hook := func() { checked.Store(true) }
+		b.store.afterGet.Store(&hook)
+		close(aProceed)
+		waitClosed(t, aDone, "A to finish")
+
+		if !checked.Load() {
+			t.Fatal("A never checked for a stored response: it could not hold the key again")
+		}
+		retry := outagePost(r, "lost-answer")
+		if retry.Body.String() != `{"payment":"A"}` || retry.Header().Get(IdempotencyReplayedHeader) != "true" || calls.Load() != 1 {
+			t.Fatalf("retry = (%d, %q, replayed=%q), calls=%d; want A's response replayed and the handler run once",
+				retry.Code, retry.Body.String(), retry.Header().Get(IdempotencyReplayedHeader), calls.Load())
+		}
+	})
+}
+
+// The other order: the renewer does not take the lock back (here another
+// request seems to hold it), so after the handler finishAfterGiveUp takes
+// the key, and that Lock is the one whose answer is lost. The Lock leaves no
+// lock behind, so reclaimLock tries once more, holds the key and stores A's
+// response. Giving up there left the key unlocked and unstored, so a retry
+// ran the handler a second time (#616).
+func TestIdempotencyLostLockReclaimWhoseAnswerIsLostStillStores(t *testing.T) {
+	eachIdempotencyOutageBackend(t, false, func(t *testing.T, b *outageBackend) {
+		// Call 1 takes the key for A, call 2 is the renewer's retake.
+		locks := &stepLocker{Locker: b.locker, done: make(chan lockCall, 16), refuse: func(n int32) bool { return n == 2 }}
+		b.locker = locks
+		aEntered, aCancelled, aProceed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		r := outageRouter(b, func(w http.ResponseWriter, req *http.Request) {
+			if calls.Add(1) == 1 {
+				close(aEntered)
+				<-req.Context().Done()
+				close(aCancelled)
+				<-aProceed
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"payment":"A"}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"payment":"B"}`))
+		})
+
+		aDone := make(chan struct{})
+		go func() { defer close(aDone); outagePost(r, "lost-reclaim") }()
+		<-aEntered
+		b.cutLockWrite()
+		b.loseLock()
+		waitClosed(t, aCancelled, "A to be cancelled")
+		if err := locks.waitFor(t, 2); !errors.Is(err, cache.ErrLockNotAcquired) {
+			t.Fatalf("the renewer's retake: %v, want it refused", err)
+		}
+		close(aProceed)
+		waitClosed(t, aDone, "A to finish")
+
+		retry := outagePost(r, "lost-reclaim")
+		if retry.Body.String() != `{"payment":"A"}` || retry.Header().Get(IdempotencyReplayedHeader) != "true" || calls.Load() != 1 {
+			t.Fatalf("retry = (%d, %q, replayed=%q), calls=%d; want A's response replayed and the handler run once",
+				retry.Code, retry.Body.String(), retry.Header().Get(IdempotencyReplayedHeader), calls.Load())
+		}
+	})
+}
+
+// lockCall is one stepLocker.Lock call: its number, from 1, and its error.
+type lockCall struct {
+	n   int32
+	err error
+}
+
+// stepLocker is a Locker a test can steer and watch. refuse says, by call
+// number, which calls are refused with cache.ErrLockNotAcquired without
+// reaching the store, and done receives every call once it has returned.
+type stepLocker struct {
+	cache.Locker
+	calls  atomic.Int32
+	refuse func(n int32) bool
+	done   chan lockCall
+}
+
+func (l *stepLocker) Lock(ctx context.Context, key string, ttl time.Duration) (*cache.Lock, error) {
+	n := l.calls.Add(1)
+	var lk *cache.Lock
+	err := cache.ErrLockNotAcquired
+	if l.refuse == nil || !l.refuse(n) {
+		lk, err = l.Locker.Lock(ctx, key, ttl)
+	}
+	select {
+	case l.done <- lockCall{n, err}:
+	default:
+	}
+	return lk, err
+}
+
+// waitFor returns the error of call n, once it has returned.
+func (l *stepLocker) waitFor(t *testing.T, n int32) error {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case c := <-l.done:
+			if c.n == n {
+				return c.err
+			}
+		case <-timeout:
+			t.Fatalf("Lock call %d never returned", n)
+			return nil
+		}
+	}
 }
 
 // When the store is unreachable for long enough that the lock renewer gives

@@ -556,10 +556,6 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 // more than one try.
 const lockTries = 3
 
-// lockCleanupTimeout bounds the delete of a row Lock may have written before
-// it gave up.
-const lockCleanupTimeout = time.Second
-
 // acquire takes the lock row stored for token, or returns ErrLockNotAcquired
 // when another token holds a live row. A deadlock, lock wait timeout,
 // serialization failure or busy database is retried, as InnoDB raises them
@@ -568,12 +564,21 @@ const lockCleanupTimeout = time.Second
 //
 // When acquire returns an error after a write that may have applied, it
 // deletes the row if it holds our token, so the lock does not wait out its
-// TTL with nobody to release it.
+// TTL with nobody to release it. Its statements run on lockWriteContext, so a
+// caller whose context ends while one runs still learns what it did: a lock
+// taken for a caller that has gone is deleted, and the caller gets its
+// context's error.
 func (c *SQLCache) acquire(ctx context.Context, stored, token string, ttl time.Duration) error {
+	wctx, stop := lockWriteContext(ctx)
+	defer stop()
 	mayHaveWritten := false
 	for try := 1; ; try++ {
-		wrote, err := c.tryAcquireSQLLock(ctx, stored, token, ttl)
+		wrote, err := c.tryAcquireSQLLock(wctx, stored, token, ttl)
 		mayHaveWritten = mayHaveWritten || wrote
+		if err == nil && ctx.Err() != nil {
+			c.deleteOwnLock(ctx, stored, token)
+			return ctx.Err()
+		}
 		if err == nil || errors.Is(err, ErrLockNotAcquired) {
 			return err
 		}
@@ -591,7 +596,10 @@ func (c *SQLCache) acquire(ctx context.Context, stored, token string, ttl time.D
 // only if the row holds our token. The token is random, so the row answers
 // whatever the driver reported for the write, and a retry after a lost answer
 // finds our own token there. wrote reports whether the write may have
-// applied.
+// applied: after a transient error, or when its context ended while it ran
+// (lockWriteContext's extra time ran out too), since the database may commit
+// it after the driver gave up waiting. Reported as not written, that row was
+// a lock nobody held a token for, until its TTL (#616).
 //
 // The read-back does not look at the clock. The TTL runs from the write, as
 // the row says; another caller can take an expired row over, and then it no
@@ -602,7 +610,8 @@ func (c *SQLCache) tryAcquireSQLLock(ctx context.Context, stored, token string, 
 	now := c.clock()
 	query, args := c.lockUpsert(stored, token, now, now.Add(ttl))
 	if _, err := c.db.ExecContext(ctx, query, args...); err != nil {
-		return sqlerr.Transient(err), err
+		cut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+		return cut || sqlerr.Transient(err), err
 	}
 
 	var owner string

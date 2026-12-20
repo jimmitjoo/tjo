@@ -180,6 +180,19 @@ const (
 	redisExtendScript = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("PEXPIRE", KEYS[1], ARGV[2]) else return 0 end`
 )
 
+// deleteOwnLock deletes fullKey if it holds token, on a connection of its
+// own and with a time of its own, since the caller's may be what ended.
+func (c *RedisCache) deleteOwnLock(ctx context.Context, fullKey, token string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockCleanupTimeout)
+	defer cancel()
+	conn, err := c.Conn.GetContext(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_, _ = redis.DoContext(conn, ctx, "EVAL", redisUnlockScript, 1, fullKey, token)
+}
+
 // Lock atomically acquires a token-fenced lock in Redis for ttl.
 func (c *RedisCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lock, error) {
 	if err := ctx.Err(); err != nil {
@@ -204,12 +217,30 @@ func (c *RedisCache) Lock(ctx context.Context, key string, ttl time.Duration) (*
 	}
 	defer conn.Close()
 
+	// The SET runs on lockWriteContext, so a caller whose context ends while
+	// it is on its way still learns whether Redis took it, and a lock taken
+	// for a caller that has gone is given back (#616).
+	wctx, stop := lockWriteContext(ctx)
+	defer stop()
 	fullKey := c.Prefix + "lock:" + key
-	_, err = redis.String(redis.DoContext(conn, ctx, "SET", fullKey, token, "PX", ttlMs, "NX"))
+	_, err = redis.String(redis.DoContext(conn, wctx, "SET", fullKey, token, "PX", ttlMs, "NX"))
 	if errors.Is(err, redis.ErrNil) {
 		return nil, ErrLockNotAcquired
 	}
+	if err == nil && ctx.Err() != nil {
+		c.deleteOwnLock(ctx, fullKey, token)
+		return nil, ctx.Err()
+	}
 	if err != nil {
+		// Redis may have taken the SET before the answer was lost (the
+		// caller's context ended, the connection broke). Then the key holds
+		// our token and nobody else's, a lock nobody can extend or release
+		// until its TTL (#616), so it is deleted if it is ours. An error
+		// reply means Redis did not take the command.
+		var reply redis.Error
+		if !errors.As(err, &reply) {
+			c.deleteOwnLock(ctx, fullKey, token)
+		}
 		return nil, err
 	}
 

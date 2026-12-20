@@ -56,3 +56,24 @@ func newLockToken() (string, error) {
 	}
 	return hex.EncodeToString(b[:]), nil
 }
+
+// lockCleanupTimeout bounds the delete of a lock that Lock may have taken
+// before it gave up, and how long Lock waits for a write's answer after the
+// caller's context has ended.
+const lockCleanupTimeout = time.Second
+
+// lockWriteContext is the context Lock's writes run on: it ends
+// lockCleanupTimeout after ctx does, not with it. A driver told to give up
+// on a write answers at once, but the store may still apply it after that,
+// so a lock written then had a token nobody held, and a delete sent straight
+// after found nothing to delete (#616). Waiting for the answer tells Lock
+// whether it holds the lock, and then it can give the lock back. A store
+// that does not answer within the extra time is given up on as before.
+func lockWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	wctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(lockCleanupTimeout, cancel) })
+	return wctx, func() {
+		stop()
+		cancel()
+	}
+}
