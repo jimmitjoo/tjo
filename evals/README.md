@@ -155,9 +155,12 @@ go run ./evals -compare -cli ./dist/tjo \
 ```
 
 Both arms receive the same framework-agnostic task prompt and are never shown
-the hidden failure-case checks (the `tjo` arm's local `go.mod` replace points
-to an allow-listed copy of the library build inputs only, excluding `evals/`,
-`changes/`, `CHANGELOG.md`, `docs/`, and tests). After each arm exits,
+the hidden failure-case checks. The `tjo` arm's local `go.mod` replace points
+to an allow-listed copy of the library build inputs and `docs/`, which
+`AGENTS.md` points to, excluding `evals/`, `changes/`, `CHANGELOG.md` and
+tests. Each arm's agent runs with a Go module cache of its own beside the app,
+because the machine's cache holds every published tjo version, `evals/`
+included. After each arm exits,
 the harness runs `builds` and `vets` as separate checks (a `go vet` warning
 fails `vets` without skipping the live checks), starts the binary under
 `DEBUG=false`, and grades it against the hidden checks:

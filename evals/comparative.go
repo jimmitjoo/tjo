@@ -1479,9 +1479,17 @@ func runAgentInDir(agentCmd, workDir, prompt string, timeout time.Duration) erro
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	// A module cache of the run's own, beside the app: the machine's holds
+	// every published tjo version, and with it evals/comparative.go.
+	// -modcacherw keeps it removable once the run is over.
+	cache := filepath.Join(filepath.Dir(workDir), "gomodcache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
 	cmd.Dir = workDir
 	cmd.Stdin = strings.NewReader(prompt)
+	cmd.Env = append(os.Environ(), "GOMODCACHE="+cache, "GOFLAGS="+strings.TrimSpace(os.Getenv("GOFLAGS")+" -modcacherw"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("agent exited with error: %w\n%s", err, tail(string(out), 15))
@@ -1507,9 +1515,10 @@ func (b *lockedBuffer) String() string {
 }
 
 // copyModuleWithoutEvals copies only the library build inputs (go.mod, go.sum,
-// non-test *.go files, and embedded runtime assets) into dst so the tjo arm
-// can build against the checkout without any access to evals/, changes/,
-// CHANGELOG.md, docs/, or hidden check names (#469).
+// non-test *.go files, and embedded runtime assets) and the docs into dst, so
+// the tjo arm can build against the checkout and read what AGENTS.md points
+// to, without any access to evals/, changes/, CHANGELOG.md, tests, or hidden
+// check names (#469).
 func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 	skipTop := map[string]bool{
 		".git":       true,
@@ -1519,7 +1528,6 @@ func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 		"changes":    true,
 		"cmd":        true,
 		"dist":       true,
-		"docs":       true,
 		"evals":      true,
 		"scripts":    true,
 		"site":       true,
@@ -1569,7 +1577,8 @@ func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 		} else {
 			isGo := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
 			isAsset := allowedAssetExt[strings.ToLower(filepath.Ext(name))]
-			if !isGo && !isAsset {
+			isDoc := top == "docs" && strings.HasSuffix(name, ".md")
+			if !isGo && !isAsset && !isDoc {
 				return nil
 			}
 		}
