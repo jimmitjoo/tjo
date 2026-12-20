@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,33 +28,48 @@ type Seeder interface {
 	Run(db *sql.DB) error
 }
 
-// SeederRegistry manages all registered seeders
+// SeederRegistry manages all registered seeders, in the order they were
+// registered. That order is the order RunAll runs them in, so a seeder that
+// needs another's rows (a foreign key to users) is registered after it. It
+// was a map until #372, and a map's order changes from run to run.
 type SeederRegistry struct {
-	seeders map[string]Seeder
+	seeders []namedSeeder
+}
+
+type namedSeeder struct {
+	name   string
+	seeder Seeder
 }
 
 // NewSeederRegistry creates a new seeder registry
 func NewSeederRegistry() *SeederRegistry {
-	return &SeederRegistry{
-		seeders: make(map[string]Seeder),
-	}
+	return &SeederRegistry{}
 }
 
-// Register adds a seeder to the registry
+// Register adds a seeder to the end of the registry. A name registered
+// before keeps its place and gets the new seeder.
 func (sr *SeederRegistry) Register(name string, seeder Seeder) {
-	sr.seeders[name] = seeder
+	if i := sr.index(name); i >= 0 {
+		sr.seeders[i].seeder = seeder
+		return
+	}
+	sr.seeders = append(sr.seeders, namedSeeder{name: name, seeder: seeder})
 }
 
-// RunAll executes all registered seeders
+func (sr *SeederRegistry) index(name string) int {
+	return slices.IndexFunc(sr.seeders, func(s namedSeeder) bool { return s.name == name })
+}
+
+// RunAll executes all registered seeders, in the order they were registered.
 func (sr *SeederRegistry) RunAll(db *sql.DB) error {
 	log.Println("Starting database seeding...")
 
-	for name, seeder := range sr.seeders {
-		log.Printf("Running seeder: %s", name)
-		if err := seeder.Run(db); err != nil {
-			return fmt.Errorf("seeder %s failed: %w", name, err)
+	for _, s := range sr.seeders {
+		log.Printf("Running seeder: %s", s.name)
+		if err := s.seeder.Run(db); err != nil {
+			return fmt.Errorf("seeder %s failed: %w", s.name, err)
 		}
-		log.Printf("Seeder %s completed successfully", name)
+		log.Printf("Seeder %s completed successfully", s.name)
 	}
 
 	log.Println("Database seeding completed!")
@@ -62,13 +78,13 @@ func (sr *SeederRegistry) RunAll(db *sql.DB) error {
 
 // Run executes a specific seeder by name
 func (sr *SeederRegistry) Run(db *sql.DB, name string) error {
-	seeder, exists := sr.seeders[name]
-	if !exists {
+	i := sr.index(name)
+	if i < 0 {
 		return fmt.Errorf("seeder %s not found", name)
 	}
 
 	log.Printf("Running seeder: %s", name)
-	if err := seeder.Run(db); err != nil {
+	if err := sr.seeders[i].seeder.Run(db); err != nil {
 		return fmt.Errorf("seeder %s failed: %w", name, err)
 	}
 
@@ -76,11 +92,12 @@ func (sr *SeederRegistry) Run(db *sql.DB, name string) error {
 	return nil
 }
 
-// ListSeeders returns all registered seeder names
+// ListSeeders returns all registered seeder names, in the order RunAll runs
+// them.
 func (sr *SeederRegistry) ListSeeders() []string {
-	var names []string
-	for name := range sr.seeders {
-		names = append(names, name)
+	names := make([]string, len(sr.seeders))
+	for i, s := range sr.seeders {
+		names[i] = s.name
 	}
 	return names
 }
