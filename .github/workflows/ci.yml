@@ -273,7 +273,7 @@ jobs:
 
   # Native Go fuzzing of the parsers and verifiers an attacker reaches first:
   # webhook signatures, signed URLs, form and multipart binding, client IP
-  # resolution and EXIF (#181). go test -fuzz takes one target per run, so
+  # resolution, EXIF and pagination cursors (#181). go test -fuzz takes one target per run, so
   # each is its own matrix entry; scripts/release/ci_fuzz_test.go fails when a
   # Fuzz function in the repository is missing here. Bounded: 30 s a target on
   # pull requests and pushes, 5 min on the weekly schedule. A failure uploads
@@ -286,6 +286,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { pkg: ./database, target: FuzzCursorDecode }
           - { pkg: ./images, target: FuzzReadEXIFOrientation }
           - { pkg: ./internal/clientip, target: FuzzResolve }
           - { pkg: ./urlsigner, target: FuzzSigner }

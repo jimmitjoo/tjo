@@ -453,3 +453,97 @@ func TestCursorEmptyPage(t *testing.T) {
 		}
 	})
 }
+
+type keyRow struct {
+	ID  int64  `db:"id"`
+	Key string `db:"k"`
+}
+
+// walkKeys pages through keys, perPage at a time, ordered by k and id, and
+// returns the ids in the order the pages gave them.
+func walkKeys(t *testing.T, qb func() *QueryBuilder, perPage int) ([]int64, error) {
+	t.Helper()
+	keys := []SortKey{{Column: "k"}, {Column: "id"}}
+	values := func(r keyRow) []any { return []any{r.Key, r.ID} }
+	var ids []int64
+	cur := ""
+	for range 100 {
+		p, err := CursorPaginate(context.Background(), testCursors, qb().Table("cursor_keys"), cur, perPage, keys, values)
+		if err != nil {
+			return ids, err
+		}
+		for _, r := range p.Items {
+			ids = append(ids, r.ID)
+		}
+		if p.Next == "" {
+			return ids, nil
+		}
+		cur = p.Next
+	}
+	t.Fatal("the walk did not end")
+	return nil, nil
+}
+
+// A sort value that is not valid UTF-8 is a position like any other: the
+// walk shows every row once (#623).
+func TestCursorKeepsASortValueThatIsNotUTF8(t *testing.T) {
+	// The cursor itself keeps the bytes, whatever the database.
+	values := []any{"a\xffb\xfe", int64(1)}
+	s, err := testCursors.decode(testCursors.encode(cursorState{fingerprint: "f", values: values}), "f", 2)
+	if err != nil || !slices.Equal(s.values, values) {
+		t.Fatalf("a cursor for %q decodes as %q, %v", values, s.values, err)
+	}
+
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		column := "TEXT"
+		switch e.Kind {
+		case testdb.KindPostgres:
+			t.Skip("a PostgreSQL text value is always valid UTF-8")
+		case testdb.KindMySQL:
+			column = "VARBINARY(16)"
+		}
+		db, d := e.Open(t), qbDialect(e.Kind)
+		if _, err := db.Exec(`CREATE TABLE cursor_keys (id INTEGER PRIMARY KEY, k ` + column + ` NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		// Rows 2 and 3 sort after "\xef\xbf\xbd", the U+FFFD that a lossy
+		// cursor would turn the key of row 1 into.
+		for id, k := range map[int64]string{1: "\xff\x01", 2: "\xf0", 3: "\xef\xc0", 4: "\x7f"} {
+			if _, err := db.Exec(d.rebind(`INSERT INTO cursor_keys (id, k) VALUES (?, ?)`), id, k); err != nil {
+				t.Fatal(err)
+			}
+		}
+		qb := func() *QueryBuilder { return newQueryBuilderWithDB(db, db).WithDialect(d) }
+		ids, err := walkKeys(t, qb, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []int64{4, 3, 2, 1}; !slices.Equal(ids, want) {
+			t.Errorf("the walk gave rows %v, want %v", ids, want)
+		}
+	})
+}
+
+// A sort value too long for a cursor is an error on the page that would
+// issue it, not a cursor the next request is refused with (#623).
+func TestCursorTooLongIsAnErrorWhereItIsIssued(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db, d := e.Open(t), qbDialect(e.Kind)
+		if _, err := db.Exec(`CREATE TABLE cursor_keys (id INTEGER PRIMARY KEY, k VARCHAR(8000) NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		for id := int64(1); id <= 2; id++ {
+			if _, err := db.Exec(d.rebind(`INSERT INTO cursor_keys (id, k) VALUES (?, ?)`), id, strings.Repeat("a", 7000)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		qb := func() *QueryBuilder { return newQueryBuilderWithDB(db, db).WithDialect(d) }
+		ids, err := walkKeys(t, qb, 1)
+		if err == nil {
+			t.Fatalf("the walk gave rows %v with no error, from cursors of 7000-byte values", ids)
+		}
+		if errors.Is(err, ErrInvalidCursor) || len(ids) != 0 {
+			t.Errorf("got rows %v, then %v; want the first page to fail", ids, err)
+		}
+	})
+}

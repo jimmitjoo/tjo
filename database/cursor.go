@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrInvalidCursor is returned by CursorPaginate for a cursor it did not
@@ -120,6 +121,12 @@ func cursorValue(v any) ([2]string, error) {
 	case float64:
 		return cursorFloat(x)
 	case string:
+		// JSON would turn each invalid byte into U+FFFD, and the next page
+		// would start from another position, so such a string keeps its
+		// bytes under a tag of its own (#623).
+		if !utf8.ValidString(x) {
+			return [2]string{"x", base64.RawURLEncoding.EncodeToString([]byte(x))}, nil
+		}
 		return [2]string{"s", x}, nil
 	case bool:
 		return [2]string{"b", strconv.FormatBool(x)}, nil
@@ -164,6 +171,9 @@ func parseCursorValue(t [2]string) (any, error) {
 		return f, err
 	case "s":
 		return t[1], nil
+	case "x":
+		b, err := base64.RawURLEncoding.DecodeString(t[1])
+		return string(b), err
 	case "b":
 		return strconv.ParseBool(t[1])
 	case "t":
@@ -314,7 +324,12 @@ func CursorPaginate[T any](ctx context.Context, c *Cursors, qb *QueryBuilder, cu
 				return "", err
 			}
 		}
-		return c.encode(cursorState{fingerprint: fp, prev: prev, values: vs}), nil
+		cursor := c.encode(cursorState{fingerprint: fp, prev: prev, values: vs})
+		// decode refuses a longer one, so the next request would fail.
+		if len(cursor) > maxCursorLen {
+			return "", fmt.Errorf("database: the sort values make a cursor of %d bytes, and one may be at most %d: sort on shorter columns", len(cursor), maxCursorLen)
+		}
+		return cursor, nil
 	}
 	// Forward, there is a next page when the extra row came, and a previous
 	// one when this page came from a cursor. Back, the other way round.

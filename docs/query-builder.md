@@ -375,6 +375,9 @@ func posts(w http.ResponseWriter, r *http.Request) {
   for you.
 - **Sort keys must be NOT NULL columns.** A NULL value is an error. So is a
   float that is NaN or infinite, and an unsigned value above `MaxInt64`.
+- **A cursor is at most 8 KiB.** Sort values that would make a longer one are
+  an error on the page that would issue it, so sort on short columns. A
+  string that is not valid UTF-8 keeps its bytes.
 - **`values` returns a row's values for the keys, in their order.** It is
   plain Go, and nothing is found by name.
 - **Store a `time.Time` key in UTC.** SQLite compares timestamps as text.
