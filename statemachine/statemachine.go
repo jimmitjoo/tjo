@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 )
@@ -194,7 +195,7 @@ func MigrateHistory(ctx context.Context, db *sql.DB, dialect jobs.Dialect) error
 		objects = append(objects, struct{ name, ddl string }{"tjo_state_history_entity",
 			`CREATE INDEX tjo_state_history_entity ON tjo_state_history (entity, entity_id)`})
 	}
-	exists := func(name string) (bool, error) {
+	exists := func(db pglock.Querier, name string) (bool, error) {
 		q := `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`
 		switch dialect {
 		case jobs.DialectPostgres:
@@ -206,22 +207,38 @@ func MigrateHistory(ctx context.Context, db *sql.DB, dialect jobs.Dialect) error
 		err := db.QueryRowContext(ctx, q, name).Scan(&n)
 		return n > 0, err
 	}
-	for _, o := range objects {
-		ok, err := exists(o.name)
-		if err != nil {
-			return fmt.Errorf("statemachine: migrate: %w", err)
-		}
-		if ok {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, o.ddl); err != nil {
-			if again, _ := exists(o.name); again { // created concurrently
+	create := func(q pglock.Querier) error {
+		for _, o := range objects {
+			ok, err := exists(q, o.name)
+			if err != nil {
+				return fmt.Errorf("statemachine: migrate: %w", err)
+			}
+			if ok {
 				continue
 			}
-			return fmt.Errorf("statemachine: migrate: %w", err)
+			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
+				if again, _ := exists(q, o.name); again { // created concurrently
+					continue
+				}
+				return fmt.Errorf("statemachine: migrate: %w", err)
+			}
 		}
+		return nil
 	}
-	return nil
+	if dialect != jobs.DialectPostgres {
+		return create(db)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, db, pglock.StateMachineSchema, func(q pglock.Querier) bool {
+		for _, o := range objects {
+			if ok, err := exists(q, o.name); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
 }
 
 func (m *Machine[S]) rebind(q string) string {

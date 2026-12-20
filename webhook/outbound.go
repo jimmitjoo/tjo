@@ -562,23 +562,7 @@ func (o *Outbound) Migrate(ctx context.Context) error {
 		},
 	}
 
-	checker := &Inbound{db: o.db, dialect: o.dialect}
-	for _, obj := range objects {
-		exists, err := checker.schemaHas(ctx, obj)
-		if err != nil {
-			return fmt.Errorf("webhook: migrate: looking for %s: %w", obj.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := o.db.ExecContext(ctx, obj.ddl); err != nil {
-			if again, checkErr := checker.schemaHas(ctx, obj); checkErr == nil && again {
-				continue
-			}
-			return fmt.Errorf("webhook: migrate: %w", err)
-		}
-	}
-	return nil
+	return ensureSchema(ctx, o.db, o.dialect, objects)
 }
 
 // CreateEndpoint registers a subscriber's outbound webhook endpoint.

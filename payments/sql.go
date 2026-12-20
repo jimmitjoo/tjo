@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 )
@@ -401,53 +402,87 @@ func (m *Manager) Migrate(ctx context.Context) error {
 		}
 	}
 
-	for _, obj := range objects {
-		exists, err := m.objectExists(ctx, obj)
-		if err != nil {
-			return fmt.Errorf("payments: check %s: %w", obj.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := m.db.ExecContext(ctx, obj.ddl); err != nil {
-			if ok, _ := m.objectExists(ctx, obj); ok {
+	columns := []struct{ table, name, def string }{
+		{"tjo_payment_intents", "confirm_attempted", "INTEGER NOT NULL DEFAULT 0"},
+		{"tjo_payment_refunds", "provider_attempts", "TEXT"},
+	}
+	create := func(q pglock.Querier) error {
+		for _, obj := range objects {
+			exists, err := m.objectExists(ctx, q, obj)
+			if err != nil {
+				return fmt.Errorf("payments: check %s: %w", obj.name, err)
+			}
+			if exists {
 				continue
 			}
-			return fmt.Errorf("payments: create %s: %w", obj.name, err)
+			if _, err := q.ExecContext(ctx, obj.ddl); err != nil {
+				if ok, _ := m.objectExists(ctx, q, obj); ok {
+					continue
+				}
+				return fmt.Errorf("payments: create %s: %w", obj.name, err)
+			}
 		}
+		for _, c := range columns {
+			if err := m.ensureColumn(ctx, q, c.table, c.name, c.def); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if err := m.ensureColumn(ctx, "tjo_payment_intents", "confirm_attempted", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
+	if m.dialect != jobs.DialectPostgres {
+		return create(m.db)
 	}
-	if err := m.ensureColumn(ctx, "tjo_payment_refunds", "provider_attempts", "TEXT"); err != nil {
-		return err
-	}
-	return nil
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing, a column added since included, is created one instance at a
+	// time.
+	return pglock.Ensure(ctx, m.db, pglock.PaymentsSchema, func(q pglock.Querier) bool {
+		for _, obj := range objects {
+			if ok, err := m.objectExists(ctx, q, obj); err != nil || !ok {
+				return true
+			}
+		}
+		for _, c := range columns {
+			if ok, err := m.hasColumn(ctx, q, c.table, c.name); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
 }
 
-func (m *Manager) ensureColumn(ctx context.Context, table, col, colDef string) error {
+func (m *Manager) ensureColumn(ctx context.Context, q pglock.Querier, table, col, colDef string) error {
+	exists, err := m.hasColumn(ctx, q, table, col)
+	if err != nil || exists {
+		return err
+	}
+	_, err = q.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef))
+	return err
+}
+
+func (m *Manager) hasColumn(ctx context.Context, q pglock.Querier, table, col string) (bool, error) {
 	var exists bool
 	switch m.dialect {
 	case jobs.DialectPostgres:
 		var n int
-		if err := m.db.QueryRowContext(ctx,
+		if err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`,
 			table, col).Scan(&n); err != nil {
-			return err
+			return false, err
 		}
 		exists = n > 0
 	case jobs.DialectMySQL:
 		var n int
-		if err := m.db.QueryRowContext(ctx,
+		if err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
 			table, col).Scan(&n); err != nil {
-			return err
+			return false, err
 		}
 		exists = n > 0
 	default:
-		rows, err := m.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+		rows, err := q.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 		if err != nil {
-			return err
+			return false, err
 		}
 		defer rows.Close()
 		for rows.Next() {
@@ -457,45 +492,41 @@ func (m *Manager) ensureColumn(ctx context.Context, table, col, colDef string) e
 			var dflt sql.NullString
 			var pk int
 			if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
-				return err
+				return false, err
 			}
 			if name == col {
 				exists = true
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if exists {
-		return nil
-	}
-	_, err := m.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef))
-	return err
+	return exists, nil
 }
 
-func (m *Manager) objectExists(ctx context.Context, obj ddlObject) (bool, error) {
+func (m *Manager) objectExists(ctx context.Context, q pglock.Querier, obj ddlObject) (bool, error) {
 	var n int
 	switch m.dialect {
 	case jobs.DialectPostgres:
 		if obj.indexOn == "" {
-			err := m.db.QueryRowContext(ctx,
+			err := q.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`,
 				obj.name).Scan(&n)
 			return n > 0, err
 		}
-		err := m.db.QueryRowContext(ctx,
+		err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2`,
 			obj.indexOn, obj.name).Scan(&n)
 		return n > 0, err
 	case jobs.DialectMySQL:
 		if obj.indexOn == "" {
-			err := m.db.QueryRowContext(ctx,
+			err := q.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`,
 				obj.name).Scan(&n)
 			return n > 0, err
 		}
-		err := m.db.QueryRowContext(ctx,
+		err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
 			obj.indexOn, obj.name).Scan(&n)
 		return n > 0, err
@@ -504,7 +535,7 @@ func (m *Manager) objectExists(ctx context.Context, obj ddlObject) (bool, error)
 		if obj.indexOn != "" {
 			kind = "index"
 		}
-		err := m.db.QueryRowContext(ctx,
+		err := q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?`,
 			kind, obj.name).Scan(&n)
 		return n > 0, err

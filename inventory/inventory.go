@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 )
@@ -113,27 +114,43 @@ func (s *Store) Migrate(ctx context.Context) error {
 		objects = append(objects, struct{ name, ddl string }{"tjo_inventory_reservations_expiry",
 			`CREATE INDEX tjo_inventory_reservations_expiry ON tjo_inventory_reservations (state, expires_at)`})
 	}
-	for _, o := range objects {
-		exists, err := s.exists(ctx, o.name)
-		if err != nil {
-			return fmt.Errorf("inventory: migrate: %w", err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := s.db.ExecContext(ctx, o.ddl); err != nil {
-			// Another instance may have created it between the check and here.
-			if again, _ := s.exists(ctx, o.name); again {
+	create := func(q pglock.Querier) error {
+		for _, o := range objects {
+			exists, err := s.exists(ctx, q, o.name)
+			if err != nil {
+				return fmt.Errorf("inventory: migrate: %w", err)
+			}
+			if exists {
 				continue
 			}
-			return fmt.Errorf("inventory: migrate: %w", err)
+			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
+				// Another instance may have created it between the check and here.
+				if again, _ := s.exists(ctx, q, o.name); again {
+					continue
+				}
+				return fmt.Errorf("inventory: migrate: %w", err)
+			}
 		}
+		return nil
 	}
-	return nil
+	if s.dialect != jobs.DialectPostgres {
+		return create(s.db)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, s.db, pglock.InventorySchema, func(q pglock.Querier) bool {
+		for _, o := range objects {
+			if ok, err := s.exists(ctx, q, o.name); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
 }
 
 // exists reports whether a table or index is in the catalog.
-func (s *Store) exists(ctx context.Context, name string) (bool, error) {
+func (s *Store) exists(ctx context.Context, db pglock.Querier, name string) (bool, error) {
 	q := `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`
 	switch s.dialect {
 	case jobs.DialectPostgres:
@@ -142,7 +159,7 @@ func (s *Store) exists(ctx context.Context, name string) (bool, error) {
 		q = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx, q, name).Scan(&n)
+	err := db.QueryRowContext(ctx, q, name).Scan(&n)
 	return n > 0, err
 }
 

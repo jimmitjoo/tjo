@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -237,25 +238,41 @@ func (d *SQLDriver) Migrate(ctx context.Context) error {
 		}
 	}
 
-	for _, obj := range objects {
-		exists, err := d.schemaHas(ctx, obj)
-		if err != nil {
-			return fmt.Errorf("search: migrate: checking %s: %w", obj.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := d.db.ExecContext(ctx, obj.ddl); err != nil {
-			if again, checkErr := d.schemaHas(ctx, obj); checkErr == nil && again {
+	create := func(q pglock.Querier) error {
+		for _, obj := range objects {
+			exists, err := d.schemaHas(ctx, q, obj)
+			if err != nil {
+				return fmt.Errorf("search: migrate: checking %s: %w", obj.name, err)
+			}
+			if exists {
 				continue
 			}
-			return fmt.Errorf("search: migrate: creating %s: %w", obj.name, err)
+			if _, err := q.ExecContext(ctx, obj.ddl); err != nil {
+				if again, checkErr := d.schemaHas(ctx, q, obj); checkErr == nil && again {
+					continue
+				}
+				return fmt.Errorf("search: migrate: creating %s: %w", obj.name, err)
+			}
 		}
+		return nil
 	}
-	return nil
+	if d.dialect != jobs.DialectPostgres {
+		return create(d.db)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, d.db, pglock.SearchSchema, func(q pglock.Querier) bool {
+		for _, obj := range objects {
+			if ok, err := d.schemaHas(ctx, q, obj); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
 }
 
-func (d *SQLDriver) schemaHas(ctx context.Context, o ddlObject) (bool, error) {
+func (d *SQLDriver) schemaHas(ctx context.Context, q pglock.Querier, o ddlObject) (bool, error) {
 	var (
 		query string
 		args  []any
@@ -278,7 +295,7 @@ func (d *SQLDriver) schemaHas(ctx context.Context, o ddlObject) (bool, error) {
 		args = []any{o.name}
 	}
 	var n int
-	if err := d.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil
