@@ -399,18 +399,38 @@ func routesBodyStart(src []byte) (int, error) {
 	return 0, errors.New("could not find the routes method in routes.go")
 }
 
-// registerEmailModule passes email.NewModule() to app.New in a bootstrap.go.
+// registerEmailModule passes email.NewModule() to the application in a
+// bootstrap.go: inside tjo.WithModules in a tjo.New call, which it adds when
+// there is none, or, in a bootstrap.go from before #178, as an argument of
+// app.New.
 func registerEmailModule(bootstrap []byte) ([]byte, error) {
 	const (
 		tjoImport   = `"github.com/jimmitjoo/tjo"`
 		emailImport = `"github.com/jimmitjoo/tjo/email"`
 		module      = "email.NewModule()"
 	)
+	addImport := func(src []byte) []byte {
+		return bytes.Replace(src, []byte(tjoImport), []byte(tjoImport+"\n\t"+emailImport), 1)
+	}
+
+	if loc := regexp.MustCompile(`tjo\.New\(path`).FindIndex(bootstrap); loc != nil && bytes.Contains(bootstrap, []byte(tjoImport)) {
+		open := loc[0] + len("tjo.New")
+		args := callArgs(bootstrap[open:])
+		if bytes.Contains(args, []byte(module)) {
+			return bootstrap, nil
+		}
+		if at := bytes.Index(args, []byte("tjo.WithModules(")); at >= 0 {
+			wmOpen := open + at + len("tjo.WithModules")
+			wmClose := wmOpen + len(callArgs(bootstrap[wmOpen:])) - 1
+			return addImport(appendArg(bootstrap, wmOpen, wmClose, module)), nil
+		}
+		return addImport(appendArg(bootstrap, open, open+len(args)-1, "tjo.WithModules("+module+")")), nil
+	}
 
 	call := regexp.MustCompile(`app\.New\(path(, )?`)
 	loc := call.FindIndex(bootstrap)
 	if loc == nil || !bytes.Contains(bootstrap, []byte(tjoImport)) {
-		return nil, fmt.Errorf("could not find app.New(path...) in bootstrap.go, so the email module was not registered -- pass %s to app.New, or sign-up and password-reset mail fails with tjo.ErrNoMailer", module)
+		return nil, fmt.Errorf("could not find tjo.New(path...) in bootstrap.go, so the email module was not registered -- pass tjo.WithModules(%s) to tjo.New, or sign-up and password-reset mail fails with tjo.ErrNoMailer", module)
 	}
 
 	// Already registered, judged by the call itself, to its closing
@@ -429,7 +449,28 @@ func registerEmailModule(bootstrap []byte) ([]byte, error) {
 	}
 	out = append(out, bootstrap[loc[1]:]...)
 
-	return bytes.Replace(out, []byte(tjoImport), []byte(tjoImport+"\n\t"+emailImport), 1), nil
+	return addImport(out), nil
+}
+
+// appendArg adds arg as the last argument of the call whose parentheses are
+// at open and closing in src: on a line of its own when the call is spread
+// over lines, as gofmt leaves it, else after a comma.
+func appendArg(src []byte, open, closing int, arg string) []byte {
+	var out []byte
+	lineStart := bytes.LastIndexByte(src[:closing], '\n') + 1
+	if lineStart > open && len(bytes.TrimSpace(src[lineStart:closing])) == 0 {
+		indent := string(src[lineStart:closing]) + "\t"
+		out = append(out, src[:lineStart]...)
+		out = append(out, indent+arg+",\n"...)
+		return append(out, src[lineStart:]...)
+	}
+	sep := ", "
+	if len(bytes.TrimSpace(src[open+1:closing])) == 0 {
+		sep = ""
+	}
+	out = append(out, src[:closing]...)
+	out = append(out, sep+arg...)
+	return append(out, src[closing:]...)
 }
 
 // callArgs returns a call from its opening parenthesis to the matching close.

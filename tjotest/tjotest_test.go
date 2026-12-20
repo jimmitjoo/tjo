@@ -69,12 +69,10 @@ func TestMailAndSMSAreCaptured(t *testing.T) {
 }
 
 func TestMigrationsRunOnTheFreshDatabase(t *testing.T) {
-	app := tjotest.New(t, func(a *tjo.Tjo) {
-		a.Migrations = fstest.MapFS{
-			"1_things.up.sql":   {Data: []byte(`CREATE TABLE things (id INTEGER PRIMARY KEY);`)},
-			"1_things.down.sql": {Data: []byte(`DROP TABLE things;`)},
-		}
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(fstest.MapFS{
+		"1_things.up.sql":   {Data: []byte(`CREATE TABLE things (id INTEGER PRIMARY KEY);`)},
+		"1_things.down.sql": {Data: []byte(`DROP TABLE things;`)},
+	}))
 
 	if _, err := app.Data.DB.Pool.Exec(`INSERT INTO things (id) VALUES (1)`); err != nil {
 		t.Errorf("the migration did not run: %v", err)
@@ -130,9 +128,7 @@ func TestPostAfterTheApplicationRotatesTheToken(t *testing.T) {
 // file does not exist", and stopped the test with it: a new project could
 // not be tested with the options its own main uses.
 func TestAnApplicationWithNoMigrationsYet(t *testing.T) {
-	app := tjotest.New(t, func(a *tjo.Tjo) {
-		a.Migrations = fstest.MapFS{".gitkeep": {}}
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(fstest.MapFS{".gitkeep": {}}))
 
 	// The application is up: its database answers.
 	if err := app.Data.DB.Pool.Ping(); err != nil {
@@ -150,9 +146,7 @@ func TestAMigrationThatFailsStopsTheTest(t *testing.T) {
 				panic(r)
 			}
 		}()
-		tjotest.New(rec, func(a *tjo.Tjo) {
-			a.Migrations = fstest.MapFS{"1_broken.up.sql": {Data: []byte(`CREATE TABEL things;`)}}
-		})
+		tjotest.New(rec, tjotest.WithMigrations(fstest.MapFS{"1_broken.up.sql": {Data: []byte(`CREATE TABEL things;`)}}))
 	}()
 
 	if !strings.Contains(rec.fatal, "migrations") {
@@ -236,9 +230,7 @@ func TestViewsComeFromTheModuleUnderTest(t *testing.T) {
 	}
 
 	// Views given through an Option are the application's choice, and win.
-	embedded := tjotest.New(t, func(a *tjo.Tjo) {
-		a.Views = fstest.MapFS{"home.html": {Data: []byte(`from the binary`)}}
-	})
+	embedded := tjotest.New(t, tjotest.WithViews(fstest.MapFS{"home.html": {Data: []byte(`from the binary`)}}))
 	embedded.Router().Get("/", func(w http.ResponseWriter, r *http.Request) {
 		if err := embedded.HTTP.Render.Page(w, r, "home", nil); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -246,5 +238,28 @@ func TestViewsComeFromTheModuleUnderTest(t *testing.T) {
 	})
 	if got := embedded.Get("/").Body.String(); got != "from the binary" {
 		t.Errorf("with Views set by an Option, rendered %q", got)
+	}
+}
+
+// WithEnv sets one setting on top of tjotest's own, which stay: the app
+// still runs on its temporary database, and a later WithEnv for the same
+// key wins.
+func TestWithEnvLayersOneSettingOverTheRest(t *testing.T) {
+	app := tjotest.New(t,
+		tjotest.WithEnv("APP_NAME", "first"),
+		tjotest.WithEnv("TJOTEST_PROBE", "kept"),
+		tjotest.WithEnv("APP_NAME", "layered"),
+	)
+	if app.AppName != "layered" {
+		t.Errorf("AppName = %q, want the last WithEnv", app.AppName)
+	}
+	if v, _ := app.Getenv("TJOTEST_PROBE"); v != "kept" {
+		t.Errorf("an earlier WithEnv for another key = %q, want kept", v)
+	}
+	if v, _ := app.Getenv("DATABASE_TYPE"); v != "sqlite" {
+		t.Errorf("DATABASE_TYPE = %q: tjotest's own settings were replaced", v)
+	}
+	if err := app.Data.DB.Pool.Ping(); err != nil {
+		t.Errorf("the temporary database: %v", err)
 	}
 }

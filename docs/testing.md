@@ -7,7 +7,7 @@ way production sends them.
 
 ```go
 func TestCheckout(t *testing.T) {
-	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = migrations })
+	app := tjotest.New(t, tjotest.WithMigrations(migrations))
 	app.Router().Post("/checkout", h.Checkout)
 
 	customer := factories.Customers.Create(app)

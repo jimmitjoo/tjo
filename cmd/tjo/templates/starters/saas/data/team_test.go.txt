@@ -10,7 +10,6 @@ import (
 
 	"${APP_NAME}/data"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
 )
@@ -20,9 +19,7 @@ func newTeamModels(t *testing.T) (*tjotest.App, data.Models) {
 	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
 		t.Skip("the team model tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
 	}
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("../migrations")
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("../migrations")))
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
 	if err != nil {
 		t.Fatal(err)

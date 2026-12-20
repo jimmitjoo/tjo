@@ -9,7 +9,7 @@ import (
 // Module registers a MinIO filesystem as app.Data.Files "minio", from the
 // MINIO_* settings:
 //
-//	app.New(rootPath, miniofilesystem.NewModule())
+//	app, err := tjo.New(rootPath, tjo.WithModules(miniofilesystem.NewModule()))
 //
 // tjo.New used to do this itself whenever MinIO was configured, which made
 // every application link the MinIO client (issue #97).

@@ -13,11 +13,10 @@ import (
 //
 // Example:
 //
-//	app := tjo.Tjo{}
-//	app.New(rootPath, websocket.NewModule(
+//	app, err := tjo.New(rootPath, tjo.WithModules(websocket.NewModule(
 //	    websocket.WithAllowedOrigins([]string{"https://example.com"}),
 //	    websocket.WithAuthenticateConnection(myAuthFunc),
-//	))
+//	)))
 //
 //	// Later, use the hub:
 //	if wsModule := app.Modules.Get("websocket"); wsModule != nil {
@@ -47,7 +46,7 @@ func (m *Module) Name() string {
 }
 
 // Initialize creates the Hub and starts its run loop.
-// This is called automatically during app.New().
+// This is called automatically during tjo.New().
 func (m *Module) Initialize(*tjo.Tjo) error {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.Hub = NewHub(m.config)

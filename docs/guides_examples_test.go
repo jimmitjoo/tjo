@@ -586,7 +586,7 @@ func docConfiguration(app *tjo.Tjo, r chi.Router, h *Handlers, rootPath string) 
 `+nthGoBlock("configuration.md", 1)+"\n"+
 		nthGoBlock("configuration.md", 2)+"\n"+
 		nthGoBlock("configuration.md", 3)+"\n{\n"+
-		cfgBlock4+"\n_ = err\n}\n"+
+		cfgBlock4+"\n_, _ = app, err\n}\n"+
 		nthGoBlock("configuration.md", 6)+"\n}\n")
 
 	// events.md (all 3 blocks)
@@ -1048,7 +1048,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
 

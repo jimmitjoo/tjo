@@ -140,20 +140,12 @@ func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, opts ...
 	}
 	nowFn := cfg.now
 	if nowFn == nil {
-		if app.Clock != nil {
-			nowFn = func() time.Time { return app.Clock().UTC() }
-		} else {
-			nowFn = func() time.Time { return time.Now().UTC() }
-		}
+		nowFn = func() time.Time { return app.Now().UTC() }
 	}
 
 	getenv := func(key string) string {
-		if app.Env != nil {
-			if v, ok := app.Env(key); ok {
-				return v
-			}
-		}
-		return os.Getenv(key)
+		v, _ := app.Getenv(key)
+		return v
 	}
 
 	driver := cfg.driver
@@ -238,10 +230,9 @@ func NewHandlers(ctx context.Context, app *tjo.Tjo, models data.Models, opts ...
 }
 
 func (h *Handlers) getenv(key string) string {
-	if h.App != nil && h.App.Env != nil {
-		if v, ok := h.App.Env(key); ok {
-			return v
-		}
+	if h.App != nil {
+		v, _ := h.App.Getenv(key)
+		return v
 	}
 	return os.Getenv(key)
 }

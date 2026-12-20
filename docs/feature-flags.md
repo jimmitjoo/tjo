@@ -21,7 +21,7 @@ set, err := flags.New(db, jobs.DialectPostgres,
 if err != nil {
 	return err
 }
-set.SetClock(app.Clock)
+set.SetClock(app.Now)
 if err := set.Migrate(ctx); err != nil { // creates tjo_flags if it is missing
 	return err
 }

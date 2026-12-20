@@ -13,7 +13,6 @@ import (
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
-	"github.com/jimmitjoo/tjo"
 )
 
 func TestParseDatabaseDSNPreservesOptionsAndSpecialPasswords(t *testing.T) {
@@ -442,7 +441,7 @@ func TestTemplateBuiltOnceAcrossParallelTests(t *testing.T) {
 						t.Parallel()
 						app := New(t,
 							WithDatabase(dsn),
-							func(g *tjo.Tjo) { g.Migrations = migs },
+							WithMigrations(migs),
 						)
 						var cnt int
 						if err := app.Data.DB.Pool.QueryRow("SELECT COUNT(*) FROM once_items").Scan(&cnt); err != nil {

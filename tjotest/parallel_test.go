@@ -5,7 +5,6 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
 
@@ -18,7 +17,7 @@ func TestApplicationsRunInParallel(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		t.Run("app", func(t *testing.T) {
 			t.Parallel()
-			app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = itemsSchema })
+			app := tjotest.New(t, tjotest.WithMigrations(itemsSchema))
 			if _, err := app.Data.DB.Pool.Exec(`INSERT INTO items (name) VALUES ('x')`); err != nil {
 				t.Fatal(err)
 			}

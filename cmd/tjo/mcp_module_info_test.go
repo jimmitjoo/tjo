@@ -116,7 +116,7 @@ func parseModuleInfoSections(info string) moduleSections {
 		switch {
 		case strings.Contains(lower, "imports:"):
 			current = "imports"
-		case strings.Contains(lower, "app.new("):
+		case strings.Contains(lower, "tjo.withmodules("):
 			current = "new"
 		case strings.Contains(lower, "routes.go"):
 			current = "routes"
@@ -193,7 +193,7 @@ func TestMCPModuleInfoCoversAllBootstrapModulesAndCompiles(t *testing.T) {
 		fmt.Fprintf(&fnBodies, "func checkModule_%s(ctx context.Context, app *tjo.Tjo, rootPath string, r *http.Request, ws tjo.Module, localPath string) error {\n", mod)
 		fmt.Fprintf(&fnBodies, "\t_, _, _, _, _, _ = ctx, app, rootPath, r, ws, localPath\n")
 		for _, arg := range sec.newArgs {
-			fmt.Fprintf(&fnBodies, "\t_ = app.New(rootPath,\n%s,\n\t)\n", arg)
+			fmt.Fprintf(&fnBodies, "\t_, _ = tjo.New(rootPath, tjo.WithModules(\n%s,\n\t))\n", arg)
 		}
 		for _, routeSnippet := range sec.routes {
 			fmt.Fprintf(&fnBodies, "\t{\n%s\n\t}\n", routeSnippet)

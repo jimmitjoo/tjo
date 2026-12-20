@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	"${APP_NAME}/handlers/backoffice"
@@ -27,12 +26,8 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 	// The application's settings, which tests set without touching the
 	// process environment, then the environment.
 	getenv := func(key string) string {
-		if app.Env != nil {
-			if v, ok := app.Env(key); ok {
-				return v
-			}
-		}
-		return os.Getenv(key)
+		v, _ := app.Getenv(key)
+		return v
 	}
 	cfg, err := shop.ConfigFromEnv(getenv)
 	if err != nil {
@@ -57,7 +52,7 @@ func shopRoutes(app *tjo.Tjo, mux *chi.Mux) (*shop.Shop, error) {
 			return nil, err
 		}
 	}
-	s, err := shop.New(app.Data.DB.Pool, app.Config.Database.Type, cfg, app.Background.Jobs, app.Clock)
+	s, err := shop.New(app.Data.DB.Pool, app.Config.Database.Type, cfg, app.Background.Jobs, app.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -164,11 +159,7 @@ func enablePayments(ctx context.Context, app *tjo.Tjo, mux *chi.Mux, s *shop.Sho
 
 	// Webhooks are stored as they arrive and applied by a job, which
 	// retries one that fails: an event for a payment not stored yet, say.
-	var opts []webhook.InboundOption
-	if app.Clock != nil {
-		opts = append(opts, webhook.WithClock(app.Clock))
-	}
-	inbound, err := webhook.NewInbound(s.DB, search.DialectForType(s.DBType), app.Background.Jobs, opts...)
+	inbound, err := webhook.NewInbound(s.DB, search.DialectForType(s.DBType), app.Background.Jobs, webhook.WithClock(app.Now))
 	if err != nil {
 		return err
 	}

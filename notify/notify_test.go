@@ -47,7 +47,7 @@ var views = fstest.MapFS{"mail/shipped.html": {Data: []byte(`<p>Order {{ .Data }
 
 func setup(t *testing.T) (*tjotest.App, *notify.Notifier) {
 	t.Helper()
-	app := tjotest.New(t, func(g *tjo.Tjo) { g.Views = views })
+	app := tjotest.New(t, tjotest.WithViews(views))
 	// The webhook tests post to httptest servers on 127.0.0.1.
 	n := notify.New(app.Tjo, notify.WithAllowPrivateURLs())
 	if err := n.Migrate(context.Background()); err != nil {
@@ -161,7 +161,7 @@ func TestQueuedChannelsRetryIndependently(t *testing.T) {
 }
 
 func TestQueueNeedsTheTypeRegistered(t *testing.T) {
-	app := tjotest.New(t, func(g *tjo.Tjo) { g.Views = views })
+	app := tjotest.New(t, tjotest.WithViews(views))
 	n := notify.New(app.Tjo)
 	if err := n.Queue(context.Background(), ada, orderShipped{}); err == nil {
 		t.Fatal("queued a notification type that cannot be decoded by a worker")
@@ -181,9 +181,7 @@ func (greeting) ToMail(ctx context.Context, to notify.Recipient) tjo.MailMessage
 func TestTextIsInTheRecipientsLanguage(t *testing.T) {
 	i18n.Default().SetString(language.English, "notifytest.hello", "Hello")
 	i18n.Default().SetString(language.Swedish, "notifytest.hello", "Hej")
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Views = fstest.MapFS{"mail/greeting.html": {Data: []byte(`{{ t "notifytest.hello" }}`)}}
-	})
+	app := tjotest.New(t, tjotest.WithViews(fstest.MapFS{"mail/greeting.html": {Data: []byte(`{{ t "notifytest.hello" }}`)}}))
 	n := notify.New(app.Tjo)
 	swedishRequest := i18n.WithPrinter(context.Background(), i18n.Default().Printer(language.Swedish))
 

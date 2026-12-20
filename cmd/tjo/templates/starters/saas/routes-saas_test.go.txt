@@ -18,7 +18,6 @@ import (
 	"${APP_NAME}/handlers/billing"
 	"${APP_NAME}/middleware"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/payments"
 	"github.com/jimmitjoo/tjo/tjotest"
@@ -57,9 +56,7 @@ func newSaaSApp(t *testing.T, withBilling bool) (*tjotest.App, data.Models, *dat
 	t.Setenv("STRIPE_SECRET_KEY", "")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
 
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("migrations")
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("migrations")))
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
 	if err != nil {
 		t.Fatal(err)

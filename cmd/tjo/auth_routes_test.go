@@ -191,3 +191,60 @@ func initApplication() {
 		t.Error("expected an error for a bootstrap.go without app.New")
 	}
 }
+
+// A bootstrap.go written since #178 builds the app with tjo.New and options:
+// the email module goes into its WithModules, which is added when there is
+// none, in a call on one line or spread over several.
+func TestAuthRegistersTheEmailModuleWithTjoNew(t *testing.T) {
+	const bootstrap = `package main
+
+import (
+	"log"
+	"os"
+
+	"github.com/jimmitjoo/tjo"
+)
+
+func initApplication() {
+	// The skeleton lists the modules in a comment:
+	//	email.NewModule()           app.Background.Mail
+	path, _ := os.Getwd()
+	app, err := tjo.New(path%s)
+	if err != nil {
+		log.Fatal(err)
+	}
+	_ = app
+}
+`
+	for name, c := range map[string]struct{ in, want string }{
+		"no options": {"", "tjo.New(path, tjo.WithModules(email.NewModule()))"},
+		"options on one line": {", tjo.WithViews(nil)",
+			"tjo.New(path, tjo.WithViews(nil), tjo.WithModules(email.NewModule()))"},
+		"the skeleton's, over several lines": {",\n\t\ttjo.WithViews(sub(\"views\")),\n\t\ttjo.WithMigrations(sub(\"migrations\")),\n\t",
+			"\t\ttjo.WithMigrations(sub(\"migrations\")),\n\t\ttjo.WithModules(email.NewModule()),\n\t)"},
+		"other modules": {", tjo.WithModules(sms.NewModule())",
+			"tjo.New(path, tjo.WithModules(sms.NewModule(), email.NewModule()))"},
+		"other modules over several lines": {",\n\t\ttjo.WithModules(\n\t\t\tsms.NewModule(),\n\t\t),\n\t",
+			"\t\t\tsms.NewModule(),\n\t\t\temail.NewModule(),\n\t\t),"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := registerEmailModule([]byte(fmt.Sprintf(bootstrap, c.in)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(out), c.want) || !strings.Contains(string(out), `"github.com/jimmitjoo/tjo/email"`) {
+				t.Errorf("want %q in:\n%s", c.want, out)
+			}
+			formatted, err := format.Source(out)
+			if err != nil {
+				t.Errorf("does not parse: %v", err)
+			} else if string(formatted) != string(out) {
+				t.Errorf("not gofmt'ed:\n%s", out)
+			}
+			again, _ := registerEmailModule(out)
+			if string(again) != string(out) {
+				t.Error("registering twice changed the file")
+			}
+		})
+	}
+}

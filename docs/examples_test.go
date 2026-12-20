@@ -448,15 +448,15 @@ func TestDocAdminMountAndOpsGuard(t *testing.T) {
 	}
 
 	// Verify otel.NewModule() starts with nil Provider, and docs/admin.md runs
-	// app.New before guarding tracing.Provider != nil.
+	// tjo.New before guarding tracing.Provider != nil.
 	if m := otel.NewModule(); m.Provider != nil {
-		t.Fatalf("expected otel.NewModule().Provider to be nil before app.New")
+		t.Fatalf("expected otel.NewModule().Provider to be nil before tjo.New")
 	}
 	opsBlock := findBlock(t, blocks, "The ops dashboard", "go", 1)
-	newIdx := strings.Index(opsBlock.code, "app.New(")
+	newIdx := strings.Index(opsBlock.code, "tjo.New(")
 	provIdx := strings.Index(opsBlock.code, "tracing.Provider")
 	if newIdx < 0 || provIdx < 0 || newIdx > provIdx {
-		t.Errorf("docs/admin.md ops dashboard example must call app.New(...) before reading tracing.Provider")
+		t.Errorf("docs/admin.md ops dashboard example must call tjo.New(...) before reading tracing.Provider")
 	}
 	if !strings.Contains(opsBlock.code, "tracing.Provider != nil") {
 		t.Errorf("docs/admin.md ops dashboard example must guard tracing.Provider != nil before calling TracerProvider()")

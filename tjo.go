@@ -76,31 +76,32 @@ type Tjo struct {
 	csrfExemptMu    sync.RWMutex
 	csrfExemptPaths map[string]bool
 
-	// Views and Migrations are where templates and migrations are read from.
-	// Set them before New to compile both into the binary:
+	// Views is where templates are read from, rooted at the views directory
+	// itself. Left nil, New reads RootPath/views from disk.
 	//
-	//	//go:embed views all:migrations
-	//	var files embed.FS
+	// Deprecated: pass WithViews to New. The field is removed in v0.25.0.
+	Views fs.FS
+
+	// Migrations is where migrations are read from, rooted at the migrations
+	// directory itself. Left nil, New reads RootPath/migrations from disk.
 	//
-	//	views, _ := fs.Sub(files, "views")
-	//	migrations, _ := fs.Sub(files, "migrations")
-	//	app := &tjo.Tjo{Views: views, Migrations: migrations}
-	//
-	// Left nil, New reads RootPath/views and RootPath/migrations from disk, as
-	// it always has. Each file system is rooted at the directory itself.
-	Views      fs.FS
+	// Deprecated: pass WithMigrations to New. The field is removed in v0.25.0.
 	Migrations fs.FS
 
-	// Env, when set before New, is where configuration is read instead of
-	// .env and the process environment, with the signature of os.LookupEnv.
-	// Two applications in one process can then be configured differently,
-	// which is how tjotest runs them in parallel tests.
+	// Env is where configuration is read instead of .env and the process
+	// environment, with the signature of os.LookupEnv.
+	//
+	// Deprecated: pass WithEnv to New, and read the configuration with
+	// Getenv.
 	Env func(key string) (string, bool)
 
-	// Clock, when set before New, is the application's time source: request
-	// contexts carry it (see the clock package), and the SQL cache and job
-	// queue read it. Nil is time.Now. tjotest sets a clock tests can move.
+	// Clock is the application's time source. Nil is time.Now.
+	//
+	// Deprecated: pass WithClock to New, and read the time with Now.
 	Clock func() time.Time
+
+	// modules are the ones WithModules gave, until New initializes them.
+	modules []Module
 
 	mailPreviewsOnce sync.Once
 	mailPreviews     *mailPreviews
@@ -118,15 +119,14 @@ type Server struct {
 	TLS *TLSConfig
 }
 
-// New initializes the Tjo framework with optional modules.
-// Modules are opt-in components for features like SMS, Email, WebSocket, etc.
-// Example:
+// New initializes the application with optional modules, reading the
+// fields set before it.
 //
-//	app := tjo.Tjo{}
-//	app.New(rootPath,
-//	    sms.NewModule(),
-//	    email.NewModule(),
-//	)
+// Deprecated: use the function New with options:
+//
+//	app, err := tjo.New(rootPath, tjo.WithModules(sms.NewModule(), email.NewModule()))
+//
+// The method is removed in v0.25.0.
 func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// New used to create nine folders and an empty .env here, and then
 	// required that .env even when systemd or a container had already set

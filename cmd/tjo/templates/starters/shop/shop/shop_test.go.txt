@@ -104,9 +104,7 @@ func openTestDB(t *testing.T) (*sql.DB, string, func() time.Time) {
 		if dbFamily(project["DATABASE_TYPE"]) != "sqlite" {
 			t.Skip("this project's migrations are for " + project["DATABASE_TYPE"] + "; set SHOP_TEST_DSN and SHOP_TEST_DATABASE_TYPE to run the tests there")
 		}
-		app := tjotest.New(t, func(g *tjo.Tjo) {
-			g.Migrations = os.DirFS("../migrations")
-		})
+		app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("../migrations")))
 		return app.Data.DB.Pool, app.Config.Database.Type, app.Now
 	}
 	if dsn == "" || dbType == "" {
@@ -155,7 +153,8 @@ func openTestDB(t *testing.T) (*sql.DB, string, func() time.Time) {
 		t.Fatalf("SHOP_TEST_DATABASE_TYPE %q: want postgres, mysql or mariadb", dbType)
 	}
 
-	migrator := &tjo.Tjo{Migrations: os.DirFS("../migrations")}
+	migrator := &tjo.Tjo{}
+	tjo.WithMigrations(os.DirFS("../migrations"))(migrator)
 	if err := migrator.MigrateUp(migrateURL); err != nil {
 		t.Fatalf("migrate %s: %v", name, err)
 	}

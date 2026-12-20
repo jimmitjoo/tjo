@@ -15,7 +15,6 @@ import (
 	"${APP_NAME}/handlers/dashboard"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
 )
@@ -31,9 +30,7 @@ func setupDashboardApp(t *testing.T) (*tjotest.App, data.Models, *data.Team, *da
 	t.Helper()
 	requireSQLiteStarter(t)
 
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("../../migrations")
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("../../migrations")))
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
 	if err != nil {
 		t.Fatal(err)

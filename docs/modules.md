@@ -39,6 +39,8 @@ same client.
 
 ```go
 import (
+    "log"
+
     "github.com/jimmitjoo/tjo"
     "github.com/jimmitjoo/tjo/sms"
     "github.com/jimmitjoo/tjo/email"
@@ -47,13 +49,14 @@ import (
 )
 
 func main() {
-    app := tjo.Tjo{}
-    app.New(rootPath,
+    if _, err := tjo.New(rootPath, tjo.WithModules(
         sms.NewModule(),
         email.NewModule(),
         websocket.NewModule(),
         otel.NewModule(),
-    )
+    )); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 
@@ -90,15 +93,15 @@ VONAGE_FROM_NUMBER=+1234567890
 
 ```go
 // Option 1: From environment
-app.New(rootPath, sms.NewModule())
+tjo.WithModules(sms.NewModule())
 
 // Option 2: Explicit configuration
-app.New(rootPath, sms.NewModule(
+tjo.WithModules(sms.NewModule(
     sms.WithTwilio("account_sid", "api_key", "api_secret", "+1234567890"),
 ))
 
 // Option 3: Vonage
-app.New(rootPath, sms.NewModule(
+tjo.WithModules(sms.NewModule(
     sms.WithVonage("api_key", "api_secret", "+1234567890"),
 ))
 
@@ -126,7 +129,7 @@ func (p *MyProvider) Send(to, message string, unicode bool) error {
 }
 
 // Use it
-app.New(rootPath, sms.NewModule())
+tjo.WithModules(sms.NewModule())
 if m := app.GetModule("sms"); m != nil {
     m.(*sms.Module).Provider = &myprovider.MyProvider{APIKey: "..."}
 }
@@ -177,17 +180,17 @@ EMAIL_TEMPLATES=./email
 
 ```go
 // Option 1: From environment
-app.New(rootPath, email.NewModule())
+tjo.WithModules(email.NewModule())
 
 // Option 2: Explicit SMTP
-app.New(rootPath, email.NewModule(
+tjo.WithModules(email.NewModule(
     email.WithSMTP("smtp.gmail.com", 587, "user@gmail.com", "password", "tls"),
     email.WithFrom("noreply@example.com", "My App"),
     email.WithTemplates("./email"),
 ))
 
 // Option 3: API Provider
-app.New(rootPath, email.NewModule(
+tjo.WithModules(email.NewModule(
     email.WithAPI("mailgun", "api_key", "https://api.mailgun.net/v3", "example.com"),
 ))
 
@@ -261,10 +264,10 @@ No environment variables required. Configure via options.
 
 ```go
 // Basic setup
-app.New(rootPath, websocket.NewModule())
+tjo.WithModules(websocket.NewModule())
 
 // With options
-app.New(rootPath, websocket.NewModule(
+tjo.WithModules(websocket.NewModule(
     websocket.WithAllowedOrigins([]string{"https://example.com"}),
     websocket.WithBufferSizes(256, 256, 256),
     websocket.WithAuthenticateConnection(func(r *http.Request) (string, error) {
@@ -357,10 +360,10 @@ does not find in the process environment are taken from `.env`.
 
 ```go
 // Option 1: From environment
-app.New(rootPath, otel.NewModule())
+tjo.WithModules(otel.NewModule())
 
 // Option 2: Explicit configuration
-app.New(rootPath, otel.NewModule(
+tjo.WithModules(otel.NewModule(
     otel.WithServiceName("my-app"),
     otel.WithServiceVersion("1.0.0"),
     otel.WithEnvironment("production"),
@@ -474,7 +477,7 @@ func (m *Module) Shutdown(ctx context.Context) error {
 
 **Usage:**
 ```go
-app.New(rootPath,
+tjo.WithModules(
     mymodule.NewModule(mymodule.WithAPIKey("secret")),
 )
 ```
@@ -483,7 +486,7 @@ app.New(rootPath,
 
 ## Module Lifecycle
 
-1. **Registration**: Modules are registered during `app.New()`
+1. **Registration**: Modules are registered during `tjo.New()`, from its `tjo.WithModules` options
 2. **Initialization**: `Initialize()` is called in registration order
 3. **Runtime**: Access via `app.GetModule("name")`
 4. **Shutdown**: `Shutdown()` is called in reverse order during `app.Shutdown()`

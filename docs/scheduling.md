@@ -7,7 +7,7 @@ cache driver, `CACHE=database`) so nightly jobs do not run once per server.
 
 ## Defining tasks
 
-Register tasks after `app.New(...)` and before `app.ListenAndServe()`.
+Register tasks after `tjo.New(...)` and before `app.ListenAndServe()`.
 `ListenAndServe` starts `app.Schedule`, and `Shutdown` stops it before draining
 jobs and closing the database or Redis pool.
 

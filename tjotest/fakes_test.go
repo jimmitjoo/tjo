@@ -6,7 +6,6 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/events"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/tjotest"
@@ -26,7 +25,7 @@ var customers = tjotest.NewFactory("customers", func(n int) customer {
 var schema = fstest.MapFS{"0001_customers.up.sql": {Data: []byte(
 	`CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, vip BOOLEAN NOT NULL DEFAULT 0);`)}}
 
-func withSchema(g *tjo.Tjo) { g.Migrations = schema }
+var withSchema = tjotest.WithMigrations(schema)
 
 func TestAFactoryMakesValidRowsWithOverrides(t *testing.T) {
 	a, b := customers.Make(), customers.Make(func(c *customer) { c.VIP = true })

@@ -115,8 +115,38 @@ type Text struct {
 }
 
 // Option adjusts the application before tjo.New runs, for instance to give it
-// the views or migrations the real one embeds.
+// the views or migrations the real one embeds: WithMigrations, WithViews, or
+// any tjo.Option converted, tjotest.Option(tjo.WithModules(...)).
 type Option func(*tjo.Tjo)
+
+// WithMigrations gives the application its migrations, which New runs
+// against the fresh database, as tjo.WithMigrations does for the real one.
+func WithMigrations(fsys fs.FS) Option { return Option(tjo.WithMigrations(fsys)) }
+
+// WithEnv sets the configuration variable key to value on top of the
+// settings New gives the application and those of earlier Options, which
+// stay: an override of one setting, without touching the process
+// environment. A later WithEnv for the same key wins.
+func WithEnv(key, value string) Option {
+	return func(g *tjo.Tjo) {
+		//lint:ignore SA1019 chains the lookup an earlier Option set; Getenv would call this one back.
+		prev := g.Env
+		tjo.WithEnv(func(k string) (string, bool) {
+			if k == key {
+				return value, true
+			}
+			if prev != nil {
+				return prev(k)
+			}
+			return "", false
+		})(g)
+	}
+}
+
+// WithViews gives the application its views, as tjo.WithViews does for the
+// real one. Without it, New uses the module's views directory when it finds
+// one.
+func WithViews(fsys fs.FS) Option { return Option(tjo.WithViews(fsys)) }
 
 // New builds and returns an application, and shuts it down when the test
 // ends. Migrations given through an Option are run against the fresh database.
@@ -154,20 +184,23 @@ func New(t testing.TB, opts ...Option) *App {
 
 	app := &App{Tjo: &tjo.Tjo{}, t: t, cookies: map[string]*http.Cookie{}}
 	app.clock = &fakeClock{}
-	app.Clock = app.clock.now
-	app.Env = func(key string) (string, bool) {
+	tjo.WithClock(app.clock.now)(app.Tjo)
+	tjo.WithEnv(func(key string) (string, bool) {
 		if v, ok := settings[key]; ok {
 			return v, true
 		}
 		return os.LookupEnv(key)
-	}
+	})(app.Tjo)
 	for _, opt := range opts {
 		opt(app.Tjo)
 	}
+	// An Option configures app.Tjo in place, so what it set is read back from
+	// the fields until v0.25.0 gives Option a type of its own.
+	//lint:ignore SA1019 reads what an Option set, see above.
 	migrations := app.Migrations
 
 	migratedByTemplate := false
-	if dsn, _ := app.Env(databaseURLEnv); strings.TrimSpace(dsn) != "" {
+	if dsn, _ := app.Getenv(databaseURLEnv); strings.TrimSpace(dsn) != "" {
 		dbSettings, cloned := provisionDatabase(t, dsn, migrations)
 		for k, v := range dbSettings {
 			settings[k] = v
@@ -177,12 +210,14 @@ func New(t testing.TB, opts ...Option) *App {
 
 	// The root is an empty temporary directory, so left alone New would look
 	// for views in it and find none.
+	//lint:ignore SA1019 reads what an Option set, see above.
 	if app.Views == nil {
 		if views, ok := moduleViews(); ok {
-			app.Views = views
+			tjo.WithViews(views)(app.Tjo)
 		}
 	}
 
+	//lint:ignore SA1019 initializes the app.Tjo the Options configured, see above.
 	if err := app.Tjo.New(root, fakeMail{app}, fakeSMS{app}); err != nil {
 		t.Fatalf("tjotest: %v", err)
 	}

@@ -547,8 +547,8 @@ func TestGeneratedEnvStarts(t *testing.T) {
 				t.Setenv(k, v)
 			}
 
-			app := &tjo.Tjo{}
-			if err := app.New(t.TempDir()); err != nil {
+			app, err := tjo.New(t.TempDir())
+			if err != nil {
 				t.Fatalf("a project with the generated %s does not start: %v", name, err)
 			}
 			_ = app.Shutdown(context.Background())

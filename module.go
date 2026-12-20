@@ -14,7 +14,7 @@ type Module interface {
 	Name() string
 
 	// Initialize sets up the module with access to the framework.
-	// Called during app.New() after core services are ready, which is where a
+	// Called during tjo.New() after core services are ready, which is where a
 	// module plugs in what it provides: app.Background.Mail,
 	// app.Background.SMS, app.Data.Cache, app.Data.Files, app.Logging.Tracer.
 	//

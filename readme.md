@@ -241,6 +241,8 @@ Import only what you need:
 
 ```go
 import (
+    "log"
+
     "github.com/jimmitjoo/tjo"
     "github.com/jimmitjoo/tjo/sms"
     "github.com/jimmitjoo/tjo/email"
@@ -249,8 +251,7 @@ import (
 )
 
 func main() {
-    app := tjo.Tjo{}
-    app.New(rootPath,
+    if _, err := tjo.New(rootPath, tjo.WithModules(
         sms.NewModule(),
         email.NewModule(),
         websocket.NewModule(),
@@ -258,7 +259,9 @@ func main() {
             otel.WithServiceName("my-app"),
             otel.WithOTLPExporter("localhost:4317", true),
         ),
-    )
+    )); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 
@@ -410,7 +413,7 @@ func TestThing(t *testing.T) {
 
 Each app gets its own temporary root, an SQLite database there, the in-memory
 session store, and capturing fakes for mail and SMS. Pass the migrations your
-application embeds with `tjotest.New(t, func(a *tjo.Tjo) { a.Migrations = ... })`
+application embeds with `tjotest.New(t, tjotest.WithMigrations(...))`
 and they run on the fresh database. Each test app reads its configuration from
 `Tjo.Env` rather than process globals, so tests may call `t.Parallel()` (unless
 the test itself calls `t.Setenv`). `tjo make handler` and `tjo make controller`

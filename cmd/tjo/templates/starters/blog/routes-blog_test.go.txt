@@ -13,7 +13,6 @@ import (
 	"${APP_NAME}/handlers"
 	"${APP_NAME}/middleware"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
 )
@@ -36,7 +35,7 @@ func newBlogApp(t *testing.T, authors string) (*tjotest.App, data.Models, int) {
 	}
 	t.Setenv("BLOG_AUTHOR_USER_IDS", authors)
 
-	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = os.DirFS("migrations") })
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("migrations")))
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
 	if err != nil {
 		t.Fatal(err)

@@ -32,7 +32,7 @@ type MailMessage struct {
 	Text string
 }
 
-// Mailer sends email. The email module is one: app.New(root, email.NewModule()).
+// Mailer sends email. The email module is one: tjo.New(root, tjo.WithModules(email.NewModule())).
 type Mailer interface {
 	Send(ctx context.Context, msg MailMessage) error
 }
