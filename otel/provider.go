@@ -1,7 +1,5 @@
 package otel
 
-//lint:file-ignore SA1019 the Zipkin exporter is kept until it is dropped or replaced, #475
-
 import (
 	"context"
 	"fmt"
@@ -12,11 +10,10 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/exporters/zipkin"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -101,8 +98,6 @@ func (p *Provider) createExporter(ctx context.Context) (sdktrace.SpanExporter, e
 	switch p.config.Exporter {
 	case ExporterOTLP:
 		return p.createOTLPExporter(ctx)
-	case ExporterZipkin:
-		return p.createZipkinExporter()
 	case ExporterJaeger:
 		// Jaeger now recommends using OTLP
 		// The native Jaeger exporter is deprecated
@@ -132,13 +127,6 @@ func (p *Provider) createOTLPExporter(ctx context.Context) (sdktrace.SpanExporte
 	return otlptrace.New(ctx, client)
 }
 
-// createZipkinExporter creates a Zipkin exporter.
-func (p *Provider) createZipkinExporter() (sdktrace.SpanExporter, error) {
-	// Zipkin expects HTTP endpoint like http://localhost:9411/api/v2/spans
-	endpoint := p.config.Endpoint
-	return zipkin.New(endpoint)
-}
-
 // createResource creates the resource describing this service.
 func (p *Provider) createResource(ctx context.Context) (*resource.Resource, error) {
 	attrs := []attribute.KeyValue{
@@ -150,7 +138,7 @@ func (p *Provider) createResource(ctx context.Context) (*resource.Resource, erro
 	}
 
 	if p.config.Environment != "" {
-		attrs = append(attrs, semconv.DeploymentEnvironment(p.config.Environment))
+		attrs = append(attrs, semconv.DeploymentEnvironmentNameKey.String(p.config.Environment))
 	}
 
 	// Add custom resource attributes

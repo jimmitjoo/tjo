@@ -77,10 +77,9 @@
 //
 // # Exporters
 //
-// The package supports three exporters:
+// The package supports two exporters:
 //
-//   - OTLP (recommended): Works with any OpenTelemetry Collector, Jaeger, etc.
-//   - Zipkin: Direct export to Zipkin
+//   - OTLP (recommended): Works with any OpenTelemetry Collector, Jaeger, Zipkin (via OTLP), etc.
 //   - None: Disables export (useful for testing)
 //
 // Example with OTLP:

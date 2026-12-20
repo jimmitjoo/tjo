@@ -143,7 +143,7 @@ type OTelConfig struct {
 	ServiceName    string  // Service name for traces
 	ServiceVersion string  // Service version
 	Environment    string  // Deployment environment (production, staging, etc.)
-	Exporter       string  // Exporter type: otlp, zipkin, none
+	Exporter       string  // Exporter type: otlp, none
 	Endpoint       string  // Collector endpoint (e.g., localhost:4317)
 	Insecure       bool    // Disable TLS for exporter connection
 	Sampler        string  // Sampling strategy: always, never, ratio, parent
@@ -347,10 +347,10 @@ func (c *Config) Validate() error {
 		}
 
 		validExporters := map[string]bool{
-			"otlp": true, "zipkin": true, "none": true,
+			"otlp": true, "none": true,
 		}
 		if !validExporters[strings.ToLower(c.OTel.Exporter)] {
-			errs = append(errs, fmt.Sprintf("invalid OTEL_EXPORTER: %s (must be otlp, zipkin, or none)", c.OTel.Exporter))
+			errs = append(errs, fmt.Sprintf("invalid OTEL_EXPORTER: %s (must be otlp or none)", c.OTel.Exporter))
 		}
 
 		if c.OTel.Exporter != "none" && c.OTel.Endpoint == "" {

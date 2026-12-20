@@ -1,10 +1,10 @@
 package otel
 
-//lint:file-ignore SA1019 semconv v1.24 attribute names are what dashboards match today; moving is a behavior change, #475
-
 import (
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,7 +13,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
-	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -85,12 +85,14 @@ func traceRequest(tracer trace.Tracer, next http.Handler, w http.ResponseWriter,
 	// Extract trace context from incoming request
 	ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 
+	emitLegacy := semconvHTTPDupEnabled()
+
 	// Start with method only; rename to "<METHOD> <route>" once chi matches a
 	// route so raw path segments (tokens, IDs, 404 probes) never enter span
 	// names or blow up cardinality (#286).
 	ctx, span := tracer.Start(ctx, r.Method,
 		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(httpServerAttributes(r)...),
+		trace.WithAttributes(httpServerAttributes(r, emitLegacy)...),
 	)
 	defer span.End()
 
@@ -109,11 +111,15 @@ func traceRequest(tracer trace.Tracer, next http.Handler, w http.ResponseWriter,
 		span.SetAttributes(semconv.HTTPRoute(pattern))
 	}
 
-	span.SetAttributes(
-		semconv.HTTPStatusCode(rw.statusCode),
+	respAttrs := []attribute.KeyValue{
+		semconv.HTTPResponseStatusCode(rw.statusCode),
 		attribute.Int64("http.response.size", rw.bytesWritten),
 		attribute.Float64("http.duration_ms", float64(duration.Milliseconds())),
-	)
+	}
+	if emitLegacy {
+		respAttrs = append(respAttrs, attribute.Int("http.status_code", rw.statusCode))
+	}
+	span.SetAttributes(respAttrs...)
 
 	if rw.statusCode >= 500 {
 		span.SetStatus(codes.Error, http.StatusText(rw.statusCode))
@@ -135,28 +141,73 @@ func routePattern(r *http.Request) string {
 	return rctx.RoutePattern()
 }
 
+// semconvHTTPDupEnabled reports whether OTEL_SEMCONV_STABILITY_OPT_IN requests
+// emitting legacy v1.24 HTTP attributes alongside the stable semconv names so
+// existing dashboards and alerts can migrate without a flag day (#475).
+func semconvHTTPDupEnabled() bool {
+	raw := os.Getenv("OTEL_SEMCONV_STABILITY_OPT_IN")
+	for _, token := range strings.Split(raw, ",") {
+		if strings.TrimSpace(token) == "http/dup" {
+			return true
+		}
+	}
+	return false
+}
+
 // httpServerAttributes returns standard HTTP server span attributes without
-// exporting the raw request path or query string (#273, #286).
-func httpServerAttributes(r *http.Request) []attribute.KeyValue {
+// exporting the raw request path or query string (#273, #286, #475).
+func httpServerAttributes(r *http.Request, emitLegacy bool) []attribute.KeyValue {
+	reqScheme := scheme(r)
+	host, port := splitServerHostPort(r.Host)
+
 	attrs := []attribute.KeyValue{
-		semconv.HTTPMethod(r.Method),
-		semconv.HTTPScheme(scheme(r)),
-		semconv.NetHostName(r.Host),
+		semconv.HTTPRequestMethodKey.String(r.Method),
+		semconv.URLScheme(reqScheme),
+		semconv.ServerAddress(host),
+	}
+	if port > 0 {
+		attrs = append(attrs, semconv.ServerPort(port))
+	}
+	if emitLegacy {
+		attrs = append(attrs,
+			attribute.String("http.method", r.Method),
+			attribute.String("http.scheme", reqScheme),
+			attribute.String("net.host.name", r.Host),
+		)
 	}
 
 	if userAgent := r.UserAgent(); userAgent != "" {
-		attrs = append(attrs, semconv.HTTPUserAgent(userAgent))
+		attrs = append(attrs, semconv.UserAgentOriginal(userAgent))
+		if emitLegacy {
+			attrs = append(attrs, attribute.String("http.user_agent", userAgent))
+		}
 	}
 
 	if contentLength := r.ContentLength; contentLength > 0 {
-		attrs = append(attrs, semconv.HTTPRequestContentLength(int(contentLength)))
+		attrs = append(attrs, semconv.HTTPRequestHeader("content-length", strconv.FormatInt(contentLength, 10)))
+		if emitLegacy {
+			attrs = append(attrs, attribute.Int("http.request_content_length", int(contentLength)))
+		}
 	}
 
 	if addr := peerAddr(r); addr != "" {
-		attrs = append(attrs, semconv.NetSockPeerAddr(addr))
+		attrs = append(attrs, semconv.NetworkPeerAddress(addr))
+		if emitLegacy {
+			attrs = append(attrs, attribute.String("net.sock.peer.addr", addr))
+		}
 	}
 
 	return attrs
+}
+
+func splitServerHostPort(hostport string) (string, int) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			return h, n
+		}
+		return h, 0
+	}
+	return hostport, 0
 }
 
 // scheme returns the request scheme.

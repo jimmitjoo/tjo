@@ -99,13 +99,14 @@ func TestConfig_Validate(t *testing.T) {
 			errMsg:  "SampleRatio must be between",
 		},
 		{
-			name: "valid zipkin exporter",
+			name: "removed zipkin exporter is rejected",
 			config: Config{
 				ServiceName: "test-service",
 				Endpoint:    "http://localhost:9411/api/v2/spans",
-				Exporter:    ExporterZipkin,
+				Exporter:    ExporterType("zipkin"),
 			},
-			wantErr: false,
+			wantErr: true,
+			errMsg:  "invalid Exporter type",
 		},
 		{
 			name: "valid jaeger exporter (uses OTLP)",

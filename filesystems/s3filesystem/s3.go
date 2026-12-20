@@ -1,7 +1,5 @@
 package s3filesystem
 
-//lint:file-ignore SA1019 feature/s3/transfermanager is a new module for the dependency budget, #475
-
 import (
 	"context"
 	"errors"
@@ -15,7 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -68,9 +66,9 @@ func (s *S3) Put(ctx context.Context, fileName, folder string) error {
 	}
 	defer file.Close()
 
-	uploader := manager.NewUploader(s.client())
+	tm := transfermanager.New(s.client())
 
-	_, err = uploader.Upload(ctx, &s3.PutObjectInput{
+	_, err = tm.UploadObject(ctx, &transfermanager.UploadObjectInput{
 		Bucket: aws.String(s.Bucket),
 		// folder/<base name>, as MinIO and the local disk store it. The key
 		// used to be fileName itself, the local path of the upload.
@@ -197,10 +195,10 @@ func (s *S3) deleteBatch(ctx context.Context, client *s3.Client, batch []types.O
 }
 
 func (s *S3) Get(ctx context.Context, destination string, items ...string) error {
-	downloader := manager.NewDownloader(s.client())
+	tm := transfermanager.New(s.client())
 
 	for _, file := range items {
-		if err := s.download(ctx, downloader, destination, file); err != nil {
+		if err := s.download(ctx, tm, destination, file); err != nil {
 			return err
 		}
 	}
@@ -212,7 +210,7 @@ func (s *S3) Get(ctx context.Context, destination string, items ...string) error
 //
 // Split out of Get so the file is closed at the end of each iteration rather
 // than accumulating deferred closes until the whole batch finishes.
-func (s *S3) download(ctx context.Context, downloader *manager.Downloader, destination, key string) error {
+func (s *S3) download(ctx context.Context, tm *transfermanager.Client, destination, key string) error {
 	target, err := os.Create(destinationPath(destination, key))
 	if err != nil {
 		return err
@@ -223,9 +221,10 @@ func (s *S3) download(ctx context.Context, downloader *manager.Downloader, desti
 		}
 	}()
 
-	_, err = downloader.Download(ctx, target, &s3.GetObjectInput{
-		Bucket: aws.String(s.Bucket),
-		Key:    aws.String(key),
+	_, err = tm.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
+		Bucket:   aws.String(s.Bucket),
+		Key:      aws.String(key),
+		WriterAt: target,
 	})
 
 	return err

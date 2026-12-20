@@ -269,3 +269,23 @@ func TestTestDSNPreservedVerbatimInDSN(t *testing.T) {
 		t.Fatalf("Database.DSN() = %q, want %q", got, pgURL)
 	}
 }
+
+func TestOTelZipkinExporterRejected(t *testing.T) {
+	_, err := LoadFrom(func(key string) (string, bool) {
+		switch key {
+		case "OTEL_ENABLED":
+			return "true", true
+		case "OTEL_SERVICE_NAME":
+			return "myapp", true
+		case "OTEL_EXPORTER":
+			return "zipkin", true
+		case "OTEL_ENDPOINT":
+			return "http://localhost:9411/api/v2/spans", true
+		default:
+			return "", false
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER") {
+		t.Fatalf("LoadFrom() = %v, want invalid OTEL_EXPORTER error for removed zipkin exporter", err)
+	}
+}
