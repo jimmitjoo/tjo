@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/pglock"
 )
 
 // schemaObject is a table, or with indexOn set an index on that table, and
@@ -32,7 +34,41 @@ const migrateAttempts = 5
 // and carries on. PostgreSQL can lose that race even on CREATE TABLE IF NOT
 // EXISTS (a duplicate pg_type row), so tables go through it too. The same
 // approach as admin's audit trail (#256, #268).
+//
+// On PostgreSQL, what is missing is created under pglock, one instance at a
+// time, so the race does not happen there at all: a loser of CREATE TABLE IF
+// NOT EXISTS failed with 42710 and did not find the winner's table (#486). A
+// start on a complete schema finds nothing missing and takes no lock.
 func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...schemaObject) error {
+	if dialect != DialectPostgres || !anyMissing(ctx, db, dialect, objects) {
+		return ensureObjects(ctx, db, dialect, objects)
+	}
+	var failed error
+	err := pglock.Do(ctx, db, pglock.AuthSchema, func(q pglock.Querier) error {
+		failed = ensureObjects(ctx, q, dialect, objects)
+		return failed
+	})
+	if failed != nil {
+		return failed
+	}
+	if err != nil {
+		return fmt.Errorf("auth: migrate: %w", err)
+	}
+	return nil
+}
+
+// anyMissing reports whether an object is missing, or could not be looked
+// for: either way ensureObjects has work to do.
+func anyMissing(ctx context.Context, db pglock.Querier, dialect Dialect, objects []schemaObject) bool {
+	for _, o := range objects {
+		if exists, err := schemaHas(ctx, db, dialect, o); err != nil || !exists {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureObjects(ctx context.Context, db pglock.Querier, dialect Dialect, objects []schemaObject) error {
 	for _, o := range objects {
 		if err := ensureObject(ctx, db, dialect, o); err != nil {
 			return err
@@ -41,7 +77,7 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...s
 	return nil
 }
 
-func ensureObject(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject) error {
+func ensureObject(ctx context.Context, db pglock.Querier, dialect Dialect, o schemaObject) error {
 	var last error
 	wait := 50 * time.Millisecond
 	for attempt := 1; attempt <= migrateAttempts; attempt++ {
@@ -76,7 +112,7 @@ func ensureObject(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObje
 }
 
 // schemaHas reports whether the table, or the index on its table, exists.
-func schemaHas(ctx context.Context, db *sql.DB, dialect Dialect, o schemaObject) (bool, error) {
+func schemaHas(ctx context.Context, db pglock.Querier, dialect Dialect, o schemaObject) (bool, error) {
 	var (
 		query string
 		args  []any

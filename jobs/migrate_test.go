@@ -24,14 +24,18 @@ func dropSchema(t *testing.T, db *sql.DB) {
 
 // migrateAll is what tjo.New runs on every start.
 func migrateAll(db *sql.DB, dialect Dialect) error {
+	return migrateAllCtx(context.Background(), db, dialect)
+}
+
+func migrateAllCtx(ctx context.Context, db *sql.DB, dialect Dialect) error {
 	q := NewSQLQueue(db, "default", dialect)
-	if err := q.Migrate(context.Background()); err != nil {
+	if err := q.Migrate(ctx); err != nil {
 		return err
 	}
-	if err := NewBatches(db, dialect, q).Migrate(context.Background()); err != nil {
+	if err := NewBatches(db, dialect, q).Migrate(ctx); err != nil {
 		return err
 	}
-	return NewWorkflows(db, dialect).Migrate(context.Background())
+	return NewWorkflows(db, dialect).Migrate(ctx)
 }
 
 func hasClaimIndex(t *testing.T, q *SQLQueue) bool {
