@@ -964,9 +964,14 @@ func sweepPostgresDatabases(ctx context.Context, conn *sql.Conn, keepTemplate st
 	for rows.Next() {
 		var c candidate
 		if err := rows.Scan(&c.name, &c.desc); err != nil {
-			break
+			_ = rows.Close()
+			return
 		}
 		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return
 	}
 	_ = rows.Close()
 
@@ -1014,9 +1019,14 @@ func sweepMySQLDatabases(ctx context.Context, conn *sql.Conn, keepTemplate strin
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			break
+			_ = rows.Close()
+			return
 		}
 		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return
 	}
 	_ = rows.Close()
 
