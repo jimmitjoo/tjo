@@ -214,7 +214,9 @@ type acceptRange struct {
 
 // wantsXML reports whether r's Accept header prefers XML (application/xml or
 // text/xml) over application/json under RFC 9110 quality and specificity rules.
-// Missing, wildcard, or tied Accept headers default to JSON.
+// Missing, wildcard, tied, or browser HTML-first Accept headers (where
+// text/html is accepted at least as highly as XML, such as a browser's
+// "text/html,...,application/xml;q=0.9,*/*;q=0.8") default to JSON.
 func wantsXML(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -228,7 +230,8 @@ func wantsXML(r *http.Request) bool {
 		bestAcceptQuality(ranges, "application/xml"),
 		bestAcceptQuality(ranges, "text/xml"),
 	)
-	return xmlQ > 0 && xmlQ > jsonQ
+	htmlQ := bestAcceptQuality(ranges, "text/html")
+	return xmlQ > 0 && xmlQ > jsonQ && xmlQ > htmlQ
 }
 
 func parseAcceptRanges(headers []string) []acceptRange {

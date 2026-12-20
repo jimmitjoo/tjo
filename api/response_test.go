@@ -431,6 +431,8 @@ func TestErrorForAcceptNegotiationThroughRouter(t *testing.T) {
 		{name: "json higher q than xml", accept: []string{"application/json;q=0.9, application/xml;q=0.5"}, wantXML: false},
 		{name: "equal q ties to JSON", accept: []string{"application/json, application/xml"}, wantXML: false},
 		{name: "xml explicitly rejected with q=0", accept: []string{"application/xml;q=0"}, wantXML: false},
+		{name: "browser accept header prefers JSON over xml fallback", accept: []string{"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}, wantXML: false},
+		{name: "xml preferred over lower-q text/html", accept: []string{"application/xml, text/html;q=0.5"}, wantXML: true},
 		{name: "multiple Accept headers with xml", accept: []string{"text/plain", "application/xml"}, wantXML: true},
 	}
 
