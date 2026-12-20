@@ -12,6 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 )
@@ -47,8 +48,26 @@ type ddlObject struct {
 // and their indexes when missing. It checks the database catalogue first so a
 // rows-only production role starts cleanly once tables exist, and re-checks
 // after an error so concurrent boots on a fresh database all succeed.
+// paymentKeys are the MySQL key columns, as CREATE TABLE makes them: MODIFY
+// restates a column whole, so each DEFAULT and NULL is here too.
+var paymentKeys = func() []sqlkeys.Table {
+	k := func(name string, size int) sqlkeys.Column { return sqlkeys.Column{Name: name, Size: size} }
+	empty := func(name string) sqlkeys.Column { return sqlkeys.Column{Name: name, Size: 191, Default: "''"} }
+	return []sqlkeys.Table{
+		{Name: "tjo_payment_intents", Columns: []sqlkeys.Column{
+			k("id", 191), k("provider", 64), k("provider_id", 191), empty("provider_reference"),
+			k("idempotency_key", 191), empty("customer_id"), empty("reference"), empty("method_id")}},
+		{Name: "tjo_payment_refunds", Columns: []sqlkeys.Column{
+			k("id", 191), k("intent_id", 191), k("provider", 64),
+			{Name: "provider_refund_id", Size: 191, Null: true}, k("idempotency_key", 191)}},
+		{Name: "tjo_payment_methods", Columns: []sqlkeys.Column{
+			k("id", 191), k("provider", 64), k("provider_method_id", 191), k("customer_id", 191)}},
+	}
+}()
+
 func (m *Manager) Migrate(ctx context.Context) error {
 	var objects []ddlObject
+	var collation string
 
 	switch m.dialect {
 	case jobs.DialectPostgres:
@@ -168,20 +187,25 @@ func (m *Manager) Migrate(ctx context.Context) error {
 		}
 
 	case jobs.DialectMySQL:
-		// Binary collation on identifier/key columns prevents case- or
-		// accent-insensitive collisions (e.g. pi_AbC vs pi_abc) on MySQL and
-		// MariaDB.
+		// An exact collation on identifier and key columns prevents case-,
+		// accent- or trailing-space-insensitive collisions (e.g. pi_AbC vs
+		// pi_abc) on MySQL and MariaDB (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, m.db); err != nil {
+			return fmt.Errorf("payments: migrate: %w", err)
+		}
+		k64, k191 := sqlkeys.Type(collation, 64), sqlkeys.Type(collation, 191)
 		objects = []ddlObject{
 			{
 				name: "tjo_payment_intents",
 				ddl: `CREATE TABLE tjo_payment_intents (
-					id                       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-					provider                 VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					provider_id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					provider_reference       VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
-					idempotency_key          VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					customer_id              VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
-					reference                VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					id                       ` + k191 + ` PRIMARY KEY,
+					provider                 ` + k64 + ` NOT NULL,
+					provider_id              ` + k191 + ` NOT NULL,
+					provider_reference       ` + k191 + ` NOT NULL DEFAULT '',
+					idempotency_key          ` + k191 + ` NOT NULL,
+					customer_id              ` + k191 + ` NOT NULL DEFAULT '',
+					reference                ` + k191 + ` NOT NULL DEFAULT '',
 					amount                   BIGINT NOT NULL,
 					currency                 CHAR(3) NOT NULL,
 					captured_amount          BIGINT NOT NULL DEFAULT 0,
@@ -192,7 +216,7 @@ func (m *Manager) Migrate(ctx context.Context) error {
 					status                   VARCHAR(32) NOT NULL,
 					client_secret            TEXT NOT NULL,
 					redirect_url             TEXT NOT NULL,
-					method_id                VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+					method_id                ` + k191 + ` NOT NULL DEFAULT '',
 					description              TEXT NOT NULL,
 					failure_code             VARCHAR(128) NOT NULL DEFAULT '',
 					failure_message          TEXT NOT NULL,
@@ -229,11 +253,11 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			{
 				name: "tjo_payment_refunds",
 				ddl: `CREATE TABLE tjo_payment_refunds (
-					id                 VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-					intent_id          VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					provider           VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					provider_refund_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
-					idempotency_key    VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					id                 ` + k191 + ` PRIMARY KEY,
+					intent_id          ` + k191 + ` NOT NULL,
+					provider           ` + k64 + ` NOT NULL,
+					provider_refund_id ` + k191 + ` NULL,
+					idempotency_key    ` + k191 + ` NOT NULL,
 					amount             BIGINT NOT NULL,
 					currency           CHAR(3) NOT NULL,
 					reason             VARCHAR(191) NOT NULL DEFAULT '',
@@ -262,10 +286,10 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			{
 				name: "tjo_payment_methods",
 				ddl: `CREATE TABLE tjo_payment_methods (
-					id                 VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
-					provider           VARCHAR(64)  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					provider_method_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					customer_id        VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					id                 ` + k191 + ` PRIMARY KEY,
+					provider           ` + k64 + ` NOT NULL,
+					provider_method_id ` + k191 + ` NOT NULL,
+					customer_id        ` + k191 + ` NOT NULL,
 					type               VARCHAR(64) NOT NULL DEFAULT '',
 					brand              VARCHAR(64) NOT NULL DEFAULT '',
 					last4              VARCHAR(16) NOT NULL DEFAULT '',
@@ -425,6 +449,13 @@ func (m *Manager) Migrate(ctx context.Context) error {
 			}
 		}
 		return nil
+	}
+	if m.dialect == jobs.DialectMySQL {
+		if err := create(m.db); err != nil {
+			return err
+		}
+		// Tables made before #444 are said how to convert, never converted.
+		return sqlkeys.Advise(ctx, m.db, "payments", collation, paymentKeys...)
 	}
 	if m.dialect != jobs.DialectPostgres {
 		return create(m.db)
