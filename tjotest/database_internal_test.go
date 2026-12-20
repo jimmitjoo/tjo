@@ -20,9 +20,8 @@ func TestParseDatabaseDSNPreservesOptionsAndSpecialPasswords(t *testing.T) {
 	const specialPass = "p@ss: word"
 
 	t.Run("postgres url", func(t *testing.T) {
-		raw := "postgres://tjo:" + url.QueryEscape(specialPass) + "@db.example.internal:5432/origdb?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&search_path=app"
 		// Use standard userinfo percent-encoding for space (%20) as url.UserPassword produces.
-		raw = "postgres://tjo:p%40ss%3A%20word@db.example.internal:5432/origdb?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&search_path=app"
+		raw := "postgres://tjo:p%40ss%3A%20word@db.example.internal:5432/origdb?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&search_path=app"
 
 		pd, err := parseDatabaseDSN(raw)
 		if err != nil {
