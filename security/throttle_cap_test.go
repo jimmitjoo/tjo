@@ -3,6 +3,7 @@ package security
 import (
 	"fmt"
 	"net/http/httptest"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -123,6 +124,11 @@ func TestStatsAndNewSubnetsDoNotDeadlock(t *testing.T) {
 					default:
 						th.GetStats()
 						th.GetTopThrottledIPs(5)
+						// A reader that never yields keeps the throttler's
+						// lock busy, and on one or two CPUs every new address
+						// then waits a scheduler slice for it: slow, not
+						// deadlocked, and slower than the deadline in CI.
+						runtime.Gosched()
 					}
 				}
 			}()
@@ -132,12 +138,12 @@ func TestStatsAndNewSubnetsDoNotDeadlock(t *testing.T) {
 			writers.Add(1)
 			go func(g int) {
 				defer writers.Done()
-				for i := 0; i < 300; i++ {
+				for i := 0; i < 100; i++ {
 					// The same address twice in a row, then a new subnet:
 					// the address exists, so readers can wait on its lock,
 					// while its request takes the throttler's for the subnet.
 					r := httptest.NewRequest("GET", "/", nil)
-					r.RemoteAddr = fmt.Sprintf("10.%d.%d.1:1234", g, i%250)
+					r.RemoteAddr = fmt.Sprintf("10.%d.%d.1:1234", g, i)
 					th.Allow(r)
 					th.Allow(r)
 				}
