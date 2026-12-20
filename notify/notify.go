@@ -492,6 +492,51 @@ func (n *Notifier) MarkRead(ctx context.Context, recipientID, id string) error {
 	return err
 }
 
+// All returns every notification stored for recipientID, read or not,
+// newest first: what a data-access request (GDPR article 15) is answered
+// with for this table.
+func (n *Notifier) All(ctx context.Context, recipientID string) ([]Stored, error) {
+	if n.db == nil {
+		return nil, errors.New("notify: no database")
+	}
+	rows, err := n.db.QueryContext(ctx, n.rebind(
+		`SELECT id, type, data, read_at, created_at FROM tjo_notifications WHERE recipient_id = ? ORDER BY created_at DESC`),
+		recipientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Stored
+	for rows.Next() {
+		var (
+			s    Stored
+			data string
+			read sql.NullTime
+		)
+		if err := rows.Scan(&s.ID, &s.Type, &data, &read, &s.CreatedAt); err != nil {
+			return nil, err
+		}
+		if read.Valid {
+			s.ReadAt = &read.Time
+		}
+		if err := json.Unmarshal([]byte(data), &s.Data); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// Forget deletes every notification stored for recipientID, for an erasure
+// (GDPR article 17). Forgetting a recipient with none is not an error.
+func (n *Notifier) Forget(ctx context.Context, recipientID string) error {
+	if n.db == nil {
+		return errors.New("notify: no database")
+	}
+	_, err := n.db.ExecContext(ctx, n.rebind(`DELETE FROM tjo_notifications WHERE recipient_id = ?`), recipientID)
+	return err
+}
+
 func (n *Notifier) rebind(q string) string {
 	switch n.dialect {
 	case "postgres", "postgresql", "pgx":

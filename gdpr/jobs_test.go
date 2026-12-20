@@ -58,6 +58,7 @@ type counting struct {
 	exports, erasures atomic.Int32
 	fail              atomic.Bool
 	seen              atomic.Value // the last Subject
+	pseudonym         atomic.Value // what Pseudonym said in the last Erase
 	hold              map[int32]chan struct{}
 	started           chan int32
 }
@@ -79,9 +80,10 @@ func (c *counting) Export(_ context.Context, s gdpr.Subject) (any, error) {
 	return []string{"note of " + s.ID}, nil
 }
 
-func (c *counting) Erase(_ context.Context, s gdpr.Subject) error {
+func (c *counting) Erase(ctx context.Context, s gdpr.Subject) error {
 	c.erasures.Add(1)
 	c.seen.Store(s)
+	c.pseudonym.Store(gdpr.Pseudonym(ctx))
 	if c.fail.Load() {
 		return errors.New("source down")
 	}
@@ -369,4 +371,25 @@ func TestAStaleWorkerCannotOverwriteTheNewOwner(t *testing.T) {
 			t.Errorf("after the new owner finished: %+v", r)
 		}
 	})
+}
+
+// A source that keeps a record under a pseudonym gets one from the request:
+// "erased:<request id>", the same on a retry, and only the request row can
+// tell who it was.
+func TestAnErasureJobGivesItsSourcesThePseudonym(t *testing.T) {
+	eachJobs(t, func(t *testing.T, s setup) {
+		id, err := s.jobs.Request(context.Background(), s.q, gdpr.KindErase, "42")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.q.run(t); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.src.pseudonym.Load(); got != "erased:"+id {
+			t.Errorf("Pseudonym = %v, want erased:%s", got, id)
+		}
+	})
+	if got := gdpr.Pseudonym(context.Background()); got != "erased" {
+		t.Errorf("Pseudonym outside a request = %q, want erased", got)
+	}
 }

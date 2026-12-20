@@ -132,7 +132,7 @@ func (j *Jobs) run(ctx context.Context, id, kind string) (string, error) {
 		s.ID = r.SubjectID
 	}
 	if kind == KindErase {
-		return "", j.Registry.Erase(ctx, s)
+		return "", j.Registry.Erase(withRequest(ctx, id), s)
 	}
 	return j.export(ctx, id, s)
 }
