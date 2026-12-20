@@ -64,7 +64,8 @@ func TestAFieldTaggedDashIsNotBound(t *testing.T) {
 	}
 	for _, r := range []*http.Request{
 		httptest.NewRequest(http.MethodPost, "/", strings.NewReader("ID=5&id=5&name=x")),
-		httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"ID":5,"id":5,"name":"x"}`)),
+		httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"ID":5,"name":"x"}`)),
+		httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"id":5,"name":"x"}`)),
 	} {
 		ct := "application/x-www-form-urlencoded"
 		if r.Body != nil {
