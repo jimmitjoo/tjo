@@ -10,11 +10,12 @@ import (
 var (
 	semver = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)$`)
 
-	// A breaking entry says so in its bold lead, in one of the two ways the
-	// changelog has always written it: "**Breaking: ...**" or
-	// "**Auth (breaking): ...**". Mentioning the word further on is not
-	// marking the entry.
-	breakingLead = regexp.MustCompile(`(?i)^- \*\*(breaking\b|[^*]*\(breaking\))`)
+	// A breaking entry says so in bold, in one of the ways the changelog has
+	// written it: "**Breaking: ...**" or "**Auth (breaking): ...**" as its
+	// lead, or "**Breaking change:**" further on. The word in plain text, as
+	// in "no longer breaks", is not a marker.
+	breakingLead   = regexp.MustCompile(`(?i)^- \*\*[^*]*\(breaking\)`)
+	breakingMarker = regexp.MustCompile(`(?i)\*\*breaking\b`)
 
 	deprecatedIn = regexp.MustCompile(`(?i)deprecated in v(\d+)\.(\d+)`)
 )
@@ -53,7 +54,7 @@ func checkRelease(changelog, version string) error {
 			first = first[:i]
 		}
 		removed := strings.HasPrefix(entry.heading, "### Removed")
-		breaks := removed || breakingLead.MatchString(first)
+		breaks := removed || breakingLead.MatchString(first) || breakingMarker.MatchString(entry.text)
 		securityFix := strings.HasPrefix(entry.heading, "### Security") && patch == 0
 		if breaks && !mayBreak && !securityFix {
 			problems = append(problems, fmt.Sprintf("v%s may not break an application (docs/stability.md), but it ships: %s", v, first))

@@ -46,12 +46,14 @@ func TestOnlyAReleaseThatMayBreakCarriesABreakingEntry(t *testing.T) {
 	}
 }
 
-// The two ways the changelog already marks a breaking entry.
+// The ways the changelog already marks a breaking entry.
 func TestABreakingEntryIsFoundHoweverItIsMarked(t *testing.T) {
 	for _, entry := range []string{
 		"- **Breaking: the admin's bulk form posts elsewhere (#9)**: ...",
 		"- **Auth (breaking): `AcceptInvitation` checks email (#368)**: ...",
 		"- **Breaking:** `Scheduler.Add` refuses a zone (#362).",
+		// Further on in the entry, as changes/fixed/370.md writes it.
+		"- **`database`: bind a time (#370)**: it bound a string.\n  `Faker.Now()` returns `time.Time`. **Breaking change:** callers change.",
 	} {
 		body := "### Fixed\n\n" + entry + "\n"
 		if err := checkRelease(changelogWith("0.24.1", body), "0.24.1"); err == nil {

@@ -77,9 +77,10 @@ These are not breaking:
 
 - The commit is marked `!` (`feat(api)!:`), as [AGENTS.md](../AGENTS.md)
   requires.
-- Its changelog entry is marked in its bold lead, either `**Breaking: ...**`
-  or `**Area (breaking): ...**`. It says what breaks, and gives the upgrade
-  steps under `**Upgrading:**`. This is how `make release` finds it.
+- Its changelog entry is marked in bold: `**Breaking: ...**` or
+  `**Area (breaking): ...**` as its lead, or `**Breaking change:**` further
+  on. It says what breaks, and gives the upgrade steps under
+  `**Upgrading:**`. This is how `make release` finds it.
 - The release's section in `CHANGELOG.md` opens with **Upgrading from
   vX.Y.x**, which lists every deliberate breaking change in it with a pointer
   to its entry, as v0.23.0's does.

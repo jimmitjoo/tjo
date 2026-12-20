@@ -85,9 +85,9 @@ appear in generated code because the training data predates them.
 - [Search](https://github.com/jimmitjoo/tjo/blob/main/docs/search.md): full-text search with SQLite FTS5, Postgres, MySQL and Meilisearch
 - [Shop starter](https://github.com/jimmitjoo/tjo/blob/main/docs/shop.md): storefront, cart, checkout, receipts and backoffice
 - [Social login](https://github.com/jimmitjoo/tjo/blob/main/docs/social-login.md): OAuth2/OIDC sign-in and account linking
+- [Stability and deprecation](https://github.com/jimmitjoo/tjo/blob/main/docs/stability.md): which releases may break an application, how a break and a deprecation are announced, security support and the Go floor
 - [Tax](https://github.com/jimmitjoo/tjo/blob/main/docs/tax.md): VAT calculation, reverse charge and per-order largest-remainder allocation
 - [Testing](https://github.com/jimmitjoo/tjo/blob/main/docs/testing.md): `tjotest`, fake clocks, fake mailers and router testing
-- [Stability and deprecation](https://github.com/jimmitjoo/tjo/blob/main/docs/stability.md): which releases may break an application, how a break and a deprecation are announced, security support and the Go floor
 - [Testing the framework](https://github.com/jimmitjoo/tjo/blob/main/docs/testing-the-framework.md): running tjo's own test suite, `scripts/run-tests` and the database integration tests
 - [Threat model](https://github.com/jimmitjoo/tjo/blob/main/docs/threat-model.md): what an attacker reaches, the defence and the test for each surface, and the fuzz targets CI runs
 - [TLS](https://github.com/jimmitjoo/tjo/blob/main/docs/tls.md): automatic HTTPS (ACME) and custom certificates

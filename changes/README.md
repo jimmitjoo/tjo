@@ -21,7 +21,8 @@ more list entries, wrapped at about 78 columns, with no heading.
 ```
 
 An entry that breaks an application says so in its bold lead,
-`**Breaking: ...**` or `**Area (breaking): ...**`, with its steps under
+`**Breaking: ...**` or `**Area (breaking): ...**` (a `**Breaking change:**`
+further on is found too), with its steps under
 `**Upgrading:**`. An entry under `removed` names the release that deprecated
 what it removes ("deprecated in v0.24.0"). `make release` reads both, and
 refuses a release that [docs/stability.md](../docs/stability.md) says may not
