@@ -39,6 +39,98 @@ func TestMakeAuthGeneratedTestsRun(t *testing.T) {
 	}
 }
 
+// TestMakeAuthGeneratedTestsRunOnExternalDatabases verifies that the generated
+// handlers/auth_test.go skips with an actionable hint when TJOTEST_DATABASE_URL
+// is unset on PostgreSQL/MySQL/MariaDB projects, and passes every generated
+// auth test against a real database when TJOTEST_DATABASE_URL is set (#401).
+func TestMakeAuthGeneratedTestsRunOnExternalDatabases(t *testing.T) {
+	engines := []struct {
+		name    string
+		dbType  string
+		dialect string
+		env     string
+	}{
+		{name: "postgres", dbType: "postgres", dialect: "postgres", env: "TJO_TEST_POSTGRES_DSN"},
+		{name: "mysql", dbType: "mysql", dialect: "mysql", env: "TJO_TEST_MYSQL_DSN"},
+		{name: "mariadb", dbType: "mariadb", dialect: "mysql", env: "TJO_TEST_MARIADB_DSN"},
+	}
+
+	for _, eng := range engines {
+		t.Run(eng.name, func(t *testing.T) {
+			dsn := os.Getenv(eng.env)
+			if dsn == "" {
+				t.Skip(eng.env + " is not set")
+			}
+
+			appDir := scaffoldAuthAppForTest(t)
+			_ = os.Remove(filepath.Join(appDir, "handlers/totp-handlers.go"))
+			_ = os.Remove(filepath.Join(appDir, "handlers/totp_test.go"))
+
+			// Point .env and migrations at the target engine, matching a project
+			// created with `tjo new -d <engine>` + `tjo make auth`.
+			envBytes, err := os.ReadFile(filepath.Join(appDir, ".env"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			updatedEnv := strings.Replace(string(envBytes), "DATABASE_TYPE=sqlite", "DATABASE_TYPE="+eng.dbType, 1)
+			if err := os.WriteFile(filepath.Join(appDir, ".env"), []byte(updatedEnv), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			migDir := filepath.Join(appDir, "migrations")
+			entries, err := os.ReadDir(migDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".sql") {
+					_ = os.Remove(filepath.Join(migDir, e.Name()))
+				}
+			}
+			for _, dir := range []string{"up", "down"} {
+				data, err := templateFS.ReadFile("templates/migrations/auth_tables." + eng.dialect + "." + dir + ".sql")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(migDir, "1_auth_tables."+dir+".sql"), data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Without TJOTEST_DATABASE_URL, the generated tests skip cleanly.
+			skipCmd := exec.Command("go", "test", "-count=1", "-v", "./handlers")
+			skipCmd.Dir = appDir
+			skipCmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "TJOTEST_DATABASE_URL=")
+			skipOut, err := skipCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected skip without TJOTEST_DATABASE_URL, got error: %v\n%s", err, skipOut)
+			}
+			if !strings.Contains(string(skipOut), "set TJOTEST_DATABASE_URL") {
+				t.Fatalf("expected TJOTEST_DATABASE_URL skip hint:\n%s", skipOut)
+			}
+
+			// With TJOTEST_DATABASE_URL, every generated auth test runs and passes.
+			runCmd := exec.Command("go", "test", "-race", "-count=1", "-v", "./handlers")
+			runCmd.Dir = appDir
+			runCmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "TJOTEST_DATABASE_URL="+dsn)
+			runOut, err := runCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("generated auth handler tests failed on %s: %v\n%s", eng.name, err, runOut)
+			}
+			for _, name := range []string{
+				"TestRegisteringSendsAnActivationLink",
+				"TestARegistrationWithErrorsComesBackWithThem",
+				"TestLoggingIn",
+				"TestResettingPassword",
+			} {
+				if !strings.Contains(string(runOut), "--- PASS: "+name) {
+					t.Errorf("%s did not pass on %s:\n%s", name, eng.name, runOut)
+				}
+			}
+		})
+	}
+}
+
 // TestMakeAuthTwoFactorTestsRun runs the generated 2FA tests, which follow
 // every redirect and link of turning 2FA on and off to a page that answers.
 // The handlers sent people to /user/settings, which no generated app has, so

@@ -543,6 +543,14 @@ var configKeyGroups = []configKeyGroup{
 			"SHOP_SELLER_ADDRESS", "SHOP_RECEIPTS_DIR", "SHOP_MAIL_DIR",
 		},
 	},
+	{
+		// Test-only database override injected via app.Env by tjotest (#401).
+		name:     "Testing",
+		optional: true,
+		keys: []string{
+			"TJOTEST_DSN",
+		},
+	},
 }
 
 // describeConfig reports which environment variables the project sets, which
@@ -617,7 +625,7 @@ func groupHasAnyKey(g configKeyGroup, set map[string]string) bool {
 }
 
 func isSecretKey(k string) bool {
-	for _, marker := range []string{"KEY", "PASS", "SECRET", "TOKEN", "SID"} {
+	for _, marker := range []string{"KEY", "PASS", "SECRET", "TOKEN", "SID", "DSN"} {
 		if strings.Contains(k, marker) {
 			return true
 		}

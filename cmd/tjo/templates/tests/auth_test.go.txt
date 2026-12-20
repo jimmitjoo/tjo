@@ -22,16 +22,22 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// authApp builds the application with the auth routes mounted. tjotest's
-// database is SQLite, so the tests run when this project's migrations are
-// written for SQLite and are skipped otherwise.
+// authApp builds the application with the auth routes mounted. On SQLite
+// projects it runs directly; on PostgreSQL, MySQL, or MariaDB projects it uses
+// TJOTEST_DATABASE_URL to clone an isolated test database from the project's
+// migrations and skips only when TJOTEST_DATABASE_URL is unset (#401).
 func authApp(t *testing.T) (*tjotest.App, *Handlers) {
 	t.Helper()
-	if env, _ := godotenv.Read("../.env"); env["DATABASE_TYPE"] != "sqlite" {
-		t.Skip("the auth tests run on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	env, _ := godotenv.Read("../.env")
+	dbType := env["DATABASE_TYPE"]
+	if dbType == "" {
+		dbType = "sqlite"
+	}
+	if dbType != "sqlite" && dbType != "sqlite3" && os.Getenv("TJOTEST_DATABASE_URL") == "" {
+		t.Skip("set TJOTEST_DATABASE_URL to run auth tests against " + dbType)
 	}
 	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = os.DirFS("../migrations") })
-	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, app.Config.Database.Type))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -58,6 +58,11 @@ type DatabaseConfig struct {
 	Name        string
 	SSLMode     string
 	TablePrefix string
+
+	// TestDSN is an internal override populated by tjotest.New via the
+	// application's Env (TJOTEST_DSN) so per-test databases preserve every
+	// user DSN option without reading platform-injected DATABASE_URL (#401).
+	TestDSN string
 }
 
 // RedisConfig holds Redis connection settings
@@ -175,6 +180,7 @@ func LoadFrom(lookup func(key string) (string, bool)) (*Config, error) {
 
 	// Database config
 	cfg.Database.Type = s.get("DATABASE_TYPE")
+	cfg.Database.TestDSN = s.get("TJOTEST_DSN")
 	cfg.Database.Host = s.get("DATABASE_HOST")
 	cfg.Database.Port = s.int("DATABASE_PORT", 5432)
 	cfg.Database.User = s.get("DATABASE_USER")
@@ -471,8 +477,14 @@ func (s *source) float(key string, defaultVal float64) float64 {
 	return f
 }
 
-// DSN returns the database connection string for the configured database type
+// DSN returns the database connection string for the configured database type.
+// When TestDSN is set (internally by tjotest via TJOTEST_DSN in app.Env), it
+// is returned verbatim so TLS settings, query parameters, and special password
+// characters are never lost (#401).
 func (c *DatabaseConfig) DSN(rootPath string) string {
+	if c.TestDSN != "" {
+		return c.TestDSN
+	}
 	switch strings.ToLower(c.Type) {
 	case "postgres", "postgresql", "pgx":
 		dsn := fmt.Sprintf("host=%s port=%d user=%s dbname=%s sslmode=%s timezone=UTC connect_timeout=5",
