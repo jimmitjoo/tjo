@@ -115,7 +115,7 @@ func TestBelongsToOverTheLimitRendersAKeyInput(t *testing.T) {
 
 		// A key in a create form's URL that the column cannot hold is a form
 		// without a label beside it, not an error.
-		if res := get(t, h, "/r/articles/new?author_id=abc"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `name="author_id" value="abc"`) {
+		if res := get(t, h, "/new/articles?author_id=abc"); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `name="author_id" value="abc"`) {
 			t.Errorf("a prefilled key the column cannot hold = %d", res.Code)
 		}
 
@@ -281,13 +281,13 @@ func TestHasManyAddPrefillsTheForeignKey(t *testing.T) {
 		}
 		h := build(AllowAll)
 
-		const addURL = "/admin/r/articles/new?author_id=1&amp;return=authors%2f1"
+		const addURL = "/admin/new/articles?author_id=1&amp;return=authors%2f1"
 		author := get(t, h, "/r/authors/1").Body.String()
 		if !strings.Contains(strings.ToLower(author), addURL) || !strings.Contains(author, "Add Article") {
 			t.Fatalf("the block has no Add button opening %s", addURL)
 		}
 
-		form := get(t, h, "/r/articles/new?author_id=1&return=authors%2F1").Body.String()
+		form := get(t, h, "/new/articles?author_id=1&return=authors%2F1").Body.String()
 		if !strings.Contains(form, `<option value="1" selected>`) {
 			t.Error("the create form does not start with the foreign key")
 		}
@@ -315,7 +315,7 @@ func TestHasManyAddPrefillsTheForeignKey(t *testing.T) {
 			}
 			return nil
 		}))
-		if body := get(t, noViews, "/r/articles/new?views=77&title=Prefilled").Body.String(); strings.Contains(body, "77") || !strings.Contains(body, `value="Prefilled"`) {
+		if body := get(t, noViews, "/new/articles?views=77&title=Prefilled").Body.String(); strings.Contains(body, "77") || !strings.Contains(body, `value="Prefilled"`) {
 			t.Error("the prefill fills a column the person may not write, or not one they may")
 		}
 
@@ -372,7 +372,7 @@ func TestReturnStaysInThePanel(t *testing.T) {
 			if loc := out.Header().Get("Location"); out.Code != http.StatusSeeOther || loc != "/admin/r/articles" {
 				t.Errorf("return=%q: %d to %q, want 303 to /admin/r/articles", bad, out.Code, loc)
 			}
-			form := get(t, h, "/r/articles/new"+q).Body.String()
+			form := get(t, h, "/new/articles"+q).Body.String()
 			if strings.Contains(form, "evil") || strings.Contains(form, "nosuch") || strings.Contains(form, "return=") {
 				t.Errorf("return=%q reached the form", bad)
 			}

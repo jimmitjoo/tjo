@@ -1030,7 +1030,7 @@ func TestSupportEditsACustomersNotesButNotItsEmail(t *testing.T) {
 		}
 		// Checkout makes customers, the panel does not: no form, and a
 		// post of only what the form would offer (the notes) makes none.
-		if res := app.Get("/admin/r/customers/new"); res.Code != http.StatusForbidden {
+		if res := app.Get("/admin/new/customers"); res.Code != http.StatusForbidden {
 			t.Errorf("user %d: the new customer form = %d, want 403", staff, res.Code)
 		}
 		count := func() (n int) {
@@ -1067,7 +1067,7 @@ func TestAnAdminAddsAVariantFromItsProduct(t *testing.T) {
 	app, a := newShopApp(t)
 	f := addFixture(t, a.Shop)
 	product := fmt.Sprintf("/admin/r/products/%d", f.mug)
-	add := fmt.Sprintf(`href="/admin/r/variants/new?product_id=%d&amp;return=products%%2F%d"`, f.mug, f.mug)
+	add := fmt.Sprintf(`href="/admin/new/variants?product_id=%d&amp;return=products%%2F%d"`, f.mug, f.mug)
 
 	login(t, app, testAdminID)
 	body := app.Get(product).Body.String()
@@ -1077,7 +1077,7 @@ func TestAnAdminAddsAVariantFromItsProduct(t *testing.T) {
 	if price := a.Shop.Format(money.New(12500, a.Shop.Config.Currency)); !strings.Contains(body, ">"+price+"<") {
 		t.Errorf("admin: a variant's price is not shown as %q", price)
 	}
-	form := app.Get(fmt.Sprintf("/admin/r/variants/new?product_id=%d&return=products%%2F%d", f.mug, f.mug)).Body.String()
+	form := app.Get(fmt.Sprintf("/admin/new/variants?product_id=%d&return=products%%2F%d", f.mug, f.mug)).Body.String()
 	if !strings.Contains(form, fmt.Sprintf(`<option value="%d" selected>`, f.mug)) {
 		t.Error("admin: the new variant does not start with its product")
 	}
@@ -1095,7 +1095,7 @@ func TestAnAdminAddsAVariantFromItsProduct(t *testing.T) {
 
 	for _, staff := range []int{testSupportID, testWarehouseID} {
 		login(t, app, staff)
-		if strings.Contains(app.Get(product).Body.String(), "/admin/r/variants/new") {
+		if strings.Contains(app.Get(product).Body.String(), "/admin/new/variants") {
 			t.Errorf("user %d is offered Add on a product's variants", staff)
 		}
 	}
@@ -1206,11 +1206,11 @@ func TestEveryAdminScreenPassesTheCSPScanForEveryRole(t *testing.T) {
 		login(t, app, staff)
 		for _, path := range []string{
 			"/admin/",
-			"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/r/products/new",
-			"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/r/variants/new",
+			"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/new/products",
+			"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/new/variants",
 			"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order),
 			"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer),
-			fmt.Sprintf("/admin/r/variants/new?product_id=%d&return=products%%2F%d", f.mug, f.mug),
+			fmt.Sprintf("/admin/new/variants?product_id=%d&return=products%%2F%d", f.mug, f.mug),
 			"/admin/p/stock", "/admin/p/search",
 			// Filtered, with a value ignored: the filter form, the filters
 			// applied and the notice.
@@ -1264,10 +1264,10 @@ func TestEveryRoleGetsOnlyWhatItsPolicyAllows(t *testing.T) {
 
 	screens := []string{
 		"/admin/",
-		"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/r/products/new",
-		"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/r/variants/new",
-		"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order), "/admin/r/orders/new",
-		"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer), "/admin/r/customers/new",
+		"/admin/r/products", fmt.Sprintf("/admin/r/products/%d", f.mug), "/admin/new/products",
+		"/admin/r/variants", fmt.Sprintf("/admin/r/variants/%d", f.mugBlue), "/admin/new/variants",
+		"/admin/r/orders", fmt.Sprintf("/admin/r/orders/%d", order), "/admin/new/orders",
+		"/admin/r/customers", fmt.Sprintf("/admin/r/customers/%d", customer), "/admin/new/customers",
 		"/admin/r/customers?q=kund", "/admin/r/customers?f_email=zed", "/admin/r/customers?sort=email",
 		"/admin/p/stock", "/admin/p/search",
 		"/admin/r/orders?q=KUND", "/admin/r/orders?q=zed%40", "/admin/r/orders?f_email=zed", "/admin/r/orders?f_EMAIL=zed",

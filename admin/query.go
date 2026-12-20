@@ -310,6 +310,22 @@ func (p *Panel) load(w http.ResponseWriter, ctx context.Context, r *Resource, id
 	return record, key, true
 }
 
+// keyedNew reports whether r may have a record keyed "new", which
+// /r/{resource}/new then shows rather than redirecting to the create form.
+// A resource keyed by a whole number cannot, and is not asked: PostgreSQL
+// refuses "new" as an integer. A lookup that fails otherwise is true, so
+// that the record's page reports the failure.
+func (p *Panel) keyedNew(ctx context.Context, r *Resource) bool {
+	if f, ok := r.Field(r.key()); ok && r.comparedKind(f) == KindNumber {
+		return false
+	}
+	record, err := p.find(ctx, r, "new")
+	if err != nil {
+		return !unreadableKey(err)
+	}
+	return record != nil
+}
+
 // unreadableKey reports whether err is the database refusing the key
 // itself rather than failing: invalid input or a value out of range for the
 // key's type (SQLSTATE 22P02, 22003, 22007 and 22008, which PostgreSQL

@@ -58,7 +58,7 @@ func TestASaveThatFailsShowsNoDatabaseText(t *testing.T) {
 		db.Close()
 		// The new article's form reads the authors to choose from, and
 		// that went through Panel.fail, which wrote the error as the page.
-		rec := get(t, h, "/r/articles/new")
+		rec := get(t, h, "/new/articles")
 		if body := rec.Body.String(); strings.Contains(body, "sql:") || strings.Contains(body, "closed") {
 			t.Errorf("the error's text reached the page (%d): %s", rec.Code, body)
 		}

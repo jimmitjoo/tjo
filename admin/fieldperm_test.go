@@ -360,7 +360,7 @@ func TestAFieldThatMayNotBeWrittenIsRefusedNotIgnored(t *testing.T) {
 
 		// The panel's own forms post only what may be written, so sending
 		// one back as rendered is never refused.
-		for _, path := range []string{"/r/articles/1", "/r/articles/new"} {
+		for _, path := range []string{"/r/articles/1", "/new/articles"} {
 			names := formNames(get(t, h, path).Body.String())
 			for _, bad := range []string{"id", "views", "created_at", "secret"} {
 				if slices.Contains(names, bad) {

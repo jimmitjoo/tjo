@@ -1051,7 +1051,7 @@ func TestTheCreateScreenReportsNoRun(t *testing.T) {
 		}
 		seed(t, db, driver)
 		panel, _, _ := actionPanel(t, db, driver, AllowAll, false, nil)
-		if body := get(t, panel.Handler("/admin"), "/r/articles/new?ran=feature").Body.String(); strings.Contains(body, "Feature: done.") {
+		if body := get(t, panel.Handler("/admin"), "/new/articles?ran=feature").Body.String(); strings.Contains(body, "Feature: done.") {
 			t.Error("the create screen reports a run")
 		}
 	})
@@ -1179,7 +1179,7 @@ func TestTheRecordScreenShowsItsStatus(t *testing.T) {
 		if body := post(t, h, "/r/articles/2/run/nope", nil).Body.String(); !strings.Contains(body, want) {
 			t.Errorf("the screen a Problem redraws has no status line")
 		}
-		if body := get(t, h, "/r/articles/new").Body.String(); strings.Contains(body, `class="status"`) {
+		if body := get(t, h, "/new/articles").Body.String(); strings.Contains(body, `class="status"`) {
 			t.Errorf("the create screen has a status line")
 		}
 	})

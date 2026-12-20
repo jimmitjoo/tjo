@@ -27,7 +27,7 @@ func TestEveryPostFormCarriesTheCSRFToken(t *testing.T) {
 		h := panel.Handler("/admin")
 
 		const field = `<input type="hidden" name="csrf_token" value="tok-&lt;123&gt;">`
-		for _, path := range []string{"/r/articles", "/r/articles/new", "/r/articles/1"} {
+		for _, path := range []string{"/r/articles", "/new/articles", "/r/articles/1"} {
 			rec := get(t, h, path)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("%s: %d", path, rec.Code)

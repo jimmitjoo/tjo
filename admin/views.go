@@ -224,6 +224,7 @@ type listPage struct {
 	Pages    int
 	CanWrite bool
 	BaseURL  string
+	NewURL   string
 	BulkURL  string
 
 	// FilterInputs are the filter form, Chips the filters applied, and

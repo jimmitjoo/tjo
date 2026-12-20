@@ -9,7 +9,7 @@
 {{with .Nav.CSRF}}<input type="hidden" name="csrf_token" value="{{.}}">{{end}}
     <button class="btn" type="submit">{{.T "admin.export"}}</button>
   </form>{{end}}
-  {{if .CanWrite}}<a class="btn btn-primary" href="{{.BaseURL}}/new">{{.T "admin.new"}}</a>{{end}}
+  {{if .CanWrite}}<a class="btn btn-primary" href="{{.NewURL}}">{{.T "admin.new"}}</a>{{end}}
 </div>
 
 {{with .Notice}}<div class="note{{if not $.NoticeFailed}} done{{end}}" role="status">{{.}}</div>{{end}}

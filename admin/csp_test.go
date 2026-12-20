@@ -208,7 +208,7 @@ func TestRenderedScreensPassProductionCSP(t *testing.T) {
 					mux.Handle(mount+"/", http.StripPrefix(mount, panel.Handler(mount)))
 				}
 
-				for _, path := range []string{"/", "/r/articles", "/r/articles/new", "/r/articles/1"} {
+				for _, path := range []string{"/", "/r/articles", "/new/articles", "/r/articles/1"} {
 					rec := get(t, mux, mount+path)
 					if rec.Code != http.StatusOK {
 						t.Fatalf("GET %s: %d", mount+path, rec.Code)
