@@ -73,6 +73,10 @@ func choose(have []string) (string, error) {
 	return "", ErrNoExactCollation
 }
 
+// Exacts is the NO PAD binary collations, lowercase, in the order Collation
+// prefers them: for a store that checks them in SQL.
+func Exacts() []string { return slices.Clone(exact) }
+
 // Exact reports whether collation compares byte for byte with no padding.
 func Exact(collation string) bool {
 	return slices.ContainsFunc(exact, func(c string) bool { return strings.EqualFold(c, collation) })

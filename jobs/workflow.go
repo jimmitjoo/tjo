@@ -138,6 +138,10 @@ func (ws *Workflows) waitPoll() time.Duration {
 
 // Migrate creates the checkpoint tables if they do not exist.
 func (ws *Workflows) Migrate(ctx context.Context) error {
+	key, collation, err := keyType(ctx, ws.db, ws.dialect)
+	if err != nil {
+		return err
+	}
 	var stmts []string
 
 	switch ws.dialect {
@@ -166,8 +170,8 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 		// checkpoints written in the same second came back in either order.
 		stmts = []string{
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_steps (
-				job_id     ` + mysqlKey + ` NOT NULL,
-				name       ` + mysqlKey + ` NOT NULL,
+				job_id     ` + key + ` NOT NULL,
+				name       ` + key + ` NOT NULL,
 				status     VARCHAR(32) NOT NULL,
 				result     ` + mysqlLong + `,
 				attempts   INT NOT NULL DEFAULT 0,
@@ -176,8 +180,8 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 				PRIMARY KEY (job_id, name)
 			)`,
 			`CREATE TABLE IF NOT EXISTS tjo_workflow_events (
-				job_id     ` + mysqlKey + ` NOT NULL,
-				name       ` + mysqlKey + ` NOT NULL,
+				job_id     ` + key + ` NOT NULL,
+				name       ` + key + ` NOT NULL,
 				payload    ` + mysqlLong + `,
 				created_at DATETIME(6) NOT NULL,
 				PRIMARY KEY (job_id, name)
@@ -210,10 +214,10 @@ func (ws *Workflows) Migrate(ctx context.Context) error {
 	return ensureSchema(ctx, ws.db, ws.dialect,
 		schemaObject{name: "tjo_workflow_steps", ddl: stmts[0]},
 		schemaObject{name: "tjo_workflow_events", ddl: stmts[1]},
-		mysqlTypes("tjo_workflow_steps",
+		mysqlTypes("tjo_workflow_steps", collation,
 			mysqlColumn{name: "job_id", typ: mysqlKey}, mysqlColumn{name: "name", typ: mysqlKey},
 			mysqlColumn{name: "result", typ: mysqlLong, null: true}),
-		mysqlTypes("tjo_workflow_events",
+		mysqlTypes("tjo_workflow_events", collation,
 			mysqlColumn{name: "job_id", typ: mysqlKey}, mysqlColumn{name: "name", typ: mysqlKey},
 			mysqlColumn{name: "payload", typ: mysqlLong, null: true}),
 	)

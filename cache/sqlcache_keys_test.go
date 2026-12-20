@@ -468,6 +468,23 @@ func TestSQLCacheMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 	})
 }
 
+// A role that may only read and write rows, on a schema made before the
+// counters table, starts: there is no counters table to check the keys of.
+func TestSQLCacheMigrateWithoutTheCountersTableAsARowsOnlyRole(t *testing.T) {
+	eachMySQLServer(t, func(t *testing.T, db *sql.DB, dsn string) {
+		c := NewSQLCache(db, DialectMySQL, "old:")
+		if err := c.Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`DROP TABLE tjo_cache_counters`); err != nil {
+			t.Fatal(err)
+		}
+		if err := NewSQLCache(asRowsOnlyRole(t, db, dsn), DialectMySQL, "old:").Migrate(context.Background()); err != nil {
+			t.Errorf("Migrate as a rows-only role without tjo_cache_counters: %v", err)
+		}
+	})
+}
+
 // Until the advised statement is run, an old table still takes user:alice
 // for user:Alice. Get and Has then find the row of the other spelling, which
 // holds no value under their key: a miss, never the other key's value.

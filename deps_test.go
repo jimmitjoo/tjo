@@ -42,6 +42,7 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/internal/jsonstrict": true,
 	modulePath + "/internal/pglock":     true,
 	modulePath + "/internal/sqlerr":     true,
+	modulePath + "/internal/sqlkeys":    true,
 	modulePath + "/jobs":                true,
 	modulePath + "/logging":             true,
 	modulePath + "/redact":              true, // stdlib only; the logger redacts by default (#173)
