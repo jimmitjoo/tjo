@@ -8,7 +8,7 @@ tjo make api-controller <Name>
 tjo make model <Name>
 tjo make migration <name>
 tjo make auth                       # users, tokens, login, 2FA, remember-me, views, routes
-tjo make session                    # session table migration
+tjo make session                    # session table migration (postgres, mysql, mariadb; not sqlite)
 tjo make mail <name>
 tjo make middleware <Name>
 tjo migrate up|down|reset [n|all]

@@ -7,6 +7,18 @@ import (
 	"time"
 )
 
+// sessionDialects maps each database the session store supports to the
+// dialect of its migration template. The framework has no SQLite store
+// (session.Session switches on the same names), so there is no template for
+// one either (#390).
+var sessionDialects = map[string]string{
+	"postgres":   "postgres",
+	"postgresql": "postgres",
+	"pgx":        "postgres",
+	"mysql":      "mysql",
+	"mariadb":    "mysql",
+}
+
 func doSession() error {
 	rootPath := getRootPath()
 
@@ -15,11 +27,11 @@ func doSession() error {
 	if err != nil {
 		return err
 	}
-	if dbType == "pgx" || dbType == "postgresql" {
-		dbType = "postgres"
-	} else if dbType == "mariadb" {
-		dbType = "mysql"
+	dialect, ok := sessionDialects[dbType]
+	if !ok {
+		return fmt.Errorf("database sessions are supported on postgres, mysql and mariadb, not on %s: set SESSION_TYPE=cookie or SESSION_TYPE=redis instead", dbType)
 	}
+	dbType = dialect
 
 	// Create migrations directory if needed
 	if err := os.MkdirAll(rootPath+"/migrations", 0755); err != nil {
