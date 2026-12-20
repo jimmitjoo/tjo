@@ -61,7 +61,9 @@ exact before the one rounding.
 ## Splitting an amount
 
 `Allocate` splits by ratios without losing or inventing a minor unit. Each part
-is rounded down, and what is left goes one unit at a time to the first parts:
+is rounded toward zero, and what is left goes one unit at a time to the parts
+with the largest fractional remainder (ties in order, skipping zero ratios), so
+every part stays within one minor unit of its exact share:
 
 ```go
 parts, _ := money.New(1000, "SEK").Allocate(1, 1, 1) // 3,34 + 3,33 + 3,33

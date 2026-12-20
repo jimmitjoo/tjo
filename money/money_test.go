@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"os/exec"
 	"strings"
@@ -246,6 +247,158 @@ func TestAllocationAlwaysSumsToTheOriginal(t *testing.T) {
 	parts, _ := sek(1000).Allocate(1, 1, 1)
 	if parts[0].Amount != 334 || parts[1].Amount != 333 || parts[2].Amount != 333 {
 		t.Fatalf("10 kr in three = %v", parts)
+	}
+}
+
+// Regression (#360): Allocate uses the largest-remainder method so remaining
+// minor units go to the parts with the largest fractional remainder (ties in
+// order, skipping zero ratios and exact shares).
+func TestAllocateRemainderGoesToLargestFraction(t *testing.T) {
+	parts, err := sek(3).Allocate(2, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []int64{parts[0].Amount, parts[1].Amount, parts[2].Amount}
+	if got[0] != 1 || got[1] != 1 || got[2] != 1 {
+		t.Errorf("Allocate(3; 2, 1, 1) = %v, want [1 1 1]", got)
+	}
+
+	// Symmetric for negative amounts (refunds).
+	negParts, err := sek(-3).Allocate(2, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	negGot := []int64{negParts[0].Amount, negParts[1].Amount, negParts[2].Amount}
+	if negGot[0] != -1 || negGot[1] != -1 || negGot[2] != -1 {
+		t.Errorf("Allocate(-3; 2, 1, 1) = %v, want [-1 -1 -1]", negGot)
+	}
+
+	// A part whose exact share is a whole number must never receive an extra unit.
+	parts, err = sek(-609615).Allocate(93640, 26408, 83179, 64456, 0, 70992)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parts[0].Amount != -168552 {
+		t.Errorf("part with exact share -168552 got %d", parts[0].Amount)
+	}
+	if parts[4].Amount != 0 {
+		t.Errorf("zero-ratio part got %d, want 0", parts[4].Amount)
+	}
+
+	// Extreme int64 amounts with large ratios must not overflow.
+	for _, amount := range []int64{math.MaxInt64, math.MinInt64, math.MaxInt64 - 1, math.MinInt64 + 1} {
+		ratios := []int64{1 << 40, (1 << 40) + 1, 0, (1 << 40) + 2}
+		ext, err := sek(amount).Allocate(ratios...)
+		if err != nil {
+			t.Fatalf("Allocate(%d, %v): %v", amount, ratios, err)
+		}
+		assertAllocationProperties(t, amount, ratios, ext)
+	}
+}
+
+// Property (#360): for every split, Allocate sums exactly to m.Amount, gives 0
+// to zero ratios, keeps every part strictly within 1 minor unit of its exact
+// rational share, and awards remainder units strictly by largest remainder
+// (ties broken by index).
+func TestAllocatePropertyLargestRemainderAndExactSum(t *testing.T) {
+	r := rand.New(rand.NewPCG(360, 42))
+	for i := 0; i < 5000; i++ {
+		var amount int64
+		switch i % 5 {
+		case 0:
+			amount = r.Int64N(200) - 100
+		case 1:
+			amount = r.Int64N(10_000_000) - 5_000_000
+		case 2:
+			amount = math.MaxInt64 - r.Int64N(1000)
+		case 3:
+			amount = math.MinInt64 + r.Int64N(1000)
+		default:
+			amount = 0
+		}
+		ratios := make([]int64, 1+r.IntN(8))
+		for j := range ratios {
+			if i%5 == 2 || i%5 == 3 {
+				ratios[j] = r.Int64N(1 << 40)
+			} else {
+				ratios[j] = r.Int64N(100_000)
+			}
+		}
+		ratios[r.IntN(len(ratios))]++ // ensure total > 0
+
+		parts, err := sek(amount).Allocate(ratios...)
+		if err != nil {
+			t.Fatalf("case %d (%d, %v): %v", i, amount, ratios, err)
+		}
+		assertAllocationProperties(t, amount, ratios, parts)
+	}
+}
+
+func assertAllocationProperties(t *testing.T, amount int64, ratios []int64, parts []money.Money) {
+	t.Helper()
+	if len(parts) != len(ratios) {
+		t.Fatalf("len(parts) = %d, want %d", len(parts), len(ratios))
+	}
+	var total int64
+	for _, r := range ratios {
+		total += r
+	}
+	bigTotal := big.NewInt(total)
+	bigAmount := big.NewInt(amount)
+
+	sum := new(big.Int)
+	type info struct {
+		idx    int
+		rem    *big.Int
+		bumped bool
+	}
+	var nonZero []info
+	for i, r := range ratios {
+		sum.Add(sum, big.NewInt(parts[i].Amount))
+		if r == 0 && parts[i].Amount != 0 {
+			t.Fatalf("amount=%d ratios=%v: zero-ratio part[%d]=%d, want 0", amount, ratios, i, parts[i].Amount)
+		}
+		num := new(big.Int).Mul(bigAmount, big.NewInt(r))
+		q, rem := new(big.Int).QuoRem(num, bigTotal, new(big.Int))
+		rem.Abs(rem)
+
+		// Strict < 1 minor unit distance: |part*total - amount*ratio| < total.
+		scaled := new(big.Int).Mul(big.NewInt(parts[i].Amount), bigTotal)
+		diff := new(big.Int).Abs(new(big.Int).Sub(scaled, num))
+		if diff.Cmp(bigTotal) >= 0 {
+			t.Fatalf("amount=%d ratios=%v: part[%d]=%d is >= 1 unit from exact share (|diff|=%s >= total=%d)",
+				amount, ratios, i, parts[i].Amount, diff, total)
+		}
+		if rem.Sign() == 0 {
+			if parts[i].Amount != q.Int64() {
+				t.Fatalf("amount=%d ratios=%v: exact part[%d]=%d, want %d", amount, ratios, i, parts[i].Amount, q.Int64())
+			}
+		} else {
+			nonZero = append(nonZero, info{
+				idx:    i,
+				rem:    rem,
+				bumped: parts[i].Amount != q.Int64(),
+			})
+		}
+	}
+	if sum.Cmp(bigAmount) != 0 {
+		t.Fatalf("amount=%d ratios=%v: sum=%s, want %d", amount, ratios, sum, amount)
+	}
+	// Every bumped part must have a remainder >= every unbumped part (ties by index).
+	for _, a := range nonZero {
+		if !a.bumped {
+			continue
+		}
+		for _, b := range nonZero {
+			if b.bumped {
+				continue
+			}
+			c := a.rem.Cmp(b.rem)
+			if c < 0 || (c == 0 && a.idx > b.idx) {
+				t.Fatalf("amount=%d ratios=%v: bumped part[%d] (rem=%s) ahead of unbumped part[%d] (rem=%s)",
+					amount, ratios, a.idx, a.rem, b.idx, b.rem)
+			}
+		}
 	}
 }
 
