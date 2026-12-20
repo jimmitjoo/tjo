@@ -68,7 +68,7 @@ func foldDuplicate(body []byte) (dup, ok bool) {
 // DecodeRequest, whatever the body, decodes exactly one JSON value or fails,
 // and it never lets through a value whose objects name a member twice under
 // case folding: two components that resolve such a body differently disagree
-// about what the request said (#181). It also reads no more than its limit.
+// about what the request said (#181). A body over the limit is refused.
 func FuzzDecodeRequest(f *testing.F) {
 	for _, seed := range []string{
 		`{"role":"user"}`,

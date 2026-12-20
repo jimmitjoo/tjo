@@ -5,15 +5,25 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 )
 
+// plainDecimal is the grammar Parse documents, once ',' is read as '.': an
+// optional '-', ASCII digits, and at most one '.' followed by digits. The
+// oracle below reads only text in it, so a parser that took any syntax
+// big.Rat takes ("5e3", "1/2", "+5") would not agree with it.
+var plainDecimal = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
+
 // minorUnits is decimal, a plain "-123.45", in minor units of a currency
 // with digits decimals, worked out with big.Rat and so apart from the
 // parser. ok is false when decimal is not a whole number of minor units.
 func minorUnits(decimal string, digits int) (int64, bool) {
+	if !plainDecimal.MatchString(decimal) {
+		return 0, false
+	}
 	r, ok := new(big.Rat).SetString(decimal)
 	if !ok {
 		return 0, false
