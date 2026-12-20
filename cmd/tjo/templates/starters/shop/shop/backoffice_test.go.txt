@@ -187,6 +187,80 @@ func TestRefundsClickedTogetherAreOneRefundAndOneOk(t *testing.T) {
 	}
 }
 
+// Admins clicking Cancel order at once cancel it once, and the panel says
+// so once: one 303 and one ok entry, and every other click is told the
+// order is already cancelled or that the action no longer applies (#302).
+// For an order with no payment yet and for one whose payment has started.
+func TestCancelsClickedTogetherAreOneCancelAndOneOk(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		for round := range 3 {
+			c := newStripeCheckout(t)
+			o := newOffice(t, c.s)
+			order := c.place(t, 1)
+			if started {
+				order = c.started(t, 1)
+			}
+			path := fmt.Sprintf("/admin/r/orders/%d/run/cancel", order.ID)
+
+			recs := make([]*httptest.ResponseRecorder, 12)
+			together(len(recs), func(i int) { recs[i] = o.post(staffAdmin, path) })
+
+			codes := map[int]int{}
+			for _, r := range recs {
+				codes[r.Code]++
+				if r.Code == http.StatusUnprocessableEntity {
+					body := r.Body.String()
+					if !strings.Contains(body, "This order is already cancelled.") && !strings.Contains(body, "Cancel order does not apply to this record now.") {
+						t.Errorf("started %v round %d: a second click is told:\n%s", started, round, body)
+					}
+				}
+			}
+			if codes[http.StatusSeeOther] != 1 || codes[http.StatusUnprocessableEntity] != len(recs)-1 {
+				t.Errorf("started %v round %d: codes %v, want one 303 and the rest 422", started, round, codes)
+			}
+			if got := o.results(t, order.ID, "cancel"); got["ok"] != 1 {
+				t.Errorf("started %v round %d: the history has %v for run:cancel, want one ok", started, round, got)
+			}
+			c.wantStatus(t, order, shop.OrderCancelled)
+		}
+	}
+}
+
+// IssueCancel says whether this call cancelled the order: of calls at once,
+// one did, and a call on a cancelled order did not.
+func TestIssueCancelSaysWhetherThisCallMadeIt(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		c := newStripeCheckout(t)
+		ctx := context.Background()
+		order := c.place(t, 1)
+		if started {
+			order = c.started(t, 1)
+		}
+		made := make([]bool, 6)
+		errs := make([]error, 6)
+		together(len(made), func(i int) { made[i], errs[i] = c.s.IssueCancel(ctx, order.PublicID) })
+		n := 0
+		for i := range made {
+			if errs[i] != nil {
+				t.Errorf("started %v, call %d: %v", started, i, errs[i])
+			}
+			if made[i] {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("started %v: %d calls say they cancelled the order, want 1", started, n)
+		}
+		if again, err := c.s.IssueCancel(ctx, order.PublicID); err != nil || again {
+			t.Errorf("started %v: a call on a cancelled order: made %v, %v; want not made", started, again, err)
+		}
+		if err := c.s.CancelOrder(ctx, order.PublicID); err != nil {
+			t.Errorf("started %v: CancelOrder on a cancelled order: %v, want nil as before", started, err)
+		}
+		c.wantStatus(t, order, shop.OrderCancelled)
+	}
+}
+
 // IssueRefund called at once, fresh and after abandoned claims: one call
 // made the one refund, and only that one says so.
 func TestIssueRefundCalledTogetherSaysMadeOnce(t *testing.T) {

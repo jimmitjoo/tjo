@@ -638,13 +638,22 @@ func orderActions(s *shop.Shop) []admin.RowAction {
 		},
 		{
 			// The payment is cancelled at the provider first, and the order
-			// kept while the provider still processes it.
+			// kept while the provider still processes it. Of clicks at once,
+			// the one that cancelled the order is told it is done, and the
+			// others that it is cancelled already: one ok in the history
+			// for one cancel.
 			Name: "cancel", Label: "Cancel order", Danger: true, Confirm: true,
 			Question: "Cancel this order? Its payment is cancelled at the provider and its stock released.",
 			When: func(ctx admin.Context, record map[string]any) bool {
 				return is(order(ctx, record), shop.OrderPending)
 			},
-			Run: run(s.CancelOrder),
+			Run: run(func(ctx context.Context, pid string) error {
+				made, err := s.IssueCancel(ctx, pid)
+				if err == nil && !made {
+					return admin.Problem("This order is already cancelled.")
+				}
+				return err
+			}),
 		},
 		{
 			// In full, once: the order is refunded when the provider has

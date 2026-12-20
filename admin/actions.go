@@ -447,15 +447,17 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 
 // ranNotice is what the record's screen says after ?ran=<name>: the row
 // action's label and "done", or nothing for a name that is not one of the
-// resource's row actions. The URL is a link anybody can send, so it never
-// carries text of its own.
-func ranNotice(t localised, resource *Resource, q url.Values) string {
+// resource's row actions, or one that may says this person may not run on
+// this record. The URL is a link anybody can send, so it never carries text
+// of its own, and it tells nobody that an action they may not run was done
+// (#302).
+func ranNotice(t localised, resource *Resource, q url.Values, may func(name string) bool) string {
 	name := q.Get("ran")
 	if name == "" {
 		return ""
 	}
 	action := resource.rowAction(name)
-	if action == nil {
+	if action == nil || !may(action.Name) {
 		return ""
 	}
 	return t.T("admin.action_ran", "label", action.label())
@@ -463,10 +465,12 @@ func ranNotice(t localised, resource *Resource, q url.Values) string {
 
 // bulkNotice is what the list says after a bulk action: its label and the
 // three counts, which must be integers between 0 and MaxPerPage. Anything
-// else in the URL, or a name the list does not offer, says nothing.
-func bulkNotice(t localised, resource *Resource, q url.Values) (text string, failed bool) {
-	label, ok := resource.bulkLabel(q.Get("ran"))
-	if !ok {
+// else in the URL, or a name the list does not offer this person (offered
+// says), says nothing.
+func bulkNotice(t localised, resource *Resource, q url.Values, offered func(name string) bool) (text string, failed bool) {
+	name := q.Get("ran")
+	label, ok := resource.bulkLabel(name)
+	if !ok || !offered(name) {
 		return "", false
 	}
 	counts := map[string]int{}
