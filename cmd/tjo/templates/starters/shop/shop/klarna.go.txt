@@ -32,10 +32,16 @@ package shop
 // placing an order: it is the token and an identical body that make a
 // replay find the first order (a different body is refused, 409
 // BAD_VALUE). A token is honoured for an hour after it was authorized, so
-// the kept one is sent again soon: by the customer's next click, and once
-// it was kept KlarnaReplayAfter (its first send has ended by then) by
+// the kept one is sent again soon: by the customer's next click, by
 // Klarna's notification for an order the shop has not recorded and by the
-// next run of the expiry sweep.
+// next run of the expiry sweep. Every one of them waits until the token's
+// first send has ended (#275): Klarna may refuse one of two sends of a
+// token while it processes the other, and a replay that lands first would
+// leave the first send refused and the replay's own answer, if lost, with
+// nobody to find it. The first send ends when it returns, an unclear
+// answer included, and then moves payment_token_at back by
+// KlarnaReplayAfter; one that never returns (its server died) has ended
+// once the token was kept KlarnaReplayAfter.
 //
 // One token per order: the first is kept with a compare and set, and a
 // second (two tabs, a double submit, two servers) is refused while the
@@ -75,11 +81,30 @@ import (
 )
 
 // KlarnaReplayAfter is how long a kept authorization token is left alone
-// before it is sent again or judged: past it, its first send has long
-// ended (a placement is bounded by the HTTP client's 30 seconds and the
-// Manager's 10 of bookkeeping), so a refusal is about the token, not a
-// request still under way.
+// before it is sent again or judged, unless its first send returned
+// sooner: past it, its first send has long ended (a placement is bounded
+// by the HTTP client's 30 seconds and the Manager's 10 of bookkeeping), so
+// a refusal is about the token, not a request still under way.
 const KlarnaReplayAfter = time.Minute
+
+// firstSendMayBeUnderWay reports o's kept token as one whose first send
+// may not have ended yet: it has not returned, and the token was kept
+// less than KlarnaReplayAfter ago (see firstSendEnded).
+func (s *Shop) firstSendMayBeUnderWay(o *Order) bool {
+	return s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter))
+}
+
+// firstSendEnded records that the first send of token, kept on o, has
+// returned, by moving payment_token_at back by KlarnaReplayAfter: a replay
+// goes out at once from now on, and a refusal is judged. It changes
+// nothing if the token was forgotten or replaced meanwhile. If it cannot
+// write, the token waits out KlarnaReplayAfter, which is only slower.
+func (s *Shop) firstSendEnded(ctx context.Context, o *Order, token string) {
+	if _, err := s.DB.ExecContext(ctx, s.q(`UPDATE orders SET payment_token_at = ? WHERE public_id = ? AND payment_token = ? AND payment_token_at = ?`),
+		s.now().Add(-KlarnaReplayAfter).UnixMilli(), o.PublicID, token, o.PaymentTokenAt); err != nil {
+		slog.WarnContext(ctx, "shop: could not record that an authorization's first send ended", "order", o.PublicID, "error", err)
+	}
+}
 
 // ApplyWebhook applies a provider's notification, stored and verified by
 // the webhook (see EnablePayments and routes-shop.go), to its payment and
@@ -197,9 +222,10 @@ func (s *Shop) stopPending(ctx context.Context, o *Order, intentID string) error
 // A refusal (ErrPaymentRefused) placed nothing: the customer can authorize
 // again. An unclear answer (ErrPaymentUncertain) may have placed the
 // order: the same token sent again, by the customer or the sweep, finds
-// it. Another token while one is kept is refused while the kept one may be
-// under way (ErrPaymentInFlight), and after that sends the kept one. A
-// paid order is returned as it is, so a second click changes nothing.
+// it. A replay of the kept token, or another token, while the kept one's
+// first send may be under way is refused (ErrPaymentInFlight); after that
+// the kept one is sent again. A paid order is returned as it is, so a
+// second click changes nothing.
 func (s *Shop) ConfirmPayment(ctx context.Context, pid, token string) (*Order, error) {
 	if s.Payments == nil {
 		return nil, ErrCheckoutClosed
@@ -240,13 +266,17 @@ func (s *Shop) ConfirmPayment(ctx context.Context, pid, token string) (*Order, e
 			return o, err
 		}
 		if o.PaymentToken == token {
-			if !first && s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)) {
+			if !first && s.firstSendMayBeUnderWay(o) {
 				return o, fmt.Errorf("%w: Klarna authorization for the order is already being placed", ErrPaymentInFlight)
 			}
-			return s.afterPlacing(ctx, pid, s.placeOrder(ctx, o, token, first))
+			err := s.placeOrder(ctx, o, token, first)
+			if first {
+				s.firstSendEnded(ctx, o, token)
+			}
+			return s.afterPlacing(ctx, pid, err)
 		}
 		// Another token is kept. It may still be under way: this one waits.
-		if s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)) {
+		if s.firstSendMayBeUnderWay(o) {
 			return o, fmt.Errorf("%w: another Klarna authorization for the order is being placed", ErrPaymentInFlight)
 		}
 		// Send the kept one again first. Only if it placed nothing is this
@@ -331,12 +361,13 @@ func (s *Shop) placeOrder(ctx context.Context, o *Order, token string, first boo
 // refused judges a token Klarna refused by what the session says: placed
 // nothing (incomplete), and the token is forgotten; or may have placed an
 // order the shop never heard of (any other status), and the order goes to
-// review. A replay, until the token was kept KlarnaReplayAfter, may be
-// refused while the token's first send is still under way, and that send
-// may yet place an order: it is not judged yet. Only the first send itself
-// knows at once that its refusal placed nothing.
+// review. A replay while the token's first send may still be under way
+// (one that waits for nothing, such as the kept token sent for another)
+// may be refused because of that send, which may yet place an order: it
+// is not judged yet. Only the first send itself knows at once that its
+// refusal placed nothing.
 func (s *Shop) refused(ctx context.Context, o *Order, token string, first bool, cause error) error {
-	young := s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter))
+	young := s.firstSendMayBeUnderWay(o)
 	in, err := s.Payments.Reconcile(ctx, o.PaymentIntentID)
 	switch {
 	case err == nil && in.ProviderReference != "":
@@ -433,13 +464,15 @@ func (s *Shop) klarnaSession(ctx context.Context, o *Order) bool {
 // resumePlacement sends a pending order's kept authorization token again,
 // while its Klarna order may have been placed with an answer that was
 // lost: the same token and body find that order. A refusal that placed
-// nothing is no error: the order can be cancelled.
+// nothing is no error: the order can be cancelled. While the token's
+// first send may be under way it sends nothing and returns
+// ErrPaymentInFlight.
 func (s *Shop) resumePlacement(ctx context.Context, o *Order) error {
 	if o.PaymentToken == "" || o.PaymentIntentID == "" || s.Payments == nil {
 		return nil
 	}
-	if s.now().Before(time.UnixMilli(o.PaymentTokenAt).Add(KlarnaReplayAfter)) {
-		return fmt.Errorf("%w: Klarna authorization for the order is still being placed", ErrPaymentInFlight)
+	if s.firstSendMayBeUnderWay(o) {
+		return ErrPaymentInFlight
 	}
 	in, err := s.Payments.GetIntent(ctx, o.PaymentIntentID)
 	if err != nil || in.Provider != "klarna" || in.ProviderReference != "" || in.Status != payments.StatusRequiresAction {
