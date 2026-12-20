@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -202,6 +203,211 @@ func TestSQLOrganizationStoreAcceptInvitation(t *testing.T) {
 			}
 			if m.AccountID != "u-fail-once" || m.Role != RoleMember {
 				t.Errorf("unexpected membership on retry: %+v", m)
+			}
+		})
+	})
+}
+
+func TestSQLOrganizationStoreRemoveMemberConcurrent(t *testing.T) {
+	eachOrgDatabase(t, func(t *testing.T, d authDB, store *SQLOrganizationStore, db *sql.DB) {
+		ctx := context.Background()
+
+		t.Run("single owner, non-member, and non-owner", func(t *testing.T) {
+			orgID := "org-basic"
+			if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "owner-1", Role: RoleOwner}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "member-1", Role: RoleMember}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := RemoveMember(ctx, store, orgID, "owner-1"); !errors.Is(err, ErrLastOwner) {
+				t.Fatalf("RemoveMember(last owner) = %v, want ErrLastOwner", err)
+			}
+			if err := RemoveMember(ctx, store, orgID, "stranger"); !errors.Is(err, ErrNotAMember) {
+				t.Fatalf("RemoveMember(stranger) = %v, want ErrNotAMember", err)
+			}
+			if err := RemoveMember(ctx, store, orgID, "member-1"); err != nil {
+				t.Fatalf("RemoveMember(member) = %v, want nil", err)
+			}
+			if err := RemoveMember(ctx, store, orgID, "member-1"); !errors.Is(err, ErrNotAMember) {
+				t.Fatalf("second RemoveMember(member) = %v, want ErrNotAMember", err)
+			}
+			if owners, err := store.CountOwners(ctx, orgID); err != nil || owners != 1 {
+				t.Fatalf("CountOwners = %d (err=%v), want 1", owners, err)
+			}
+		})
+
+		t.Run("two owners removed concurrently", func(t *testing.T) {
+			// Repeat across 20 rounds so the two goroutines reliably overlap on
+			// real databases without any sleeps.
+			for round := range 20 {
+				orgID := fmt.Sprintf("org-race-%d", round)
+				if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "o1", Role: RoleOwner}); err != nil {
+					t.Fatalf("round %d add o1: %v", round, err)
+				}
+				if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "o2", Role: RoleOwner}); err != nil {
+					t.Fatalf("round %d add o2: %v", round, err)
+				}
+
+				start := make(chan struct{})
+				errs := make([]error, 2)
+				var wg sync.WaitGroup
+				for i, id := range []string{"o1", "o2"} {
+					wg.Add(1)
+					go func(idx int, accountID string) {
+						defer wg.Done()
+						<-start
+						errs[idx] = RemoveMember(ctx, store, orgID, accountID)
+					}(i, id)
+				}
+				close(start)
+				wg.Wait()
+
+				var succeeded, lastOwner int
+				for _, err := range errs {
+					switch {
+					case err == nil:
+						succeeded++
+					case errors.Is(err, ErrLastOwner):
+						lastOwner++
+					default:
+						t.Fatalf("round %d unexpected error: %v", round, err)
+					}
+				}
+				if succeeded != 1 || lastOwner != 1 {
+					t.Fatalf("round %d: succeeded=%d, lastOwner=%d (errs=%v); want 1 and 1", round, succeeded, lastOwner, errs)
+				}
+				owners, err := store.CountOwners(ctx, orgID)
+				if err != nil {
+					t.Fatalf("round %d CountOwners: %v", round, err)
+				}
+				if owners != 1 {
+					t.Fatalf("round %d: CountOwners = %d after concurrent removal of both owners (errs=%v); want 1", round, owners, errs)
+				}
+			}
+		})
+
+		t.Run("five owners removed concurrently", func(t *testing.T) {
+			const n = 5
+			orgID := "org-five-owners"
+			ids := make([]string, n)
+			for i := range n {
+				ids[i] = fmt.Sprintf("o%d", i+1)
+				if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: ids[i], Role: RoleOwner}); err != nil {
+					t.Fatalf("add %s: %v", ids[i], err)
+				}
+			}
+
+			start := make(chan struct{})
+			errs := make([]error, n)
+			var wg sync.WaitGroup
+			for i, id := range ids {
+				wg.Add(1)
+				go func(idx int, accountID string) {
+					defer wg.Done()
+					<-start
+					errs[idx] = RemoveMember(ctx, store, orgID, accountID)
+				}(i, id)
+			}
+			close(start)
+			wg.Wait()
+
+			var succeeded, lastOwner int
+			for _, err := range errs {
+				switch {
+				case err == nil:
+					succeeded++
+				case errors.Is(err, ErrLastOwner):
+					lastOwner++
+				default:
+					t.Fatalf("unexpected error: %v", err)
+				}
+			}
+			if succeeded != n-1 || lastOwner != 1 {
+				t.Fatalf("succeeded=%d, lastOwner=%d (errs=%v); want %d and 1", succeeded, lastOwner, errs, n-1)
+			}
+			if owners, err := store.CountOwners(ctx, orgID); err != nil || owners != 1 {
+				t.Fatalf("CountOwners = %d (err=%v); want 1", owners, err)
+			}
+		})
+
+		t.Run("same owner removed twice concurrently", func(t *testing.T) {
+			orgID := "org-dup-remove"
+			if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "o1", Role: RoleOwner}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "o2", Role: RoleOwner}); err != nil {
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for i := range 2 {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					errs[idx] = RemoveMember(ctx, store, orgID, "o1")
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			var succeeded, notMember int
+			for _, err := range errs {
+				switch {
+				case err == nil:
+					succeeded++
+				case errors.Is(err, ErrNotAMember):
+					notMember++
+				default:
+					t.Fatalf("unexpected error: %v", err)
+				}
+			}
+			if succeeded != 1 || notMember != 1 {
+				t.Fatalf("succeeded=%d, notMember=%d (errs=%v); want 1 and 1", succeeded, notMember, errs)
+			}
+			if owners, err := store.CountOwners(ctx, orgID); err != nil || owners != 1 {
+				t.Fatalf("CountOwners = %d (err=%v); want 1", owners, err)
+			}
+		})
+
+		t.Run("non-owner and sole owner removed concurrently", func(t *testing.T) {
+			orgID := "org-member-and-owner"
+			if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "a-member", Role: RoleMember}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AddMember(ctx, &Membership{OrganizationID: orgID, AccountID: "o-sole", Role: RoleOwner}); err != nil {
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			var memberErr, ownerErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				memberErr = RemoveMember(ctx, store, orgID, "a-member")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				ownerErr = RemoveMember(ctx, store, orgID, "o-sole")
+			}()
+			close(start)
+			wg.Wait()
+
+			if memberErr != nil {
+				t.Errorf("RemoveMember(non-owner) = %v, want nil", memberErr)
+			}
+			if !errors.Is(ownerErr, ErrLastOwner) {
+				t.Errorf("RemoveMember(sole owner) = %v, want ErrLastOwner", ownerErr)
+			}
+			if owners, err := store.CountOwners(ctx, orgID); err != nil || owners != 1 {
+				t.Fatalf("CountOwners = %d (err=%v); want 1", owners, err)
 			}
 		})
 	})
