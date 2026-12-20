@@ -184,6 +184,8 @@ jobs:
           # workflow_dispatch trigger.
           notes=$(cat <<NOTES
           See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${VERSION}/CHANGELOG.md).
+          What a release may break, and for how long it gets security fixes:
+          [docs/stability.md](https://github.com/${GITHUB_REPOSITORY}/blob/${VERSION}/docs/stability.md).
 
           Verify the download:
 

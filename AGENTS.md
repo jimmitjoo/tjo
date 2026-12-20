@@ -105,6 +105,8 @@ of it, not when CI is green. The principles, after Linus Torvalds:
   commit (`feat(api)!:`), says what breaks and gives the upgrade steps in its
   changelog fragment. Breaking an application by accident, or silently, is a
   bug at any version. From v1.0, existing applications do not break.
+  [docs/stability.md](docs/stability.md) is the policy, and `make release`
+  enforces it.
 - **Fix the cause where everyone passes.** Grep every caller; one fix in the
   shared function beats a guard in each caller.
 - **Small patches that do one thing.** Split a refactor from a behaviour change,

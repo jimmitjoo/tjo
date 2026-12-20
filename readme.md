@@ -472,6 +472,7 @@ TJO_TEST_POSTGRES_DSN='postgres://tjo:secret@localhost:5432/tjotest?sslmode=disa
 - [docs/openapi.md](docs/openapi.md) - Describing an API, and generating OpenAPI 3.1
 - [docs/tls.md](docs/tls.md) - Serving HTTPS from the binary, and when not to
 - [docs/configuration.md](docs/configuration.md) - Configuration reference
+- [docs/stability.md](docs/stability.md) - What a release may break, deprecation, security support and the Go versions
 - [Testing the framework](docs/testing-the-framework.md) - running tjo's own tests
 - [CLAUDE.md](CLAUDE.md) - AI assistant guide
 
