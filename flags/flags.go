@@ -281,8 +281,6 @@ func (s *Set) Rule(ctx context.Context, name string) (Rule, bool, error) {
 	return r, ok, nil
 }
 
-// rules reads the stored rules: the one for name, or every rule when name
-// is empty.
 // Row is a rule as tjo_flags stores it, for registering the table in the
 // admin panel; flags does not import admin:
 //
@@ -337,6 +335,8 @@ func (s *Set) Sync(ctx context.Context) error {
 	return nil
 }
 
+// rules reads the stored rules: the one for name, or every rule when name
+// is empty.
 func (s *Set) rules(ctx context.Context, name string) (map[string]Rule, error) {
 	query := `SELECT name, disabled, percent, bucket_by, users, tenants FROM tjo_flags`
 	var args []any
