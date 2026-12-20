@@ -218,7 +218,7 @@ func (d *Disk) List(ctx context.Context, prefix string) ([]filesystems.Listing, 
 		if err != nil {
 			return err
 		}
-		out = append(out, filesystems.Listing{Key: p, Size: float64(info.Size()), LastModified: info.ModTime()})
+		out = append(out, filesystems.Listing{Key: p, Size: info.Size(), LastModified: info.ModTime()})
 		return nil
 	})
 	return out, err

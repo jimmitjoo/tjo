@@ -186,26 +186,27 @@ func TestS3_Configuration(t *testing.T) {
 	}
 }
 
-func TestS3_ListingConversion(t *testing.T) {
-	// Test the conversion from S3 objects to filesystems.Listing
-	testTime := time.Now()
-	etag := "\"abc123\""
-	key := "test/file.txt"
-	size := int64(1024 * 1024 * 5) // 5 MB in bytes
+func TestS3_ListingReportsExactBytes(t *testing.T) {
+	const wantBytes int64 = 5*1024*1024 + 123
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>test-bucket</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount>`+
+			`<Contents><Key>test/file.txt</Key><Size>5243003</Size><ETag>"abc123"</ETag></Contents></ListBucketResult>`)
+	}))
+	t.Cleanup(server.Close)
 
-	// Create expected listing
-	expectedListing := filesystems.Listing{
-		Etag:         etag,
-		LastModified: testTime,
-		Key:          key,
-		Size:         5.0, // 5 MB
+	s3fs := &S3{
+		Key:      "k",
+		Secret:   "s",
+		Region:   "us-east-1",
+		Endpoint: server.URL,
+		Bucket:   "test-bucket",
 	}
-
-	// Verify the size conversion (bytes to MB)
-	b := float64(size)
-	kb := b / 1024
-	mb := kb / 1024
-	assert.Equal(t, expectedListing.Size, mb)
+	items, err := s3fs.List(context.Background(), "test/")
+	assert.NoError(t, err)
+	assert.Len(t, items, 1)
+	assert.Equal(t, "test/file.txt", items[0].Key)
+	assert.Equal(t, wantBytes, items[0].Size)
 }
 
 // TestS3_ClientUsesPathStyleAddressing covers the one v1-to-v2 difference that

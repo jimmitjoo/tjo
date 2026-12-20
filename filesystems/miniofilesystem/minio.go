@@ -125,14 +125,11 @@ func (m *Minio) List(ctx context.Context, prefix string) ([]filesystems.Listing,
 		}
 
 		if !strings.HasPrefix(object.Key, ".") {
-			b := float64(object.Size)
-			kb := b / 1024
-			mb := kb / 1024
 			item := filesystems.Listing{
 				Etag:         object.ETag,
 				LastModified: object.LastModified,
 				Key:          object.Key,
-				Size:         mb,
+				Size:         object.Size,
 			}
 
 			listing = append(listing, item)
