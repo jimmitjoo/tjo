@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,7 @@ func TestAllGuidesWithGoExamplesAreCompiled(t *testing.T) {
 		overlay[filepath.Join(repoRoot, filepath.FromSlash(relRepoPath))] = local
 	}
 
+	compiledBlocks := map[string]map[int]bool{}
 	nthGoBlock := func(file string, nth int) string {
 		t.Helper()
 		blocks := extractFencedBlocks(t, file)
@@ -59,6 +61,10 @@ func TestAllGuidesWithGoExamplesAreCompiled(t *testing.T) {
 			}
 			seen++
 			if seen == nth {
+				if compiledBlocks[file] == nil {
+					compiledBlocks[file] = map[int]bool{}
+				}
+				compiledBlocks[file][nth] = true
 				return b.code
 			}
 		}
@@ -86,9 +92,14 @@ func TestAllGuidesWithGoExamplesAreCompiled(t *testing.T) {
 	mark("query-builder.md")
 	qbBlocks := extractFencedBlocks(t, "query-builder.md")
 	var qbComplete string
+	qbIdx := 0
 	for _, b := range qbBlocks {
-		if b.lang == "go" && strings.HasPrefix(strings.TrimSpace(b.code), "package main") {
-			qbComplete = b.code
+		if b.lang != "go" {
+			continue
+		}
+		qbIdx++
+		if strings.HasPrefix(strings.TrimSpace(b.code), "package main") {
+			qbComplete = nthGoBlock("query-builder.md", qbIdx)
 			break
 		}
 	}
@@ -273,6 +284,56 @@ type userDB struct{}
 func (userDB) FindUser(context.Context, string) (*User, error) { return nil, nil }
 `)
 
+	// activity.md (all 4 blocks)
+	mark("activity.md")
+	writeVirtual("docs/guidecheck/guides/activity.go", `package guides
+
+import (
+	"context"
+	"database/sql"
+	"log/slog"
+	"net/http"
+	"os"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/activity"
+	"github.com/jimmitjoo/tjo/redact"
+)
+
+func docActivity(ctx context.Context, db *sql.DB, r chi.Router, userID func(*http.Request) string, order Order, before, after map[string]any, p string, myHandler slog.Handler) error {
+`+nthGoBlock("activity.md", 1)+"\n"+
+		nthGoBlock("activity.md", 2)+"\n{\n"+
+		nthGoBlock("activity.md", 4)+"\n_ = log\n}\n"+
+		nthGoBlock("activity.md", 3)+"\n}\n")
+
+	// multi-tenancy.md (all 3 blocks)
+	mark("multi-tenancy.md")
+	mtBlock2 := nthGoBlock("multi-tenancy.md", 2)
+	mtDecls, mtQuery, _ := strings.Cut(mtBlock2, "\norders, err :=")
+	writeVirtual("docs/guidecheck/guides/multi_tenancy.go", `package guides
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/auth"
+	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/tenant"
+)
+
+type Models struct {
+	db      *sql.DB
+	dialect database.Dialect
+}
+
+`+mtDecls+`
+
+func docMultiTenancy(ctx context.Context, r chi.Router, orgs auth.OrganizationStore, accountID func(*http.Request) (string, bool), m *Models) {
+`+nthGoBlock("multi-tenancy.md", 1)+"\n{\norders, err :="+mtQuery+"\n_, _ = orders, err\n}\n{\n"+
+		nthGoBlock("multi-tenancy.md", 3)+"\n_, _, _ = total, n, err\n}\n}\n")
+
 	// authorization.md
 	mark("authorization.md")
 	writeVirtual("docs/guidecheck/guides/authorization.go", `package guides
@@ -295,13 +356,18 @@ func docAuthorization(app *tjo.Tjo, r chi.Router, orgStore auth.OrganizationStor
 		"func(r *http.Request) {\n"+nthGoBlock("authorization.md", 4)+"\n}(req)\n"+
 		nthGoBlock("authorization.md", 5)+"\n_ = panel\n}\n")
 
-	// configuration.md
+	// configuration.md (all 6 blocks)
 	mark("configuration.md")
+	cfgBlock4 := strings.Replace(nthGoBlock("configuration.md", 4), "//go:embed views all:migrations\n", "", 1)
+	cfgBlock5 := strings.Replace(nthGoBlock("configuration.md", 5), "func main()", "func docConfigMain()", 1)
 	writeVirtual("docs/guidecheck/guides/configuration.go", `package guides
 
 import (
+	"embed"
 	"fmt"
+	"io/fs"
 	"log"
+	"os"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
@@ -309,14 +375,18 @@ import (
 	"github.com/jimmitjoo/tjo/security"
 )
 
-func docConfiguration(app *tjo.Tjo, r chi.Router, h *Handlers) {
+`+cfgBlock5+`
+
+func docConfiguration(app *tjo.Tjo, r chi.Router, h *Handlers, rootPath string) {
 `+nthGoBlock("configuration.md", 1)+"\n"+
 		nthGoBlock("configuration.md", 2)+"\n"+
-		nthGoBlock("configuration.md", 3)+"\n"+
+		nthGoBlock("configuration.md", 3)+"\n{\n"+
+		cfgBlock4+"\n_ = err\n}\n"+
 		nthGoBlock("configuration.md", 6)+"\n}\n")
 
-	// events.md
+	// events.md (all 3 blocks)
 	mark("events.md")
+	evBlock1 := strings.Replace(nthGoBlock("events.md", 1), "type OrderPaid struct", "type DocOrderPaid struct", 1)
 	evBlock2 := strings.TrimPrefix(strings.TrimSpace(nthGoBlock("events.md", 2)), `import tjoevents "github.com/jimmitjoo/tjo/events"`)
 	evBlock2 = strings.ReplaceAll(evBlock2, "events.OrderPaid", "OrderPaid")
 	evBlock3 := strings.ReplaceAll(nthGoBlock("events.md", 3), "events.OrderPaid", "OrderPaid")
@@ -329,6 +399,8 @@ import (
 	"github.com/jimmitjoo/tjo"
 	tjoevents "github.com/jimmitjoo/tjo/events"
 )
+
+`+evBlock1+`
 
 func docEvents(ctx context.Context, app *tjo.Tjo, db *sql.DB, id string) {
 `+evBlock2+"\n_ = err\n{\n"+evBlock3+"\n_ = err\n}\n}\n")
@@ -394,22 +466,26 @@ func docHTTPClient() {
 		nthGoBlock("http-client.md", 2)+"\n_ = client\n\t}\n\t{\n"+
 		nthGoBlock("http-client.md", 3)+"\n_, _ = client, reqs\n\t}\n}\n")
 
-	// i18n.md
+	// i18n.md (all 5 blocks)
 	mark("i18n.md")
+	i18nBlock1 := strings.Replace(nthGoBlock("i18n.md", 1), "//go:embed locales/*.json\n", "", 1)
 	writeVirtual("docs/guidecheck/guides/i18n.go", `package guides
 
 import (
 	"context"
+	"embed"
 	"net/http"
 	"time"
 
 	"github.com/alexedwards/scs/v2"
+	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/i18n"
 	"golang.org/x/text/language"
 )
 
-func docI18n(ctx context.Context, catalogue *i18n.Catalogue, session *scs.SessionManager, t time.Time) {
-`+nthGoBlock("i18n.md", 2)+"\n"+
+func docI18n(ctx context.Context, app *tjo.Tjo, session *scs.SessionManager, t time.Time) {
+`+i18nBlock1+"\n"+
+		nthGoBlock("i18n.md", 2)+"\n"+
 		nthGoBlock("i18n.md", 4)+"\n"+
 		nthGoBlock("i18n.md", 5)+"\n}\n\n"+
 		nthGoBlock("i18n.md", 3)+"\n")
@@ -449,8 +525,9 @@ func docImages(app *tjo.Tjo, disk filesystems.FS, r *http.Request, productID str
 `+nthGoBlock("images.md", 1)+"\n_, _ = res, err\n"+
 		nthGoBlock("images.md", 2)+"\nreturn nil\n}\n")
 
-	// inventory.md
+	// inventory.md (all 6 blocks)
 	mark("inventory.md")
+	invBlock3 := strings.Replace(nthGoBlock("inventory.md", 3), "err := store.ReleaseTx", "err = store.ReleaseTx", 1)
 	writeVirtual("docs/guidecheck/guides/inventory.go", `package guides
 
 import (
@@ -469,7 +546,8 @@ import (
 
 func docInventory(ctx context.Context, app *tjo.Tjo, db *sql.DB, order Order, orderID string) error {
 `+nthGoBlock("inventory.md", 1)+"\n{\n"+
-		nthGoBlock("inventory.md", 2)+"\n}\n"+
+		nthGoBlock("inventory.md", 2)+"\n{\n"+
+		invBlock3+"\n_ = err\n}\n}\n"+
 		nthGoBlock("inventory.md", 4)+"\n"+
 		nthGoBlock("inventory.md", 5)+"\n{\n"+
 		nthGoBlock("inventory.md", 6)+"\n}\n}\n")
@@ -836,32 +914,77 @@ func docWebhooks(ctx context.Context, app *tjo.Tjo, dialect jobs.Dialect, tx *sq
 		nthGoBlock("webhooks.md", 2)+"\n"+
 		nthGoBlock("webhooks.md", 3)+"\n_ = err\nreturn nil\n}\n")
 
+	// Explicit skip list for non-standalone Go fragments (removed legacy
+	// "before" signatures, deliberate anti-patterns, single struct fields,
+	// or ellipsis placeholders). Any other ```go block added to a guide must
+	// be compiled above or the per-block guard below fails CI.
+	skippedBlocks := map[string]map[int]string{
+		"images.md": {
+			3: "illustrative ellipsis placeholder images.WithVariants(...)",
+		},
+		"migrating-from-jet.md": {
+			1: "signature comparison showing removed pre-v0.17 Jet Render.Page",
+			2: "removed pre-v0.17 Jet VarMap handler (before migration)",
+		},
+		"openapi.md": {
+			4: "deliberate anti-pattern (r.With(api.Describe(op)) does not work)",
+			5: "bare struct field lines showing Response option variants",
+		},
+		"tls.md": {
+			3: "single struct field fragment (already compiled in block 1)",
+		},
+	}
+	// query-builder.md has 50 short 1-line SQL snippet illustrations followed
+	// by the full standalone Complete Example (block 51), which is compiled above.
+	qbSkips := make(map[int]string, 50)
+	for i := 1; i <= 50; i++ {
+		qbSkips[i] = "short query-builder clause illustration (Complete Example in block 51 is compiled)"
+	}
+	skippedBlocks["query-builder.md"] = qbSkips
+
 	// Guard: every docs/*.md file containing ```go code must be compiled by
-	// either TestDocGoExamplesCompile or this test.
+	// either TestDocGoExamplesCompile or this test, and every ```go block in
+	// guides covered here must be compiled or explicitly justified in skippedBlocks.
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var uncovered []string
+	var uncoveredBlocks []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 			continue
 		}
 		blocks := extractFencedBlocks(t, e.Name())
-		hasGo := false
+		goCount := 0
 		for _, b := range blocks {
 			if b.lang == "go" {
-				hasGo = true
-				break
+				goCount++
 			}
 		}
-		if hasGo && !coveredByExamplesTest[e.Name()] && !coveredHere[e.Name()] {
+		if goCount == 0 || coveredByExamplesTest[e.Name()] {
+			continue
+		}
+		if !coveredHere[e.Name()] {
 			uncovered = append(uncovered, e.Name())
+			continue
+		}
+		for idx := 1; idx <= goCount; idx++ {
+			if compiledBlocks[e.Name()][idx] {
+				continue
+			}
+			if skippedBlocks[e.Name()][idx] != "" {
+				continue
+			}
+			uncoveredBlocks = append(uncoveredBlocks, e.Name()+" block "+strconv.Itoa(idx))
 		}
 	}
 	sort.Strings(uncovered)
 	if len(uncovered) > 0 {
 		t.Fatalf("guides with ```go examples not compiled by tests: %v", uncovered)
+	}
+	if len(uncoveredBlocks) > 0 {
+		t.Fatalf("guide ```go blocks neither compiled nor explicitly skipped: %v", uncoveredBlocks)
 	}
 
 	overlayFile := filepath.Join(tmp, "overlay.json")

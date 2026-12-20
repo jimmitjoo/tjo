@@ -42,7 +42,7 @@ var navOrder = []sectionSpec{
 	},
 	{
 		name:  "Web & API",
-		slugs: []string{"validation", "openapi", "idempotency", "authorization", "social-login", "frontend", "i18n", "tls"},
+		slugs: []string{"validation", "openapi", "idempotency", "authorization", "multi-tenancy", "social-login", "frontend", "i18n", "tls"},
 	},
 	{
 		name:  "Data & Background",
@@ -54,7 +54,7 @@ var navOrder = []sectionSpec{
 	},
 	{
 		name:  "Operations & Testing",
-		slugs: []string{"admin", "opentelemetry", "benchmarks", "modules", "extending", "testing", "testing-the-framework"},
+		slugs: []string{"admin", "activity", "opentelemetry", "benchmarks", "modules", "extending", "testing", "testing-the-framework"},
 	},
 }
 
