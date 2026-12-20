@@ -70,8 +70,13 @@ sessions, err := gdpr.Sessions(app.HTTP.Session, "userID")
 if err != nil {
 	return err
 }
+authData, err := gdpr.Auth(gdpr.AuthStores{Resets: resets, Identities: identities, Orgs: orgs, Passkeys: passkeys})
+if err != nil {
+	return err
+}
 if err := registry.Register(
 	sessions,
+	authData,
 	gdpr.Notifications(notifier),            // a *notify.Notifier
 	gdpr.AdminAudit(panel.Audit(), "users"), // the panel's audit trail
 ); err != nil {
@@ -106,6 +111,26 @@ if err := registry.Register(
   - **The trail is kept for accountability,** which is a legitimate interest.
     If you must delete it instead, register a `gdpr.NewTable` on
     `tjo_admin_audit` with `gdpr.Delete`.
+
+- **`gdpr.Auth(gdpr.AuthStores{...})`** covers the stores of package `auth`.
+  Pass only the ones you use (`Resets`, `Identities`, `Orgs` and `Passkeys`);
+  a nil store is skipped.
+  - **Reset tokens are deleted and not exported,** because they are
+    credentials.
+  - **Social identities are exported and unlinked.**
+  - **Passkeys are exported by credential ID and transports, and revoked.**
+    The stored credential is not exported.
+  - **Memberships are exported and removed,** except for the last owner of an
+    organization. The erasure then fails with `auth.ErrLastOwner`, naming the
+    organization, and erases everything else. Once someone else owns the
+    organization, the job's retry finishes.
+  - **Invitations sent to the person's email, or by them, are exported**
+    without their hash. Those sent to the person are deleted. Those sent by the
+    person stay, with `gdpr.Pseudonym` as who sent them. The email comes from
+    `Jobs.Resolve`.
+
+  The application's own `users` and `tokens` tables are `gdpr.NewTable`
+  sources, as above.
 
 `gdpr.Pseudonym(ctx)` is what a source puts in place of the person when it
 keeps a record about them:
@@ -197,8 +222,5 @@ data goes. If a table must be deleted outright, register it with
 
 The rest of #175 adds:
 
-- **Sources the framework ships:**
-  - the `auth` tables: reset tokens, social identities, passkeys, memberships
-    and invitations;
-  - the activity log.
+- **A source for the activity log.**
 - **Consent records,** with a cookie consent banner in the skeleton.
