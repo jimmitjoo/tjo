@@ -5,7 +5,6 @@ import (
 	"os"
 	"regexp"
 	"runtime/debug"
-	"slices"
 	"strings"
 
 	"github.com/fatih/color"
@@ -103,7 +102,7 @@ func main() {
 			exitGracefully(err)
 		}
 
-		if arg2 != "status" && !slices.Contains(rest, "--dry-run") {
+		if !migrateReports(os.Args[min(len(os.Args), 2):]) {
 			message = "Migrations completed"
 		}
 

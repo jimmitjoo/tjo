@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,14 @@ func (e exitCodeError) Error() string { return e.msg }
 func doMigrate(arg2 string, rest ...string) error {
 	dsn := getDSN()
 	rootPath := getRootPath()
+
+	// "tjo migrate --dry-run" is up's dry run, as "tjo migrate" is up: a
+	// flag in the subcommand's place must not fall through to the help and
+	// exit 0, which a pipeline reads as nothing to run.
+	if strings.HasPrefix(arg2, "-") {
+		rest = append([]string{arg2}, rest...)
+		arg2 = "up"
+	}
 
 	dryRun := false
 	arg3 := ""
@@ -102,6 +111,10 @@ func doMigrate(arg2 string, rest ...string) error {
 		return core.MigrateUp(rootPath, dsn)
 	default:
 		showHelp()
+		if dryRun {
+			// Exit 0 would tell a pipeline nothing is to run.
+			return fmt.Errorf("migrate: unknown subcommand %q for --dry-run: use up, down or reset", arg2)
+		}
 	}
 	return nil
 }
@@ -208,6 +221,13 @@ func writeMigrationStatus(w io.Writer, state core.MigrationState) {
 		}
 		fmt.Fprintf(w, "%-8s %d_%s\n", mark, m.Version, m.Name)
 	}
+}
+
+// migrateReports reports whether tjo migrate with these arguments (those
+// after "migrate") only reports, as status and dry runs do, so the CLI does
+// not end it with "Migrations completed".
+func migrateReports(args []string) bool {
+	return (len(args) > 0 && args[0] == "status") || slices.Contains(args, "--dry-run")
 }
 
 func parseMigrationSteps(raw string) (int, error) {

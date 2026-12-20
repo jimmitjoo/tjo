@@ -179,6 +179,33 @@ func TestMigrateDryRunAndStatus(t *testing.T) {
 	}
 }
 
+// "tjo migrate --dry-run", with no subcommand, is up's dry run, as
+// "tjo migrate" is up: not the help and exit 0, which a pipeline reads as
+// nothing to run.
+func TestMigrateDryRunWithoutASubcommandIsUp(t *testing.T) {
+	_, version := sqliteMigrationProject(t)
+	out := captureMigrateOut(t)
+	if code := exitCodeOf(doMigrate("--dry-run")); code != exitMigrationsPending || !strings.Contains(out.String(), "3 migration(s) would run") {
+		t.Errorf("migrate --dry-run: exit %d, want 3 and all three planned:\n%s", code, out.String())
+	}
+	if v := version(); v != "no database" {
+		t.Errorf("a dry run touched the database: %s", v)
+	}
+	if code := exitCodeOf(doMigrate("upp", "--dry-run")); code != 1 {
+		t.Errorf("a misspelt subcommand with --dry-run: exit %d, want 1, not 0 (nothing to run)", code)
+	}
+	for _, args := range [][]string{{"--dry-run"}, {"up", "--dry-run"}, {"down", "2", "--dry-run"}, {"status"}} {
+		if !migrateReports(args) {
+			t.Errorf("migrate %v would end with \"Migrations completed\"", args)
+		}
+	}
+	for _, args := range [][]string{{}, {"up"}, {"down", "all"}} {
+		if migrateReports(args) {
+			t.Errorf("migrate %v would not say it completed", args)
+		}
+	}
+}
+
 // A dirty database is reported as dirty, with exit 4, not as pending.
 func TestMigrateDryRunReportsADirtyDatabase(t *testing.T) {
 	dbPath, version := sqliteMigrationProject(t)
