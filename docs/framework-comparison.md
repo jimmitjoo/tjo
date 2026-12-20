@@ -223,7 +223,7 @@ point of re-checking.
 |---------|----------|-----|------|-------|---------|-------|-------|------|-----|---------|--------|
 | LLM chat / tools / embeddings | `llm` module | No | No | No | No | No | No | No | Built-in | No | No |
 | Vector search in query builder | pgvector, sqlite-vec | No | No | No | No | No | No | No | No | No | No |
-| MCP server | 16 tools | No | No | No | No | No | No | No | Built-in | No | No |
+| MCP server | 17 tools | No | No | No | No | No | No | No | Built-in | No | No |
 | Agent Skills bundle | Yes | No | No | No | No | No | No | No | No | No | No |
 
 ### Views & Templates
@@ -260,7 +260,7 @@ point of re-checking.
 | CLI Tool | tjo | No | No | No | buffalo | bee | revel | No | gofr | gf | encore |
 | Code Generation | Extensive | No | No | No | Scaffolding | Scaffolding | Yes | No | No | Extensive | Clients |
 | Project Scaffolding | Yes | No | No | No | Yes | Yes | Yes | No | Yes | Yes | Yes |
-| MCP/AI Integration | 16 tools | No | No | No | No | No | No | No | Built-in | No | No |
+| MCP/AI Integration | 17 tools | No | No | No | No | No | No | No | Built-in | No | No |
 | MVC Pattern | Optional | No | No | No | Yes | Yes | Yes | DI | No | Optional | No |
 | Admin panel | Model-driven CRUD | No | No | No | No | Yes | No | No | No | No | No |
 | Ops dashboard | Built-in | No | No | No | No | Yes | No | No | No | No | Local dashboard |

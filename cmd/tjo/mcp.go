@@ -22,7 +22,8 @@ type NameArg struct {
 
 // StepsArg is the argument struct for migration tools
 type StepsArg struct {
-	Steps int `json:"steps,omitempty" jsonschema_description:"Number of steps (default: all for up, 1 for down)"`
+	Steps  int  `json:"steps,omitempty" jsonschema_description:"Number of steps (default: all for up, 1 for down)"`
+	DryRun bool `json:"dry_run,omitempty" jsonschema_description:"List the migrations that would run, with their SQL, and change nothing"`
 }
 
 // Helper to create text result
@@ -354,6 +355,9 @@ func registerTools(server *mcp.Server) {
 		if args.Steps < 0 {
 			return errorResult(fmt.Sprintf("invalid migration steps %d: must be a positive integer", args.Steps)), nil, nil
 		}
+		if args.DryRun {
+			return migrationPlanResult("up", args.Steps), nil, nil
+		}
 		steps := ""
 		if args.Steps > 0 {
 			steps = fmt.Sprintf("%d", args.Steps)
@@ -372,6 +376,13 @@ func registerTools(server *mcp.Server) {
 		if args.Steps < 0 {
 			return errorResult(fmt.Sprintf("invalid migration steps %d: must be a positive integer", args.Steps)), nil, nil
 		}
+		if args.DryRun {
+			down := 1
+			if args.Steps > 0 {
+				down = args.Steps
+			}
+			return migrationPlanResult("down", down), nil, nil
+		}
 		steps := "1"
 		if args.Steps > 0 {
 			steps = fmt.Sprintf("%d", args.Steps)
@@ -380,6 +391,20 @@ func registerTools(server *mcp.Server) {
 			return errorResult(err.Error()), nil, nil
 		}
 		return textResult("Rollback completed"), nil, nil
+	})
+
+	// Tool 6b: Migration status
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "tjo_migrate_status",
+		Description: "The database's migration version, whether it is dirty, and every migration file applied or pending. Changes nothing.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args struct{}) (*mcp.CallToolResult, any, error) {
+		state, err := core.ReadMigrationState(ctx, getRootPath(), getDSN())
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		var b strings.Builder
+		writeMigrationStatus(&b, state)
+		return textResult(b.String()), nil, nil
 	})
 
 	// Tool 7: Setup authentication
@@ -589,3 +614,16 @@ func registerTools(server *mcp.Server) {
 
 // EmptyArgs is the argument struct for tools that take none.
 type EmptyArgs struct{}
+
+// migrationPlanResult is a dry run for the migration tools (#402): the plan
+// as text, and an error result for a dirty database, which no run fixes.
+func migrationPlanResult(direction string, steps int) *mcp.CallToolResult {
+	text, code, err := migrationPlanText(getRootPath(), getDSN(), direction, steps)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+	if code == exitMigrationsDirty {
+		return errorResult(text)
+	}
+	return textResult(text)
+}

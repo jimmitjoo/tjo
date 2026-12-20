@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/fatih/color"
@@ -96,12 +97,15 @@ func main() {
 			arg2 = "up"
 		}
 
-		err = doMigrate(arg2, arg3)
+		rest := os.Args[min(len(os.Args), 3):]
+		err = doMigrate(arg2, rest...)
 		if err != nil {
 			exitGracefully(err)
 		}
 
-		message = "Migrations completed"
+		if arg2 != "status" && !slices.Contains(rest, "--dry-run") {
+			message = "Migrations completed"
+		}
 
 	case "run":
 		watch := arg2 == "--watch" || arg2 == "-w"
@@ -177,6 +181,14 @@ func exitGracefully(err error, msg ...string) {
 	message := ""
 	if len(msg) > 0 {
 		message = msg[0]
+	}
+
+	// A dry run's exit code is its answer, and what it says is printed:
+	// no "Error:" in the pipeline's output (#402).
+	var coded exitCodeError
+	if errors.As(err, &coded) {
+		exitCode(coded.code)
+		return
 	}
 
 	if err != nil {

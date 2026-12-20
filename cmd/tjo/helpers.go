@@ -117,6 +117,9 @@ func helpText() string {
 	migrate down [n]             - runs the last migration down (or n steps)
 	migrate down all             - rolls back all migrations
 	migrate reset                - drops all tables and migrates them back up
+	migrate status               - the database's version, and every migration applied or pending
+	migrate up|down|reset --dry-run - prints the migrations that would run, with their SQL, and
+	                               changes nothing: exit 0 nothing to run, 3 something would, 4 dirty
 `)
 	for _, cmd := range makeCommands() {
 		usage := "make " + cmd.name
