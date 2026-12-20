@@ -516,7 +516,7 @@ func TestPlaceOrderRefusesWhatCannotBeSold(t *testing.T) {
 	}{
 		"empty cart":         {shop.Cart{}, "kim@example.com", shop.ErrEmptyCart},
 		"more than in stock": {shop.Cart{f.mug: 4}, "kim@example.com", shop.ErrOutOfStock},
-		"not for sale":       {shop.Cart{f.mug: 1, 999: 1}, "kim@example.com", shop.ErrCartChanged},
+		"not for sale":       {shop.Cart{f.mug: 1, noSuchVariant: 1}, "kim@example.com", shop.ErrCartChanged},
 		"no email":           {f.cart, "", shop.ErrEmail},
 		"not an email":       {f.cart, "Kim <kim@example.com>", shop.ErrEmail},
 	} {

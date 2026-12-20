@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
+	"math"
 	"net/url"
 	"os"
 	"runtime"
@@ -50,7 +51,12 @@ import (
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	mysqlPool.dropAll()
+	if err := mysqlPool.dropAll(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code == 0 {
+			code = 1
+		}
+	}
 	os.Exit(code)
 }
 
@@ -249,11 +255,48 @@ func TestEveryTestGetsAnEmptyDatabaseWithEveryTable(t *testing.T) {
 			t.Errorf("%d orders, want none", n)
 		}
 	})
+	t.Run("at the end of the run every pooled database is dropped", func(t *testing.T) {
+		var p pool
+		admin := os.Getenv("SHOP_TEST_DSN")
+		var name string
+		if pooled {
+			var suffix [6]byte
+			if _, err := rand.Read(suffix[:]); err != nil {
+				t.Fatal(err)
+			}
+			name = "shop_test_drop_" + hex.EncodeToString(suffix[:])
+			exec(t, "mysql", admin, "CREATE DATABASE "+name)
+			t.Cleanup(func() { exec(t, "mysql", admin, "DROP DATABASE IF EXISTS "+name) })
+			p.free = []*pooledDB{{name: name, admin: admin}}
+		}
+		if err := p.dropAll(); err != nil {
+			t.Fatal(err)
+		}
+		if d := p.take(); d != nil {
+			t.Errorf("the pool still hands out %s", d.name)
+		}
+		if !pooled {
+			return
+		}
+		db, err := sql.Open("mysql", admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var left int
+		if err := db.QueryRow("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", name).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if left != 0 {
+			t.Errorf("database %s is still there", name)
+		}
+	})
 }
 
 // mysqlPool is the MySQL and MariaDB test databases no test is using:
-// migrated, and empty. Tests run one at a time, so it rarely holds more
-// than one.
+// migrated, and empty. It keeps as many as were in use at once: a test
+// that opens several shops, or one whose subtests open their own, takes one
+// for each, and a whole run ends with about a dozen.
 var mysqlPool pool
 
 type pool struct {
@@ -311,16 +354,22 @@ func (p *pool) give(t *testing.T, d *pooledDB) {
 }
 
 // dropAll drops every database in the pool, at the end of the run.
-func (p *pool) dropAll() {
+func (p *pool) dropAll() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var errs []error
 	for _, d := range p.free {
-		if db, err := sql.Open("mysql", d.admin); err == nil {
-			_, _ = db.Exec("DROP DATABASE IF EXISTS " + d.name)
+		db, err := sql.Open("mysql", d.admin)
+		if err == nil {
+			_, err = db.Exec("DROP DATABASE IF EXISTS " + d.name)
 			_ = db.Close()
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("drop test database %s: %w", d.name, err))
 		}
 	}
 	p.free = nil
+	return errors.Join(errs...)
 }
 
 func baseTables(ctx context.Context, db *sql.DB) (map[string]bool, error) {
@@ -381,6 +430,12 @@ func exec(t *testing.T, driver, dsn, stmt string) {
 		t.Fatalf("%s: %v", stmt, err)
 	}
 }
+
+// noSuchVariant is an id no variant has. Emptied MySQL databases keep their
+// AUTO_INCREMENT, so ids grow through a run, and a small made-up one could
+// one day be a real variant's. It is the largest id every engine's column
+// holds (PostgreSQL's SERIAL is a 32-bit integer).
+const noSuchVariant = math.MaxInt32
 
 func addProduct(t *testing.T, s *shop.Shop, slug, category string, published bool) int64 {
 	t.Helper()
@@ -594,7 +649,7 @@ func TestAddToCartChecksSaleAndStock(t *testing.T) {
 	secret := addVariant(t, s, hidden, "HIDDEN", 100, 10, true)
 
 	cart := shop.Cart{}
-	for _, id := range []int64{999, retired, secret} {
+	for _, id := range []int64{noSuchVariant, retired, secret} {
 		if _, err := s.AddToCart(ctx, cart, id, 1); !errors.Is(err, shop.ErrNotFound) {
 			t.Errorf("AddToCart(%d): %v, want ErrNotFound", id, err)
 		}
