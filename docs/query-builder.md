@@ -610,6 +610,47 @@ posts, err := database.All[Post](ctx, qb.HasMany("posts", "user_id", userID))
 user, err := database.One[User](ctx, qb.BelongsTo("users", "id", post.UserID))
 ```
 
+### Eager Loading: a list without N+1
+
+`HasMany` and `BelongsTo` load the relation for one parent. Calling them in a
+loop over 50 posts runs 51 queries. `LoadMany` and `LoadOne` load the relation
+for every parent at once, with one `WHERE column IN (...)` query per 500
+distinct keys:
+
+```go
+posts, err := database.All[*Post](ctx, qb().Table("posts").OrderBy("id", "DESC").Limit(50))
+
+// has-many: every post gets its comments, or an empty slice.
+err = database.LoadMany(ctx, qb().Table("comments").OrderBy("id", "ASC"), posts, "post_id",
+	func(p *Post) int64 { return p.ID },         // the parent's key
+	func(c *Comment) int64 { return c.PostID },  // the child's foreign key
+	func(p *Post, cs []*Comment) { p.Comments = cs })
+
+// belongs-to: set runs for each post whose author exists.
+err = database.LoadOne(ctx, qb().Table("users"), posts, "id",
+	func(p *Post) (int64, bool) { return p.AuthorID.Int64, p.AuthorID.Valid }, // false: no author
+	func(u *User) int64 { return u.ID },
+	func(p *Post, u *User) { p.Author = u })
+```
+
+- **The functions are typed.** There is no relation registry and no field
+  found by name: the three functions say how to read a parent's key, read a
+  child's key, and attach the result.
+- **The builder you pass is a query like any other.** Its `Where`, `OrderBy`
+  (each parent's children come in that order), joins, `Require` scope and
+  `WithTenancy` scope all apply. A builder scoped with `auth.ScopeTo` stays
+  scoped. The keys are required outside its own conditions, so an `OrWhere`
+  in it cannot reach other parents' rows. The builder itself is not changed.
+- **`LoadMany` calls `set` for every parent,** in order. Each parent gets a
+  slice of its own: an empty, non-nil one when it has no children.
+- **`LoadOne` calls `set` only when the related row exists.** If several rows
+  share a key, the first in the builder's order wins.
+- **No parents, no query.** An empty list, or parents with no key, run
+  nothing.
+- **Refused before any query runs:** a builder with `Limit`, `Offset` or
+  `Union` gets `ErrEagerLimit`. The limit would apply to all parents together,
+  not to each one.
+
 ---
 
 ## Models in an Application
