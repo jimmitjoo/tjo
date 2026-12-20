@@ -271,6 +271,52 @@ jobs:
           GOEXPERIMENT: jsonv2
         run: go test -short -timeout 10m ./...
 
+  # Native Go fuzzing of the parsers and verifiers an attacker reaches first:
+  # webhook signatures, signed URLs, form and multipart binding, client IP
+  # resolution and EXIF (#181). go test -fuzz takes one target per run, so
+  # each is its own matrix entry; scripts/release/ci_fuzz_test.go fails when a
+  # Fuzz function in the repository is missing here. Bounded: 30 s a target on
+  # pull requests and pushes, 5 min on the weekly schedule. A failure uploads
+  # the input that found it, which `go test -run` then replays.
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pkg: ./images, target: FuzzReadEXIFOrientation }
+          - { pkg: ./internal/clientip, target: FuzzResolve }
+          - { pkg: ./urlsigner, target: FuzzSigner }
+          - { pkg: ./validate, target: FuzzDecodeBody }
+          - { pkg: ./validate, target: FuzzDecodeValues }
+          - { pkg: ./webhook, target: FuzzVerifiers }
+          - { pkg: ./webhook, target: FuzzVerifySignature }
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Fuzz
+        env:
+          FUZZTIME: ${{ github.event_name == 'schedule' && '5m' || '30s' }}
+          PKG: ${{ matrix.pkg }}
+          TARGET: ${{ matrix.target }}
+        run: go test -run '^$' -fuzz "^${TARGET}\$" -fuzztime "$FUZZTIME" "$PKG"
+
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: ${{ matrix.pkg }}/testdata/fuzz/
+          if-no-files-found: ignore
+
   # v0.7.0 shipped with 71 vulnerabilities that had a call path from this
   # repository's own code -- an unpatchable SQL injection among them -- and CI
   # was green the whole time, because nothing ran govulncheck. The findings were
