@@ -27,7 +27,8 @@ Available starter templates:
 
 | Flag | Starter |
 |---|---|
-| *(default)* | Full-stack web app with sessions, CSRF, `html/template` views, and SQLite/Postgres/MySQL support |
+| *(default)* | Full-stack web app with sessions, CSRF, `html/template` + htmx views (no Node), and SQLite/Postgres/MySQL support |
+| `-t inertia` | Inertia.js + React + Vite starter with typed Go handlers (needs Node; see [inertia.md](inertia.md)) |
 | `-t api` | JSON REST API with typed `api.Handle` endpoints, OpenAPI 3.1, and JWT/bearer auth |
 | `-t blog` | Multi-post blog with authentication, full-text search, and rich views |
 | `-t saas` | Multi-tenant SaaS starter with organizations, roles, and Stripe billing |

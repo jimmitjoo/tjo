@@ -69,14 +69,7 @@ func main() {
 
 	switch arg1 {
 	case "new":
-		name := projectNameFrom(os.Args[2:])
-		if name == "" {
-			exitGracefully(errors.New("new requires a project name, e.g. tjo new myapp -d sqlite"))
-		}
-		template := parseTemplateFlag()
-		dbType := parseDBFlag()
-		err := doNew(name, template, dbType)
-		if err != nil {
+		if err := runNewCommand(os.Args[2:], isTerminalFile(os.Stdin), os.Stdin, os.Stdout); err != nil {
 			exitGracefully(err)
 		}
 	case "version":
@@ -252,37 +245,35 @@ func projectNameFrom(args []string) string {
 	return ""
 }
 
-func parseTemplateFlag() string {
-	for i, arg := range os.Args {
+func parseTemplateFlagFrom(args []string) (string, bool) {
+	for i, arg := range args {
 		if arg == "--template" || arg == "-t" {
-			if i+1 < len(os.Args) {
-				return os.Args[i+1]
+			if i+1 < len(args) {
+				return args[i+1], true
 			}
 		}
-		// Support --template=value format
-		if len(arg) > 11 && arg[:11] == "--template=" {
-			return arg[11:]
+		if strings.HasPrefix(arg, "--template=") {
+			return strings.TrimPrefix(arg, "--template="), true
 		}
-		if len(arg) > 3 && arg[:3] == "-t=" {
-			return arg[3:]
+		if strings.HasPrefix(arg, "-t=") {
+			return strings.TrimPrefix(arg, "-t="), true
 		}
 	}
-	return "default"
+	return "default", false
 }
 
-func parseDBFlag() string {
-	for i, arg := range os.Args {
+func parseDBFlagFrom(args []string) string {
+	for i, arg := range args {
 		if arg == "--db" || arg == "-d" {
-			if i+1 < len(os.Args) {
-				return os.Args[i+1]
+			if i+1 < len(args) {
+				return args[i+1]
 			}
 		}
-		// Support --db=value format
-		if len(arg) > 5 && arg[:5] == "--db=" {
-			return arg[5:]
+		if strings.HasPrefix(arg, "--db=") {
+			return strings.TrimPrefix(arg, "--db=")
 		}
-		if len(arg) > 3 && arg[:3] == "-d=" {
-			return arg[3:]
+		if strings.HasPrefix(arg, "-d=") {
+			return strings.TrimPrefix(arg, "-d=")
 		}
 	}
 	return ""
