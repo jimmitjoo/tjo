@@ -96,6 +96,9 @@ type QueryBuilder struct {
 	err            error // Stores validation errors
 	includeTrashed bool  // For soft delete support
 	dialect        Dialect
+
+	tenancy  *tenancy        // tenant-owned tables (#171); shared, never changed
+	override *tenantOverride // this statement's ForTenant or AllTenants
 }
 
 // Dialect selects the placeholder syntax the builder emits.
@@ -166,6 +169,7 @@ type joinClause struct {
 	joinType string // INNER, LEFT, RIGHT, FULL
 	table    string
 	on       string
+	params   []interface{} // for the placeholders in on: the tenant's (#171)
 }
 
 // NewQueryBuilder creates a new query builder emitting ? placeholders.
@@ -277,6 +281,7 @@ func (qb *QueryBuilder) Transaction(ctx context.Context, fn func(tx *QueryBuilde
 
 	// Create a new QueryBuilder that uses the transaction
 	txQB := newQueryBuilderWithDB(tx, qb.rawDB).WithDialect(qb.dialect)
+	txQB.tenancy = qb.tenancy
 
 	// Execute the function
 	if err := fn(txQB); err != nil {
@@ -305,7 +310,9 @@ func (qb *QueryBuilder) Transaction(ctx context.Context, fn func(tx *QueryBuilde
 // error. What is set before the first Table still applies to it.
 func (qb *QueryBuilder) Table(table string) *QueryBuilder {
 	if qb.table != "" {
-		*qb = QueryBuilder{db: qb.db, rawDB: qb.rawDB, dialect: qb.dialect}
+		// The tenancy is the builder's; a statement's ForTenant or
+		// AllTenants is the statement's, and ends with it.
+		*qb = QueryBuilder{db: qb.db, rawDB: qb.rawDB, dialect: qb.dialect, tenancy: qb.tenancy}
 	}
 	if !isValidIdentifier(table) {
 		qb.err = fmt.Errorf("invalid table name: %q", table)
@@ -688,8 +695,32 @@ func (qb *QueryBuilder) UnionAll(query *QueryBuilder) *QueryBuilder {
 }
 
 // ToSQL builds the SQL query string and returns it with parameters
+//
+// On a tenant-owned table it has no context to find the tenant in, so it is
+// ErrNoTenant unless the statement says ForTenant or AllTenants: use
+// ToSQLContext for what a statement would run.
 func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
-	// Check for validation errors first
+	return qb.ToSQLContext(context.Background())
+}
+
+// ToSQLContext is the SELECT the builder runs for ctx: scoped to ctx's
+// tenant when it reaches a tenant-owned table (#171).
+func (qb *QueryBuilder) ToSQLContext(ctx context.Context) (string, []interface{}, error) {
+	s, _, err := qb.scoped(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	query, params, err := s.selectSQL()
+	if err != nil {
+		return "", nil, err
+	}
+	// Rebound once, here: a UNION side's placeholders are numbered on from
+	// this side's, not from $1 again.
+	return qb.dialect.rebind(query), params, nil
+}
+
+// selectSQL is the SELECT with ? placeholders.
+func (qb *QueryBuilder) selectSQL() (string, []interface{}, error) {
 	if qb.err != nil {
 		return "", nil, qb.err
 	}
@@ -714,6 +745,7 @@ func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
 	// JOIN clauses
 	for _, join := range qb.joins {
 		query.WriteString(fmt.Sprintf(" %s JOIN %s ON %s", join.joinType, join.table, join.on))
+		params = append(params, join.params...)
 	}
 
 	// WHERE clauses
@@ -760,7 +792,7 @@ func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
 
 	// UNION clause
 	if qb.unionQuery != nil {
-		unionSQL, unionParams, err := qb.unionQuery.ToSQL()
+		unionSQL, unionParams, err := qb.unionQuery.selectSQL()
 		if err != nil {
 			return "", nil, err
 		}
@@ -774,7 +806,7 @@ func (qb *QueryBuilder) ToSQL() (string, []interface{}, error) {
 		params = append(params, unionParams...)
 	}
 
-	return qb.dialect.rebind(query.String()), params, nil
+	return query.String(), params, nil
 }
 
 // whereSQL renders the WHERE clause, with its leading space, and its
@@ -841,7 +873,7 @@ func writeCondition(b *strings.Builder, cond whereCondition, params []interface{
 // All or One, which scan into a struct; Get is for the ones that do not know
 // the columns ahead of time.
 func (qb *QueryBuilder) Get(ctx context.Context) (*sql.Rows, error) {
-	query, params, err := qb.ToSQL()
+	query, params, err := qb.ToSQLContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -851,16 +883,15 @@ func (qb *QueryBuilder) Get(ctx context.Context) (*sql.Rows, error) {
 
 // Count returns the count of rows
 func (qb *QueryBuilder) Count(ctx context.Context) (int64, error) {
-	originalSelect := qb.selectCols
-	qb.selectCols = []string{"COUNT(*)"}
+	// On a copy, so the builder's own select is never changed, even when
+	// building fails.
+	c := qb.clone()
+	c.selectCols = []string{"COUNT(*)"}
 
-	query, params, err := qb.ToSQL()
+	query, params, err := c.ToSQLContext(ctx)
 	if err != nil {
 		return 0, err
 	}
-
-	// Restore original select
-	qb.selectCols = originalSelect
 
 	var count int64
 	err = qb.scanRow(ctx, &count, query, params...)
@@ -891,7 +922,7 @@ func (qb *QueryBuilder) Paginate(page, perPage int) *QueryBuilder {
 
 // Insert builds and executes an INSERT query
 func (qb *QueryBuilder) Insert(ctx context.Context, data map[string]interface{}) (sql.Result, error) {
-	query, values, err := qb.insertSQL(data)
+	query, values, err := qb.insertSQL(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -918,7 +949,7 @@ func (qb *QueryBuilder) InsertGetKey(ctx context.Context, key string, data map[s
 	if !isValidIdentifier(key) {
 		return 0, fmt.Errorf("invalid key column in InsertGetKey: %q", key)
 	}
-	query, values, err := qb.insertSQL(data)
+	query, values, err := qb.insertSQL(ctx, data)
 	if err != nil {
 		return 0, err
 	}
@@ -946,16 +977,23 @@ func (qb *QueryBuilder) InsertReturning(ctx context.Context, column string, dest
 	if !isValidIdentifier(column) {
 		return fmt.Errorf("invalid column in InsertReturning: %q", column)
 	}
-	query, values, err := qb.insertSQL(data)
+	query, values, err := qb.insertSQL(ctx, data)
 	if err != nil {
 		return err
 	}
 	return qb.scanRow(ctx, dest, query+" RETURNING "+column, values...)
 }
 
-func (qb *QueryBuilder) insertSQL(data map[string]interface{}) (string, []interface{}, error) {
+func (qb *QueryBuilder) insertSQL(ctx context.Context, data map[string]interface{}) (string, []interface{}, error) {
 	if qb.err != nil {
 		return "", nil, qb.err
+	}
+	m, err := qb.mode(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if data, err = qb.tenantData(m, data); err != nil {
+		return "", nil, err
 	}
 	if qb.table == "" {
 		return "", nil, fmt.Errorf("table name is required")
@@ -1002,6 +1040,13 @@ func (qb *QueryBuilder) Update(ctx context.Context, data map[string]interface{})
 	if len(data) == 0 {
 		return nil, fmt.Errorf("Update needs at least one column")
 	}
+	s, m, err := qb.scoped(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := qb.checkTenantUpdate(m, data); err != nil {
+		return nil, err
+	}
 
 	var setParts []string
 	var params []interface{}
@@ -1016,7 +1061,7 @@ func (qb *QueryBuilder) Update(ctx context.Context, data map[string]interface{})
 
 	query := fmt.Sprintf("UPDATE %s SET %s", qb.table, strings.Join(setParts, ", "))
 
-	where, whereParams := qb.whereSQL()
+	where, whereParams := s.whereSQL()
 	query += where
 	params = append(params, whereParams...)
 
@@ -1032,22 +1077,27 @@ func (qb *QueryBuilder) Delete(ctx context.Context) (sql.Result, error) {
 		return nil, fmt.Errorf("table name is required")
 	}
 
+	s, _, err := qb.scoped(ctx)
+	if err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf("DELETE FROM %s", qb.table)
 	var params []interface{}
 
-	where, whereParams := qb.whereSQL()
+	where, whereParams := s.whereSQL()
 	query += where
 	params = append(params, whereParams...)
 
 	return qb.exec(ctx, qb.dialect.rebind(query), params...)
 }
 
-// Raw executes a raw SQL query
+// Raw executes a raw SQL query. It is not scoped to a tenant (#171): SQL it
+// runs on a tenant-owned table names the tenant itself.
 func (qb *QueryBuilder) Raw(ctx context.Context, query string, params ...interface{}) (*sql.Rows, error) {
 	return qb.query(ctx, query, params...)
 }
 
-// RawExec executes a raw SQL statement
+// RawExec executes a raw SQL statement, not scoped to a tenant, as Raw.
 func (qb *QueryBuilder) RawExec(ctx context.Context, query string, params ...interface{}) (sql.Result, error) {
 	return qb.exec(ctx, query, params...)
 }
@@ -1096,17 +1146,17 @@ func (qb *QueryBuilder) OnlyTrashed() *QueryBuilder {
 // HasMany returns a query builder for a one-to-many relationship.
 // Example: user.HasMany("posts", "user_id", userID) returns all posts for a user.
 func (qb *QueryBuilder) HasMany(relatedTable, foreignKey string, id interface{}) *QueryBuilder {
-	return newQueryBuilderWithDB(qb.db, qb.rawDB).WithDialect(qb.dialect).
-		Table(relatedTable).
-		Where(foreignKey, "=", id)
+	related := newQueryBuilderWithDB(qb.db, qb.rawDB).WithDialect(qb.dialect)
+	related.tenancy = qb.tenancy
+	return related.Table(relatedTable).Where(foreignKey, "=", id)
 }
 
 // BelongsTo returns a query builder for the parent in a one-to-many relationship.
 // Example: post.BelongsTo("users", "user_id", post.UserID) returns the user for a post.
 func (qb *QueryBuilder) BelongsTo(relatedTable, foreignKey string, fkValue interface{}) *QueryBuilder {
-	return newQueryBuilderWithDB(qb.db, qb.rawDB).WithDialect(qb.dialect).
-		Table(relatedTable).
-		Where("id", "=", fkValue)
+	related := newQueryBuilderWithDB(qb.db, qb.rawDB).WithDialect(qb.dialect)
+	related.tenancy = qb.tenancy
+	return related.Table(relatedTable).Where("id", "=", fkValue)
 }
 
 // ============================================================================
