@@ -108,6 +108,61 @@ func TestAllGuidesWithGoExamplesAreCompiled(t *testing.T) {
 	}
 	writeVirtual("docs/guidecheck/querybuilder/main.go", qbComplete+"\n")
 
+	// The cursor pagination section (#394). Its block starts with a line of
+	// setup and then declares a handler, so the setup goes in a function and
+	// the handler stays at the top level.
+	qbCursorIdx := 0
+	qbIdx = 0
+	for _, b := range qbBlocks {
+		if b.lang != "go" {
+			continue
+		}
+		qbIdx++
+		if strings.Contains(b.code, "database.CursorPaginate(") {
+			qbCursorIdx = qbIdx
+			break
+		}
+	}
+	if qbCursorIdx == 0 {
+		t.Fatal("query-builder.md: missing CursorPaginate block")
+	}
+	cursorSetup, cursorHandler, ok := strings.Cut(nthGoBlock("query-builder.md", qbCursorIdx), "\nfunc posts(")
+	if !ok {
+		t.Fatal("query-builder.md: the CursorPaginate block no longer declares func posts")
+	}
+	writeVirtual("docs/guidecheck/qbcursor/cursor.go", `package qbcursor
+
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/database"
+)
+
+type Post struct {
+	ID          int64
+	PublishedAt time.Time
+}
+
+var (
+	cursors *database.Cursors
+	db      *sql.DB
+	dialect database.Dialect
+)
+
+func render(http.ResponseWriter, any) {}
+
+func setup(app *tjo.Tjo) error {
+	var err error
+`+strings.Replace(cursorSetup, "cursors, err :=", "cursors, err =", 1)+`
+	return err
+}
+
+func posts(`+cursorHandler+"\n\nvar _ = errors.Is\n")
+
 	// The ListSpec section after the Complete Example (#395).
 	qbListSpecIdx := 0
 	qbIdx = 0
@@ -997,14 +1052,37 @@ func docWebhooks(ctx context.Context, app *tjo.Tjo, dialect jobs.Dialect, tx *sq
 			3: "single struct field fragment (already compiled in block 1)",
 		},
 	}
-	// query-builder.md has 50 short 1-line SQL snippet illustrations and a
-	// security fragment (block 51), followed by the full standalone Complete
-	// Example (block 52) and the ListSpec section (block 53), both compiled above.
-	qbSkips := make(map[int]string, 51)
-	for i := 1; i <= 50; i++ {
-		qbSkips[i] = "short query-builder clause illustration (Complete Example in block 52 is compiled)"
+	// query-builder.md has short 1-line SQL snippet illustrations and a
+	// security fragment, followed by the full standalone Complete Example and
+	// the ListSpec section. The cursor pagination block among the snippets,
+	// the Complete Example and ListSpec are compiled above. The indexes are
+	// found from the blocks, so a new snippet does not shift them by hand.
+	qbCompleteIdx, qbSecurityIdx := 0, 0
+	qbIdx = 0
+	for _, b := range qbBlocks {
+		if b.lang != "go" {
+			continue
+		}
+		qbIdx++
+		code := strings.TrimSpace(b.code)
+		if strings.HasPrefix(code, "// This is safe - values are parameterized") {
+			qbSecurityIdx = qbIdx
+		}
+		if strings.HasPrefix(code, "package main") {
+			qbCompleteIdx = qbIdx
+			break
+		}
 	}
-	qbSkips[51] = "security fragment whose lines are meant to fail (invalid table, column and operator)"
+	if qbSecurityIdx == 0 || qbCompleteIdx == 0 {
+		t.Fatal("query-builder.md: missing the security fragment or the Complete Example")
+	}
+	qbSkips := make(map[int]string, qbCompleteIdx)
+	for i := 1; i < qbCompleteIdx; i++ {
+		if i != qbCursorIdx {
+			qbSkips[i] = "short query-builder clause illustration (Complete Example in block " + strconv.Itoa(qbCompleteIdx) + " is compiled)"
+		}
+	}
+	qbSkips[qbSecurityIdx] = "security fragment whose lines are meant to fail (invalid table, column and operator)"
 	skippedBlocks["query-builder.md"] = qbSkips
 
 	// Guard: every docs/*.md file containing ```go code must be compiled by
@@ -1069,6 +1147,7 @@ func docWebhooks(ctx context.Context, app *tjo.Tjo, dialect jobs.Dialect, tx *sq
 		"./docs/guidecheck/cacheguide",
 		"./docs/guidecheck/jobsguide",
 		"./docs/guidecheck/querybuilder",
+		"./docs/guidecheck/qbcursor",
 		"./docs/guidecheck/testingframework",
 		"./docs/guidecheck/guides",
 	)
