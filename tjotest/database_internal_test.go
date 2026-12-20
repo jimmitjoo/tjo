@@ -48,6 +48,24 @@ func TestParseDatabaseDSNPreservesOptionsAndSpecialPasswords(t *testing.T) {
 		if q.Get("sslmode") != "verify-full" || q.Get("sslrootcert") != "/etc/ssl/ca.pem" || q.Get("search_path") != "app" {
 			t.Fatalf("query options lost: %q", u.RawQuery)
 		}
+		if q.Get("timezone") != "UTC" {
+			t.Fatalf("default timezone = %q, want UTC", q.Get("timezone"))
+		}
+	})
+
+	t.Run("postgres preserves explicit timezone", func(t *testing.T) {
+		raw := "postgres://tjo:pw@localhost:5432/orig?sslmode=disable&timezone=Europe/Stockholm"
+		pd, err := parseDatabaseDSN(raw)
+		if err != nil {
+			t.Fatalf("parseDatabaseDSN: %v", err)
+		}
+		u, err := url.Parse(pd.withDB("tjotest_tz"))
+		if err != nil {
+			t.Fatalf("url.Parse: %v", err)
+		}
+		if got := u.Query().Get("timezone"); got != "Europe/Stockholm" {
+			t.Fatalf("explicit timezone overwritten: got %q", got)
+		}
 	})
 
 	t.Run("postgresql scheme", func(t *testing.T) {
@@ -126,6 +144,42 @@ func TestParseDatabaseDSNPreservesOptionsAndSpecialPasswords(t *testing.T) {
 		}
 		if cfg.TLSConfig != "skip-verify" || !cfg.ClientFoundRows || cfg.Params["charset"] != "utf8mb4" {
 			t.Fatalf("options lost: tls=%q clientFoundRows=%v charset=%q", cfg.TLSConfig, cfg.ClientFoundRows, cfg.Params["charset"])
+		}
+	})
+
+	t.Run("go-sql-driver mysql dsn defaults parseTime and loc", func(t *testing.T) {
+		raw := "root:" + specialPass + "@tcp(127.0.0.1:53306)/origdb"
+		pd, err := parseDatabaseDSN(raw)
+		if err != nil {
+			t.Fatalf("parseDatabaseDSN: %v", err)
+		}
+		cfg, err := mysqldriver.ParseDSN(pd.withDB("tjotest_defaults"))
+		if err != nil {
+			t.Fatalf("ParseDSN: %v", err)
+		}
+		if !cfg.ParseTime {
+			t.Fatal("native MySQL DSN did not default ParseTime=true")
+		}
+		if cfg.Loc != time.UTC {
+			t.Fatalf("native MySQL DSN Loc = %v, want UTC", cfg.Loc)
+		}
+		if cfg.Passwd != specialPass {
+			t.Fatalf("Passwd = %q, want %q", cfg.Passwd, specialPass)
+		}
+	})
+
+	t.Run("go-sql-driver mysql dsn respects explicit parseTime=false", func(t *testing.T) {
+		raw := "root:pw@tcp(127.0.0.1:53306)/origdb?parseTime=false"
+		pd, err := parseDatabaseDSN(raw)
+		if err != nil {
+			t.Fatalf("parseDatabaseDSN: %v", err)
+		}
+		cfg, err := mysqldriver.ParseDSN(pd.withDB("tjotest_noparse"))
+		if err != nil {
+			t.Fatalf("ParseDSN: %v", err)
+		}
+		if cfg.ParseTime {
+			t.Fatal("explicit parseTime=false was overwritten")
 		}
 	})
 

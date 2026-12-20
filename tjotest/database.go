@@ -98,6 +98,16 @@ func parseDatabaseDSN(raw string) (*parsedDSN, error) {
 		if u.Host == "" {
 			return nil, errors.New("tjotest: postgres DSN is missing host")
 		}
+		// Match production DSN() defaults: force timezone=UTC when the caller
+		// did not set one explicitly.
+		q := u.Query()
+		if !q.Has("timezone") {
+			if u.RawQuery == "" {
+				u.RawQuery = "timezone=UTC"
+			} else {
+				u.RawQuery += "&timezone=UTC"
+			}
+		}
 		user := ""
 		if u.User != nil {
 			user = u.User.Username()
@@ -132,6 +142,11 @@ func parseDatabaseDSN(raw string) (*parsedDSN, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tjotest: unsupported or malformed database DSN (expected postgres://, mysql://, or go-sql-driver MySQL DSN): %w", err)
 	}
+	rawQuery := ""
+	if idx := strings.LastIndex(raw, "?"); idx >= 0 {
+		rawQuery = raw[idx+1:]
+	}
+	applyMySQLDefaults(cfg, rawQuery)
 	return &parsedDSN{
 		kind:      "mysql",
 		driver:    "mysql",
@@ -173,13 +188,21 @@ func parseMySQLURL(raw string) (*mysqldriver.Config, error) {
 		}
 	}
 	cfg.DBName = strings.TrimPrefix(u.Path, "/")
-	if !strings.Contains(u.RawQuery, "parseTime=") {
+	applyMySQLDefaults(cfg, u.RawQuery)
+	return cfg, nil
+}
+
+// applyMySQLDefaults matches production DatabaseConfig.DSN(): ensure
+// parseTime=true and loc=UTC when the caller did not specify them, so scanning
+// DATETIME/TIMESTAMP columns behaves identically in tests and production.
+func applyMySQLDefaults(cfg *mysqldriver.Config, rawQuery string) {
+	q, _ := url.ParseQuery(rawQuery)
+	if !q.Has("parseTime") {
 		cfg.ParseTime = true
 	}
-	if !strings.Contains(u.RawQuery, "loc=") {
+	if !q.Has("loc") {
 		cfg.Loc = time.UTC
 	}
-	return cfg, nil
 }
 
 func (p *parsedDSN) withDB(dbName string) string {
@@ -365,7 +388,7 @@ func provisionDatabase(t testing.TB, rawDSN string, migrations fs.FS) (map[strin
 	testDSN := pd.withDB(dbName)
 	settings := map[string]string{
 		"DATABASE_TYPE": pd.kind,
-		"DATABASE_URL":  testDSN,
+		"TJOTEST_DSN":   testDSN,
 		"DATABASE_NAME": dbName,
 	}
 	return settings, hasSQL
@@ -928,7 +951,7 @@ func sweepPostgresDatabases(ctx context.Context, conn *sql.Conn, keepTemplate st
 	rows, err := conn.QueryContext(ctx,
 		`SELECT d.datname, COALESCE(shobj_description(d.oid, 'pg_database'), '')
 		 FROM pg_database d
-		 WHERE d.datname LIKE 'tjotest_%'`,
+		 WHERE d.datname LIKE 'tjotest!_%' ESCAPE '!'`,
 	)
 	if err != nil {
 		return
@@ -982,7 +1005,7 @@ func sweepPostgresDatabases(ctx context.Context, conn *sql.Conn, keepTemplate st
 
 func sweepMySQLDatabases(ctx context.Context, conn *sql.Conn, keepTemplate string, now time.Time, dbMaxAge, tplMaxAge time.Duration) {
 	rows, err := conn.QueryContext(ctx,
-		`SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tjotest_%'`,
+		`SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tjotest!_%' ESCAPE '!'`,
 	)
 	if err != nil {
 		return

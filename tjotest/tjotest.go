@@ -148,7 +148,7 @@ func New(t testing.TB, opts ...Option) *App {
 		// A file, not :memory:. database/sql pools connections and each
 		// in-memory SQLite connection is a separate, empty database.
 		"DATABASE_TYPE": "sqlite",
-		"DATABASE_URL":  "",
+		"TJOTEST_DSN":   "",
 		"DATABASE_NAME": filepath.Join(root, "test.db"),
 	}
 

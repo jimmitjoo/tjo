@@ -225,18 +225,45 @@ func TestBothOTelMetricsSpellingsEnableMetrics(t *testing.T) {
 	}
 }
 
-func TestDatabaseURLPreservedVerbatimInDSN(t *testing.T) {
-	pgURL := "postgres://tjo:p%40ss%3A%20word@db.example:5432/app?sslmode=verify-full&sslrootcert=/ca.pem"
+func TestDatabaseURLInEnvDoesNotOverrideDatabaseFields(t *testing.T) {
 	setEnv(t, map[string]string{
+		"DATABASE_URL":  "mysql://root:secret@platform.internal:3306/injected",
 		"DATABASE_TYPE": "postgres",
-		"DATABASE_URL":  pgURL,
+		"DATABASE_HOST": "db.local",
+		"DATABASE_PORT": "5432",
+		"DATABASE_USER": "app",
+		"DATABASE_NAME": "realdb",
 	})
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Database.URL != pgURL {
-		t.Fatalf("Database.URL = %q, want %q", cfg.Database.URL, pgURL)
+	got := cfg.Database.DSN("/srv/app")
+	if strings.Contains(got, "platform.internal") || strings.Contains(got, "mysql://") {
+		t.Fatalf("DATABASE_URL hijacked Database.DSN(): got %q", got)
+	}
+	if !strings.Contains(got, "host=db.local") || !strings.Contains(got, "dbname=realdb") {
+		t.Fatalf("Database.DSN() did not use DATABASE_* fields: got %q", got)
+	}
+}
+
+func TestTestDSNPreservedVerbatimInDSN(t *testing.T) {
+	pgURL := "postgres://tjo:p%40ss%3A%20word@db.example:5432/app?sslmode=verify-full&sslrootcert=/ca.pem"
+	cfg, err := LoadFrom(func(key string) (string, bool) {
+		switch key {
+		case "DATABASE_TYPE":
+			return "postgres", true
+		case "TJOTEST_DSN":
+			return pgURL, true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.TestDSN != pgURL {
+		t.Fatalf("Database.TestDSN = %q, want %q", cfg.Database.TestDSN, pgURL)
 	}
 	if got := cfg.Database.DSN("/srv/app"); got != pgURL {
 		t.Fatalf("Database.DSN() = %q, want %q", got, pgURL)
