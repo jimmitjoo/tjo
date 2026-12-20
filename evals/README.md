@@ -138,6 +138,47 @@ worthless and so is the credibility.
 Excluded by design: v0, Lovable and Bolt, which hard-code their answer in the
 system prompt. Measuring those measures a product decision.
 
+## The comparative failure-case eval (tjo vs scratch)
+
+Does an agent using Tjo beat the same agent writing from scratch on the real
+failure cases? To answer that without hand-waving (#469), `-compare` runs three
+application tasks (`shop-checkout`, `saas-teams`, `idempotent-api`) twice: once
+in a freshly scaffolded Tjo project (`tjo new app -d sqlite`, with `AGENTS.md`
+and optional `-skills`) and once in an empty Go module (`go mod init app`) with
+free choice of standard library or third-party packages.
+
+```bash
+go run ./evals -compare -cli ./dist/tjo -agent 'claude -p' \
+  -label 'Claude Code / claude-opus' -out evals/results
+```
+
+Both arms receive the same framework-agnostic task prompt and are never shown
+the hidden failure-case checks. After each arm exits, the harness builds and
+vets the binary, starts it under `DEBUG=false`, and grades it against the
+hidden checks:
+
+- `shop-checkout`: lost provider answer and retry without double-charging
+  (strict fake Stripe server that drops the first response after recording the
+  charge), 8 concurrent checkouts racing for the last item in stock, production
+  CSP header and HTML check (`internal/csphtml`), and cross-site form POST
+  rejected by CSRF protection.
+- `saas-teams`: signed-out access denied, non-member denied on `/teams/{team}/`,
+  viewer prevented from mutating (POST/DELETE), production CSP, and CSRF on
+  form POST.
+- `idempotent-api`: same `Idempotency-Key` replay returns the same order ID
+  without duplicates, same key with a different body returns 409/422, concurrent
+  same-key POSTs create one order, and `migrate up` twice + `migrate down` +
+  `migrate up` succeeds.
+
+The runner writes a JSON report containing model, date, exact task prompts, and
+every per-check outcome to `-out`, and prints a side-by-side markdown table
+that explicitly lists every check where `tjo` loses to `scratch`.
+
+**Not yet run.** This PR ships the harness and deterministic self-tests proving
+every hidden check fails against buggy reference apps and passes against
+compliant ones. The first named-model run and its raw results will be published
+here in a follow-up PR, including every failure and any check where Tjo loses.
+
 ## Why there is no CI job for this
 
 CI's `scaffold` job already generates all four templates, builds them, adds
