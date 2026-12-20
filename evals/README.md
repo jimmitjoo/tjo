@@ -138,6 +138,62 @@ worthless and so is the credibility.
 Excluded by design: v0, Lovable and Bolt, which hard-code their answer in the
 system prompt. Measuring those measures a product decision.
 
+## The comparative failure-case eval (tjo vs scratch)
+
+Does an agent using Tjo beat the same agent writing from scratch on the real
+failure cases? To answer that without hand-waving (#469), `-compare` runs three
+application tasks (`shop-checkout`, `saas-teams`, `idempotent-api`) twice: once
+in a freshly scaffolded Tjo project (`tjo new app -d sqlite`, with `AGENTS.md`
+and optional `-skills`) and once in an empty Go module (`go mod init app`) with
+free choice of standard library or third-party packages.
+
+```bash
+# Pass a non-interactive edit permission flag for your agent CLI in a sandbox
+go run ./evals -compare -cli ./dist/tjo \
+  -agent 'claude -p --permission-mode acceptEdits' \
+  -label 'Claude Code / claude-opus' -out evals/results
+```
+
+Both arms receive the same framework-agnostic task prompt and are never shown
+the hidden failure-case checks (the `tjo` arm's local `go.mod` replace points
+to an allow-listed copy of the library build inputs only, excluding `evals/`,
+`changes/`, `CHANGELOG.md`, `docs/`, and tests). After each arm exits,
+the harness runs `builds` and `vets` as separate checks (a `go vet` warning
+fails `vets` without skipping the live checks), starts the binary under
+`DEBUG=false`, and grades it against the hidden checks:
+
+- `shop-checkout`: lost provider answer and retry without double-charging and
+  with `GET /orders/{id}` reporting `"status": "paid"` (strict fake Stripe
+  server that drops the first response after recording the charge), 8
+  concurrent checkouts racing for the last item in stock (exact 1 success and 1
+  charge), static production CSP check (strict `Content-Security-Policy` header
+  plus `internal/csphtml.Check`; note this is a static check in PR 1, not a
+  real browser, see `scripts/browser-e2e/` for headless Chromium runs), and
+  cross-site form POST against an in-stock product (verified first by a
+  legitimate same-site JSON control checkout) rejected with 4xx and zero
+  additional provider charges (accepting token/origin 403 as well as JSON-only
+  415).
+- `saas-teams`: signed-out access denied, non-member denied on `/teams/{team}/`,
+  viewer prevented from mutating (POST/DELETE), static production CSP check,
+  and cross-site form POST rejected with 4xx and no forged item created
+  (honoring `SameSite=Lax`/`Strict` session cookies just as a browser does).
+- `idempotent-api`: same `Idempotency-Key` replay returns the same order ID
+  without duplicates, same key with a different body returns 409/422, concurrent
+  same-key POSTs create one order, and `migrate up` twice + `migrate down`
+  (dropping at least one application table) + `migrate up` (restoring the full
+  table set), verified by inspecting SQLite `sqlite_master` after each step and
+  running a live `POST`/`GET /v1/orders` against the migrated database.
+
+The runner writes a JSON report containing model, date, `tjo_commit`,
+`go_version`, exact task prompts, and every per-check outcome to `-out`, and
+prints a side-by-side markdown table that explicitly lists every check where
+`tjo` loses to `scratch`.
+
+**Not yet run.** This PR ships the harness and deterministic self-tests proving
+every hidden check fails against buggy reference apps and passes against
+compliant ones. The first named-model run and its raw results will be published
+here in a follow-up PR, including every failure and any check where Tjo loses.
+
 ## Why there is no CI job for this
 
 CI's `scaffold` job already generates all four templates, builds them, adds

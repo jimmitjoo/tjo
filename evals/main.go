@@ -24,10 +24,47 @@ func main() {
 		skills = flag.Bool("skills", false, "copy the skills bundle into each project before the agent runs, and say so in the prompt")
 
 		greenfield = flag.Bool("greenfield", false, "run the framework-selection experiment instead of the task suite: empty directories, prompts that name no framework, and record what the agent reached for")
+		compare    = flag.Bool("compare", false, "run the comparative two-arm evaluation (tjo vs scratch) against hidden failure-case checks")
 		label      = flag.String("label", "", "how to name the agent in published results, e.g. 'Claude Code v2.1.39 / claude-opus-5'")
-		out        = flag.String("out", "evals/results", "where to write the raw greenfield data")
+		out        = flag.String("out", "evals/results", "where to write raw evaluation data")
 	)
 	flag.Parse()
+
+	if *compare {
+		if *cli == "" {
+			fmt.Fprintln(os.Stderr, "-cli is required for -compare: build one with `make build`")
+			os.Exit(2)
+		}
+		absCLI, err := filepath.Abs(*cli)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if _, err := os.Stat(absCLI); err != nil {
+			fmt.Fprintf(os.Stderr, "no tjo binary at %s\n", absCLI)
+			os.Exit(2)
+		}
+		name := *label
+		if name == "" {
+			name = *agent
+		}
+		_, summary, err := runComparative(ComparativeConfig{
+			CLI:      absCLI,
+			Agent:    *agent,
+			Label:    name,
+			OutDir:   *out,
+			OnlyTask: *only,
+			Timeout:  *budget,
+			Keep:     *keep,
+			Skills:   *skills,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Print(summary)
+		return
+	}
 
 	// The greenfield experiment measures what an agent picks with nothing in
 	// the directory, so it needs no CLI -- handing it one would be handing it
