@@ -38,6 +38,47 @@ func TestParseIsExact(t *testing.T) {
 	}
 }
 
+// Regression (#361): money.Parse must round-trip math.MinInt64 (as formatted by
+// String) across 0-, 2-, and 3-decimal currencies, and quote negative inputs
+// with their minus sign intact in error messages.
+func TestParseMinInt64RoundTripAndErrorQuoting(t *testing.T) {
+	for _, code := range []string{"JPY", "SEK", "KWD"} {
+		for _, amount := range []int64{math.MinInt64, math.MinInt64 + 1, math.MaxInt64 - 1, math.MaxInt64} {
+			want := money.New(amount, code)
+			num, _, _ := strings.Cut(want.String(), " ")
+			got, err := money.Parse(num, code)
+			if err != nil || got != want {
+				t.Errorf("%s (%d): Parse(%q) = %v, %v; want %v", code, amount, num, got, err, want)
+			}
+		}
+	}
+
+	overflowCases := []struct {
+		in, code string
+	}{
+		{"-9223372036854775809", "JPY"},
+		{"-92233720368547758.09", "SEK"},
+		{"-9223372036854775.809", "KWD"},
+		{"9223372036854775808", "JPY"},
+		{"92233720368547758.08", "SEK"},
+		{"9223372036854775.808", "KWD"},
+	}
+	for _, tc := range overflowCases {
+		_, err := money.Parse(tc.in, tc.code)
+		if !errors.Is(err, money.ErrOverflow) {
+			t.Errorf("Parse(%q, %s) err = %v; want ErrOverflow", tc.in, tc.code, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.in) {
+			t.Errorf("Parse(%q, %s) err = %q; want original signed input quoted", tc.in, tc.code, err.Error())
+		}
+	}
+
+	if _, err := money.Parse("-1.005", "SEK"); err == nil || !strings.Contains(err.Error(), `"-1.005"`) {
+		t.Errorf("Parse(\"-1.005\", SEK) err = %v; want error quoting \"-1.005\"", err)
+	}
+}
+
 func TestParseThreeDecimalCurrencyRejectsAmbiguous(t *testing.T) {
 	for _, in := range []string{"1,000", "1.000", "12,500", "123,456", "-1,000", "-1.000", "1.255"} {
 		if _, err := money.Parse(in, "SEK"); err == nil {
