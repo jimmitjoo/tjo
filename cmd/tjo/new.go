@@ -197,6 +197,12 @@ func doNew(appName string, template string, dbType string) error {
 		}
 	}
 
+	// Write AGENTS.md and a one-line CLAUDE.md pointing to it (#391).
+	color.Green("\tCreating AGENTS.md and CLAUDE.md...")
+	if err := writeAgentFiles(appname, template); err != nil {
+		return err
+	}
+
 	// Run go mod tidy.
 	//
 	// Run, not Start: Start returns as soon as the process is spawned, so the
@@ -205,17 +211,69 @@ func doNew(appName string, template string, dbType string) error {
 	// finished writing go.sum, leaving the first build to fail on a truncated
 	// file. Its output goes to the terminal so a failure says what went wrong.
 	color.Green("\tRunning go mod tidy...")
-	cmd := exec.Command("go", "mod", "tidy")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("go mod tidy failed in %s: %w", appname, err)
+	if err := runGoModTidy(appname); err != nil {
+		return err
 	}
 
 	color.Green("\tDone building " + appname + "!")
 	color.Green("\tGo build something great!")
 
 	return nil
+}
+
+// runGoModTidy runs `go mod tidy` inside the scaffolded project. Tests may
+// replace it to exercise doNew without contacting the Go module proxy (for
+// example during `make release` before a new version tag is published).
+var runGoModTidy = func(appname string) error {
+	cmd := exec.Command("go", "mod", "tidy")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("go mod tidy failed in %s: %w", appname, err)
+	}
+	return nil
+}
+
+// writeAgentFiles writes AGENTS.md (with the pinned Tjo version and any
+// starter-specific layout section) and a one-line CLAUDE.md pointing to it,
+// in the current working directory of the newly created application (#391).
+func writeAgentFiles(appname, template string) error {
+	tjoVersion, err := pinnedFrameworkVersion()
+	if err != nil {
+		return err
+	}
+
+	agentsData, err := templateFS.ReadFile("templates/AGENTS.md.txt")
+	if err != nil {
+		return err
+	}
+	claudeData, err := templateFS.ReadFile("templates/CLAUDE.md.txt")
+	if err != nil {
+		return err
+	}
+
+	starterSection := ""
+	if template != "default" {
+		if sec, err := templateFS.ReadFile("templates/starters/" + template + "/agents.inject.txt"); err == nil {
+			trimmed := strings.TrimSpace(string(sec))
+			if trimmed != "" {
+				starterSection = "\n" + trimmed + "\n"
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+
+	content := string(agentsData)
+	content = strings.ReplaceAll(content, "${APP_NAME}", appname)
+	content = strings.ReplaceAll(content, "${TJO_VERSION}", tjoVersion)
+	content = strings.ReplaceAll(content, "${TEMPLATE}", template)
+	content = strings.ReplaceAll(content, "${STARTER_SECTION}", starterSection)
+
+	if err := os.WriteFile("AGENTS.md", []byte(content), 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile("CLAUDE.md", claudeData, 0o644)
 }
 
 // applyStarterTemplate copies starter template files into the project

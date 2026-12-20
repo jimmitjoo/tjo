@@ -1,0 +1,5 @@
+### API starter directories
+
+- `routes-api.go`: JSON API routes
+- `handlers/api/`: typed JSON API handlers built with `api.Handle`
+- `middleware/jwt.go`: Bearer JWT authentication middleware
