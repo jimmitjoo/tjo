@@ -23,7 +23,7 @@ SHORT=false
 show_help() {
     echo -e "${BOLD}Tjo Test Runner${NC}"
     echo ""
-    echo "Usage: ./run-tests [options] [package]"
+    echo "Usage: scripts/run-tests [options] [package]"
     echo ""
     echo "Options:"
     echo "  -h, --help      Show this help message"
@@ -34,11 +34,11 @@ show_help() {
     echo "  -p, --package   Specific package to test (default: ./...)"
     echo ""
     echo "Examples:"
-    echo "  ./run-tests                    # Run all tests with colors"
-    echo "  ./run-tests -v                 # Run with verbose output"
-    echo "  ./run-tests -c                 # Run with coverage"
-    echo "  ./run-tests -p ./cache/...     # Test specific package"
-    echo "  ./run-tests -s                 # Skip Docker-dependent tests"
+    echo "  scripts/run-tests                    # Run all tests with colors"
+    echo "  scripts/run-tests -v                 # Run with verbose output"
+    echo "  scripts/run-tests -c                 # Run with coverage"
+    echo "  scripts/run-tests -p ./cache/...     # Test specific package"
+    echo "  scripts/run-tests -s                 # Skip Docker-dependent tests"
 }
 
 while [[ $# -gt 0 ]]; do

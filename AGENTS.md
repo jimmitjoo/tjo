@@ -64,7 +64,7 @@ Changes here need a regression test and careful review:
 - `security/` — throttling, headers, validation, CSRF configuration
 - `session/`, `middleware.go`, `routes.go` — session and CSRF installation
 - `cmd/tjo/templates/` — **generated code is in scope for advisories.** A flaw
-  in what `tjo make auth` emits is a framework vulnerability; see `SECURITY.md`.
+  in what `tjo make auth` emits is a framework vulnerability; see `.github/SECURITY.md`.
 - `internal/jsonstrict` — request body parsing
 
 Two recurring failure modes in this codebase, both of which have shipped:
@@ -180,11 +180,15 @@ and report every finding in the first round, not only the blockers.
 | `database/` | query builder, migrations, seeding |
 | `security/` | throttling, headers, validation |
 | `admin/` | model-driven CRUD panel |
+| `.github/` | CI, `CONTRIBUTING.md`, `SECURITY.md`, issue and PR templates |
+| `scripts/` | release, changelog and CI helpers, `run-tests` |
 | `ops/` | self-hosted operations dashboard |
 | `email/`, `llm/`, `otel/`, `sms/`, `websocket/` | opt-in packages, linked only when imported |
 
 ## Conventions
 
+- Everything on GitHub is written in English: issues, pull request titles and
+  descriptions, reviews, comments, commit messages and code.
 - Comments explain **why**, not what. Several in this codebase record a bug that
   a change prevents — do not delete those when refactoring past them.
 - Commit messages describe the defect and the evidence, not the diff.

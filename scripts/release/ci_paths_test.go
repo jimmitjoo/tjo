@@ -30,7 +30,7 @@ func proseOnly(t *testing.T, root string) []string {
 
 // TestCISkipsOnlyFilesNothingReads: a pull request that changes only the
 // files in paths-ignore runs no CI. That is safe only while no test, tool or
-// embed reads them, as docs/**, changes/**, readme.md, AGENTS.md, SECURITY.md,
+// embed reads them, as docs/**, changes/**, readme.md, AGENTS.md, .github/SECURITY.md,
 // skills/** and CHANGELOG.md are read. So the list names files, never globs:
 // a new Markdown file runs CI until someone adds it here, and adding one that
 // code names fails this test.
@@ -45,6 +45,14 @@ func TestCISkipsOnlyFilesNothingReads(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(p))); err != nil {
 			t.Errorf("paths-ignore entry %q: %v", p, err)
+		}
+		// These are read as directories (docs/freshness_test.go lists every
+		// docs/*.md, make changelog every fragment), so no file names them
+		// and the check below cannot see it.
+		for _, dir := range []string{"docs/", "changes/", "skills/"} {
+			if strings.HasPrefix(p, dir) {
+				t.Errorf("paths-ignore entry %q is under %s, which tests read as a directory", p, dir)
+			}
 		}
 	}
 

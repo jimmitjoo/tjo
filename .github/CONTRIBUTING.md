@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Tjo! This guide will help you get
 
 ## Code of Conduct
 
-Be respectful and inclusive. We're all here to learn and build great software together. See our [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for details.
+Be respectful and inclusive. We're all here to learn and build great software together.
 
 ## Getting Started
 
@@ -135,7 +135,7 @@ Keep commits focused - one logical change per commit.
    `<heading>` is `added`, `changed`, `deprecated`, `removed`, `fixed` or
    `security`. Do not edit `CHANGELOG.md`: the fragments are folded into it at
    release, so two PRs never conflict over it. See
-   [changes/README.md](changes/README.md).
+   [changes/README.md](../changes/README.md).
 
 ### Submitting
 
@@ -255,4 +255,4 @@ docker-compose -f docker-compose.test.yml down
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions will be licensed under the [MIT License](../LICENSE).
