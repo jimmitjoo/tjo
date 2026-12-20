@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestJSON(t *testing.T) {
@@ -388,4 +390,184 @@ func TestXMLErrorWithDetails(t *testing.T) {
 	if strings.Index(body, `name="attempt"`) > strings.Index(body, `name="validation_errors"`) {
 		t.Errorf("details are not in key order:\n%s", body)
 	}
+}
+
+// Regression (#476): Error used to read Accept from w.Header() instead of
+// r.Header, so XML responses were unreachable on real HTTP requests. ErrorFor
+// and ValidationErrorsFor negotiate JSON vs XML from the request's Accept
+// header through the router.
+func TestErrorForAcceptNegotiationThroughRouter(t *testing.T) {
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Vary", "Origin")
+			next.ServeHTTP(w, req)
+		})
+	})
+	r.Get("/fail", func(w http.ResponseWriter, req *http.Request) {
+		_ = ErrorFor(w, req, http.StatusBadRequest, "INVALID_ID", "The id must be a number.",
+			map[string]interface{}{"field": "id"})
+	})
+	r.Post("/validate", func(w http.ResponseWriter, req *http.Request) {
+		_ = ValidationErrorsFor(w, req, []ValidationError{
+			{Field: "name", Message: "A name is required."},
+		})
+	})
+
+	cases := []struct {
+		name    string
+		accept  []string
+		wantXML bool
+	}{
+		{name: "no accept header defaults to JSON", accept: nil, wantXML: false},
+		{name: "wildcard defaults to JSON", accept: []string{"*/*"}, wantXML: false},
+		{name: "application/json", accept: []string{"application/json"}, wantXML: false},
+		{name: "application/xml", accept: []string{"application/xml"}, wantXML: true},
+		{name: "application/xml with charset param", accept: []string{"application/xml; charset=utf-8"}, wantXML: true},
+		{name: "text/xml and application/xml", accept: []string{"text/xml, application/xml"}, wantXML: true},
+		{name: "text/xml only", accept: []string{"text/xml"}, wantXML: true},
+		{name: "uppercase APPLICATION/XML", accept: []string{"APPLICATION/XML"}, wantXML: true},
+		{name: "xml higher q than json", accept: []string{"application/json;q=0.5, application/xml;q=0.9"}, wantXML: true},
+		{name: "json higher q than xml", accept: []string{"application/json;q=0.9, application/xml;q=0.5"}, wantXML: false},
+		{name: "equal q ties to JSON", accept: []string{"application/json, application/xml"}, wantXML: false},
+		{name: "xml explicitly rejected with q=0", accept: []string{"application/xml;q=0"}, wantXML: false},
+		{name: "browser accept header prefers JSON over xml fallback", accept: []string{"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}, wantXML: false},
+		{name: "xml preferred over lower-q text/html", accept: []string{"application/xml, text/html;q=0.5"}, wantXML: true},
+		{name: "multiple Accept headers with xml", accept: []string{"text/plain", "application/xml"}, wantXML: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/fail", nil)
+			for _, v := range tc.accept {
+				req.Header.Add("Accept", v)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+			vary := rec.Header().Get("Vary")
+			if !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept") {
+				t.Errorf("Vary = %q, want both Origin and Accept", vary)
+			}
+
+			if tc.wantXML {
+				if ct := rec.Header().Get("Content-Type"); ct != "application/xml" {
+					t.Fatalf("Content-Type = %q, want application/xml", ct)
+				}
+				body := rec.Body.String()
+				for _, want := range []string{"<error>", "<code>INVALID_ID</code>", "<message>The id must be a number.</message>", `<detail name="field">id</detail>`} {
+					if !strings.Contains(body, want) {
+						t.Errorf("XML body missing %q:\n%s", want, body)
+					}
+				}
+				var decoded struct {
+					XMLName xml.Name `xml:"Response"`
+					Success bool     `xml:"success"`
+				}
+				if err := xml.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+					t.Fatalf("XML response did not parse: %v\n%s", err, body)
+				}
+			} else {
+				if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+					t.Fatalf("Content-Type = %q, want application/json", ct)
+				}
+				var got Response
+				if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+					t.Fatalf("JSON response did not parse: %v\n%s", err, rec.Body.String())
+				}
+				if got.Error == nil || got.Error.Code != "INVALID_ID" {
+					t.Fatalf("JSON error = %+v, want INVALID_ID", got.Error)
+				}
+			}
+		})
+	}
+
+	t.Run("ValidationErrorsFor answers XML when requested", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/validate", nil)
+		req.Header.Set("Accept", "application/xml; charset=utf-8")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/xml" {
+			t.Fatalf("Content-Type = %q, want application/xml", ct)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{"<error>", "<code>VALIDATION_ERROR</code>", `<detail name="validation_errors">`, "<field>name</field>"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("ValidationErrorsFor XML body missing %q:\n%s", want, body)
+			}
+		}
+	})
+}
+
+// Regression (#476): Error is JSON-only and must not inspect w.Header().Get("Accept").
+func TestErrorIgnoresResponseAcceptHeader(t *testing.T) {
+	w := httptest.NewRecorder()
+	w.Header().Set("Accept", "application/xml")
+	if err := Error(w, http.StatusBadRequest, "BAD", "bad", nil); err != nil {
+		t.Fatalf("Error: %v", err)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+}
+
+// Regression (#476): API middleware and NotFound/MethodNotAllowed handlers
+// negotiate XML errors when the client sends Accept: application/xml.
+func TestAPIMiddlewareNegotiatesXMLErrors(t *testing.T) {
+	a := New(nil)
+	a.Router.Use(ErrorHandler(false))
+	a.Router.Use(ContentTypeJSON)
+	a.SetupRoutes()
+	a.Router.Post("/panic", func(w http.ResponseWriter, r *http.Request) {
+		panic("boom")
+	})
+
+	t.Run("404 negotiates XML", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+		req.Header.Set("Accept", "application/xml")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/xml" {
+			t.Fatalf("got (%d, %q), want (404, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		}
+	})
+
+	t.Run("405 negotiates XML", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/health", nil)
+		req.Header.Set("Accept", "application/xml")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Content-Type") != "application/xml" {
+			t.Fatalf("got (%d, %q), want (405, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		}
+	})
+
+	t.Run("415 negotiates XML", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/panic", strings.NewReader("plain"))
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("Accept", "text/xml, application/xml")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType || rec.Header().Get("Content-Type") != "application/xml" {
+			t.Fatalf("got (%d, %q), want (415, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		}
+	})
+
+	t.Run("500 panic recovery negotiates XML", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/panic", strings.NewReader(`<ok/>`))
+		req.Header.Set("Content-Type", "application/xml")
+		req.Header.Set("Accept", "application/xml")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError || rec.Header().Get("Content-Type") != "application/xml" {
+			t.Fatalf("got (%d, %q), want (500, application/xml)", rec.Code, rec.Header().Get("Content-Type"))
+		}
+	})
 }

@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"math"
+	"mime"
 	"net/http"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jimmitjoo/tjo/validate"
@@ -162,8 +166,32 @@ func XML(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOp
 	return xml.NewEncoder(w).Encode(response)
 }
 
-// Error sends an error response
+// Error sends a JSON error response. Use ErrorFor to negotiate JSON or XML
+// from the request's Accept header.
 func Error(w http.ResponseWriter, status int, code, message string, details map[string]interface{}, opts ...ResponseOption) error {
+	response := newErrorResponse(code, message, details, opts...)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	return json.NewEncoder(w).Encode(response)
+}
+
+// ErrorFor sends an error response negotiated from r's Accept header.
+// Requests that prefer application/xml or text/xml over application/json
+// receive Content-Type: application/xml; all other requests receive JSON.
+func ErrorFor(w http.ResponseWriter, r *http.Request, status int, code, message string, details map[string]interface{}, opts ...ResponseOption) error {
+	response := newErrorResponse(code, message, details, opts...)
+	addVaryAccept(w.Header())
+	if wantsXML(r) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(status)
+		return xml.NewEncoder(w).Encode(response)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	return json.NewEncoder(w).Encode(response)
+}
+
+func newErrorResponse(code, message string, details map[string]interface{}, opts ...ResponseOption) *Response {
 	response := &Response{
 		Success: false,
 		Error: &ErrorInfo{
@@ -173,31 +201,116 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 		},
 		Timestamp: time.Now().Unix(),
 	}
-
 	for _, opt := range opts {
 		opt(response)
 	}
-
-	// Check Accept header for response format
-	accept := w.Header().Get("Accept")
-	if accept == "application/xml" {
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(status)
-		return xml.NewEncoder(w).Encode(response)
-	}
-
-	// Default to JSON
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	return json.NewEncoder(w).Encode(response)
+	return response
 }
 
-// ValidationErrors sends validation error response
-func ValidationErrors(w http.ResponseWriter, errors []ValidationError, opts ...ResponseOption) error {
-	details := make(map[string]interface{})
-	details["validation_errors"] = errors
+type acceptRange struct {
+	mediaType string
+	q         float64
+}
 
+// wantsXML reports whether r's Accept header prefers XML (application/xml or
+// text/xml) over application/json under RFC 9110 quality and specificity rules.
+// Missing, wildcard, tied, or browser HTML-first Accept headers (where
+// text/html is accepted at least as highly as XML, such as a browser's
+// "text/html,...,application/xml;q=0.9,*/*;q=0.8") default to JSON.
+func wantsXML(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	ranges := parseAcceptRanges(r.Header.Values("Accept"))
+	if len(ranges) == 0 {
+		return false
+	}
+	jsonQ := bestAcceptQuality(ranges, "application/json")
+	xmlQ := max(
+		bestAcceptQuality(ranges, "application/xml"),
+		bestAcceptQuality(ranges, "text/xml"),
+	)
+	htmlQ := bestAcceptQuality(ranges, "text/html")
+	return xmlQ > 0 && xmlQ > jsonQ && xmlQ > htmlQ
+}
+
+func parseAcceptRanges(headers []string) []acceptRange {
+	var out []acceptRange
+	for _, hdr := range headers {
+		for _, part := range strings.Split(hdr, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			mt, params, err := mime.ParseMediaType(part)
+			if err != nil {
+				continue
+			}
+			q := 1.0
+			if rawQ, ok := params["q"]; ok {
+				parsed, err := strconv.ParseFloat(rawQ, 64)
+				if err != nil || math.IsNaN(parsed) || parsed < 0 || parsed > 1 {
+					continue
+				}
+				q = parsed
+			}
+			out = append(out, acceptRange{mediaType: mt, q: q})
+		}
+	}
+	return out
+}
+
+func bestAcceptQuality(ranges []acceptRange, target string) float64 {
+	targetType, _, _ := strings.Cut(target, "/")
+	bestSpec := 0
+	bestQ := 0.0
+	for _, rg := range ranges {
+		var spec int
+		switch {
+		case rg.mediaType == target:
+			spec = 3
+		case rg.mediaType == targetType+"/*":
+			spec = 2
+		case rg.mediaType == "*/*":
+			spec = 1
+		default:
+			continue
+		}
+		if spec > bestSpec || (spec == bestSpec && rg.q > bestQ) {
+			bestSpec = spec
+			bestQ = rg.q
+		}
+	}
+	return bestQ
+}
+
+func addVaryAccept(h http.Header) {
+	for _, line := range h.Values("Vary") {
+		for _, tok := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "Accept") {
+				return
+			}
+		}
+	}
+	if cur := h.Get("Vary"); cur != "" {
+		h.Set("Vary", cur+", Accept")
+		return
+	}
+	h.Set("Vary", "Accept")
+}
+
+// ValidationErrors sends a JSON validation error response. Use
+// ValidationErrorsFor to negotiate JSON or XML from the request's Accept header.
+func ValidationErrors(w http.ResponseWriter, errors []ValidationError, opts ...ResponseOption) error {
+	details := map[string]interface{}{"validation_errors": errors}
 	return Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", details, opts...)
+}
+
+// ValidationErrorsFor sends a validation error response negotiated from r's
+// Accept header (JSON or XML).
+func ValidationErrorsFor(w http.ResponseWriter, r *http.Request, errors []ValidationError, opts ...ResponseOption) error {
+	details := map[string]interface{}{"validation_errors": errors}
+	return ErrorFor(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", details, opts...)
 }
 
 // NotFound sends a 404 response

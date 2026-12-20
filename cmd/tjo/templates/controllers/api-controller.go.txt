@@ -131,7 +131,7 @@ func (c *$CONTROLLERNAME$Controller) List(w http.ResponseWriter, r *http.Request
 func (c *$CONTROLLERNAME$Controller) Get(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(api.Param(r, "id"))
 	if err != nil {
-		api.Error(w, http.StatusBadRequest, "INVALID_ID", "The id must be a number.", nil)
+		api.ErrorFor(w, r, http.StatusBadRequest, "INVALID_ID", "The id must be a number.", nil)
 		return
 	}
 
@@ -146,12 +146,12 @@ func (c *$CONTROLLERNAME$Controller) Create(w http.ResponseWriter, r *http.Reque
 	var request Create$CONTROLLERNAME$Request
 
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		api.Error(w, http.StatusBadRequest, "INVALID_JSON", "The body is not valid JSON.", nil)
+		api.ErrorFor(w, r, http.StatusBadRequest, "INVALID_JSON", "The body is not valid JSON.", nil)
 		return
 	}
 
 	if request.Name == "" {
-		api.ValidationErrors(w, []api.ValidationError{
+		api.ValidationErrorsFor(w, r, []api.ValidationError{
 			{Field: "name", Message: "A name is required."},
 		})
 		return
@@ -167,13 +167,13 @@ func (c *$CONTROLLERNAME$Controller) Create(w http.ResponseWriter, r *http.Reque
 func (c *$CONTROLLERNAME$Controller) Update(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(api.Param(r, "id"))
 	if err != nil {
-		api.Error(w, http.StatusBadRequest, "INVALID_ID", "The id must be a number.", nil)
+		api.ErrorFor(w, r, http.StatusBadRequest, "INVALID_ID", "The id must be a number.", nil)
 		return
 	}
 
 	var request Update$CONTROLLERNAME$Request
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		api.Error(w, http.StatusBadRequest, "INVALID_JSON", "The body is not valid JSON.", nil)
+		api.ErrorFor(w, r, http.StatusBadRequest, "INVALID_JSON", "The body is not valid JSON.", nil)
 		return
 	}
 
@@ -187,7 +187,7 @@ func (c *$CONTROLLERNAME$Controller) Update(w http.ResponseWriter, r *http.Reque
 // Delete removes a $CONTROLLERNAME_LOWER$.
 func (c *$CONTROLLERNAME$Controller) Delete(w http.ResponseWriter, r *http.Request) {
 	if _, err := strconv.Atoi(api.Param(r, "id")); err != nil {
-		api.Error(w, http.StatusBadRequest, "INVALID_ID", "The id must be a number.", nil)
+		api.ErrorFor(w, r, http.StatusBadRequest, "INVALID_ID", "The id must be a number.", nil)
 		return
 	}
 
