@@ -27,6 +27,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -86,11 +87,15 @@ func (s *Store) SetClock(now func() time.Time) {
 // there. Expiry is stored as Unix milliseconds, so it compares the same on
 // every database whatever its time zone handling.
 func (s *Store) Migrate(ctx context.Context) error {
-	key := "VARCHAR(191)"
+	key, collation := "VARCHAR(191)", ""
 	if s.dialect == jobs.DialectMySQL {
-		// Binary, so SKUs and references are case-sensitive as on the other
-		// databases: "shirt-M" and "shirt-m" are different products.
-		key = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+		// Exact, so SKUs and references compare as on the other databases:
+		// "shirt-M", "shirt-m" and "shirt-M " are different products (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, s.db); err != nil {
+			return fmt.Errorf("inventory: migrate: %w", err)
+		}
+		key = sqlkeys.Type(collation, 191)
 	}
 	expiryIndex := ""
 	if s.dialect == jobs.DialectMySQL {
@@ -123,6 +128,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 			}
 		}
 		return nil
+	}
+	if s.dialect == jobs.DialectMySQL {
+		if err := create(s.db); err != nil {
+			return err
+		}
+		// Tables made before #444 are said how to convert, never converted.
+		return sqlkeys.Advise(ctx, s.db, "inventory", collation,
+			sqlkeys.Table{Name: "tjo_inventory", Columns: []sqlkeys.Column{{Name: "sku", Size: 191}}},
+			sqlkeys.Table{Name: "tjo_inventory_reservations", Columns: []sqlkeys.Column{{Name: "reference", Size: 191}, {Name: "sku", Size: 191}}})
 	}
 	if s.dialect != jobs.DialectPostgres {
 		return create(s.db)
