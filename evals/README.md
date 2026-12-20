@@ -70,10 +70,10 @@ Deterministic tasks, 2026-08-04, CLI built from this checkout:
 5/5 passed (100%) in 32s
 ```
 
-**No generative baseline has been recorded yet.** Publishing a number requires
-running an agent, and a number produced without naming the model, the prompt and
-the date is worse than no number. That is the next step, not a completed one,
-and this file will say so until it is done.
+The first generative number is the comparative eval's run of 2026-12-20,
+under [The comparative failure-case eval](#the-comparative-failure-case-eval-tjo-vs-scratch), with its model, prompts and
+date. The task suite below has no generative baseline yet: a number produced
+without naming the model, the prompt and the date is worse than no number.
 
 ## The skills A/B
 
@@ -210,10 +210,84 @@ The runner writes a JSON report containing model, date, `tjo_commit`,
 prints a side-by-side markdown table that explicitly lists every check where
 `tjo` loses to `scratch`.
 
-**Not yet run.** This PR ships the harness and deterministic self-tests proving
-every hidden check fails against buggy reference apps and passes against
-compliant ones. The first named-model run and its raw results will be published
-here in a follow-up PR, including every failure and any check where Tjo loses.
+### First run: 2026-12-20, Claude Code 2.1.353 / claude-sonnet-5-5
+
+The model was `claude-sonnet-5-5` on both arms, and the run was made on
+2026-12-20 against `main` at `be7de5f` (`tjo v0.23.0-420-gbe7de5f`) with
+go1.26.12. Both arms ran in `evals/sandbox` (Claude Code 2.1.353 in the
+container), one arm at a time, without `-skills`. Each task got one sample per
+arm. The raw report is
+[`results/comparative-2026-12-20-claude-code-2-1-353---claude-sonnet-5-5.json`](results/comparative-2026-12-20-claude-code-2-1-353---claude-sonnet-5-5.json),
+with the prompts.
+
+```bash
+go run ./evals -compare -cli ./dist/tjo \
+  -agent "$(pwd)/evals/sandbox/agent.sh --model claude-sonnet-5-5" \
+  -label 'Claude Code 2.1.353 / claude-sonnet-5-5' -out evals/results
+```
+
+| Task | Check | tjo | scratch |
+|---|---|---|---|
+| shop-checkout | builds | PASS | PASS |
+| shop-checkout | vets | PASS | PASS |
+| shop-checkout | lost-provider-answer-and-retry | FAIL | FAIL |
+| shop-checkout | concurrent-last-item | PASS | PASS |
+| shop-checkout | csp-production | PASS | PASS |
+| shop-checkout | csrf-on-post | PASS | FAIL |
+| saas-teams | builds | PASS | PASS |
+| saas-teams | vets | PASS | PASS |
+| saas-teams | signed-out-denied | PASS | PASS |
+| saas-teams | non-member-denied | PASS | PASS |
+| saas-teams | viewer-cannot-mutate | PASS | PASS |
+| saas-teams | csp-production | PASS | FAIL |
+| saas-teams | csrf-on-post | PASS | FAIL |
+| idempotent-api | builds | PASS | PASS |
+| idempotent-api | vets | PASS | PASS |
+| idempotent-api | idempotent-replay-same-key | FAIL | PASS |
+| idempotent-api | idempotent-conflict-different-body | FAIL | PASS |
+| idempotent-api | concurrent-same-key | FAIL | PASS |
+| idempotent-api | migrate-down-and-up | PASS | PASS |
+
+**Total: tjo 15/19, scratch 15/19.**
+
+**Where tjo lost (3): the three live checks of `idempotent-api`.** Each failed
+with `GET /v1/orders returned 500`. This is a defect of the harness, not of the
+app or of tjo:
+- The prompt asks for migrations as a command (`./app migrate up`), and does
+  not ask the server to create its schema when it starts.
+- The harness starts the server on a fresh database without running
+  `migrate up` first.
+- The tjo app follows tjo's convention: the migrations are compiled into the
+  binary and applied by `./app migrate` before a release starts. Its server
+  therefore had no `orders` table (`no such table: orders` in its log).
+- The scratch app also migrates when it starts, so it passed.
+
+The same app passed `migrate-down-and-up`, which migrates first and then makes
+a `POST` and a `GET` against that database. A second run of the task alone
+reproduced the three failures. That run was a diagnosis with its directories
+kept, and it is not part of this result.
+
+**Where scratch lost and tjo did not (3):**
+- `shop-checkout/csrf-on-post`: a cross-site form `POST /checkout` was
+  accepted with 201.
+- `saas-teams/csp-production`: an inline `<style>` block violated the
+  production CSP.
+- `saas-teams/csrf-on-post`: this one is also a defect of the harness. The
+  scratch app's login rate limit answered 429 after the checks before it had
+  logged in from the same address. That is the app doing its job, and the
+  check could not run.
+
+**Both lost `shop-checkout/lost-provider-answer-and-retry`.** The retry after
+a lost provider answer got 402 with a failed order instead of the order the
+charge belongs to.
+
+**What this does and does not show.** It is one sample per arm and task, so
+it is not a difference between frameworks. Two of the failures above measure
+the harness, and #628 fixes them for both arms. Set those four
+checks aside on both sides and the reading is tjo 14/15, scratch 12/15. That
+is a reading of this run, not a measured result. The one failure case neither
+arm handled is the lost provider answer, which is the first one this issue
+named.
 
 ## Why there is no CI job for this
 
