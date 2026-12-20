@@ -30,6 +30,9 @@ var deadlock = &mysql.MySQLError{
 type lockFaults struct {
 	write func(try int, run func() error) error
 	read  func(try int) error
+	// exec, when set, sees each upsert with the context the driver got, and
+	// runs it on whichever context it chooses.
+	exec func(ctx context.Context, run func(context.Context) error) error
 
 	writes, reads, deletes, pauses atomic.Int32
 }
@@ -64,6 +67,12 @@ func (c *faultConn) ExecContext(ctx context.Context, query string, args []driver
 	switch {
 	case strings.Contains(query, "INTO tjo_cache_locks"):
 		try := int(c.f.writes.Add(1))
+		if c.f.exec != nil {
+			return nil, c.f.exec(ctx, func(ctx context.Context) error {
+				_, err := c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+				return err
+			})
+		}
 		if c.f.write != nil {
 			err := c.f.write(try, run)
 			return res, err
@@ -277,6 +286,79 @@ func TestSQLLockNonTransientErrorTriesOnce(t *testing.T) {
 	}
 	if got := f.deletes.Load(); got != 0 {
 		t.Errorf("deletes = %d, want 0", got)
+	}
+}
+
+// The caller's context ends while the upsert runs: the database may have
+// applied it, and the answer is the context's error. Lock returns that error
+// and deletes the row with its token, on a context of its own, which deletes
+// nothing if the write never applied. Treated as a write that never applied, the row stayed, a
+// lock nobody holds a token for, until its TTL: an idempotency request that
+// lost its lock could then not take the key back and stored nothing (#616).
+func TestSQLLockWriteCutOffByTheContextLeavesNoRow(t *testing.T) {
+	for _, cut := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(cut.Error(), func(t *testing.T) {
+			c, f, side := faultyLockCache(t)
+			ctx, end := endCallerContext(t, cut)
+			f.write = func(try int, run func() error) error {
+				if err := run(); err != nil || try > 1 {
+					return err
+				}
+				return end()
+			}
+
+			if _, err := c.Lock(ctx, "k", time.Minute); !errors.Is(err, cut) {
+				t.Fatalf("Lock = %v, want %v", err, cut)
+			}
+			if got := f.writes.Load(); got != 1 {
+				t.Errorf("writes = %d, want 1: the context has ended, so there is no retry", got)
+			}
+			if got := lockRow(t, side, "k"); got != "" {
+				t.Errorf("row owned by %q left behind, want none", got)
+			}
+			if _, err := c.Lock(context.Background(), "k", time.Minute); err != nil {
+				t.Errorf("the next Lock = %v, want the lock", err)
+			}
+		})
+	}
+}
+
+// The caller's context ends while the upsert is on its way. A driver told to
+// give up answers with the context's error at once, but PostgreSQL finishes
+// the statement anyway and commits it later: then a clean-up run straight
+// after found no row to delete, and the row came after it, a lock nobody
+// held a token for (#616). So Lock does not hand the write the caller's
+// context: it waits for the answer and gives the lock back.
+func TestSQLLockWriteTheCallerGaveUpOnLeavesNoRow(t *testing.T) {
+	for _, how := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(how.Error(), func(t *testing.T) {
+			c, f, side := faultyLockCache(t)
+			ctx, end := endCallerContext(t, how)
+			committed := make(chan struct{})
+			f.exec = func(execCtx context.Context, run func(context.Context) error) error {
+				_ = end()
+				if execCtx.Err() == nil {
+					return run(execCtx)
+				}
+				go func() {
+					defer close(committed)
+					time.Sleep(50 * time.Millisecond)
+					_ = run(context.Background())
+				}()
+				return execCtx.Err()
+			}
+
+			if _, err := c.Lock(ctx, "k", time.Minute); !errors.Is(err, how) {
+				t.Fatalf("Lock = %v, want %v", err, how)
+			}
+			select {
+			case <-committed:
+			case <-time.After(200 * time.Millisecond):
+			}
+			if got := lockRow(t, side, "k"); got != "" {
+				t.Errorf("row owned by %q left behind, want none", got)
+			}
+		})
 	}
 }
 

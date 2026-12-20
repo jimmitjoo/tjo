@@ -796,6 +796,9 @@ type outageBackend struct {
 	up       func() // the store answers again
 	loseLock func() // every lock disappears, as on a flush or an eviction
 	advance  func(time.Duration)
+	// cutLockWrite makes the next write that takes a lock apply and lose its
+	// answer, as when the caller's context ends while it runs (#616).
+	cutLockWrite func()
 }
 
 // flakyStore fails writes or one read on demand, and can run code right after
@@ -837,7 +840,14 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 			runMiniredisInRealTime(t, mr)
 			advance = time.Sleep
 		}
-		pool := &redis.Pool{Dial: func() (redis.Conn, error) { return redis.Dial("tcp", mr.Addr()) }}
+		var cut atomic.Bool
+		pool := &redis.Pool{Dial: func() (redis.Conn, error) {
+			conn, err := redis.Dial("tcp", mr.Addr())
+			if err != nil {
+				return nil, err
+			}
+			return &cutLockConn{Conn: conn, cut: &cut}, nil
+		}}
 		t.Cleanup(func() { _ = pool.Close() })
 		rc := &cache.RedisCache{Conn: pool, Prefix: "outage:"}
 		fn(t, &outageBackend{
@@ -852,7 +862,8 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 					}
 				}
 			},
-			advance: advance,
+			advance:      advance,
+			cutLockWrite: func() { cut.Store(true) },
 		})
 	})
 
@@ -860,10 +871,13 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 		if driver != "sqlite" {
 			dsn = testdb.Isolate(t, driver, dsn)
 		}
-		db, err := sql.Open(driver, dsn)
+		base, err := sql.Open(driver, dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var cut atomic.Bool
+		db := sql.OpenDB(cutLockConnector{drv: base.Driver(), dsn: dsn, cut: &cut})
+		_ = base.Close()
 		// One connection, so holding it makes the store unreachable to the
 		// middleware: its calls wait until their deadline, as on a hung link.
 		db.SetMaxOpenConns(1)
@@ -920,7 +934,8 @@ func eachIdempotencyOutageBackend(t *testing.T, realTime bool, fn func(t *testin
 					t.Errorf("lose lock: %v", err)
 				}
 			},
-			advance: advance,
+			advance:      advance,
+			cutLockWrite: func() { cut.Store(true) },
 		})
 	}
 
@@ -1167,6 +1182,54 @@ func TestIdempotencyLostLockCheckAndStoreAreNotInterleaved(t *testing.T) {
 		if retry.Body.String() != `{"payment":"A"}` || retry.Header().Get(IdempotencyReplayedHeader) != "true" {
 			t.Fatalf("retry = (%d, %q, replayed=%q), want A's response replayed",
 				retry.Code, retry.Body.String(), retry.Header().Get(IdempotencyReplayedHeader))
+		}
+	})
+}
+
+// The renewer takes a lost lock back and the store applies the write, but
+// the answer is lost: its context ended while the write ran. The lock was
+// then a row or key with a token nobody held, so the request could neither
+// renew it nor take the key: it skipped the check for a stored response and
+// stored nothing, and once that lock expired a retry ran the handler again.
+// TestIdempotencyLostLockCheckAndStoreAreNotInterleaved failed so on a
+// loaded PostgreSQL, about once in fifteen runs (#616).
+func TestIdempotencyLostLockRetakeWhoseAnswerIsLostStillStores(t *testing.T) {
+	eachIdempotencyOutageBackend(t, false, func(t *testing.T, b *outageBackend) {
+		aEntered, aCancelled, aProceed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		r := outageRouter(b, func(w http.ResponseWriter, req *http.Request) {
+			if calls.Add(1) == 1 {
+				close(aEntered)
+				<-req.Context().Done()
+				close(aCancelled)
+				<-aProceed
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"payment":"A"}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"payment":"B"}`))
+		})
+
+		aDone := make(chan struct{})
+		go func() { defer close(aDone); outagePost(r, "lost-answer") }()
+		<-aEntered
+		b.cutLockWrite()
+		b.loseLock()
+		waitClosed(t, aCancelled, "A to be cancelled")
+		var checked atomic.Bool
+		hook := func() { checked.Store(true) }
+		b.store.afterGet.Store(&hook)
+		close(aProceed)
+		waitClosed(t, aDone, "A to finish")
+
+		if !checked.Load() {
+			t.Fatal("A never checked for a stored response: it could not hold the key again")
+		}
+		retry := outagePost(r, "lost-answer")
+		if retry.Body.String() != `{"payment":"A"}` || retry.Header().Get(IdempotencyReplayedHeader) != "true" || calls.Load() != 1 {
+			t.Fatalf("retry = (%d, %q, replayed=%q), calls=%d; want A's response replayed and the handler run once",
+				retry.Code, retry.Body.String(), retry.Header().Get(IdempotencyReplayedHeader), calls.Load())
 		}
 	})
 }
