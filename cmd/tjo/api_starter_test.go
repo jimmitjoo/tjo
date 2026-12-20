@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,39 @@ func TestAPIStarterRoutesAuthAndCORS(t *testing.T) {
 	runGo("build", "./...")
 	runGo("vet", "./...")
 	runGo("test", "-race", "-v", "./...")
+
+	// `go run . openapi` must emit clean OpenAPI 3.1 JSON on stdout without
+	// exposing /openapi.json over HTTP, and `tjo make ts` must convert it
+	// cleanly (#399).
+	openapiCmd := exec.Command("go", "run", ".", "openapi")
+	openapiCmd.Dir = appDir
+	openapiCmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+	var openapiStderr bytes.Buffer
+	openapiCmd.Stderr = &openapiStderr
+	openapiBytes, err := openapiCmd.Output()
+	if err != nil {
+		t.Fatalf("go run . openapi failed: %v\nstderr:\n%s", err, openapiStderr.String())
+	}
+	if !strings.Contains(string(openapiBytes), `"/api/v1/resources"`) {
+		t.Fatalf("go run . openapi missing /api/v1/resources:\n%s", string(openapiBytes))
+	}
+	specFile := filepath.Join(appDir, "openapi.json")
+	if err := os.WriteFile(specFile, openapiBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tsOut := filepath.Join(appDir, "web", "src", "api.d.ts")
+	if err := runMakeTS([]string{"-o", tsOut, specFile}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("runMakeTS on api starter openapi.json failed: %v", err)
+	}
+	tsBytes, err := os.ReadFile(tsOut)
+	if err != nil {
+		t.Fatalf("read generated api.d.ts: %v", err)
+	}
+	for _, want := range []string{`export interface Resource`, `export interface Paths`, `"GET /api/v1/resources"`, `"POST /api/v1/auth/login"`, `"DELETE /api/v1/resources/{id}"`, `export type Problem`} {
+		if !strings.Contains(string(tsBytes), want) {
+			t.Errorf("api starter api.d.ts missing %q:\n%s", want, string(tsBytes))
+		}
+	}
 
 	// Running tjo make auth on top of the api starter must succeed cleanly so
 	// users can follow the 503 guidance and get the users table + auth routes.

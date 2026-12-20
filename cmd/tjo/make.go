@@ -199,6 +199,7 @@ func makeCommands() []makeCommand {
 		{name: "session", help: "creates session table", run: func(string) error { return doSession() }},
 		{name: "mail", args: "<name>", help: "creates email template", run: doMail},
 		{name: "locale", args: "<tag>", help: "creates an i18n message catalogue", run: doLocale},
+		{name: "ts", args: "[-o <file>] <spec>", help: "generates TypeScript types from an OpenAPI document", run: doMakeTS},
 		{name: "test", args: "<name>", help: "creates a test file", run: doTest},
 		{name: "docker", help: "creates Dockerfile and docker-compose config", run: func(string) error { return doDocker() }},
 		{name: "deploy", help: "creates deploy.sh, GitHub Actions workflow and Makefile", run: func(string) error { return doMakeDeployScripts() }},
