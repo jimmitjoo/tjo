@@ -689,6 +689,14 @@ func (q *SQLQueue) PushTx(ctx context.Context, tx *sql.Tx, job *Job) error {
 // the caller's hands: claimed by nobody, an attempt spent, and out of the
 // queue until LockTimeout. Every worker being stopped is a Pop being cancelled,
 // so every shutdown could strand a job per worker.
+//
+// A row whose JSON payload cannot be decoded as a JSON object is marked failed
+// (with the decode error in last_error and unique_key cleared) before reaching
+// the processor, and TryPop advances to the next due job up to maxPoisonPerPop
+// rows per call before yielding ErrNoJob (#364). Because the processor never
+// runs those rows, job-failure event listeners and processor error hooks are
+// not invoked for them; they appear as failed in the ops dashboard from the
+// tjo_jobs table.
 func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -705,49 +713,70 @@ func (q *SQLQueue) TryPop(ctx context.Context, workerID string) (*Job, error) {
 		return nil, err
 	}
 
-	token := workerID + "/" + generateJobID()
+	normalizedLegacy := false
+	for poisoned := 0; ; {
+		token := workerID + "/" + generateJobID()
+		job, err := q.claimOnce(ctx, token, now)
 
-	var (
-		job *Job
-		err error
-	)
-	if q.dialect == DialectSQLite {
-		job, err = q.claimSQLite(ctx, token, now)
-	} else {
-		job, err = q.claimSkipLocked(ctx, token, now)
-	}
-
-	if errors.Is(err, ErrNoJob) {
-		moved, normErr := q.normalizeLegacyStatusesIfAny(ctx)
-		if normErr != nil {
-			return nil, normErr
-		}
-		if moved > 0 {
-			if q.dialect == DialectSQLite {
-				job, err = q.claimSQLite(ctx, token, now)
-			} else {
-				job, err = q.claimSkipLocked(ctx, token, now)
+		if errors.Is(err, ErrNoJob) && !normalizedLegacy {
+			normalizedLegacy = true
+			moved, normErr := q.normalizeLegacyStatusesIfAny(ctx)
+			if normErr != nil {
+				return nil, normErr
+			}
+			if moved > 0 {
+				job, err = q.claimOnce(ctx, token, now)
 			}
 		}
-	}
 
-	switch {
-	case err == nil:
-		job.lease, job.leased = token, leased
-		return job, nil
-	case errors.Is(err, ErrNoJob):
+		switch {
+		case err == nil:
+			job.lease, job.leased = token, leased
+			return job, nil
+		case errors.Is(err, errPoisonPayload):
+			poisoned++
+			if poisoned >= maxPoisonPerPop {
+				slog.Error("jobs: hit poison-payload limit in TryPop, yielding",
+					"queue", q.name, "failed", poisoned)
+				return nil, ErrNoJob
+			}
+			if ctx.Err() != nil {
+				slog.Error("jobs: claim deadline reached while draining poison payloads, yielding",
+					"queue", q.name, "failed", poisoned)
+				return nil, ErrNoJob
+			}
+			continue
+		case errors.Is(err, ErrNoJob):
+			return nil, err
+		}
+
+		// An error does not say the claim was not made: a commit can be applied
+		// and its answer lost. Nobody will ever hold this token, so whatever it
+		// claimed goes back.
+		q.unclaim(token)
 		return nil, err
 	}
+}
 
-	// An error does not say the claim was not made: a commit can be applied
-	// and its answer lost. Nobody will ever hold this token, so whatever it
-	// claimed goes back.
-	q.unclaim(token)
-	return nil, err
+func (q *SQLQueue) claimOnce(ctx context.Context, token string, now time.Time) (*Job, error) {
+	if q.dialect == DialectSQLite {
+		return q.claimSQLite(ctx, token, now)
+	}
+	return q.claimSkipLocked(ctx, token, now)
 }
 
 // claimTimeout bounds a claim that no longer answers to its caller's context.
 const claimTimeout = 10 * time.Second
+
+// maxPoisonPerPop caps how many undecodable rows one TryPop call fails before
+// yielding ErrNoJob so a flood of corrupt rows cannot tie up a worker for the
+// full claimTimeout (#364).
+const maxPoisonPerPop = 100
+
+// errPoisonPayload is returned internally by claimSkipLocked / claimSQLite
+// once a row with an undecodable JSON payload has been permanently marked
+// failed, telling TryPop to continue to the next row without calling unclaim.
+var errPoisonPayload = errors.New("jobs: undecodable payload marked failed")
 
 // giveBack is the SET clause that returns a claimed job to the queue as if it
 // had not been claimed: waiting, unlocked, and with the attempt the claim
@@ -985,9 +1014,47 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.T
 	row := tx.QueryRowContext(ctx, q.rebind(
 		`SELECT id, type, payload, attempts, max_attempts, batch_id `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
 
-	job, err := q.scanClaim(row)
+	job, decodeErr, err := q.scanClaimRow(row)
 	if err != nil {
 		return nil, err
+	}
+	if decodeErr != nil {
+		// Fail the corrupt row inside the same claim transaction so it cannot
+		// block the queue (#364). Include AND status = 'pending' as a CAS guard
+		// alongside the row lock.
+		res, err := tx.ExecContext(ctx, q.rebind(
+			`UPDATE tjo_jobs
+			 SET status = 'failed', unique_key = NULL, locked_at = NULL, locked_by = NULL,
+			     attempts = attempts + 1, last_error = ?, updated_at = ?
+			 WHERE id = ? AND status = 'pending'`),
+			decodeErr.Error(), now, job.ID)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, errPoisonPayload
+		}
+		var plan batchSettlePlan
+		if q.batches != nil && job.BatchID != "" {
+			plan, err = q.batches.settleInTx(ctx, tx, job.BatchID, true, decodeErr, now)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			plan.cancelLocalCatch()
+			return nil, err
+		}
+		if q.batches != nil && job.BatchID != "" {
+			q.batches.runInProcessHooks(plan)
+		}
+		slog.Error("jobs: undecodable payload, marked failed",
+			"queue", q.name, "job", job.ID, "type", job.Type, "error", decodeErr)
+		return nil, errPoisonPayload
 	}
 
 	if _, err := tx.ExecContext(ctx, q.rebind(
@@ -1030,15 +1097,46 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time)
 		 WHERE id = (SELECT id `+nextJob+`)
 		 RETURNING id, type, payload, attempts, max_attempts, batch_id`, now, token, now, q.name, now)
 
-	job, err := q.scanClaim(row)
+	job, decodeErr, err := q.scanClaimRow(row)
 	if err != nil {
 		return nil, err
+	}
+	if decodeErr != nil {
+		// The claim already committed under token; settle the row as failed
+		// through the fenced path (and batch settlement when applicable) so it
+		// does not go back to the head of the queue (#364).
+		job.lease = token
+		if q.batches != nil && job.BatchID != "" {
+			if err := q.settleBatchJob(ctx, job, true, decodeErr, now); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := q.fenced(ctx, job,
+				`status = 'failed', unique_key = NULL, locked_at = NULL, locked_by = NULL, last_error = ?, updated_at = ?`,
+				decodeErr.Error(), now); err != nil {
+				return nil, err
+			}
+		}
+		slog.Error("jobs: undecodable payload, marked failed",
+			"queue", q.name, "job", job.ID, "type", job.Type, "error", decodeErr)
+		return nil, errPoisonPayload
 	}
 	job.Status = JobStatusRunning
 	return job, nil
 }
 
 func (q *SQLQueue) scanClaim(row *sql.Row) (*Job, error) {
+	job, decodeErr, err := q.scanClaimRow(row)
+	if err != nil {
+		return nil, err
+	}
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+	return job, nil
+}
+
+func (q *SQLQueue) scanClaimRow(row *sql.Row) (*Job, error, error) {
 	var (
 		id, jobType, payload string
 		attempts, maxAtt     int
@@ -1046,9 +1144,9 @@ func (q *SQLQueue) scanClaim(row *sql.Row) (*Job, error) {
 	)
 	switch err := row.Scan(&id, &jobType, &payload, &attempts, &maxAtt, &batchID); {
 	case errors.Is(err, sql.ErrNoRows):
-		return nil, ErrNoJob
+		return nil, nil, ErrNoJob
 	case err != nil:
-		return nil, err
+		return nil, nil, err
 	}
 
 	job := &Job{
@@ -1060,9 +1158,9 @@ func (q *SQLQueue) scanClaim(row *sql.Row) (*Job, error) {
 		BatchID:     batchID.String,
 	}
 	if err := json.Unmarshal([]byte(payload), &job.Payload); err != nil {
-		return nil, fmt.Errorf("jobs: payload of %s: %w", id, err)
+		return job, fmt.Errorf("jobs: payload of %s: %w", id, err), nil
 	}
-	return job, nil
+	return job, nil, nil
 }
 
 // fenced runs an UPDATE that applies only while job's row is still claimed
