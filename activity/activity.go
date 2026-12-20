@@ -162,9 +162,10 @@ func ActorFrom(ctx context.Context) string {
 }
 
 // WithRequestID returns ctx carrying the request ID that Record fills in
-// when Entry.RequestID is empty. tjo's main router and api.New set this
-// automatically from chi's middleware.RequestID; applications with a custom
-// router call WithRequestID in their own middleware.
+// when Entry.RequestID is empty. tjo's main router and api.New give every
+// request an ID and set it themselves. An application with a router of its
+// own, chi's middleware.RequestID on it say, calls WithRequestID in its own
+// middleware. tjo's logging middleware reads the same ID.
 func WithRequestID(ctx context.Context, id string) context.Context {
 	return reqid.With(ctx, id)
 }

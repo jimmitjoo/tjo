@@ -861,7 +861,7 @@ on your origin, and `.svg` is the same thing with a friendlier extension.
 On by default when a `DB` is configured, backed by `activity.Log` in
 `tjo_activity`. One row per write, with the columns that changed (never whole
 records, which would put copies of the hidden columns in a second table),
-redacted by `redact` and tagged with chi's request ID. Admin writes are stored
+redacted by `redact` and tagged with the request's ID. Admin writes are stored
 under an `"admin."` action prefix (`admin.create`, `admin.update`,
 `admin.delete`, `admin.export`, `admin.run:<name>`), stripped back to
 `admin.Action` when read through `admin.Audit`. The edit screen's history
@@ -1167,6 +1167,13 @@ in the binary that serves the default mux starts serving heap dumps to whoever
 can reach it. This package writes its handlers over `runtime/pprof` and
 `runtime/trace` instead, and there is a test asserting the default mux is
 untouched — because the failure mode of getting it wrong is silent and total.
+Since v0.24.0 nothing an application always links imports `net/http/pprof`
+either: tjo's routers give request IDs and record response statuses
+themselves, without `github.com/go-chi/chi/v5/middleware` (#596). That package
+imports `net/http/pprof` for its `Profiler`, so an application that imports it
+for `middleware.RequestID` or `middleware.Logger` has `/debug/pprof/` on the
+default mux again. Serve the default mux from nowhere, or leave that package
+out.
 
 `?seconds=` on `profile` and `trace` is capped at `ops.MaxProfileSeconds` (120).
 An unbounded one holds a profiling session open for as long as the caller likes,

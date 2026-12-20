@@ -1,12 +1,9 @@
-// Package reqid carries a request's ID in a context without pulling in
-// github.com/go-chi/chi/v5/middleware (which imports net/http/pprof and
-// registers /debug/pprof/ on http.DefaultServeMux via init).
+// Package reqid gives a request its ID and carries it in a context, without
+// github.com/go-chi/chi/v5/middleware, which imports net/http/pprof and
+// registers /debug/pprof/ on http.DefaultServeMux in its init (#596).
 package reqid
 
-import (
-	"context"
-	"net/http"
-)
+import "context"
 
 type key struct{}
 
@@ -25,18 +22,4 @@ func From(ctx context.Context) string {
 	}
 	id, _ := ctx.Value(key{}).(string)
 	return id
-}
-
-// Bridge returns middleware that reads a request ID using get (such as chi's
-// middleware.GetReqID) and mirrors it into this package's context key so
-// packages like activity and admin can read it without importing chi middleware.
-func Bridge(get func(context.Context) string) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if id := get(r.Context()); id != "" {
-				r = r.WithContext(With(r.Context(), id))
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
 }
