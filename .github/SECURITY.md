@@ -66,6 +66,8 @@ reproducer.
 ## Supported versions
 
 The major version is 0, so the API may still break in a minor release.
+What a release may break, and how a break is announced, is in
+[docs/stability.md](../docs/stability.md).
 
 **Only the latest minor line receives security fixes.** There is no LTS
 branch and there will not be one at this size.

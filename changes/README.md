@@ -20,6 +20,13 @@ more list entries, wrapped at about 78 columns, with no heading.
   read only the refunds Stripe expands on the charge ...
 ```
 
+An entry that breaks an application says so in its bold lead,
+`**Breaking: ...**` or `**Area (breaking): ...**`, with its steps under
+`**Upgrading:**`. An entry under `removed` names the release that deprecated
+what it removes ("deprecated in v0.24.0"). `make release` reads both, and
+refuses a release that [docs/stability.md](../docs/stability.md) says may not
+carry them.
+
 At release, `make changelog` moves every fragment to the end of its heading in
 `## [Unreleased]` (making the heading if it is missing), in file-name order,
 and deletes the files. It changes nothing else in the changelog. A fragment it
