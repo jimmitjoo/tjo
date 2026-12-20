@@ -29,10 +29,15 @@ func TestErrorHandler(t *testing.T) {
 		t.Errorf("ErrorHandler() status = %v, want %v", w.Code, http.StatusInternalServerError)
 	}
 
-	var resp Response
-	json.NewDecoder(w.Body).Decode(&resp)
-	if resp.Error == nil || resp.Error.Code != "INTERNAL_ERROR" {
-		t.Errorf("ErrorHandler() didn't produce proper error response")
+	var got ProblemDetails
+	if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+		t.Fatalf("decode problem: %v", err)
+	}
+	if got.Code != "INTERNAL_ERROR" || got.Status != http.StatusInternalServerError || got.Detail != "An unexpected error occurred" {
+		t.Errorf("ErrorHandler() problem = %+v, want generic 500 INTERNAL_ERROR", got)
+	}
+	if strings.Contains(w.Body.String(), "test panic") {
+		t.Errorf("ErrorHandler() leaked panic message: %s", w.Body.String())
 	}
 }
 

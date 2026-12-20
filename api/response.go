@@ -12,45 +12,99 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/jimmitjoo/tjo/validate"
 )
 
-// Response represents a standard API response
+const (
+	problemJSONContentType = "application/problem+json"
+	problemXMLContentType  = "application/problem+xml"
+	problemXMLNamespace    = "urn:ietf:rfc:7807"
+	defaultProblemType     = "about:blank"
+)
+
+// Response represents a standard API success response envelope.
+// Error responses use RFC 9457 ProblemDetails instead.
 type Response struct {
 	Success   bool        `json:"success" xml:"success"`
 	Data      interface{} `json:"data,omitempty" xml:"data,omitempty"`
-	Error     *ErrorInfo  `json:"error,omitempty" xml:"error,omitempty"`
 	Meta      *Meta       `json:"meta,omitempty" xml:"meta,omitempty"`
 	Timestamp int64       `json:"timestamp" xml:"timestamp"`
 }
 
-// ErrorInfo contains error details
-type ErrorInfo struct {
-	Code    string                 `json:"code" xml:"code"`
-	Message string                 `json:"message" xml:"message"`
-	Details map[string]interface{} `json:"details,omitempty" xml:"details,omitempty"`
+// ProblemDetails is an RFC 9457 Problem Details object emitted by every error
+// helper in package api (Content-Type: application/problem+json, or
+// application/problem+xml with namespace urn:ietf:rfc:7807 when XML is
+// negotiated via ErrorFor / WriteProblemFor).
+type ProblemDetails struct {
+	XMLName   xml.Name          `json:"-" xml:"urn:ietf:rfc:7807 problem"`
+	Type      string            `json:"type" xml:"type"`
+	Title     string            `json:"title" xml:"title"`
+	Status    int               `json:"status" xml:"status"`
+	Detail    string            `json:"detail,omitempty" xml:"detail,omitempty"`
+	Instance  string            `json:"instance,omitempty" xml:"instance,omitempty"`
+	Code      string            `json:"code,omitempty" xml:"code,omitempty"`
+	Errors    []ValidationError `json:"errors,omitempty" xml:"errors>error,omitempty"`
+	Details   map[string]any    `json:"details,omitempty" xml:"-"`
+	RequestID string            `json:"request_id,omitempty" xml:"request_id,omitempty"`
 }
 
-// MarshalXML writes the details, which encoding/xml cannot marshal as a map,
-// as one <detail name="key"> element per key, in key order. A slice value
-// gives one element per item.
-func (e ErrorInfo) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
+// MarshalXML writes ProblemDetails in the RFC 9457 / RFC 7807 XML format
+// (<problem xmlns="urn:ietf:rfc:7807">), serializing Details (which
+// encoding/xml cannot marshal as a map) as sorted <detail name="key"> elements.
+func (p ProblemDetails) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
+	start.Name = xml.Name{Space: problemXMLNamespace, Local: "problem"}
 	if err := enc.EncodeToken(start); err != nil {
 		return err
 	}
-	if err := enc.EncodeElement(e.Code, xml.StartElement{Name: xml.Name{Local: "code"}}); err != nil {
+	writeElem := func(name string, val any) error {
+		return enc.EncodeElement(val, xml.StartElement{Name: xml.Name{Local: name}})
+	}
+	if err := writeElem("type", p.Type); err != nil {
 		return err
 	}
-	if err := enc.EncodeElement(e.Message, xml.StartElement{Name: xml.Name{Local: "message"}}); err != nil {
+	if err := writeElem("title", p.Title); err != nil {
 		return err
 	}
-	if len(e.Details) > 0 {
-		details := xml.StartElement{Name: xml.Name{Local: "details"}}
-		if err := enc.EncodeToken(details); err != nil {
+	if err := writeElem("status", p.Status); err != nil {
+		return err
+	}
+	if p.Detail != "" {
+		if err := writeElem("detail", p.Detail); err != nil {
 			return err
 		}
-		keys := make([]string, 0, len(e.Details))
-		for k := range e.Details {
+	}
+	if p.Instance != "" {
+		if err := writeElem("instance", p.Instance); err != nil {
+			return err
+		}
+	}
+	if p.Code != "" {
+		if err := writeElem("code", p.Code); err != nil {
+			return err
+		}
+	}
+	if len(p.Errors) > 0 {
+		errsStart := xml.StartElement{Name: xml.Name{Local: "errors"}}
+		if err := enc.EncodeToken(errsStart); err != nil {
+			return err
+		}
+		for _, ve := range p.Errors {
+			if err := enc.EncodeElement(ve, xml.StartElement{Name: xml.Name{Local: "error"}}); err != nil {
+				return err
+			}
+		}
+		if err := enc.EncodeToken(errsStart.End()); err != nil {
+			return err
+		}
+	}
+	if len(p.Details) > 0 {
+		detailsStart := xml.StartElement{Name: xml.Name{Local: "details"}}
+		if err := enc.EncodeToken(detailsStart); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(p.Details))
+		for k := range p.Details {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
@@ -59,18 +113,23 @@ func (e ErrorInfo) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
 				Name: xml.Name{Local: "detail"},
 				Attr: []xml.Attr{{Name: xml.Name{Local: "name"}, Value: k}},
 			}
-			if err := enc.EncodeElement(e.Details[k], detail); err != nil {
+			if err := enc.EncodeElement(p.Details[k], detail); err != nil {
 				return fmt.Errorf("api: detail %q: %w", k, err)
 			}
 		}
-		if err := enc.EncodeToken(details.End()); err != nil {
+		if err := enc.EncodeToken(detailsStart.End()); err != nil {
+			return err
+		}
+	}
+	if p.RequestID != "" {
+		if err := writeElem("request_id", p.RequestID); err != nil {
 			return err
 		}
 	}
 	return enc.EncodeToken(start.End())
 }
 
-// Meta contains pagination and other metadata
+// Meta contains pagination and other metadata.
 type Meta struct {
 	Page       int    `json:"page,omitempty" xml:"page,omitempty"`
 	PerPage    int    `json:"per_page,omitempty" xml:"per_page,omitempty"`
@@ -80,24 +139,29 @@ type Meta struct {
 	RequestID  string `json:"request_id,omitempty" xml:"request_id,omitempty"`
 }
 
-// ValidationError represents field validation errors
+// ValidationError represents a field validation error.
 type ValidationError struct {
 	Field   string `json:"field" xml:"field"`
 	Message string `json:"message" xml:"message"`
 	Value   string `json:"value,omitempty" xml:"value,omitempty"`
 }
 
-// ResponseOption allows customizing responses
+// ResponseOption customizes responses. On success helpers (JSON, XML, Created),
+// all options populate Response.Meta. On RFC 9457 error helpers (Error,
+// ErrorFor, ValidationErrors, Invalid, NotFound, Unauthorized, Forbidden,
+// InternalServerError), WithRequestID (or WithMeta carrying RequestID) is
+// copied onto ProblemDetails.RequestID; pagination and version options apply
+// only to success envelopes.
 type ResponseOption func(*Response)
 
-// WithMeta adds metadata to the response
+// WithMeta adds metadata to the response.
 func WithMeta(meta *Meta) ResponseOption {
 	return func(r *Response) {
 		r.Meta = meta
 	}
 }
 
-// WithPagination adds pagination metadata
+// WithPagination adds pagination metadata to success responses.
 func WithPagination(page, perPage, total int) ResponseOption {
 	return func(r *Response) {
 		if r.Meta == nil {
@@ -112,7 +176,8 @@ func WithPagination(page, perPage, total int) ResponseOption {
 	}
 }
 
-// WithRequestID adds request ID to metadata
+// WithRequestID adds request ID metadata (Meta.RequestID on success responses,
+// ProblemDetails.RequestID on error responses).
 func WithRequestID(requestID string) ResponseOption {
 	return func(r *Response) {
 		if r.Meta == nil {
@@ -122,7 +187,7 @@ func WithRequestID(requestID string) ResponseOption {
 	}
 }
 
-// WithVersion adds API version to metadata
+// WithVersion adds API version metadata to success responses.
 func WithVersion(version string) ResponseOption {
 	return func(r *Response) {
 		if r.Meta == nil {
@@ -132,7 +197,7 @@ func WithVersion(version string) ResponseOption {
 	}
 }
 
-// JSON sends a JSON response
+// JSON sends a JSON response in the standard success envelope.
 func JSON(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOption) error {
 	response := &Response{
 		Success:   status < 400,
@@ -149,7 +214,7 @@ func JSON(w http.ResponseWriter, status int, data interface{}, opts ...ResponseO
 	return json.NewEncoder(w).Encode(response)
 }
 
-// XML sends an XML response
+// XML sends an XML response in the standard success envelope.
 func XML(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOption) error {
 	response := &Response{
 		Success:   status < 400,
@@ -166,45 +231,115 @@ func XML(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOp
 	return xml.NewEncoder(w).Encode(response)
 }
 
-// Error sends a JSON error response. Use ErrorFor to negotiate JSON or XML
-// from the request's Accept header.
-func Error(w http.ResponseWriter, status int, code, message string, details map[string]interface{}, opts ...ResponseOption) error {
-	response := newErrorResponse(code, message, details, opts...)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	return json.NewEncoder(w).Encode(response)
+// WriteProblem writes p as an RFC 9457 JSON response
+// (Content-Type: application/problem+json). Status must be in 400..599;
+// WriteProblem returns an error without writing a header otherwise.
+// Empty Type defaults to "about:blank" and empty Title defaults to
+// http.StatusText(p.Status). The payload is encoded before any header is
+// written so a marshaling error leaves the response untouched.
+func WriteProblem(w http.ResponseWriter, p ProblemDetails) error {
+	p, err := normalizeProblem(p)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", problemJSONContentType)
+	w.WriteHeader(p.Status)
+	_, err = w.Write(append(body, '\n'))
+	return err
 }
 
-// ErrorFor sends an error response negotiated from r's Accept header.
-// Requests that prefer application/xml or text/xml over application/json
-// receive Content-Type: application/xml; all other requests receive JSON.
-func ErrorFor(w http.ResponseWriter, r *http.Request, status int, code, message string, details map[string]interface{}, opts ...ResponseOption) error {
-	response := newErrorResponse(code, message, details, opts...)
-	addVaryAccept(w.Header())
+// WriteProblemFor writes p as an RFC 9457 response negotiated from r's Accept
+// header (application/problem+xml when XML is preferred over JSON, otherwise
+// application/problem+json) and sets Vary: Accept. Status must be in 400..599.
+// When p.RequestID is empty and r carries a request ID (via tjo's router or
+// api.New), RequestID is populated automatically. The payload is encoded
+// before any header is written so a marshaling error leaves the response
+// untouched.
+func WriteProblemFor(w http.ResponseWriter, r *http.Request, p ProblemDetails) error {
+	p, err := normalizeProblem(p)
+	if err != nil {
+		return err
+	}
+	if p.RequestID == "" && r != nil {
+		p.RequestID = reqid.From(r.Context())
+	}
 	if wantsXML(r) {
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(status)
-		return xml.NewEncoder(w).Encode(response)
+		body, err := xml.Marshal(p)
+		if err != nil {
+			return err
+		}
+		addVaryAccept(w.Header())
+		w.Header().Set("Content-Type", problemXMLContentType)
+		w.WriteHeader(p.Status)
+		_, err = w.Write(body)
+		return err
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	return json.NewEncoder(w).Encode(response)
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	addVaryAccept(w.Header())
+	w.Header().Set("Content-Type", problemJSONContentType)
+	w.WriteHeader(p.Status)
+	_, err = w.Write(append(body, '\n'))
+	return err
 }
 
-func newErrorResponse(code, message string, details map[string]interface{}, opts ...ResponseOption) *Response {
-	response := &Response{
-		Success: false,
-		Error: &ErrorInfo{
-			Code:    code,
-			Message: message,
-			Details: details,
-		},
-		Timestamp: time.Now().Unix(),
+func normalizeProblem(p ProblemDetails) (ProblemDetails, error) {
+	if p.Status < 400 || p.Status > 599 {
+		return ProblemDetails{}, fmt.Errorf("api: problem status %d must be between 400 and 599", p.Status)
 	}
+	if p.Type == "" {
+		p.Type = defaultProblemType
+	}
+	if p.Title == "" {
+		p.Title = http.StatusText(p.Status)
+	}
+	return p, nil
+}
+
+// Error sends an RFC 9457 JSON error response (application/problem+json).
+// Use ErrorFor to negotiate application/problem+json or
+// application/problem+xml from the request's Accept header.
+// Among ResponseOptions, WithRequestID (or WithMeta with RequestID) populates
+// ProblemDetails.RequestID.
+func Error(w http.ResponseWriter, status int, code, message string, details map[string]interface{}, opts ...ResponseOption) error {
+	return WriteProblem(w, newProblemDetails(status, code, message, nil, details, opts...))
+}
+
+// ErrorFor sends an RFC 9457 error response negotiated from r's Accept header
+// (application/problem+xml when XML is preferred, otherwise
+// application/problem+json), automatically filling RequestID from r's context
+// when not supplied via WithRequestID.
+func ErrorFor(w http.ResponseWriter, r *http.Request, status int, code, message string, details map[string]interface{}, opts ...ResponseOption) error {
+	return WriteProblemFor(w, r, newProblemDetails(status, code, message, nil, details, opts...))
+}
+
+func newProblemDetails(status int, code, message string, errs []ValidationError, details map[string]any, opts ...ResponseOption) ProblemDetails {
+	var scratch Response
 	for _, opt := range opts {
-		opt(response)
+		if opt != nil {
+			opt(&scratch)
+		}
 	}
-	return response
+	var reqID string
+	if scratch.Meta != nil {
+		reqID = scratch.Meta.RequestID
+	}
+	return ProblemDetails{
+		Type:      defaultProblemType,
+		Title:     http.StatusText(status),
+		Status:    status,
+		Detail:    message,
+		Code:      code,
+		Errors:    errs,
+		Details:   details,
+		RequestID: reqID,
+	}
 }
 
 type acceptRange struct {
@@ -212,11 +347,11 @@ type acceptRange struct {
 	q         float64
 }
 
-// wantsXML reports whether r's Accept header prefers XML (application/xml or
-// text/xml) over application/json under RFC 9110 quality and specificity rules.
-// Missing, wildcard, tied, or browser HTML-first Accept headers (where
-// text/html is accepted at least as highly as XML, such as a browser's
-// "text/html,...,application/xml;q=0.9,*/*;q=0.8") default to JSON.
+// wantsXML reports whether r's Accept header prefers XML
+// (application/problem+xml, application/xml, or text/xml) over JSON
+// (application/problem+json or application/json) under RFC 9110 quality and
+// specificity rules. Missing, wildcard, tied, or browser HTML-first Accept
+// headers default to JSON.
 func wantsXML(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -225,8 +360,12 @@ func wantsXML(r *http.Request) bool {
 	if len(ranges) == 0 {
 		return false
 	}
-	jsonQ := bestAcceptQuality(ranges, "application/json")
+	jsonQ := max(
+		bestAcceptQuality(ranges, problemJSONContentType),
+		bestAcceptQuality(ranges, "application/json"),
+	)
 	xmlQ := max(
+		bestAcceptQuality(ranges, problemXMLContentType),
 		bestAcceptQuality(ranges, "application/xml"),
 		bestAcceptQuality(ranges, "text/xml"),
 	)
@@ -285,35 +424,37 @@ func bestAcceptQuality(ranges []acceptRange, target string) float64 {
 }
 
 func addVaryAccept(h http.Header) {
+	var kept []string
 	for _, line := range h.Values("Vary") {
 		for _, tok := range strings.Split(line, ",") {
-			if strings.EqualFold(strings.TrimSpace(tok), "Accept") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			if strings.EqualFold(trimmed, "Accept") {
 				return
 			}
+			kept = append(kept, trimmed)
 		}
 	}
-	if cur := h.Get("Vary"); cur != "" {
-		h.Set("Vary", cur+", Accept")
-		return
-	}
-	h.Set("Vary", "Accept")
+	kept = append(kept, "Accept")
+	h.Set("Vary", strings.Join(kept, ", "))
 }
 
-// ValidationErrors sends a JSON validation error response. Use
-// ValidationErrorsFor to negotiate JSON or XML from the request's Accept header.
+// ValidationErrors sends an RFC 9457 400 validation error response
+// (application/problem+json) with field errors in ProblemDetails.Errors.
 func ValidationErrors(w http.ResponseWriter, errors []ValidationError, opts ...ResponseOption) error {
-	details := map[string]interface{}{"validation_errors": errors}
-	return Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", details, opts...)
+	return WriteProblem(w, newProblemDetails(http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", errors, nil, opts...))
 }
 
-// ValidationErrorsFor sends a validation error response negotiated from r's
-// Accept header (JSON or XML).
+// ValidationErrorsFor sends an RFC 9457 400 validation error response
+// negotiated from r's Accept header (application/problem+json or
+// application/problem+xml) with field errors in ProblemDetails.Errors.
 func ValidationErrorsFor(w http.ResponseWriter, r *http.Request, errors []ValidationError, opts ...ResponseOption) error {
-	details := map[string]interface{}{"validation_errors": errors}
-	return ErrorFor(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", details, opts...)
+	return WriteProblemFor(w, r, newProblemDetails(http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", errors, nil, opts...))
 }
 
-// NotFound sends a 404 response
+// NotFound sends an RFC 9457 404 response.
 func NotFound(w http.ResponseWriter, message string, opts ...ResponseOption) error {
 	if message == "" {
 		message = "Resource not found"
@@ -321,7 +462,7 @@ func NotFound(w http.ResponseWriter, message string, opts ...ResponseOption) err
 	return Error(w, http.StatusNotFound, "NOT_FOUND", message, nil, opts...)
 }
 
-// Unauthorized sends a 401 response
+// Unauthorized sends an RFC 9457 401 response.
 func Unauthorized(w http.ResponseWriter, message string, opts ...ResponseOption) error {
 	if message == "" {
 		message = "Unauthorized"
@@ -329,7 +470,7 @@ func Unauthorized(w http.ResponseWriter, message string, opts ...ResponseOption)
 	return Error(w, http.StatusUnauthorized, "UNAUTHORIZED", message, nil, opts...)
 }
 
-// Forbidden sends a 403 response
+// Forbidden sends an RFC 9457 403 response.
 func Forbidden(w http.ResponseWriter, message string, opts ...ResponseOption) error {
 	if message == "" {
 		message = "Forbidden"
@@ -337,7 +478,7 @@ func Forbidden(w http.ResponseWriter, message string, opts ...ResponseOption) er
 	return Error(w, http.StatusForbidden, "FORBIDDEN", message, nil, opts...)
 }
 
-// InternalServerError sends a 500 response
+// InternalServerError sends an RFC 9457 500 response.
 func InternalServerError(w http.ResponseWriter, message string, opts ...ResponseOption) error {
 	if message == "" {
 		message = "Internal server error"
@@ -345,27 +486,30 @@ func InternalServerError(w http.ResponseWriter, message string, opts ...Response
 	return Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", message, nil, opts...)
 }
 
-// Created sends a 201 response
+// Created sends a 201 response in the standard success envelope.
 func Created(w http.ResponseWriter, data interface{}, opts ...ResponseOption) error {
 	return JSON(w, http.StatusCreated, data, opts...)
 }
 
-// NoContent sends a 204 response
+// NoContent sends a 204 response.
 func NoContent(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// RawJSON sends raw JSON without wrapper
+// RawJSON sends raw JSON without wrapper.
 func RawJSON(w http.ResponseWriter, status int, data interface{}) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	return json.NewEncoder(w).Encode(data)
 }
 
-// Invalid answers 422 with each field's message, for input that was readable
-// but broke validation rules. It uses the same envelope as ValidationErrors,
-// which answers 400 for applications written before 422 was used.
+// Invalid answers 422 with an RFC 9457 ProblemDetails object carrying each
+// field's message in ProblemDetails.Errors.
 func Invalid(w http.ResponseWriter, errs validate.Errors, opts ...ResponseOption) error {
+	return WriteProblem(w, invalidProblem(errs, opts...))
+}
+
+func invalidProblem(errs validate.Errors, opts ...ResponseOption) ProblemDetails {
 	fields := make([]string, 0, len(errs))
 	for f := range errs {
 		fields = append(fields, f)
@@ -375,6 +519,5 @@ func Invalid(w http.ResponseWriter, errs validate.Errors, opts ...ResponseOption
 	for i, f := range fields {
 		list[i] = ValidationError{Field: f, Message: errs[f]}
 	}
-	return Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Validation failed",
-		map[string]interface{}{"validation_errors": list}, opts...)
+	return newProblemDetails(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Validation failed", list, nil, opts...)
 }

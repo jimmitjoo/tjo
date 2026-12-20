@@ -152,7 +152,7 @@ func (vr *VersionRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		router.ServeHTTP(w, r)
 	} else {
 		// Version not found
-		Error(w, http.StatusNotFound, "VERSION_NOT_FOUND",
+		ErrorFor(w, r, http.StatusNotFound, "VERSION_NOT_FOUND",
 			fmt.Sprintf("API version '%s' is not supported", version),
 			map[string]interface{}{
 				"supported_versions": vr.config.SupportedVersions,
@@ -259,7 +259,7 @@ func (vn *VersionNegotiator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if handler, exists := vn.versions[version]; exists {
 		handler(w, r)
 	} else {
-		Error(w, http.StatusNotImplemented, "VERSION_NOT_IMPLEMENTED",
+		ErrorFor(w, r, http.StatusNotImplemented, "VERSION_NOT_IMPLEMENTED",
 			fmt.Sprintf("Version %s is not implemented for this endpoint", version),
 			map[string]interface{}{
 				"available_versions": getMapKeys(vn.versions),

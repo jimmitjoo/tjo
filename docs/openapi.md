@@ -36,8 +36,10 @@ answers 422 naming it the way the client sent it.
 
 The function's result is written in the standard envelope with `Op.Status`
 (200 when zero; 204 writes no body, and its response type is `struct{}`).
-An `api.Problem` answers its status, code and message. Any other error is a
-500 whose message is logged and not sent.
+An `api.Problem` answers its status, code and message as an RFC 9457 Problem
+Details object (`application/problem+json`, or `application/problem+xml` when
+the client requests XML). Any other error is a 500 whose message is logged and
+not sent.
 
 The document gets the request body, the query and header parameters, the
 success body and the 400 and 422 responses from the same types. Validation
@@ -131,6 +133,41 @@ Response: Invoice{}                     // api.RawJSON(w, 200, invoice)
 The generator does not wrap for you. A declaration that quietly differs from the
 bytes poisons the document and the drift check together, and the drift check is
 the only thing standing between a description and fiction.
+
+## Error responses (RFC 9457)
+
+Every error helper in package `api` (`api.WriteProblem`, `api.WriteProblemFor`,
+`api.Error`, `api.ErrorFor`, `api.Invalid`, `api.ValidationErrors`,
+`api.ValidationErrorsFor`, `api.NotFound`, `api.Unauthorized`, `api.Forbidden`,
+`api.InternalServerError`, `api.Handle`, and the `api` middleware) emits an
+RFC 9457 Problem Details object (`api.ProblemDetails`) with
+`Content-Type: application/problem+json` (or `application/problem+xml` with
+namespace `urn:ietf:rfc:7807` when a `*For` helper or `api.Handle` negotiates
+XML via the request's `Accept` header):
+
+```json
+{
+  "type": "about:blank",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "detail": "Validation failed",
+  "code": "VALIDATION_ERROR",
+  "errors": [
+    {"field": "email", "message": "Invalid email address"}
+  ],
+  "request_id": "req-123"
+}
+```
+
+Standard RFC 9457 fields (`type`, `title`, `status`, `detail`, `instance`) sit
+at the top level alongside tjo's extension fields (`code`, `errors`, `details`,
+`request_id`). `type` defaults to `"about:blank"`, `title` defaults to
+`http.StatusText(status)`, `instance` is omitted unless explicitly set, and
+`request_id` is populated automatically from the request context by
+`WriteProblemFor`, `ErrorFor`, `ValidationErrorsFor`, and `api.Handle`.
+`api.OpenAPI` describes declared 4xx/5xx responses under
+`application/problem+json` referencing `ProblemDetails`, and `tjo make ts`
+aliases `export type Problem = ProblemDetails;`.
 
 ## The drift check
 

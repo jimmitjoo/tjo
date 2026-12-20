@@ -14,13 +14,19 @@ import (
 	"github.com/jimmitjoo/tjo/validate"
 )
 
-// ProblemError is an error meant for the client: Handle answers it with its
-// status, code and message in the error envelope. Any other error a handler
-// returns becomes a 500 whose message is logged, never sent.
+// ProblemError is an error meant for the client: Handle answers it as an RFC
+// 9457 ProblemDetails response (application/problem+json) with its status,
+// code, and message (plus optional Type, Title, Instance, and Details). Any
+// other error a handler returns becomes a 500 with a generic detail whose
+// underlying message is logged and never sent.
 type ProblemError struct {
-	Status  int
-	Code    string
-	Message string
+	Status   int
+	Code     string
+	Message  string
+	Type     string
+	Title    string
+	Instance string
+	Details  map[string]any
 }
 
 func (p *ProblemError) Error() string { return p.Code + ": " + p.Message }
@@ -89,7 +95,7 @@ func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Conte
 			case err == nil:
 			case errors.As(err, &errs):
 			case errors.Is(err, validate.ErrBadRequest):
-				Error(w, http.StatusBadRequest, "BAD_REQUEST", "The request body could not be read", nil)
+				_ = ErrorFor(w, r, http.StatusBadRequest, "BAD_REQUEST", "The request body could not be read", nil)
 				return
 			default:
 				internalError(w, r, err)
@@ -114,7 +120,7 @@ func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Conte
 		var invalid validate.Errors
 		if err := v.Check(ctx, &in, errs); err != nil {
 			if errors.As(err, &invalid) {
-				Invalid(w, invalid)
+				_ = WriteProblemFor(w, r, invalidProblem(invalid))
 				return
 			}
 			internalError(w, r, err)
@@ -127,12 +133,24 @@ func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Conte
 			var hp httpProblem
 			switch {
 			case errors.As(err, &invalid):
-				Invalid(w, invalid)
+				_ = WriteProblemFor(w, r, invalidProblem(invalid))
 			case errors.As(err, &problem):
-				Error(w, problem.Status, problem.Code, problem.Message, nil)
+				if writeErr := WriteProblemFor(w, r, ProblemDetails{
+					Type:     problem.Type,
+					Title:    problem.Title,
+					Status:   problem.Status,
+					Detail:   problem.Message,
+					Instance: problem.Instance,
+					Code:     problem.Code,
+					Details:  problem.Details,
+				}); writeErr != nil {
+					internalError(w, r, writeErr)
+				}
 			case errors.As(err, &hp):
 				st, code, msg := hp.HTTPProblem()
-				Error(w, st, code, msg, nil)
+				if writeErr := ErrorFor(w, r, st, code, msg, nil); writeErr != nil {
+					internalError(w, r, writeErr)
+				}
 			default:
 				internalError(w, r, err)
 			}
@@ -154,7 +172,7 @@ type httpProblem interface {
 
 func internalError(w http.ResponseWriter, r *http.Request, err error) {
 	slog.Error("api: handler failed", "method", r.Method, "path", r.URL.Path, "error", err)
-	InternalServerError(w, "Internal server error")
+	_ = ErrorFor(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Internal server error", nil)
 }
 
 // hasBody is true for any body that may have bytes: ContentLength is -1 for

@@ -205,7 +205,7 @@ func JSONRequest(dst interface{}) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Body == nil {
-				Error(w, http.StatusBadRequest, "INVALID_REQUEST", "Request body is empty", nil)
+				ErrorFor(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Request body is empty", nil)
 				return
 			}
 
@@ -215,12 +215,12 @@ func JSONRequest(dst interface{}) func(next http.Handler) http.Handler {
 			// disagree about what the request said. See internal/jsonstrict.
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
-				Error(w, http.StatusBadRequest, "INVALID_REQUEST", "Could not read request body", nil)
+				ErrorFor(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Could not read request body", nil)
 				return
 			}
 
 			if err := jsonstrict.RejectDuplicateKeys(body); err != nil {
-				Error(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
+				ErrorFor(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
 				return
 			}
 
@@ -231,7 +231,7 @@ func JSONRequest(dst interface{}) func(next http.Handler) http.Handler {
 				details := map[string]interface{}{
 					"parse_error": err.Error(),
 				}
-				Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON in request body", details)
+				ErrorFor(w, r, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON in request body", details)
 				return
 			}
 
@@ -246,12 +246,12 @@ func RequireAuth(authFunc func(r *http.Request) (bool, error)) func(next http.Ha
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authorized, err := authFunc(r)
 			if err != nil {
-				InternalServerError(w, "Authentication check failed")
+				ErrorFor(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Authentication check failed", nil)
 				return
 			}
 
 			if !authorized {
-				Unauthorized(w, "Authentication required")
+				ErrorFor(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
 				return
 			}
 

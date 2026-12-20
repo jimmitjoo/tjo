@@ -107,6 +107,11 @@ func TestTheResourceRoutesAnswerWhatTheyDescribe(t *testing.T) {
 			if rec.Code != c.want {
 				t.Fatalf("answered %d, want %d\n\nbody: %s", rec.Code, c.want, rec.Body.String())
 			}
+			if c.want >= 400 {
+				if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+					t.Fatalf("error Content-Type = %q, want application/problem+json", ct)
+				}
+			}
 			op, ok := ops[c.method+" "+c.route]
 			if !ok {
 				t.Fatalf("%s %s is not described", c.method, c.route)
@@ -187,6 +192,12 @@ func TestAPIAuthAndSecurityDefaults(t *testing.T) {
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("got %d, want 503; body: %s", rec.Code, rec.Body.String())
 		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+			t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+		}
+		if err := api.CheckResponse(loginOp, rec.Code, rec.Body.Bytes()); err != nil {
+			t.Fatalf("503 response does not match OpenAPI ProblemDetails: %v\nbody: %s", err, rec.Body.String())
+		}
 	})
 
 	t.Run("nil account store answers 503 with make auth hint", func(t *testing.T) {
@@ -200,6 +211,12 @@ func TestAPIAuthAndSecurityDefaults(t *testing.T) {
 		mux.ServeHTTP(rec, request("POST", "/api/v1/auth/login", `{"email":"alice@example.com","password":"correct-password"}`))
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("got %d, want 503; body: %s", rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+			t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+		}
+		if err := api.CheckResponse(loginOp, rec.Code, rec.Body.Bytes()); err != nil {
+			t.Fatalf("503 response does not match OpenAPI ProblemDetails: %v\nbody: %s", err, rec.Body.String())
 		}
 		if !strings.Contains(rec.Body.String(), "tjo make auth") {
 			t.Fatalf("expected tjo make auth hint in body, got: %s", rec.Body.String())
@@ -223,6 +240,12 @@ func TestAPIAuthAndSecurityDefaults(t *testing.T) {
 			mux.ServeHTTP(rec, request("POST", "/api/v1/auth/login", body))
 			if rec.Code != http.StatusUnauthorized {
 				t.Fatalf("body %s: got %d, want 401; resp: %s", body, rec.Code, rec.Body.String())
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+				t.Fatalf("body %s: Content-Type = %q, want application/problem+json", body, ct)
+			}
+			if err := api.CheckResponse(loginOp, rec.Code, rec.Body.Bytes()); err != nil {
+				t.Fatalf("body %s: 401 response does not match OpenAPI ProblemDetails: %v\nbody: %s", body, err, rec.Body.String())
 			}
 		}
 
@@ -263,6 +286,9 @@ func TestAPIAuthAndSecurityDefaults(t *testing.T) {
 		mux.ServeHTTP(badAlgRec, badAlgReq)
 		if badAlgRec.Code != http.StatusUnauthorized {
 			t.Fatalf("HS384 token got %d, want 401", badAlgRec.Code)
+		}
+		if ct := badAlgRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+			t.Fatalf("HS384 Content-Type = %q, want application/problem+json", ct)
 		}
 	})
 
