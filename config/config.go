@@ -133,7 +133,10 @@ type LoggingConfig struct {
 
 // JobsConfig holds background job settings
 type JobsConfig struct {
-	Workers           int
+	Workers int
+	// Deprecated: EnablePersistence holds JOB_ENABLE_PERSISTENCE, which has
+	// been ignored since v0.15.0: with a database, jobs are stored in it. New
+	// logs a warning when it is set. The field is removed in v0.25.0.
 	EnablePersistence bool
 }
 

@@ -51,18 +51,3 @@ func TestGetQueuePriority(t *testing.T) {
 	assert.Equal(t, 1, getQueuePriority(PriorityLow))
 	assert.Equal(t, 10, getQueuePriority(Priority(999))) // unknown priority
 }
-
-func TestJSONMarshal(t *testing.T) {
-	data, err := jsonMarshal(nil)
-	assert.NoError(t, err)
-	assert.Equal(t, []byte("null"), data)
-
-	data, err = jsonMarshal(map[string]string{"key": "value"})
-	assert.NoError(t, err)
-	assert.Contains(t, string(data), "key")
-	assert.Contains(t, string(data), "value")
-
-	data, err = jsonMarshal("simple string")
-	assert.NoError(t, err)
-	assert.Equal(t, []byte(`"simple string"`), data)
-}

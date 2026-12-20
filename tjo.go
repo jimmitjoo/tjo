@@ -558,8 +558,6 @@ func (g *Tjo) initLogger() {
 		Service:    g.AppName,
 		EnableJSON: enableJSON,
 	})
-	g.Logging.Error = g.Logging.Logger.StdLogger(logging.ErrorLevel)
-	g.Logging.Info = g.Logging.Logger.StdLogger(logging.InfoLevel)
 
 	// Packages that never see LoggingService (jobs, websocket, render and the
 	// like) log through log/slog, and setting the slog default also captures

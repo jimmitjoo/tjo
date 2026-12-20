@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -406,4 +407,16 @@ func TestEventListenerIsNeverConcurrentWithItself(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Zero(t, overlaps, "listener was invoked concurrently with itself %d times", overlaps)
+}
+
+// ManagerConfig.EnablePersistence and JobManager.SetPersistence were
+// deprecated in v0.15.0, when a configured database became the queue, and
+// are removed in v0.24.0 (#178).
+func TestTheTableCopyOfAnInMemoryQueueIsGone(t *testing.T) {
+	if _, ok := reflect.TypeOf(ManagerConfig{}).FieldByName("EnablePersistence"); ok {
+		t.Error("ManagerConfig.EnablePersistence still exists; it was removed in v0.24.0")
+	}
+	if _, ok := reflect.TypeOf(&JobManager{}).MethodByName("SetPersistence"); ok {
+		t.Error("JobManager.SetPersistence still exists; it was removed in v0.24.0")
+	}
 }

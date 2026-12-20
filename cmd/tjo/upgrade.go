@@ -169,6 +169,8 @@ var upgradeReleaseNotes = []releaseUpgradeNotes{
 			"OpenTelemetry HTTP metrics/spans moved to semconv v1.43.0 (opt into old names temporarily with OTEL_SEMCONV_STABILITY_OPT_IN=http/dup) and the deprecated Zipkin exporter was removed (use OTLP).",
 			"QueryBuilder now accepts quoted identifiers only with the active dialect's own quote character around a bare identifier (\"col\" on PostgreSQL, `col` on MySQL/MariaDB/SQLite).",
 			"Pass a context.Context first to (*tjo.Tjo).OpenDB, Migrate, MigrateUp, MigrateDownAll and MigrateForce, and to core.MigrateUp, MigrateDownAll, MigrateSteps and MigrateForce; (*tjo.Tjo).Steps is now MigrateSteps(ctx, steps, dsn). tjo upgrade inserts context.TODO(): replace it with the context the caller has (signal.NotifyContext in main's migrate step).",
+			"Logging.Info and Logging.Error were removed: log through Logging.Logger (Infof/Errorf for Printf-style calls), and take Logging.ErrorLog() where a *log.Logger is needed.",
+			"jobs.ManagerConfig.EnablePersistence and JobManager.SetPersistence were removed: with a database, tjo.New already uses jobs.SQLQueue; drop the calls.",
 		},
 	},
 }
@@ -998,6 +1000,14 @@ func isTjoAppType(t types.Type) bool {
 	return isNamedOrEmbeddedType(t, func(p string) bool { return p == tjoModulePath }, "Tjo", nil)
 }
 
+func isTjoLoggingType(t types.Type) bool {
+	return isNamedOrEmbeddedType(t, func(p string) bool { return p == tjoModulePath }, "LoggingService", nil)
+}
+
+func isTjoJobsType(t types.Type, name string) bool {
+	return isNamedOrEmbeddedType(t, func(p string) bool { return p == tjoModulePath+"/jobs" }, name, nil)
+}
+
 func isTjoRenderType(t types.Type) bool {
 	return isNamedOrEmbeddedType(t, func(p string) bool { return p == tjoModulePath+"/render" }, "Render", nil)
 }
@@ -1080,6 +1090,7 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 	}
 
 	_, importsTjo := importIdentByPath[tjoModulePath]
+	_, importsJobs := importIdentByPath[tjoModulePath+"/jobs"]
 	_, importsRender := importIdentByPath[tjoModulePath+"/render"]
 	importsFS := false
 	for impPath := range importIdentByPath {
@@ -1280,6 +1291,43 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 			case "ExporterZipkin", "WithZipkinExporter":
 				if isPkgSelector(info, importIdentByPath, node.X, tjoModulePath+"/otel") {
 					warn(selPos, "otel Zipkin exporter was removed in v0.24.0 (#475); migrate to OTLP")
+				}
+			case "Error", "Info":
+				// The field, not err.Error(): its receiver is a LoggingService,
+				// or, when types do not resolve, a selector named Logging.
+				recvType := recvTypeOf(node.X)
+				parent, viaLogging := node.X.(*ast.SelectorExpr)
+				viaLogging = viaLogging && parent.Sel.Name == "Logging"
+				if isTjoLoggingType(recvType) || (importsTjo && viaLogging && isUnresolvedType(recvType)) {
+					warn(selPos, fmt.Sprintf("Logging.%s was removed in v0.24.0 (#178), deprecated since v0.16.0; log through Logging.Logger", node.Sel.Name))
+				}
+			case "SetPersistence":
+				recvType := recvTypeOf(node.X)
+				if isTjoJobsType(recvType, "JobManager") || (importsJobs && isUnresolvedType(recvType)) {
+					warn(selPos, "JobManager.SetPersistence was removed in v0.24.0 (#178), deprecated since v0.15.0; with a database, tjo.New uses jobs.SQLQueue, where the table is the queue")
+				}
+			case "EnablePersistence":
+				recvType := recvTypeOf(node.X)
+				if isTjoJobsType(recvType, "ManagerConfig") {
+					warn(selPos, "jobs.ManagerConfig.EnablePersistence was removed in v0.24.0 (#178), deprecated since v0.15.0; give ManagerConfig.NewQueue an SQLQueue instead")
+				}
+			}
+
+		case *ast.CompositeLit:
+			// jobs.ManagerConfig{EnablePersistence: ...}
+			litType := recvTypeOf(node)
+			typeSel, spelled := node.Type.(*ast.SelectorExpr)
+			spelled = spelled && typeSel.Sel.Name == "ManagerConfig" &&
+				isPkgSelector(info, importIdentByPath, typeSel.X, tjoModulePath+"/jobs")
+			named := isTjoJobsType(litType, "ManagerConfig") ||
+				(importsJobs && isUnresolvedType(litType) && spelled)
+			if named {
+				for _, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "EnablePersistence" {
+							warn(kv.Pos(), "jobs.ManagerConfig.EnablePersistence was removed in v0.24.0 (#178), deprecated since v0.15.0; give ManagerConfig.NewQueue an SQLQueue instead")
+						}
+					}
 				}
 			}
 		}

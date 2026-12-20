@@ -79,10 +79,10 @@ func TestNoInsertIgnore(t *testing.T) {
 	}
 }
 
-// sqliteOnly are functions whose DDL never runs on MySQL, and why.
-var sqliteOnly = map[string]string{
-	"jobs/manager.go initializePersistenceSchema": "deprecated SetPersistence; its TEXT PRIMARY KEY and DATETIME fail on MySQL and Postgres before any index",
-}
+// sqliteOnly are functions whose DDL never runs on MySQL, and why. There are
+// none since SetPersistence, whose table only SQLite could create, was
+// removed in v0.24.0.
+var sqliteOnly = map[string]string{}
 
 // MySQL has no CREATE INDEX IF NOT EXISTS, and MySQL 8.4 refuses it as a
 // syntax error, which on a starter's first boot stopped Migrate (#317). A

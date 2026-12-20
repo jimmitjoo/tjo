@@ -25,13 +25,6 @@ import (
 
 // LoggingService handles all logging, metrics, and health monitoring
 type LoggingService struct {
-	// Deprecated: use Logger. Kept so code generated before v0.16.0 compiles;
-	// both write through Logger.
-	Error *log.Logger
-	// Deprecated: use Logger. Kept so code generated before v0.16.0 compiles;
-	// both write through Logger.
-	Info *log.Logger
-
 	Logger  *logging.Logger
 	Metrics *logging.MetricRegistry
 	Health  *logging.HealthMonitor

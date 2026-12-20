@@ -3,7 +3,6 @@ package jobs
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	mathrand "math/rand"
@@ -64,11 +63,4 @@ func getQueuePriority(priority Priority) int {
 	default:
 		return 10
 	}
-}
-
-func jsonMarshal(v interface{}) ([]byte, error) {
-	if v == nil {
-		return []byte("null"), nil
-	}
-	return json.Marshal(v)
 }
