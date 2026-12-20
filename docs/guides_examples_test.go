@@ -306,6 +306,27 @@ func docActivity(ctx context.Context, db *sql.DB, r chi.Router, userID func(*htt
 		nthGoBlock("activity.md", 4)+"\n_ = log\n}\n"+
 		nthGoBlock("activity.md", 3)+"\n}\n")
 
+	// feature-flags.md (all 3 blocks)
+	mark("feature-flags.md")
+	ffBlock3 := strings.Replace(nthGoBlock("feature-flags.md", 3), "{ ... }", "{}", 1)
+	writeVirtual("docs/guidecheck/guides/feature_flags.go", `package guides
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/flags"
+	"github.com/jimmitjoo/tjo/jobs"
+)
+
+func docFeatureFlags(ctx context.Context, db *sql.DB, app *tjo.Tjo, r chi.Router, newCheckout, oldCheckout http.HandlerFunc, userID string) error {
+`+nthGoBlock("feature-flags.md", 1)+"\n_ = err\n"+
+		nthGoBlock("feature-flags.md", 2)+"\n"+
+		ffBlock3+"\nreturn nil\n}\n")
+
 	// multi-tenancy.md (all 3 blocks)
 	mark("multi-tenancy.md")
 	mtBlock2 := nthGoBlock("multi-tenancy.md", 2)

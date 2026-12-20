@@ -54,7 +54,7 @@ var navOrder = []sectionSpec{
 	},
 	{
 		name:  "Operations & Testing",
-		slugs: []string{"admin", "activity", "opentelemetry", "benchmarks", "modules", "extending", "testing", "testing-the-framework"},
+		slugs: []string{"admin", "activity", "feature-flags", "opentelemetry", "benchmarks", "modules", "extending", "testing", "testing-the-framework"},
 	},
 }
 
