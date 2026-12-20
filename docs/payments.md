@@ -155,6 +155,18 @@ off-session renewals:
    fail closed with `payments.ErrUnsupported` when `OffSession` is set.
 4. Use `mgr.ListOrphanPendingRefunds(ctx, keyPrefix, limit)` in a periodic sweep
    to retry any refund whose initial attempt hit an ambiguous error.
+5. Use `mgr.ListUnsettledIntents(ctx, from, to, after, limit)` in a periodic
+   sweep to find intents still `pending` or `requires_action` that were created
+   in `[from, to)`, and run `mgr.Reconcile` on them: it reads from the provider
+   and never charges, and when it finds one settled it emits `intent.updated`
+   as the webhook would. This is the backstop for an intent no other record
+   points at whose webhook was lost. Results come oldest first, ties broken by
+   ID; pass the last one's `CreatedAt` and `ID` as `after`
+   (`payments.IntentCursor`) to read on. Act on the emitted event, not on the
+   listing: an intent that is already `succeeded` locally may have been applied
+   and superseded since. The saas starter's billing sweep does this for
+   renewals that staging rolled back, after 15 minutes and for 7 days, at most
+   50 reconciles a sweep (#266).
 
 ```go
 pm, err := mgr.SaveMethod(ctx, "stripe", payments.SaveMethodRequest{

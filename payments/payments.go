@@ -1288,6 +1288,37 @@ func (m *Manager) ListIntentsByReference(ctx context.Context, reference string) 
 		reference)
 }
 
+// IntentCursor marks where a listing of intents left off: the CreatedAt and
+// ID of the last intent read. The zero cursor starts at the beginning.
+type IntentCursor struct {
+	CreatedAt time.Time
+	ID        string
+}
+
+// ListUnsettledIntents returns the intents still pending or requiring action
+// that were created in [from, to), in order of creation (ties by ID), after
+// the cursor, at most limit. It is for a sweep that reconciles what a lost
+// webhook left unsettled: pass the last intent's CreatedAt and ID as after to
+// read the next page.
+func (m *Manager) ListUnsettledIntents(ctx context.Context, from, to time.Time, after IntentCursor, limit int) ([]Intent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	from, to = from.UTC(), to.UTC()
+	cursorAt := from
+	if !after.CreatedAt.IsZero() {
+		cursorAt = after.CreatedAt.UTC()
+	}
+	return m.queryManyIntents(ctx,
+		`SELECT `+intentColumns+` FROM tjo_payment_intents
+		 WHERE status IN ('pending', 'requires_action')
+		   AND created_at >= ? AND created_at < ?
+		   AND (created_at > ? OR (created_at = ? AND id > ?))
+		 ORDER BY created_at ASC, id ASC
+		 LIMIT ?`,
+		from, to, cursorAt, cursorAt, after.ID, limit)
+}
+
 // Capture captures an authorized manual-capture intent. Pass amount == nil to
 // capture the full authorized amount, or a positive amount <= intent.Amount for
 // partial capture.
