@@ -107,8 +107,16 @@ go install github.com/jimmitjoo/tjo/cmd/tjo@latest
 
 ### Create a New Project
 
+Choose server-rendered Go templates + htmx (default, no Node required) or Inertia + React + Vite (needs Node 20+):
+
 ```bash
-tjo new myapp
+tjo new myapp              # Server-rendered templates + htmx (default, no Node)
+tjo new myapp -t inertia   # Inertia + React + Vite (needs Node)
+```
+
+When run in a terminal without `-t`, `tjo new myapp` asks which frontend you want (Enter picks templates + htmx). Non-interactive runs (CI, scripts, agents) always pick the default without prompting.
+
+```bash
 cd myapp
 tjo run
 ```
@@ -118,7 +126,8 @@ tjo run
 Tjo includes starter templates for common use cases:
 
 ```bash
-tjo new myapp                      # Default template
+tjo new myapp                      # Default template (html/template + htmx, no Node)
+tjo new myapp -t inertia           # Inertia + React + Vite starter (needs Node)
 tjo new myapp -t blog              # Blog starter
 tjo new myapp -t api               # API-only starter
 tjo new myapp -t saas              # SaaS starter with billing
@@ -127,7 +136,8 @@ tjo new myapp -t shop              # Shop with catalogue, cart, checkout, paymen
 
 | Template | Description |
 |----------|-------------|
-| `default` | Basic web application (add authentication with `tjo make auth`) |
+| `default` | Server-rendered web app (`html/template` + htmx, no Node; add auth with `tjo make auth`) |
+| `inertia` | Inertia.js + React + Vite single-page app with Go handlers (needs Node; [docs](docs/inertia.md)) |
 | `blog` | Blog with posts and author-gated writing and editing |
 | `api` | REST API with versioning and JWT auth |
 | `saas` | SaaS with teams, Stripe billing and subscriptions |

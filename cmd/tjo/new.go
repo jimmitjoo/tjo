@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/fatih/color"
 	"github.com/jimmitjoo/tjo/core"
+	"github.com/mattn/go-isatty"
 )
 
 var appUrl string
@@ -39,6 +41,61 @@ var validDatabases = map[string]struct {
 	"mysql":    {"mysql", "localhost", "3306", ""},
 	"mariadb":  {"mariadb", "localhost", "3306", ""},
 	"sqlite":   {"sqlite", "", "", ""},
+}
+
+// isTerminalFile reports whether f is connected to an interactive terminal.
+// Pipes, redirected files, and /dev/null all return false so CI, scripts, and
+// AI agents never block on interactive prompts.
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fd := f.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
+// promptForFrontend asks which frontend starter to scaffold when `tjo new` is
+// run interactively without an explicit -t/--template flag (#600).
+func promptForFrontend(in io.Reader, out io.Writer) (string, error) {
+	fmt.Fprintln(out, "Frontend:")
+	fmt.Fprintln(out, "  1) Server-rendered templates + htmx (default, no Node)")
+	fmt.Fprintln(out, "  2) Inertia + React + Vite (needs Node)")
+	fmt.Fprint(out, "\nEnter choice [1-2] (default 1): ")
+
+	reader := bufio.NewReader(in)
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	input := strings.TrimSpace(line)
+	if errors.Is(err, io.EOF) && input == "" {
+		return "", io.EOF
+	}
+	switch strings.ToLower(input) {
+	case "", "1":
+		return "default", nil
+	case "2", "inertia":
+		return "inertia", nil
+	default:
+		return "", fmt.Errorf("invalid frontend choice %q: enter 1 or 2", input)
+	}
+}
+
+func runNewCommand(args []string, isTTY bool, in io.Reader, out io.Writer) error {
+	name := projectNameFrom(args)
+	if name == "" {
+		return errors.New("new requires a project name, e.g. tjo new myapp -d sqlite")
+	}
+	template, explicit := parseTemplateFlagFrom(args)
+	if !explicit && isTTY {
+		var err error
+		template, err = promptForFrontend(in, out)
+		if err != nil {
+			return err
+		}
+	}
+	dbType := parseDBFlagFrom(args)
+	return doNew(name, template, dbType)
 }
 
 func doNew(appName string, template string, dbType string) error {
