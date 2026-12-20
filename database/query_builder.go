@@ -271,10 +271,14 @@ func newQueryBuilderWithDB(db DB, rawDB *sql.DB) *QueryBuilder {
 // are its own, so appending to the copy cannot write into qb's.
 func (qb *QueryBuilder) clone() *QueryBuilder {
 	c := *qb
+	c.selectCols = append([]string(nil), qb.selectCols...)
 	c.whereConds = append([]whereCondition(nil), qb.whereConds...)
 	c.requiredConds = append([]whereCondition(nil), qb.requiredConds...)
 	c.orderBy = append([]string(nil), qb.orderBy...)
 	c.orderByParams = append([]interface{}(nil), qb.orderByParams...)
+	c.groupBy = append([]string(nil), qb.groupBy...)
+	c.having = append([]whereCondition(nil), qb.having...)
+	c.joins = append([]joinClause(nil), qb.joins...)
 	return &c
 }
 
@@ -1439,13 +1443,21 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 		return fmt.Errorf("invalid column name: %q", column)
 	}
 
-	var lastID interface{} = 0
+	var (
+		lastID    any
+		hasLastID bool
+	)
 
 	for {
-		// A query for this chunk. The id bound is required rather than
-		// one more Where, so an OrWhere in qb cannot step around it.
+		// A query for this chunk. On the first chunk there is no lower bound so
+		// non-positive integer keys and string/UUID keys are not skipped or
+		// compared against 0 (#373). From the second chunk onward, the id bound
+		// is required rather than one more Where, so an OrWhere in qb cannot
+		// step around it.
 		chunkQB := qb.clone()
-		chunkQB.requiredConds = append(chunkQB.requiredConds, whereCondition{column: column, operator: ">", value: lastID, logic: "AND"})
+		if hasLastID {
+			chunkQB.requiredConds = append(chunkQB.requiredConds, whereCondition{column: column, operator: ">", value: lastID, logic: "AND"})
+		}
 		chunkQB.orderBy = []string{column + " ASC"}
 		chunkQB.orderByParams = nil
 		chunkQB.limitCount = size
@@ -1457,17 +1469,23 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 		}
 
 		// The chunk's last id is where the next one starts. Without it
-		// every chunk was the first (#333).
-		last, hasRows, err := lastValue(rows, column)
+		// every chunk was the first (#333, #373).
+		last, count, err := lastValue(rows, column)
 		if err != nil {
 			return err
 		}
-		if !hasRows {
+		if count == 0 {
 			break
 		}
 
-		// Re-execute for callback
-		rows, err = chunkQB.Get(ctx)
+		// Re-execute for callback, bounded to the key range the probe saw
+		// (lastID, last] with no LIMIT so concurrent inserts below last cannot
+		// push a row past the page boundary and concurrent deletes cannot pull
+		// the next chunk's rows into this page (#373).
+		cbQB := chunkQB.clone()
+		cbQB.requiredConds = append(cbQB.requiredConds, whereCondition{column: column, operator: "<=", value: last, logic: "AND"})
+		cbQB.limitCount = 0
+		rows, err = cbQB.Get(ctx)
 		if err != nil {
 			return err
 		}
@@ -1479,23 +1497,23 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 			return err
 		}
 
-		if !shouldContinue {
+		if !shouldContinue || count < size {
 			break
 		}
-		lastID = last
+		lastID, hasLastID = last, true
 	}
 
 	return nil
 }
 
 // lastValue reads rows to the end and returns column's value in the last
-// row, whether there was one, and the error that ended the rows if any. It
+// row, how many rows were read, and the error that ended the rows if any. It
 // closes rows.
-func lastValue(rows *sql.Rows, column string) (any, bool, error) {
+func lastValue(rows *sql.Rows, column string) (any, int, error) {
 	defer rows.Close()
 	names, err := rows.Columns()
 	if err != nil {
-		return nil, false, err
+		return nil, 0, err
 	}
 	// rows.Columns gives the bare name: "id" for users.id, "id", `id`.
 	bare := column
@@ -1509,10 +1527,11 @@ func lastValue(rows *sql.Rows, column string) (any, bool, error) {
 	for i, name := range names {
 		if strings.EqualFold(name, bare) {
 			at = i
+			break
 		}
 	}
 	if at < 0 {
-		return nil, false, fmt.Errorf("ChunkByID: column %q is not selected", column)
+		return nil, 0, fmt.Errorf("ChunkByID: column %q is not selected", column)
 	}
 	vals := make([]any, len(names))
 	dest := make([]any, len(names))
@@ -1520,17 +1539,18 @@ func lastValue(rows *sql.Rows, column string) (any, bool, error) {
 		dest[i] = &vals[i]
 	}
 	var last any
-	found := false
+	count := 0
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
-			return nil, false, err
+			return nil, 0, err
 		}
-		last, found = vals[at], true
+		last = vals[at]
+		count++
 		if b, ok := last.([]byte); ok {
 			last = string(b) // MySQL's text protocol; a copy, as Scan's bytes are reused
 		}
 	}
-	return last, found, rows.Err()
+	return last, count, rows.Err()
 }
 
 // ============================================================================
