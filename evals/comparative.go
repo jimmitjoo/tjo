@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jimmitjoo/tjo/internal/csphtml"
@@ -1502,6 +1503,12 @@ func runAgentInDir(agentCmd, workDir, prompt string, timeout time.Duration) erro
 		return err
 	}
 	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
+	// At the timeout, SIGTERM: evals/sandbox/agent.sh traps it to remove its
+	// container and its copy of the login, which a SIGKILL would leave. An
+	// agent that does not stop is killed after WaitDelay, and its pipes are
+	// closed then even if a child of it still holds them.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
 	cmd.Dir = workDir
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Env = append(os.Environ(), "GOMODCACHE="+cache, "GOFLAGS="+strings.TrimSpace(os.Getenv("GOFLAGS")+" -modcacherw"))

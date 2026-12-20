@@ -163,6 +163,15 @@ arm's module cache, at the same absolute path so the `replace` resolves) and a
 copy of the Claude login made for that run. Inside, it may run any command,
 which is what building and testing an application takes.
 
+The container has no Linux capabilities, cannot gain privileges, runs at most
+512 processes, and sees the `tjo` arm's copy of the framework read-only. The
+login copy (mode 600) and the container are removed when the agent exits, and
+also when the harness stops it at its timeout: it sends SIGTERM, which
+`agent.sh` traps, and kills it only if it has not stopped 10 s later. The
+container runs as UID 1000, the image's `agent` user, so the arm and the login
+copy are readable inside only when that is your UID too. Otherwise, change
+`useradd -u` in the Dockerfile and `--user` in `agent.sh`.
+
 Both arms receive the same framework-agnostic task prompt and are never shown
 the hidden failure-case checks. The `tjo` arm's local `go.mod` replace points
 to an allow-listed copy of the library build inputs and `docs/`, which

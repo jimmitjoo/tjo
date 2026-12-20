@@ -7,4 +7,6 @@
   the checkout has packages the last release lacks, the setup adds the
   arm's `replace` and tidies itself. `evals/sandbox` runs `claude -p` in a
   container that sees only the arm, so the agent cannot read the checkout or
-  the rest of the host.
+  the rest of the host. The container has no capabilities, and its copy of
+  the login is removed with it when the agent exits or is stopped at its
+  timeout.
