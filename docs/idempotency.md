@@ -82,25 +82,26 @@ on the middleware does not let a retry run the handler again while it can
 prevent it:
 
 - While the handler runs on, the lock is still renewed whenever the store
-  answers, so a retry gets `409 Conflict`.
+  answers. If the lock expired or was evicted and the key is free, the renewer
+  takes it back with a fresh token and keeps renewing it while the handler
+  runs, so retries get `409 Conflict`. (If another request already holds the
+  key, the renewer stops without stealing it.)
 - When the handler returns, the middleware holds the lock again: it renews
-  it, or takes the key anew if the lock expired or was lost and nobody else
-  has it. Only then does it store the response, if the handler wrote an
-  explicit `2xx`, and only if no other response is stored under the key yet.
-  Retries replay it.
+  its current token, or takes the key anew if the lock expired or was lost and
+  nobody else has it. Only then does it store the response, if the handler
+  wrote an explicit `2xx`, and only if no other response is stored under the
+  key yet. Retries replay it.
 - If nothing is stored, the lock is kept for `LockTTL` after the handler
   returned, and retries get `409 Conflict` until it expires.
 - If another request holds the key by then, nothing is stored and that
   request decides the key's response.
 
-The key can still run twice when the lock is gone while the handler runs (it
-expired during an outage longer than its TTL, or the store lost it) and a
-retry arrives before the handler returns, or when the store is unreachable as
-the handler returns and stays so until the lock expires. A retry after the
-lock has expired with nothing stored runs the handler again. Downstream side
-effects should still be guarded (for example with database unique
-constraints) when strong exactly-once guarantees are required across store
-outages and partitions.
+Re-acquiring the key narrows the race window, but does not eliminate it: a
+retry that arrives after the lock was lost and before the renewer takes it back
+still runs, as does a retry after the store stays unreachable past `LockTTL`
+with nothing stored. Downstream side effects should still be guarded (for
+example with database unique constraints) when strong exactly-once guarantees
+are required across store outages and partitions.
 
 ## Options
 
