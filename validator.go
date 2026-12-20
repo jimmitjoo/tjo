@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"html"
+	"math"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -138,8 +139,10 @@ func (v *Validation) IsInt(field, value string) {
 }
 
 func (v *Validation) IsFloat(field, value string) {
-	_, err := strconv.ParseFloat(value, 64)
-	if err != nil {
+	f, err := strconv.ParseFloat(value, 64)
+	// ParseFloat also reads "NaN" and "Inf", which are not numbers a form
+	// means (#546).
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		v.addKey(field, "validation.float")
 	}
 }

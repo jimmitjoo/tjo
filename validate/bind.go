@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -261,7 +262,9 @@ func setOne(v reflect.Value, s string) string {
 			return ""
 		}
 		f, err := strconv.ParseFloat(s, v.Type().Bits())
-		if err != nil {
+		// ParseFloat takes "NaN" and "Inf" too, which JSON cannot send and
+		// which pass any rule that does not bound the field (#546).
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return "validation.float"
 		}
 		v.SetFloat(f)
