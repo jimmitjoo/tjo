@@ -182,3 +182,22 @@ func TestNoJetDependencyOrServiceField(t *testing.T) {
 		t.Error("HTTPService still exposes JetViews")
 	}
 }
+
+// TestAPIDoesNotImportDatabase guards issue #395: api.Handle recognizes
+// structured errors via an interface rather than pulling database into api's
+// dependency closure.
+func TestAPIDoesNotImportDatabase(t *testing.T) {
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go toolchain")
+	}
+	out, err := exec.Command(gobin, "list", "-deps", "./api").Output()
+	if err != nil {
+		t.Fatalf("go list -deps ./api: %v", err)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if dep == modulePath+"/database" {
+			t.Fatalf("package api must not import %s", dep)
+		}
+	}
+}

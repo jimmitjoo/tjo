@@ -782,6 +782,37 @@ func main() {
 
 ---
 
+## Allowlisted Sorting and Filtering (`ListSpec`)
+
+When exposing list endpoints driven by URL query parameters (`?sort=-created_at&status=paid&total_min=100`), use `database.ListSpec` instead of passing query parameters directly to `OrderBy` or `Where`:
+
+```go
+list := database.ListSpec{
+    Sort: []string{"created_at", "total", "id"},
+    Filters: map[string]database.Filter{
+        "status":     database.OneOf("pending", "paid", "cancelled"),
+        "tag":        database.In.Max(50),
+        "total":      database.RangeInt,   // ?total_min=100&total_max=5000
+        "created_at": database.RangeTime,  // ?created_at_min=2026-01-01&created_at_max=2026-01-31
+        "sku":        database.Prefix,     // LIKE with escaped %, _, !
+        "paid":       database.Bool,
+    },
+    Default:        "-created_at,id", // end with a unique column for stable pagination
+    DefaultPerPage: 20,
+    MaxPerPage:     100,
+    Ignore:         []string{"cursor", "utm_*", "_"},
+}
+
+qb, err := list.Apply(db.Table("orders"), r.URL.Query())
+```
+
+- **Fail closed:** unlisted query keys, unlisted or malformed `sort=` columns, wrong-typed range values, inverted ranges (`min > max`), and `per_page > MaxPerPage` return `*database.ListSpecError` (wrapping `database.ErrInvalidListParam`). `api.Handle` automatically turns `*database.ListSpecError` into a `400 Bad Request` (`INVALID_LIST_PARAM`) response.
+- **Safe composition:** `Apply` clones the builder and attaches filters as a single parenthesized required group, so `WithTenancy`, `auth.ScopeTo`, and caller `OrWhere` clauses never leak rows across tenants. Use `ApplyFilters` (filters only, no `ORDER BY`/`LIMIT`/`OFFSET`) before calling `Count(ctx)` on PostgreSQL.
+- **Database collations:** `Prefix` and `Contains` use `LIKE ... ESCAPE '!'`. Matching is case-sensitive on PostgreSQL (and for non-ASCII characters on SQLite) and case-insensitive under MySQL and MariaDB default `_ci` collations.
+- **Tracking and cursor parameters:** list exact names or `prefix*` patterns in `Ignore` (for example `utm_*`, `_`, `cursor`) so analytics or cache-busting query keys are accepted without weakening the allowlist.
+
+---
+
 ## Best Practices
 
 1. **Pass the Request's Context**: `r.Context()` in a handler, so a client that goes away stops its query
