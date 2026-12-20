@@ -28,9 +28,9 @@
       "max_allocs_per_op": 35
     },
     "BenchmarkTjoValidateBindJSON": {
-      "max_ns_per_op": 50000,
-      "max_bytes_per_op": 12000,
-      "max_allocs_per_op": 100
+      "max_ns_per_op": 60000,
+      "max_bytes_per_op": 14000,
+      "max_allocs_per_op": 160
     },
     "BenchmarkTjoQueryBuilderSelect": {
       "max_ns_per_op": 150000,

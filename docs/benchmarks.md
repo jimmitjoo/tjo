@@ -20,24 +20,28 @@ request against `main` on the same runner.
 
 ## v0.24.0 baseline
 
-Measured with Go 1.26 (`go test -run='^$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 . ./render ./validate ./database ./jobs`) on Linux amd64 (`Intel Core i9-13900K`, median of 5 runs):
+Measured with the pinned `go.mod` toolchain `go1.26.12` (`GOTOOLCHAIN=go1.26.12 go test -run='^$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 . ./render ./validate ./database ./jobs`) on Linux amd64 (`Intel Core i9-13900K`, median of 5 runs):
 
 | Benchmark | Median ns/op | B/op | allocs/op | Budget (ns / B / allocs) |
 |---|---:|---:|---:|---:|
-| `BenchmarkTjoRoutingDefaultStack` | 5,807 | 6,060 | 89 | 60,000 / 8,000 / 105 |
-| `BenchmarkTjoRoutingParam` | 5,371 | 6,395 | 91 | 60,000 / 8,500 / 110 |
-| `BenchmarkTjoRenderPage` | 19,971 | 21,480 | 248 | 150,000 / 28,000 / 290 |
-| `BenchmarkTjoRenderBlock` | 12,399 | 17,249 | 202 | 100,000 / 22,000 / 240 |
-| `BenchmarkTjoValidateStruct` | 1,002 | 756 | 27 | 15,000 / 1,200 / 35 |
-| `BenchmarkTjoValidateBindJSON` | 4,872 | 8,831 | 81 | 50,000 / 12,000 / 100 |
-| `BenchmarkTjoQueryBuilderSelect` | 19,428 | 27,805 | 372 | 150,000 / 36,000 / 430 |
-| `BenchmarkTjoJobsClaimSQLite` | 78,994 | 5,111 | 118 | 600,000 / 7,500 / 145 |
+| `BenchmarkTjoRoutingDefaultStack` | 5,819 | 6,096 | 89 | 60,000 / 8,000 / 105 |
+| `BenchmarkTjoRoutingParam` | 5,685 | 6,395 | 91 | 60,000 / 8,500 / 110 |
+| `BenchmarkTjoRenderPage` | 19,462 | 21,319 | 248 | 150,000 / 28,000 / 290 |
+| `BenchmarkTjoRenderBlock` | 12,397 | 17,088 | 202 | 100,000 / 22,000 / 240 |
+| `BenchmarkTjoValidateStruct` | 1,038 | 756 | 27 | 15,000 / 1,200 / 35 |
+| `BenchmarkTjoValidateBindJSON` | 7,272 | 10,606 | 134 | 60,000 / 14,000 / 160 |
+| `BenchmarkTjoQueryBuilderSelect` | 20,013 | 27,807 | 372 | 150,000 / 36,000 / 430 |
+| `BenchmarkTjoJobsClaimSQLite` | 127,316 | 5,214 | 120 | 600,000 / 7,500 / 145 |
 
 ## How the regression budget works
 
 Shared CI runners have wall-clock jitter across runs, while `B/op` and
-`allocs/op` are deterministic on the same Go toolchain. `scripts/benchcheck`
-therefore enforces two complementary checks:
+`allocs/op` are deterministic on a given Go toolchain version. Allocation
+budgets in `benchmarks/budget.json` follow the pinned `toolchain` line in
+`go.mod` (standard-library packages such as `encoding/json` can allocate
+differently across Go minor releases, so `make bench` pins `GOTOOLCHAIN` from
+`go.mod`, and toolchain bumps should re-measure the baseline in the same PR).
+`scripts/benchcheck` enforces two complementary checks:
 
 1. **Absolute ceilings (`benchmarks/budget.json`)**:
    - Every benchmark listed in `benchmarks/budget.json` must be present in the

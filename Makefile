@@ -50,7 +50,7 @@ lint-workflows:
 
 ## bench: runs the core benchmark suite and checks benchmarks/budget.json
 bench:
-	@go test -run='^$$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 \
+	@GOTOOLCHAIN=$(GOTOOLCHAIN_PINNED) go test -run='^$$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 \
 		. ./render ./validate ./database ./jobs | go run ./scripts/benchcheck -budget benchmarks/budget.json
 
 ## cover: open coverage in browser
