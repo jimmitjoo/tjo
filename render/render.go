@@ -168,10 +168,33 @@ func popJSONMap(s *scs.SessionManager, r *http.Request, key string) map[string]s
 // value (which is placed into TemplateData.Data alongside the automatic
 // request-derived fields).
 func (g *Render) Page(w http.ResponseWriter, r *http.Request, view string, data any) error {
-	return g.failed(view, g.page(w, r, view, data))
+	return g.failed(view, g.page(w, r, view, "", data))
 }
 
-func (g *Render) page(w http.ResponseWriter, r *http.Request, view string, data any) error {
+// Block renders one named template of a view, such as {{ define "rows" }}
+// in contacts.html, with the same data Page gives the whole view: an htmx
+// request swapped into part of the page gets that part, not the layout
+// around it (#176).
+//
+//	htmx.Vary(w) // the page and its block share this URL
+//	if htmx.IsRequest(r) {
+//	    return h.App.HTTP.Render.Block(w, r, "contacts", "rows", data)
+//	}
+//	return h.App.HTTP.Render.Page(w, r, "contacts", data)
+//
+// It adds HX-Request to Vary, keeping what is there, because the page and
+// its block share a URL and a cache must not hand out one for the other;
+// htmx.Vary before the branch says so for the page too. A view that does
+// not define block is an error, which OnError hears as for Page.
+func (g *Render) Block(w http.ResponseWriter, r *http.Request, view, block string, data any) error {
+	if block == "" {
+		return g.failed(view, fmt.Errorf("render: Block(%q) needs the name of a block", view))
+	}
+	return g.failed(view, g.page(w, r, view, block, data))
+}
+
+// page renders view, or only its template named block when block is set.
+func (g *Render) page(w http.ResponseWriter, r *http.Request, view, block string, data any) error {
 	views := g.Views
 	if views == nil {
 		views = os.DirFS(filepath.Join(g.RootPath, "views"))
@@ -184,6 +207,13 @@ func (g *Render) page(w http.ResponseWriter, r *http.Request, view string, data 
 	ct, err := g.loadTemplate(views, name)
 	if err != nil {
 		return err
+	}
+	execName := ct.execName
+	if block != "" {
+		if ct.tmpl.Lookup(block) == nil {
+			return fmt.Errorf("render: view %q defines no block %q", view, block)
+		}
+		execName = block
 	}
 
 	var td *TemplateData
@@ -232,15 +262,30 @@ func (g *Render) page(w http.ResponseWriter, r *http.Request, view string, data 
 	// halfway would otherwise have already committed HTTP 200 and partial HTML
 	// before the handler can respond with Error500.
 	var buf bytes.Buffer
-	if err := execTmpl.ExecuteTemplate(&buf, ct.execName, td); err != nil {
+	if err := execTmpl.ExecuteTemplate(&buf, execName, td); err != nil {
 		return err
 	}
 
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}
+	if block != "" {
+		addVary(w.Header(), "HX-Request")
+	}
 	_, err = buf.WriteTo(w)
 	return err
+}
+
+// addVary adds name to Vary unless it is there, keeping the other values.
+func addVary(h http.Header, name string) {
+	for _, v := range h.Values("Vary") {
+		for _, f := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(f), name) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", name)
 }
 
 func (g *Render) loadTemplate(views fs.FS, name string) (*cachedTemplate, error) {
