@@ -47,18 +47,20 @@ func TestChunkByIDWalksEveryChunkOnce(t *testing.T) {
 	})
 }
 
-// Quoted column names are rejected across all dialects (#376).
-func TestChunkByIDRejectsQuotedColumn(t *testing.T) {
-	db := chunkTable(t, 5)
-	for _, column := range []string{`"id"`, "`id`"} {
-		t.Run(column, func(t *testing.T) {
-			err := NewQueryBuilder(db).WithDialect(DialectQuestion).Table("tjo_qb_chunk").Select("id", "name").
-				ChunkByID(context.Background(), 10, column, func(rows *sql.Rows) bool { return true })
-			if err == nil {
-				t.Fatalf("ChunkByID(%q) returned nil error, want error", column)
-			}
-		})
-	}
+// A column quoted with the dialect's own quote is accepted, and rows.Columns
+// gives it unquoted; the opposite dialect's quote is rejected (#376).
+func TestChunkByIDTakesDialectQuotedColumn(t *testing.T) {
+	db := chunkTable(t, 25)
+	t.Run("backtick on DialectQuestion", func(t *testing.T) {
+		walkChunksByID(t, db, DialectQuestion, "`id`")
+	})
+	t.Run("double-quote rejected on DialectQuestion", func(t *testing.T) {
+		err := NewQueryBuilder(db).WithDialect(DialectQuestion).Table("tjo_qb_chunk").Select("id", "name").
+			ChunkByID(context.Background(), 10, `"id"`, func(rows *sql.Rows) bool { return true })
+		if err == nil {
+			t.Fatal(`ChunkByID("\"id\"") on DialectQuestion returned nil error, want error`)
+		}
+	})
 }
 
 func walkChunksByID(t *testing.T, db *sql.DB, dialect Dialect, column string) {

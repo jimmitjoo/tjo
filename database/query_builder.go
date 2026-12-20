@@ -29,6 +29,9 @@ var ErrNoConnection = errors.New("database: no connection")
 // and optional table.column qualification.
 var validIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
 
+// validBareIdentifier matches a single unquoted SQL identifier (no dot).
+var validBareIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
 // validOrderDirection matches valid ORDER BY directions
 var validOrderDirection = regexp.MustCompile(`^(ASC|DESC)$`)
 
@@ -39,12 +42,39 @@ var validAggregate = regexp.MustCompile(`(?i)^(COUNT|SUM|AVG|MIN|MAX|GROUP_CONCA
 var validAliasPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?\s+(?i)AS\s+[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 // isValidIdentifier reports whether s is a safe unquoted SQL identifier
-// (column or table.column). Quoted forms ("col" and `col`) are rejected:
-// without ANSI_QUOTES, MySQL and MariaDB read double quotes as string literals,
-// PostgreSQL rejects backticks as a syntax error, and a quoted form would also
-// let '?' slip through to DialectDollar.rebind (#376).
+// (column or table.column). Use isValidIdentifierFor when a dialect is known
+// and reserved words may be quoted with the dialect's own quote character.
 func isValidIdentifier(s string) bool {
 	return validIdentifier.MatchString(s)
+}
+
+// isValidIdentifierFor reports whether s is a valid SQL identifier for dialect d.
+// Plain unquoted identifiers (column or table.column) are valid on every dialect.
+// Quoted forms are accepted only with the dialect's own quote character around a
+// single bare identifier ("col" on DialectDollar, `col` on DialectQuestion):
+// without ANSI_QUOTES, MySQL and MariaDB read "col" as a string literal, SQLite
+// falls back to a string literal for an unknown "col", PostgreSQL rejects
+// backticks, and requiring a bare identifier inside quotes keeps '?' out of
+// DialectDollar.rebind (#376).
+func isValidIdentifierFor(d Dialect, s string) bool {
+	if validIdentifier.MatchString(s) {
+		return true
+	}
+	if len(s) < 3 {
+		return false
+	}
+	switch d {
+	case DialectDollar:
+		return s[0] == '"' && s[len(s)-1] == '"' && validBareIdentifier.MatchString(s[1:len(s)-1])
+	case DialectQuestion:
+		return s[0] == '`' && s[len(s)-1] == '`' && validBareIdentifier.MatchString(s[1:len(s)-1])
+	default:
+		return false
+	}
+}
+
+func (qb *QueryBuilder) validIdent(s string) bool {
+	return isValidIdentifierFor(qb.dialect, s)
 }
 
 // isValidOperator checks if a string is a valid SQL operator
@@ -239,10 +269,63 @@ func (qb *QueryBuilder) clone() *QueryBuilder {
 	return &c
 }
 
-// WithDialect sets the placeholder syntax for this builder and returns it.
+// WithDialect sets the placeholder syntax and identifier quoting rules for
+// this builder and returns it.
 func (qb *QueryBuilder) WithDialect(dialect Dialect) *QueryBuilder {
 	qb.dialect = dialect
+	if qb.err == nil {
+		qb.err = qb.checkDialectIdentifiers()
+	}
 	return qb
+}
+
+// checkDialectIdentifiers re-checks identifiers already recorded on qb when
+// WithDialect changes the dialect after clauses were added, so a backtick
+// accepted under the default DialectQuestion cannot reach DialectDollar.
+func (qb *QueryBuilder) checkDialectIdentifiers() error {
+	if qb.table != "" && !qb.validIdent(qb.table) {
+		return fmt.Errorf("invalid table name: %q", qb.table)
+	}
+	for _, col := range qb.selectCols {
+		if col == "*" || isValidSelectExpression(col) {
+			continue
+		}
+		if !qb.validIdent(col) {
+			return fmt.Errorf("invalid column name: %q", col)
+		}
+	}
+	for _, j := range qb.joins {
+		if !qb.validIdent(j.table) {
+			return fmt.Errorf("invalid table name in Join: %q", j.table)
+		}
+	}
+	for _, c := range qb.whereConds {
+		if c.raw == "" && !qb.validIdent(c.column) {
+			return fmt.Errorf("invalid column name in WHERE: %q", c.column)
+		}
+	}
+	for _, c := range qb.requiredConds {
+		if c.raw == "" && !qb.validIdent(c.column) {
+			return fmt.Errorf("invalid column name in Require: %q", c.column)
+		}
+	}
+	for _, col := range qb.groupBy {
+		if !qb.validIdent(col) {
+			return fmt.Errorf("invalid column name in GroupBy: %q", col)
+		}
+	}
+	for _, h := range qb.having {
+		if h.raw == "" && !qb.validIdent(h.column) && !isValidSelectExpression(h.column) {
+			return fmt.Errorf("invalid column/expression in Having: %q", h.column)
+		}
+	}
+	for _, o := range qb.orderBy {
+		fields := strings.Fields(o)
+		if len(fields) == 2 && validOrderDirection.MatchString(fields[1]) && !qb.validIdent(fields[0]) {
+			return fmt.Errorf("invalid column name in OrderBy: %q", fields[0])
+		}
+	}
+	return nil
 }
 
 // Transaction executes a function within a database transaction.
@@ -296,7 +379,7 @@ func (qb *QueryBuilder) Table(table string) *QueryBuilder {
 		// AllTenants is the statement's, and ends with it.
 		*qb = QueryBuilder{db: qb.db, rawDB: qb.rawDB, dialect: qb.dialect, tenancy: qb.tenancy}
 	}
-	if !isValidIdentifier(table) {
+	if !qb.validIdent(table) {
 		qb.err = fmt.Errorf("invalid table name: %q", table)
 		return qb
 	}
@@ -311,7 +394,7 @@ func (qb *QueryBuilder) Select(columns ...string) *QueryBuilder {
 		if col == "*" || isValidSelectExpression(col) {
 			continue
 		}
-		if !isValidIdentifier(col) {
+		if !qb.validIdent(col) {
 			qb.err = fmt.Errorf("invalid column name: %q", col)
 			return qb
 		}
@@ -333,7 +416,7 @@ func isValidSelectExpression(s string) bool {
 
 // Where adds a WHERE condition
 func (qb *QueryBuilder) Where(column, operator string, value interface{}) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in WHERE: %q", column)
 		return qb
 	}
@@ -352,7 +435,7 @@ func (qb *QueryBuilder) Where(column, operator string, value interface{}) *Query
 
 // OrWhere adds an OR WHERE condition
 func (qb *QueryBuilder) OrWhere(column, operator string, value interface{}) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in OrWhere: %q", column)
 		return qb
 	}
@@ -393,7 +476,7 @@ func (qb *QueryBuilder) OrWhere(column, operator string, value interface{}) *Que
 // right-hand side Where takes as SQL text, are refused here, as are IS NULL
 // and IS NOT NULL, which take none.
 func (qb *QueryBuilder) Require(column, operator string, value interface{}) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in Require: %q", column)
 		return qb
 	}
@@ -417,7 +500,7 @@ func (qb *QueryBuilder) Require(column, operator string, value interface{}) *Que
 
 // WhereIn adds a WHERE IN condition
 func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in WhereIn: %q", column)
 		return qb
 	}
@@ -472,7 +555,7 @@ func (qb *QueryBuilder) WhereContainsAny(columns []string, needle string) *Query
 	parts := make([]string, 0, len(columns))
 	params := make([]interface{}, 0, len(columns))
 	for _, column := range columns {
-		if !isValidIdentifier(column) {
+		if !qb.validIdent(column) {
 			qb.err = fmt.Errorf("invalid column name in WhereContainsAny: %q", column)
 			return qb
 		}
@@ -493,7 +576,7 @@ var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 
 // WhereBetween adds a BETWEEN condition
 func (qb *QueryBuilder) WhereBetween(column string, start, end interface{}) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in WhereBetween: %q", column)
 		return qb
 	}
@@ -509,7 +592,7 @@ func (qb *QueryBuilder) WhereBetween(column string, start, end interface{}) *Que
 
 // WhereNull adds a WHERE column IS NULL condition
 func (qb *QueryBuilder) WhereNull(column string) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in WhereNull: %q", column)
 		return qb
 	}
@@ -524,7 +607,7 @@ func (qb *QueryBuilder) WhereNull(column string) *QueryBuilder {
 
 // WhereNotNull adds a WHERE column IS NOT NULL condition
 func (qb *QueryBuilder) WhereNotNull(column string) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in WhereNotNull: %q", column)
 		return qb
 	}
@@ -548,7 +631,7 @@ func isValidJoinCondition(on string) bool {
 
 // Join adds an INNER JOIN
 func (qb *QueryBuilder) Join(table, on string) *QueryBuilder {
-	if !isValidIdentifier(table) {
+	if !qb.validIdent(table) {
 		qb.err = fmt.Errorf("invalid table name in Join: %q", table)
 		return qb
 	}
@@ -566,7 +649,7 @@ func (qb *QueryBuilder) Join(table, on string) *QueryBuilder {
 
 // LeftJoin adds a LEFT JOIN
 func (qb *QueryBuilder) LeftJoin(table, on string) *QueryBuilder {
-	if !isValidIdentifier(table) {
+	if !qb.validIdent(table) {
 		qb.err = fmt.Errorf("invalid table name in LeftJoin: %q", table)
 		return qb
 	}
@@ -584,7 +667,7 @@ func (qb *QueryBuilder) LeftJoin(table, on string) *QueryBuilder {
 
 // RightJoin adds a RIGHT JOIN
 func (qb *QueryBuilder) RightJoin(table, on string) *QueryBuilder {
-	if !isValidIdentifier(table) {
+	if !qb.validIdent(table) {
 		qb.err = fmt.Errorf("invalid table name in RightJoin: %q", table)
 		return qb
 	}
@@ -602,7 +685,7 @@ func (qb *QueryBuilder) RightJoin(table, on string) *QueryBuilder {
 
 // OrderBy adds an ORDER BY clause
 func (qb *QueryBuilder) OrderBy(column, direction string) *QueryBuilder {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in OrderBy: %q", column)
 		return qb
 	}
@@ -621,7 +704,7 @@ func (qb *QueryBuilder) OrderBy(column, direction string) *QueryBuilder {
 // GroupBy adds a GROUP BY clause
 func (qb *QueryBuilder) GroupBy(columns ...string) *QueryBuilder {
 	for _, col := range columns {
-		if !isValidIdentifier(col) {
+		if !qb.validIdent(col) {
 			qb.err = fmt.Errorf("invalid column name in GroupBy: %q", col)
 			return qb
 		}
@@ -633,7 +716,7 @@ func (qb *QueryBuilder) GroupBy(columns ...string) *QueryBuilder {
 // Having adds a HAVING condition
 func (qb *QueryBuilder) Having(column, operator string, value interface{}) *QueryBuilder {
 	// Having can use aggregate functions like COUNT(*), SUM(column), etc.
-	if !isValidIdentifier(column) && !isValidSelectExpression(column) {
+	if !qb.validIdent(column) && !isValidSelectExpression(column) {
 		qb.err = fmt.Errorf("invalid column/expression in Having: %q", column)
 		return qb
 	}
@@ -928,7 +1011,7 @@ func (qb *QueryBuilder) InsertGetID(ctx context.Context, data map[string]interfa
 // for a table without AUTO_INCREMENT. InsertReturning reads the key as
 // written where the database has RETURNING.
 func (qb *QueryBuilder) InsertGetKey(ctx context.Context, key string, data map[string]interface{}) (int64, error) {
-	if !isValidIdentifier(key) {
+	if !qb.validIdent(key) {
 		return 0, fmt.Errorf("invalid key column in InsertGetKey: %q", key)
 	}
 	query, values, err := qb.insertSQL(ctx, data)
@@ -956,7 +1039,7 @@ func (qb *QueryBuilder) InsertGetKey(ctx context.Context, key string, data map[s
 // 3.35 and later and MariaDB 10.5 and later have RETURNING; MySQL does not,
 // and the statement is an error there, with nothing written.
 func (qb *QueryBuilder) InsertReturning(ctx context.Context, column string, dest any, data map[string]interface{}) error {
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		return fmt.Errorf("invalid column in InsertReturning: %q", column)
 	}
 	query, values, err := qb.insertSQL(ctx, data)
@@ -992,7 +1075,7 @@ func (qb *QueryBuilder) insertSQL(ctx context.Context, data map[string]interface
 	var values []interface{}
 
 	for col, val := range data {
-		if !isValidIdentifier(col) {
+		if !qb.validIdent(col) {
 			return "", nil, fmt.Errorf("invalid column name in Insert: %q", col)
 		}
 		columns = append(columns, col)
@@ -1034,7 +1117,7 @@ func (qb *QueryBuilder) Update(ctx context.Context, data map[string]interface{})
 	var params []interface{}
 
 	for col, val := range data {
-		if !isValidIdentifier(col) {
+		if !qb.validIdent(col) {
 			return nil, fmt.Errorf("invalid column name in Update: %q", col)
 		}
 		setParts = append(setParts, fmt.Sprintf("%s = ?", col))
@@ -1236,7 +1319,7 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 	if size <= 0 {
 		return fmt.Errorf("chunk size must be positive")
 	}
-	if !isValidIdentifier(column) {
+	if !qb.validIdent(column) {
 		return fmt.Errorf("invalid column name: %q", column)
 	}
 
@@ -1298,10 +1381,13 @@ func lastValue(rows *sql.Rows, column string) (any, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	// rows.Columns gives the bare name: "id" for users.id.
+	// rows.Columns gives the bare name: "id" for users.id, "id", `id`.
 	bare := column
-	if i := strings.LastIndexByte(bare, '.'); i >= 0 {
+	if i := strings.LastIndexByte(bare, '.'); i >= 0 && !isQuoted(bare) {
 		bare = bare[i+1:]
+	}
+	if isQuoted(bare) {
+		bare = bare[1 : len(bare)-1]
 	}
 	at := -1
 	for i, name := range names {
@@ -1358,4 +1444,9 @@ func Published(qb *QueryBuilder) *QueryBuilder {
 // Draft is a predefined scope for draft/unpublished content.
 func Draft(qb *QueryBuilder) *QueryBuilder {
 	return qb.Where("published", "=", false)
+}
+
+// isQuoted reports whether s is one identifier in double quotes or backticks.
+func isQuoted(s string) bool {
+	return len(s) >= 2 && (s[0] == '"' && s[len(s)-1] == '"' || s[0] == '`' && s[len(s)-1] == '`')
 }

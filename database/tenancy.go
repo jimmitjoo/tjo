@@ -44,13 +44,13 @@ func normTable(name string) string {
 	return strings.ToLower(strings.NewReplacer("`", "", `"`, "").Replace(name))
 }
 
-func newTenancy(s TenantScope) (*tenancy, error) {
+func newTenancy(d Dialect, s TenantScope) (*tenancy, error) {
 	t := &tenancy{owned: map[string]string{}}
 	add := func(table, column string) error {
-		if !isValidIdentifier(table) {
+		if !isValidIdentifierFor(d, table) {
 			return fmt.Errorf("database: TenantScope: invalid table name %q", table)
 		}
-		if column == "" || !isValidIdentifier(column) || strings.Contains(column, ".") {
+		if column == "" || !isValidIdentifierFor(d, column) || strings.Contains(column, ".") {
 			return fmt.Errorf("database: TenantScope: invalid tenant column %q for table %q", column, table)
 		}
 		t.owned[normTable(table)] = column
@@ -102,7 +102,7 @@ type tenantOverride struct {
 // the application makes for each query, never on one shared between
 // requests: Table changes the builder it is called on.
 func (qb *QueryBuilder) WithTenancy(s TenantScope) *QueryBuilder {
-	t, err := newTenancy(s)
+	t, err := newTenancy(qb.dialect, s)
 	if err != nil {
 		qb.err = err
 		t = &tenancy{err: err}

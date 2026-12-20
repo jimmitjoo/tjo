@@ -14,10 +14,14 @@ import (
 // validateTableName checks if the table name is a valid SQL identifier
 // to prevent SQL injection attacks
 func validateTableName(tableName string) error {
+	return validateTableNameFor(DialectQuestion, tableName)
+}
+
+func validateTableNameFor(d Dialect, tableName string) error {
 	if tableName == "" {
 		return fmt.Errorf("table name is required")
 	}
-	if !isValidIdentifier(tableName) {
+	if !isValidIdentifierFor(d, tableName) {
 		return fmt.Errorf("invalid table name: %q - must contain only letters, numbers, and underscores", tableName)
 	}
 	return nil
@@ -147,15 +151,17 @@ func (bs *BaseSeeder) BulkInsert(db *sql.DB, data []map[string]interface{}) erro
 		return nil
 	}
 
+	dialect := bs.dialectFor(db)
+
 	// Validate table name to prevent SQL injection
-	if err := validateTableName(bs.TableName); err != nil {
+	if err := validateTableNameFor(dialect, bs.TableName); err != nil {
 		return err
 	}
 
 	// Get columns from first row and validate them
 	columns := make([]string, 0, len(data[0]))
 	for col := range data[0] {
-		if !isValidIdentifier(col) {
+		if !isValidIdentifierFor(dialect, col) {
 			return fmt.Errorf("invalid column name: %q", col)
 		}
 		columns = append(columns, col)
@@ -169,7 +175,7 @@ func (bs *BaseSeeder) BulkInsert(db *sql.DB, data []map[string]interface{}) erro
 	placeholders := strings.Repeat("?,", len(columns))
 	placeholders = placeholders[:len(placeholders)-1] // Remove trailing comma
 
-	query := bs.dialectFor(db).rebind(fmt.Sprintf(
+	query := dialect.rebind(fmt.Sprintf(
 		"INSERT INTO %s (%s) VALUES (%s)",
 		bs.TableName,
 		strings.Join(columns, ", "),
@@ -215,7 +221,7 @@ func (bs *BaseSeeder) BulkInsert(db *sql.DB, data []map[string]interface{}) erro
 // TruncateTable clears all data from a table
 func (bs *BaseSeeder) TruncateTable(db *sql.DB) error {
 	// Validate table name to prevent SQL injection
-	if err := validateTableName(bs.TableName); err != nil {
+	if err := validateTableNameFor(bs.dialectFor(db), bs.TableName); err != nil {
 		return err
 	}
 
@@ -233,7 +239,7 @@ func (bs *BaseSeeder) TruncateTable(db *sql.DB) error {
 // DropAndRecreateTable drops and recreates a table (requires table schema)
 func (bs *BaseSeeder) DropAndRecreateTable(db *sql.DB, createSQL string) error {
 	// Validate table name to prevent SQL injection
-	if err := validateTableName(bs.TableName); err != nil {
+	if err := validateTableNameFor(bs.dialectFor(db), bs.TableName); err != nil {
 		return err
 	}
 
