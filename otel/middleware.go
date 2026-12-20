@@ -86,13 +86,14 @@ func traceRequest(tracer trace.Tracer, next http.Handler, w http.ResponseWriter,
 	ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 
 	emitLegacy := semconvHTTPDupEnabled()
+	method, spanPrefix, origMethod := normalizeHTTPMethod(r.Method)
 
-	// Start with method only; rename to "<METHOD> <route>" once chi matches a
-	// route so raw path segments (tokens, IDs, 404 probes) never enter span
-	// names or blow up cardinality (#286).
-	ctx, span := tracer.Start(ctx, r.Method,
+	// Start with normalized method only; rename to "<METHOD> <route>" once chi
+	// matches a route so raw path segments and arbitrary client methods never
+	// enter span names or blow up cardinality (#286, #475).
+	ctx, span := tracer.Start(ctx, spanPrefix,
 		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(httpServerAttributes(r, emitLegacy)...),
+		trace.WithAttributes(httpServerAttributes(r, method, origMethod, emitLegacy)...),
 	)
 	defer span.End()
 
@@ -107,7 +108,7 @@ func traceRequest(tracer trace.Tracer, next http.Handler, w http.ResponseWriter,
 	duration := time.Since(start)
 
 	if pattern := routePattern(r); pattern != "" {
-		span.SetName(r.Method + " " + pattern)
+		span.SetName(spanPrefix + " " + pattern)
 		span.SetAttributes(semconv.HTTPRoute(pattern))
 	}
 
@@ -154,23 +155,40 @@ func semconvHTTPDupEnabled() bool {
 	return false
 }
 
+// normalizeHTTPMethod maps raw to one of the nine standard RFC 9110 methods
+// or "_OTHER" per OpenTelemetry HTTP semantic conventions, bounding span-name
+// and attribute cardinality against arbitrary client methods.
+func normalizeHTTPMethod(raw string) (method, spanPrefix, original string) {
+	switch raw {
+	case http.MethodGet, http.MethodHead, http.MethodPost,
+		http.MethodPut, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace, http.MethodPatch:
+		return raw, raw, ""
+	default:
+		return "_OTHER", "HTTP", raw
+	}
+}
+
 // httpServerAttributes returns standard HTTP server span attributes without
 // exporting the raw request path or query string (#273, #286, #475).
-func httpServerAttributes(r *http.Request, emitLegacy bool) []attribute.KeyValue {
+func httpServerAttributes(r *http.Request, method, origMethod string, emitLegacy bool) []attribute.KeyValue {
 	reqScheme := scheme(r)
 	host, port := splitServerHostPort(r.Host)
 
 	attrs := []attribute.KeyValue{
-		semconv.HTTPRequestMethodKey.String(r.Method),
+		semconv.HTTPRequestMethodKey.String(method),
 		semconv.URLScheme(reqScheme),
 		semconv.ServerAddress(host),
+	}
+	if origMethod != "" {
+		attrs = append(attrs, semconv.HTTPRequestMethodOriginal(origMethod))
 	}
 	if port > 0 {
 		attrs = append(attrs, semconv.ServerPort(port))
 	}
 	if emitLegacy {
 		attrs = append(attrs,
-			attribute.String("http.method", r.Method),
+			attribute.String("http.method", method),
 			attribute.String("http.scheme", reqScheme),
 			attribute.String("net.host.name", r.Host),
 		)

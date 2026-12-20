@@ -169,3 +169,73 @@ func TestProvider_ResourceUsesDeploymentEnvironmentName(t *testing.T) {
 		t.Errorf("deployment.environment.name = %v (ok=%v), want production", v.String(), ok)
 	}
 }
+
+// Fail-first regression (#559 review): standard HTTP methods stay as-is with
+// no http.request.method_original, while non-standard or attacker-crafted
+// methods normalize to _OTHER (and span prefix HTTP) with the raw value in
+// http.request.method_original to prevent unbounded cardinality.
+func TestMiddleware_NormalizesHTTPMethod(t *testing.T) {
+	cases := []struct {
+		raw        string
+		wantMethod string
+		wantSpan   string
+		wantOrig   string
+	}{
+		{http.MethodGet, "GET", "GET /items", ""},
+		{http.MethodHead, "HEAD", "HEAD /items", ""},
+		{http.MethodPost, "POST", "POST /items", ""},
+		{http.MethodPut, "PUT", "PUT /items", ""},
+		{http.MethodDelete, "DELETE", "DELETE /items", ""},
+		{http.MethodConnect, "CONNECT", "CONNECT", ""},
+		{http.MethodOptions, "OPTIONS", "OPTIONS /items", ""},
+		{http.MethodTrace, "TRACE", "TRACE /items", ""},
+		{http.MethodPatch, "PATCH", "PATCH /items", ""},
+		{"PROPFIND", "_OTHER", "HTTP", "PROPFIND"},
+		{"CUSTOM_SCAN_42", "_OTHER", "HTTP", "CUSTOM_SCAN_42"},
+		{"get", "_OTHER", "HTTP", "get"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			defer tp.Shutdown(context.Background())
+
+			p := &Provider{
+				config:         Config{ServiceName: "test-svc", EnableTracing: true},
+				tracerProvider: tp,
+				tracer:         tp.Tracer("test-svc"),
+			}
+
+			r := chi.NewRouter()
+			r.Use(p.Middleware())
+			r.HandleFunc("/items", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+
+			req := httptest.NewRequest(tc.raw, "http://api.example.test/items", nil)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+
+			spans := recorder.Ended()
+			if len(spans) != 1 {
+				t.Fatalf("ended spans = %d, want 1", len(spans))
+			}
+			if spans[0].Name() != tc.wantSpan {
+				t.Errorf("span name = %q, want %q", spans[0].Name(), tc.wantSpan)
+			}
+			attrs := attrMap(spans[0].Attributes())
+			if v, ok := attrs["http.request.method"]; !ok || v.AsString() != tc.wantMethod {
+				t.Errorf("http.request.method = %q (ok=%v), want %q", v.String(), ok, tc.wantMethod)
+			}
+			orig, hasOrig := attrs["http.request.method_original"]
+			if tc.wantOrig == "" {
+				if hasOrig {
+					t.Errorf("unexpected http.request.method_original = %q for standard method %q", orig.AsString(), tc.raw)
+				}
+			} else if !hasOrig || orig.AsString() != tc.wantOrig {
+				t.Errorf("http.request.method_original = %q (ok=%v), want %q", orig.String(), hasOrig, tc.wantOrig)
+			}
+		})
+	}
+}
