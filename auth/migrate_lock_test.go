@@ -42,7 +42,13 @@ func dropAuthTables(t *testing.T, db *sql.DB) {
 func TestStoresStartingTogetherOnANewDatabaseAllStart(t *testing.T) {
 	eachAuthDatabase(t, func(t *testing.T, d authDB) {
 		db := d.open(t, 0)
-		for round := 0; round < 30; round++ {
+		// The race is PostgreSQL's; elsewhere a few rounds show the stores
+		// still start together, without minutes of MySQL DDL.
+		rounds := 5
+		if d.Kind == testdb.KindPostgres {
+			rounds = 30
+		}
+		for round := 0; round < rounds; round++ {
 			dropAuthTables(t, db)
 
 			var wg sync.WaitGroup
