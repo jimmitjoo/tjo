@@ -137,6 +137,13 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 	// An application given its configuration as Env reads nothing from the
 	// process: not .env, which godotenv would load into the process
 	// environment, and not the environment itself.
+	// Modules a WithModules option set come first, ahead of those passed
+	// here, whichever New was called: tjotest, for one, applies options and
+	// then calls this method with its fake mail and SMS.
+	if len(g.modules) > 0 {
+		modules = append(append([]Module(nil), g.modules...), modules...)
+		g.modules = nil
+	}
 	var err error
 	if g.Env == nil {
 		err = godotenv.Load(filepath.Join(rootPath, ".env"))

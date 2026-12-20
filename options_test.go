@@ -149,3 +149,26 @@ func TestGetenvAndNowOnAnyApplication(t *testing.T) {
 		t.Errorf("Now = %v", got)
 	}
 }
+
+// The deprecated method also registers modules a WithModules option put on
+// the application before it, ahead of the ones it is passed, so a caller that
+// still calls the method, such as tjotest, does not lose them.
+func TestTheMethodNewRegistersModulesFromWithModules(t *testing.T) {
+	g := &Tjo{}
+	WithEnv(optionEnv(nil))(g)
+	first, second := &testModule{name: "first"}, &testModule{name: "second"}
+	WithModules(first)(g)
+	if err := g.New(t.TempDir(), second); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = g.Shutdown(context.Background()) })
+	if !first.initCalled || !second.initCalled {
+		t.Fatalf("initialized: first %v, second %v", first.initCalled, second.initCalled)
+	}
+	if got := g.Modules.Names(); len(got) != 2 || got[0] != "first" || got[1] != "second" {
+		t.Errorf("Modules.Names() = %v, want [first second]", got)
+	}
+	if len(g.modules) != 0 {
+		t.Errorf("g.modules = %v after New, want it drained", g.modules)
+	}
+}

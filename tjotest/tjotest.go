@@ -192,7 +192,9 @@ func New(t testing.TB, opts ...Option) *App {
 		return os.LookupEnv(key)
 	})(app.Tjo)
 	for _, opt := range opts {
-		opt(app.Tjo)
+		if opt != nil {
+			opt(app.Tjo)
+		}
 	}
 	// An Option configures app.Tjo in place, so what it set is read back from
 	// the fields until v0.25.0 gives Option a type of its own.

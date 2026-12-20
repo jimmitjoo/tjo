@@ -31,11 +31,9 @@ func New(rootPath string, opts ...Option) (*Tjo, error) {
 			opt(g)
 		}
 	}
-	modules := g.modules
-	g.modules = nil
-	// The deprecated method holds the initialization until v0.25.0 removes
-	// it; then its body moves here.
-	if err := g.New(rootPath, modules...); err != nil {
+	// The deprecated method holds the initialization, the modules WithModules
+	// set included, until v0.25.0 removes it; then its body moves here.
+	if err := g.New(rootPath); err != nil {
 		return nil, err
 	}
 	return g, nil

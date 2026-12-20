@@ -1,6 +1,7 @@
 package tjotest_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -261,5 +262,31 @@ func TestWithEnvLayersOneSettingOverTheRest(t *testing.T) {
 	}
 	if err := app.Data.DB.Pool.Ping(); err != nil {
 		t.Errorf("the temporary database: %v", err)
+	}
+}
+
+// lifecycleModule records what the application did with it.
+type lifecycleModule struct{ initialized, shutDown bool }
+
+func (m *lifecycleModule) Name() string                   { return "lifecycle" }
+func (m *lifecycleModule) Initialize(*tjo.Tjo) error      { m.initialized = true; return nil }
+func (m *lifecycleModule) Shutdown(context.Context) error { m.shutDown = true; return nil }
+
+// A module given as tjo.WithModules, which Option's doc names, is registered
+// next to tjotest's fake mail and SMS, initialized, and shut down with the
+// test. A nil Option is skipped, as tjo.New skips one.
+func TestAModuleGivenAsAnOptionIsInitializedAndShutDown(t *testing.T) {
+	mod := &lifecycleModule{}
+	t.Run("app", func(t *testing.T) {
+		app := tjotest.New(t, nil, tjotest.Option(tjo.WithModules(mod)))
+		if !mod.initialized {
+			t.Errorf("the module was not initialized; registered: %v", app.Modules.Names())
+		}
+		if app.GetModule("lifecycle") == nil {
+			t.Errorf("GetModule(lifecycle) = nil; registered: %v", app.Modules.Names())
+		}
+	})
+	if !mod.shutDown {
+		t.Error("the module was not shut down when the test ended")
 	}
 }
