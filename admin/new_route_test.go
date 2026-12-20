@@ -84,3 +84,62 @@ func TestTheOldCreateURLRedirectsUnlessARecordIsKeyedNew(t *testing.T) {
 		}
 	})
 }
+
+// /r/{resource}/new tells someone who may not create or view nothing they
+// could not learn otherwise: a panel without an authorizer, and DenyAll,
+// answer 404 whether a record is keyed "new" or not; a record keyed "new"
+// that the person may not view is not told apart from a missing one, and
+// they are sent to the create form if they may create (#305).
+func TestTheOldCreateURLIsAuthorizedBeforeItAnswers(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		db.Exec(`DROP TABLE IF EXISTS slugs`)
+		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS slugs`) })
+		mustExec(t, db, `CREATE TABLE slugs (code VARCHAR(20) PRIMARY KEY, name VARCHAR(50))`)
+
+		build := func(a Authorizer) http.Handler {
+			p := New(Config{DB: db, Driver: driver, Authorizer: a})
+			p.Register(Resource{Model: Article{}, Table: "articles"}, Resource{Model: Author{}, Table: "authors"},
+				Resource{Model: Slug{}, Table: "slugs", PrimaryKey: "code"})
+			return p.Handler("/admin")
+		}
+		createOnly := AuthorizerFunc(func(_ Context, q Query) error {
+			if q.Action == ActionCreate {
+				return nil
+			}
+			return ErrForbidden
+		})
+		forbidden := AuthorizerFunc(func(Context, Query) error { return ErrForbidden })
+		noAuthorizer := func() http.Handler {
+			p := New(Config{DB: db, Driver: driver})
+			p.Register(Resource{Model: Article{}, Table: "articles"}, Resource{Model: Slug{}, Table: "slugs", PrimaryKey: "code"})
+			return p.Handler("/admin")
+		}()
+
+		check := func(when string) {
+			for _, c := range []struct {
+				name     string
+				h        http.Handler
+				path     string
+				code     int
+				location string
+			}{
+				{"no authorizer", noAuthorizer, "/r/articles/new", http.StatusNotFound, ""},
+				{"no authorizer", noAuthorizer, "/r/slugs/new", http.StatusNotFound, ""},
+				{"DenyAll", build(DenyAll), "/r/articles/new", http.StatusNotFound, ""},
+				{"DenyAll", build(DenyAll), "/r/slugs/new", http.StatusNotFound, ""},
+				{"forbidden", build(forbidden), "/r/slugs/new", http.StatusForbidden, ""},
+				{"create only", build(createOnly), "/r/slugs/new?x=1", http.StatusSeeOther, "/admin/new/slugs?x=1"},
+				{"create only", build(createOnly), "/r/articles/new", http.StatusSeeOther, "/admin/new/articles"},
+			} {
+				out := get(t, c.h, c.path)
+				if out.Code != c.code || out.Header().Get("Location") != c.location {
+					t.Errorf("%s, %s: %s = %d %q, want %d %q", when, c.name, c.path, out.Code, out.Header().Get("Location"), c.code, c.location)
+				}
+			}
+		}
+		check("no record keyed new")
+		mustExec(t, db, `INSERT INTO slugs (code, name) VALUES ('new', 'Hidden')`)
+		check("a record keyed new")
+	})
+}

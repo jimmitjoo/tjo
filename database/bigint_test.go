@@ -123,6 +123,9 @@ func TestABigIntPastAnIntColumnMatchesNoRowAndKeepsTheIndex(t *testing.T) {
 			}
 			plan.WriteString(line + "\n")
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
 		if !strings.Contains(plan.String(), "tjo_qb_bigint_n") || strings.Contains(plan.String(), "Seq Scan") {
 			t.Errorf("%s does not use the index on n:\n%s", sql, plan.String())
 		}

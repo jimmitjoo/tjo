@@ -179,30 +179,40 @@ func (p *Panel) handleForm(w http.ResponseWriter, r *http.Request) {
 
 	id := r.PathValue("id")
 	creating := id == ""
-	if id == "new" && !p.keyedNew(ctx, resource) {
-		to := p.url("new", resource.slug())
-		if r.URL.RawQuery != "" {
-			to += "?" + r.URL.RawQuery
-		}
-		http.Redirect(w, r, to, http.StatusSeeOther)
-		return
-	}
 
 	var (
 		record map[string]any
 		err    error
 	)
 
-	if creating {
-		if resource.ReadOnly {
-			p.deny(w, nil)
+	switch {
+	case creating:
+		if !p.mayCreate(w, ctx, resource) {
 			return
 		}
-		if err := p.allow(ctx, Query{Action: ActionCreate, Resource: resource.slug()}); err != nil {
-			p.deny(w, err)
+	case id == "new":
+		// Where the create form used to be. A record keyed "new" that the
+		// person may view is shown; otherwise this is the create form's
+		// URL, answered as /new/{resource} is, so that it tells no one who
+		// may not create anything, not even whether such a record exists
+		// (#305).
+		var failed bool
+		record, id, failed = p.keyedNew(w, ctx, resource)
+		if failed {
 			return
 		}
-	} else {
+		if record == nil {
+			if !p.mayCreate(w, ctx, resource) {
+				return
+			}
+			to := p.url("new", resource.slug())
+			if r.URL.RawQuery != "" {
+				to += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, to, http.StatusSeeOther)
+			return
+		}
+	default:
 		var found bool
 		record, id, found = p.load(w, ctx, resource, id)
 		if !found {

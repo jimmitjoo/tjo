@@ -310,20 +310,46 @@ func (p *Panel) load(w http.ResponseWriter, ctx context.Context, r *Resource, id
 	return record, key, true
 }
 
-// keyedNew reports whether r may have a record keyed "new", which
-// /r/{resource}/new then shows rather than redirecting to the create form.
-// A resource keyed by a whole number cannot, and is not asked: PostgreSQL
-// refuses "new" as an integer. A lookup that fails otherwise is true, so
-// that the record's page reports the failure.
-func (p *Panel) keyedNew(ctx context.Context, r *Resource) bool {
+// keyedNew is the record keyed "new" in r, and its key, when the person
+// may view it. A resource keyed by a whole number is not asked: PostgreSQL
+// refuses "new" as an integer, and MySQL and MariaDB compare it as 0. A
+// lookup that fails otherwise is answered with a 500, and failed is true.
+func (p *Panel) keyedNew(w http.ResponseWriter, ctx Context, r *Resource) (record map[string]any, key string, failed bool) {
 	if f, ok := r.Field(r.key()); ok && r.comparedKind(f) == KindNumber {
-		return false
+		return nil, "", false
 	}
 	record, err := p.find(ctx, r, "new")
-	if err != nil {
-		return !unreadableKey(err)
+	switch {
+	case err != nil && unreadableKey(err):
+		return nil, "", false
+	case err != nil:
+		p.serverError(w, ctx, r, err)
+		return nil, "", true
+	case record == nil:
+		return nil, "", false
 	}
-	return record != nil
+	if p.allow(ctx, Query{Action: ActionView, Resource: r.slug(), Record: record}) != nil {
+		return nil, "", false
+	}
+	key = "new"
+	if v, present := record[r.key()]; present && v != nil {
+		key = display(v)
+	}
+	return record, key, false
+}
+
+// mayCreate answers a create form the person may not open, and reports
+// whether they may.
+func (p *Panel) mayCreate(w http.ResponseWriter, ctx Context, r *Resource) bool {
+	if r.ReadOnly {
+		p.deny(w, nil)
+		return false
+	}
+	if err := p.allow(ctx, Query{Action: ActionCreate, Resource: r.slug()}); err != nil {
+		p.deny(w, err)
+		return false
+	}
+	return true
 }
 
 // unreadableKey reports whether err is the database refusing the key
