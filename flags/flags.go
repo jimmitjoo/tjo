@@ -167,7 +167,7 @@ func (s *Set) Migrate(ctx context.Context) error {
 	}
 	ddl := `CREATE TABLE tjo_flags (
 		name ` + key + ` NOT NULL PRIMARY KEY,
-		disabled INTEGER NOT NULL DEFAULT 0,
+		disabled BOOLEAN NOT NULL DEFAULT FALSE,
 		percent INTEGER NOT NULL DEFAULT 0,
 		bucket_by VARCHAR(16) NOT NULL DEFAULT 'user',
 		users TEXT NOT NULL,
@@ -227,11 +227,7 @@ func (s *Set) SetRule(ctx context.Context, name string, r Rule) error {
 	if err != nil {
 		return err
 	}
-	disabled := 0
-	if r.Disabled {
-		disabled = 1
-	}
-	args := []any{name, disabled, r.Percent, string(r.BucketBy), users, tenants, s.now().UnixMilli()}
+	args := []any{name, r.Disabled, r.Percent, string(r.BucketBy), users, tenants, s.now().UnixMilli()}
 	query := `INSERT INTO tjo_flags (name, disabled, percent, bucket_by, users, tenants, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (name) DO UPDATE SET disabled = excluded.disabled, percent = excluded.percent,
@@ -306,12 +302,13 @@ func (s *Set) rules(ctx context.Context, name string) (map[string]Rule, error) {
 	for rows.Next() {
 		var (
 			n, by, users, tenants string
-			disabled, percent     int
+			disabled              bool
+			percent               int
 		)
 		if err := rows.Scan(&n, &disabled, &percent, &by, &users, &tenants); err != nil {
 			return nil, err
 		}
-		out[n] = Rule{Disabled: disabled != 0, Percent: percent, BucketBy: BucketBy(by), Users: splitIDs(users), Tenants: splitIDs(tenants)}
+		out[n] = Rule{Disabled: disabled, Percent: percent, BucketBy: BucketBy(by), Users: splitIDs(users), Tenants: splitIDs(tenants)}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

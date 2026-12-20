@@ -118,7 +118,7 @@ It is pinned by a test, so stored rollouts keep their users when you upgrade.
 | Column | Meaning |
 |---|---|
 | `name` | The flag (binary collation on MySQL and MariaDB, so names compare as on the other databases) |
-| `disabled` | 1 turns the flag off for everyone |
+| `disabled` | A boolean: true turns the flag off for everyone |
 | `percent` | 0 to 100, checked by a `CHECK` constraint |
 | `bucket_by` | `user` or `tenant` |
 | `users`, `tenants` | One ID per line |

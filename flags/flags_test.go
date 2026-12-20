@@ -275,7 +275,7 @@ func TestWhatIsRefused(t *testing.T) {
 func TestARuleEditedOutsideSetRuleIsReadDefensively(t *testing.T) {
 	eachSet(t, func(t *testing.T, db *sql.DB, dialect jobs.Dialect, s *flags.Set) {
 		ctx := context.Background()
-		write := func(disabled, percent int, by, users, tenants string) {
+		write := func(disabled bool, percent int, by, users, tenants string) {
 			t.Helper()
 			if _, err := db.Exec(`DELETE FROM tjo_flags`); err != nil {
 				t.Fatal(err)
@@ -289,7 +289,7 @@ func TestARuleEditedOutsideSetRuleIsReadDefensively(t *testing.T) {
 			}
 		}
 
-		write(0, 0, "user", "\r\n a \r\n\r\nb\r\n", "\n\n")
+		write(false, 0, "user", "\r\n a \r\n\r\nb\r\n", "\n\n")
 		if r, _, err := s.Rule(ctx, "new-checkout"); err != nil || fmt.Sprint(r.Users) != "[a b]" || len(r.Tenants) != 0 {
 			t.Errorf("Rule = %+v, %v; want users [a b] and no tenants", r, err)
 		}
@@ -301,7 +301,7 @@ func TestARuleEditedOutsideSetRuleIsReadDefensively(t *testing.T) {
 
 		// The CHECK keeps percent in range on these databases, so the
 		// unknown BucketBy is the case SQL can still store.
-		write(0, 50, "planet", "", "")
+		write(false, 50, "planet", "", "")
 		for i := range 200 {
 			who := flags.Subject{User: fmt.Sprint("user-", i), Tenant: fmt.Sprint("tenant-", i)}
 			if s.Enabled(ctx, "new-checkout", who) {
@@ -315,4 +315,27 @@ func TestNewNeedsADatabase(t *testing.T) {
 	if _, err := flags.New(nil, jobs.DialectSQLite, checkout); err == nil {
 		t.Error("New accepted a nil database")
 	}
+}
+
+// disabled is a boolean column, so a rule written with a Go bool (as the
+// admin panel writes a checkbox) is stored and read on every database.
+func TestAKillSwitchWrittenAsABooleanIsRead(t *testing.T) {
+	eachSet(t, func(t *testing.T, db *sql.DB, dialect jobs.Dialect, s *flags.Set) {
+		ctx := context.Background()
+		if err := s.SetRule(ctx, "new-checkout", flags.Rule{Percent: 100}); err != nil {
+			t.Fatal(err)
+		}
+		q := `UPDATE tjo_flags SET disabled = ? WHERE name = ?`
+		if dialect == jobs.DialectPostgres {
+			q = `UPDATE tjo_flags SET disabled = $1 WHERE name = $2`
+		}
+		for _, off := range []bool{true, false} {
+			if _, err := db.Exec(q, off, "new-checkout"); err != nil {
+				t.Fatalf("writing disabled = %v: %v", off, err)
+			}
+			if got := s.Enabled(ctx, "new-checkout", flags.Subject{User: "u"}); got == off {
+				t.Errorf("disabled = %v: Enabled = %v", off, got)
+			}
+		}
+	})
 }
