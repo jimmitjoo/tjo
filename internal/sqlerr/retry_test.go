@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-var deadlock = errors.New("Error 1213 (40001): Deadlock found when trying to get lock; try restarting transaction")
-var denied = errors.New("ERROR: permission denied for schema public (SQLSTATE 42501)")
+var errDeadlock = errors.New("Error 1213 (40001): Deadlock found when trying to get lock; try restarting transaction")
+var errDenied = errors.New("ERROR: permission denied for schema public (SQLSTATE 42501)")
 
 // A statement that loses to another session's DDL is tried again, and the
 // first success ends it.
@@ -20,7 +20,7 @@ func TestRetryRepeatsATransientError(t *testing.T) {
 		err := Retry(context.Background(), func() error {
 			calls++
 			if calls < 3 {
-				return deadlock
+				return errDeadlock
 			}
 			return nil
 		})
@@ -40,9 +40,9 @@ func TestRetryIsBounded(t *testing.T) {
 		err := Retry(context.Background(), func() error {
 			calls++
 			last = time.Now()
-			return deadlock
+			return errDeadlock
 		})
-		if !errors.Is(err, deadlock) || calls != retryAttempts {
+		if !errors.Is(err, errDeadlock) || calls != retryAttempts {
 			t.Fatalf("got %v after %d calls, want the deadlock after %d", err, calls, retryAttempts)
 		}
 		if time.Since(last) != 0 {
@@ -58,8 +58,8 @@ func TestRetryIsBounded(t *testing.T) {
 func TestRetryDoesNotRepeatOtherErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
-		err := Retry(context.Background(), func() error { calls++; return denied })
-		if !errors.Is(err, denied) || calls != 1 {
+		err := Retry(context.Background(), func() error { calls++; return errDenied })
+		if !errors.Is(err, errDenied) || calls != 1 {
 			t.Fatalf("got %v after %d calls, want the error after 1", err, calls)
 		}
 	})
@@ -73,7 +73,7 @@ func TestRetryStopsWhenTheContextEnds(t *testing.T) {
 		err := Retry(ctx, func() error {
 			calls++
 			cancel()
-			return deadlock
+			return errDeadlock
 		})
 		if !errors.Is(err, context.Canceled) || calls != 1 {
 			t.Fatalf("cancelled before waiting: got %v after %d calls, want context.Canceled after 1", err, calls)
@@ -85,7 +85,7 @@ func TestRetryStopsWhenTheContextEnds(t *testing.T) {
 			time.Sleep(10 * time.Millisecond) // inside the bubble: no real wait
 			cancel()
 		}()
-		err = Retry(ctx, func() error { calls++; return deadlock })
+		err = Retry(ctx, func() error { calls++; return errDeadlock })
 		if !errors.Is(err, context.Canceled) || calls != 1 {
 			t.Fatalf("cancelled while waiting: got %v after %d calls, want context.Canceled after 1", err, calls)
 		}
@@ -114,7 +114,7 @@ func (e *execer) ExecContext(context.Context, string, ...any) (sql.Result, error
 func TestEnsureRetriesALostCreate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		created := false
-		q := &execer{results: []error{deadlock, nil}, created: &created}
+		q := &execer{results: []error{errDeadlock, nil}, created: &created}
 		err := Ensure(context.Background(), q, "t", "CREATE TABLE t (id INT)", func() (bool, error) { return created, nil })
 		if err != nil || !created || q.calls != 2 {
 			t.Fatalf("got %v, created %v after %d creates; want the table after 2", err, created, q.calls)
@@ -127,7 +127,7 @@ func TestEnsureRetriesALostCreate(t *testing.T) {
 func TestEnsureLooksAgainBeforeRetrying(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		created := false
-		q := &execer{results: []error{deadlock}, created: &created}
+		q := &execer{results: []error{errDeadlock}, created: &created}
 		looks := 0
 		err := Ensure(context.Background(), q, "t", "CREATE INDEX t ON x (y)", func() (bool, error) {
 			looks++
@@ -148,7 +148,7 @@ func TestEnsureRetriesALostLook(t *testing.T) {
 		err := Ensure(context.Background(), q, "t", "CREATE TABLE t (id INT)", func() (bool, error) {
 			looks++
 			if looks == 1 {
-				return false, deadlock
+				return false, errDeadlock
 			}
 			return created, nil
 		})
@@ -163,9 +163,9 @@ func TestEnsureRetriesALostLook(t *testing.T) {
 func TestEnsureDoesNotRetryARefusedCreate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		created := false
-		q := &execer{results: []error{denied}, created: &created}
+		q := &execer{results: []error{errDenied}, created: &created}
 		err := Ensure(context.Background(), q, "t", "CREATE TABLE t (id INT)", func() (bool, error) { return false, nil })
-		if !errors.Is(err, denied) || q.calls != 1 {
+		if !errors.Is(err, errDenied) || q.calls != 1 {
 			t.Fatalf("got %v after %d creates, want the refusal after 1", err, q.calls)
 		}
 		var look *LookError
@@ -204,7 +204,7 @@ func TestEnsureCallsTheCreateHook(t *testing.T) {
 		CreateHook = func(name string) error {
 			calls++
 			if calls == 1 {
-				return deadlock
+				return errDeadlock
 			}
 			return nil
 		}
