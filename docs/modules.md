@@ -344,7 +344,7 @@ OTEL_INSECURE=true  # Set false for production
 OTEL_SAMPLER=always  # always, never, ratio, parent
 OTEL_SAMPLE_RATIO=0.1  # When using ratio sampler
 
-# Metrics (optional; OTEL_METRICS_ENABLED is accepted too)
+# Metrics over OTLP, with or without OTEL_ENABLED (optional; OTEL_METRICS_ENABLED is accepted too)
 OTEL_ENABLE_METRICS=true
 ```
 

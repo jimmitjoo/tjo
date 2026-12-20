@@ -387,7 +387,7 @@ Tracing is done by the otel module: pass `otel.NewModule()` to `app.New`.
 | `OTEL_INSECURE` | Disable TLS for exporter | `false` | No |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` | No |
 | `OTEL_SAMPLE_RATIO` | Sample ratio (0.0-1.0) | `1.0` | No |
-| `OTEL_ENABLE_METRICS` | Enable OTel metrics (`OTEL_METRICS_ENABLED` is accepted too) | `false` | No |
+| `OTEL_ENABLE_METRICS` | Export metrics over OTLP, with or without tracing (`OTEL_METRICS_ENABLED` is accepted too) | `false` | No |
 
 ### Development Example (Jaeger)
 

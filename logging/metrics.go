@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -141,6 +142,29 @@ func (h *Histogram) Value() interface{} {
 		"sum":     atomic.LoadInt64(&h.sum),
 		"buckets": buckets,
 	}
+}
+
+// Snapshot returns the histogram's bucket bounds in ascending order, the
+// cumulative count of each (the observations at or below its bound), the
+// number of observations, and their sum in seconds. Unlike Value, whose keys
+// are rounded to three decimals, it keeps bounds that differ by less.
+//
+// The counts are read one at a time while Observe may run, so they can
+// disagree a little; an exporter makes them consistent (otel does).
+func (h *Histogram) Snapshot() (bounds []float64, cumulative []int64, count int64, sum float64) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	bounds = make([]float64, 0, len(h.buckets))
+	for bound := range h.buckets {
+		bounds = append(bounds, bound)
+	}
+	sort.Float64s(bounds)
+	cumulative = make([]int64, len(bounds))
+	for i, bound := range bounds {
+		cumulative[i] = h.buckets[bound].Get()
+	}
+	return bounds, cumulative, atomic.LoadInt64(&h.count), float64(atomic.LoadInt64(&h.sum)) / 1000
 }
 
 // Observe records an observation

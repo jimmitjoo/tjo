@@ -18,7 +18,9 @@ package otel
 
 import (
 	"errors"
+	"github.com/jimmitjoo/tjo/logging"
 	"strings"
+	"time"
 )
 
 // ExporterType defines the telemetry exporter to use.
@@ -76,12 +78,29 @@ type Config struct {
 	// Value between 0.0 and 1.0. Defaults to 1.0.
 	SampleRatio float64
 
-	// EnableMetrics enables OpenTelemetry metrics collection.
-	// Metrics are exported alongside traces.
+	// EnableMetrics exports metrics over OTLP, to the same Endpoint, with the
+	// same Headers and resource as traces (#325): the metrics in
+	// MetricRegistry, and any instrument made through the OTel metrics API.
+	// It does not turn tracing off; DisableTracing does.
 	EnableMetrics bool
 
-	// EnableTracing enables distributed tracing. Defaults to true.
+	// EnableTracing enables distributed tracing. Tracing is on unless
+	// DisableTracing is set, so this needs setting only for clarity.
 	EnableTracing bool
+
+	// DisableTracing turns tracing off, for a provider that exports metrics
+	// only. It requires EnableMetrics, and contradicts EnableTracing.
+	DisableTracing bool
+
+	// MetricRegistry is the registry EnableMetrics exports: counters,
+	// gauges and histograms, by their registry names. The module sets it to
+	// app.Logging.Metrics when it is nil. Nil exports only the instruments
+	// made through the OTel metrics API.
+	MetricRegistry *logging.MetricRegistry
+
+	// MetricInterval is how often metrics are exported. Zero leaves it to
+	// the SDK: OTEL_METRIC_EXPORT_INTERVAL, or 60 seconds.
+	MetricInterval time.Duration
 
 	// Headers are additional headers to send with exports (e.g., authentication).
 	Headers map[string]string
@@ -141,9 +160,22 @@ func (c *Config) Validate() error {
 		return errors.New("otel: SampleRatio must be between 0.0 and 1.0")
 	}
 
-	// Default EnableTracing to true
-	if !c.EnableMetrics && !c.EnableTracing {
+	// Tracing is on unless DisableTracing says otherwise. Before #325, any
+	// EnableMetrics turned it off, and with metrics exported by nothing the
+	// provider exported nothing at all.
+	if c.DisableTracing {
+		if c.EnableTracing {
+			return errors.New("otel: EnableTracing and DisableTracing are both set")
+		}
+		if !c.EnableMetrics {
+			return errors.New("otel: DisableTracing without EnableMetrics leaves nothing to export")
+		}
+	} else {
 		c.EnableTracing = true
+	}
+
+	if c.MetricInterval < 0 {
+		return errors.New("otel: MetricInterval must not be negative")
 	}
 
 	return nil

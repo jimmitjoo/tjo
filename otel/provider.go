@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -21,6 +23,7 @@ import (
 type Provider struct {
 	config         Config
 	tracerProvider *sdktrace.TracerProvider
+	meterProvider  *sdkmetric.MeterProvider
 	tracer         trace.Tracer
 	propagator     propagation.TextMapPropagator
 	shutdownOnce   sync.Once
@@ -38,27 +41,44 @@ func New(cfg Config) (*Provider, error) {
 		config: cfg,
 	}
 
+	// Both providers are built before either is registered globally, so a
+	// metrics failure leaves no tracer provider behind, registered or
+	// running.
+	ctx := context.Background()
+	res, err := p.createResource(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.EnableTracing {
-		if err := p.initTracing(); err != nil {
+		if err := p.initTracing(ctx, res); err != nil {
 			return nil, fmt.Errorf("otel: failed to initialize tracing: %w", err)
 		}
 	}
+	if cfg.EnableMetrics {
+		mp, err := p.newMeterProvider(ctx, res)
+		if err != nil {
+			if p.tracerProvider != nil {
+				_ = p.tracerProvider.Shutdown(ctx)
+			}
+			return nil, fmt.Errorf("otel: failed to initialize metrics: %w", err)
+		}
+		p.meterProvider = mp
+	}
 
+	if p.tracerProvider != nil {
+		otel.SetTracerProvider(p.tracerProvider)
+		p.setupPropagation()
+	}
+	if p.meterProvider != nil {
+		otel.SetMeterProvider(p.meterProvider)
+	}
 	return p, nil
 }
 
-// initTracing initializes the tracer provider.
-func (p *Provider) initTracing() error {
-	ctx := context.Background()
-
+// initTracing builds the tracer provider. New registers it.
+func (p *Provider) initTracing(ctx context.Context, res *resource.Resource) error {
 	// Create exporter
 	exporter, err := p.createExporter(ctx)
-	if err != nil {
-		return err
-	}
-
-	// Create resource with service information
-	res, err := p.createResource(ctx)
 	if err != nil {
 		return err
 	}
@@ -77,12 +97,6 @@ func (p *Provider) initTracing() error {
 	}
 
 	p.tracerProvider = sdktrace.NewTracerProvider(opts...)
-
-	// Register as global provider
-	otel.SetTracerProvider(p.tracerProvider)
-
-	// Set up propagation
-	p.setupPropagation()
 
 	// Create tracer for this service
 	p.tracer = p.tracerProvider.Tracer(
@@ -203,6 +217,21 @@ func (p *Provider) Propagator() propagation.TextMapPropagator {
 	return p.propagator
 }
 
+// MeterProvider returns the meter provider, or nil without EnableMetrics.
+func (p *Provider) MeterProvider() *sdkmetric.MeterProvider {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.meterProvider
+}
+
+// MetricsEnabled reports whether metrics are exported and the provider is
+// not shut down.
+func (p *Provider) MetricsEnabled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.meterProvider != nil && !p.shutdown
+}
+
 // Config returns the provider configuration.
 func (p *Provider) Config() Config {
 	return p.config
@@ -215,32 +244,45 @@ func (p *Provider) IsEnabled() bool {
 	return p.config.EnableTracing && !p.shutdown && p.tracer != nil
 }
 
-// Shutdown gracefully shuts down the provider, flushing any pending spans.
-// It should be called when the application exits.
+// Shutdown flushes and stops the tracer and meter providers, within at most
+// 5 seconds. The meter provider exports once more as it stops, so what was
+// counted since the last interval is not lost. Calls after the first return
+// nil.
 func (p *Provider) Shutdown(ctx context.Context) error {
 	var err error
 	p.shutdownOnce.Do(func() {
 		p.mu.Lock()
 		p.shutdown = true
+		tp, mp := p.tracerProvider, p.meterProvider
 		p.mu.Unlock()
 
-		if p.tracerProvider != nil {
-			// Give pending spans time to export
-			shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			err = p.tracerProvider.Shutdown(shutdownCtx)
+		shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var errs []error
+		if tp != nil {
+			errs = append(errs, tp.Shutdown(shutdownCtx))
 		}
+		if mp != nil {
+			errs = append(errs, mp.Shutdown(shutdownCtx))
+		}
+		err = errors.Join(errs...)
 	})
 	return err
 }
 
-// ForceFlush immediately exports all pending spans.
+// ForceFlush exports all pending spans and metrics now. The lock is not held
+// while it does, so a slow collector does not block Tracer and the rest.
 func (p *Provider) ForceFlush(ctx context.Context) error {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
+	tp, mp := p.tracerProvider, p.meterProvider
+	p.mu.RUnlock()
 
-	if p.tracerProvider == nil {
-		return nil
+	var errs []error
+	if tp != nil {
+		errs = append(errs, tp.ForceFlush(ctx))
 	}
-	return p.tracerProvider.ForceFlush(ctx)
+	if mp != nil {
+		errs = append(errs, mp.ForceFlush(ctx))
+	}
+	return errors.Join(errs...)
 }
