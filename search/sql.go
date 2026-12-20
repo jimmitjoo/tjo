@@ -13,6 +13,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -129,6 +130,7 @@ type ddlObject struct {
 // concurrent startups succeed without errors.
 func (d *SQLDriver) Migrate(ctx context.Context) error {
 	var objects []ddlObject
+	var collation string
 	switch d.dialect {
 	case jobs.DialectPostgres:
 		objects = []ddlObject{
@@ -167,12 +169,19 @@ func (d *SQLDriver) Migrate(ctx context.Context) error {
 			},
 		}
 	case jobs.DialectMySQL:
+		// Exact keys, as on the other databases: case, accents and trailing
+		// spaces (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, d.db); err != nil {
+			return fmt.Errorf("search: migrate: %w", err)
+		}
+		short, long := sqlkeys.Type(collation, 64), sqlkeys.Type(collation, 191)
 		objects = []ddlObject{
 			{
 				name: searchDocsTable,
 				ddl: `CREATE TABLE ` + searchDocsTable + ` (
-					index_name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					doc_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					index_name ` + short + ` NOT NULL,
+					doc_id     ` + long + ` NOT NULL,
 					title      TEXT NOT NULL,
 					body       LONGTEXT NOT NULL,
 					attributes LONGTEXT NOT NULL,
@@ -184,10 +193,10 @@ func (d *SQLDriver) Migrate(ctx context.Context) error {
 			{
 				name: searchFacetsTable,
 				ddl: `CREATE TABLE ` + searchFacetsTable + ` (
-					index_name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					doc_id     VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					name       VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-					value      VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+					index_name ` + short + ` NOT NULL,
+					doc_id     ` + long + ` NOT NULL,
+					name       ` + short + ` NOT NULL,
+					value      ` + long + ` NOT NULL,
 					PRIMARY KEY (index_name, doc_id, name)
 				)`,
 			},
@@ -252,6 +261,16 @@ func (d *SQLDriver) Migrate(ctx context.Context) error {
 			}
 		}
 		return nil
+	}
+	if d.dialect == jobs.DialectMySQL {
+		if err := create(d.db); err != nil {
+			return err
+		}
+		// Tables made before #444 are said how to convert, never converted.
+		col := func(name string, size int) sqlkeys.Column { return sqlkeys.Column{Name: name, Size: size} }
+		return sqlkeys.Advise(ctx, d.db, "search", collation,
+			sqlkeys.Table{Name: searchDocsTable, Columns: []sqlkeys.Column{col("index_name", 64), col("doc_id", 191)}},
+			sqlkeys.Table{Name: searchFacetsTable, Columns: []sqlkeys.Column{col("index_name", 64), col("doc_id", 191), col("name", 64), col("value", 191)}})
 	}
 	if d.dialect != jobs.DialectPostgres {
 		return create(d.db)
