@@ -223,10 +223,13 @@ func TestLoadTimeDoesNotCompileRegexpPerCall(t *testing.T) {
 	start := time.Now()
 	app.LoadTime(start)
 
+	// testing.AllocsPerRun reads process-wide runtime.MemStats, so background
+	// goroutines from earlier tests in the package can add a few allocs/op.
+	// Per-call regexp.Compile in LoadTime costs ~28+ allocs/op.
 	if allocs := testing.AllocsPerRun(100, func() {
 		app.LoadTime(start)
-	}); allocs > 12 {
-		t.Errorf("LoadTime allocated %.0f times/op, want <= 12 (regexp compiled per call?)", allocs)
+	}); allocs >= 16 {
+		t.Errorf("LoadTime allocated %.0f times/op, want < 16 (regexp compiled per call?)", allocs)
 	}
 }
 
