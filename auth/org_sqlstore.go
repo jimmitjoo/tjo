@@ -11,6 +11,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/clock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 )
 
 // SQLOrganizationStore is an OrganizationStore over database/sql supporting
@@ -63,7 +64,7 @@ func (s *SQLOrganizationStore) rebind(q string) string {
 // DDL, a rows-only production role boots cleanly once the objects exist, and
 // concurrent starts tolerate racing DDL.
 func (s *SQLOrganizationStore) Migrate(ctx context.Context) error {
-	var memDDL, invDDL string
+	var memDDL, invDDL, collation string
 	switch s.dialect {
 	case DialectPostgres:
 		memDDL = `CREATE TABLE IF NOT EXISTS ` + s.membershipsTable + ` (
@@ -84,19 +85,25 @@ func (s *SQLOrganizationStore) Migrate(ctx context.Context) error {
 			created_at      TIMESTAMPTZ NOT NULL
 		)`
 	case DialectMySQL:
+		// Exact, so ids compare as on the other databases (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, s.db); err != nil {
+			return fmt.Errorf("auth: migrate organizations: %w", err)
+		}
+		key := func(size int) string { return sqlkeys.Type(collation, size) }
 		memDDL = `CREATE TABLE IF NOT EXISTS ` + s.membershipsTable + ` (
-			organization_id VARCHAR(191) COLLATE utf8mb4_bin NOT NULL,
-			account_id      VARCHAR(191) COLLATE utf8mb4_bin NOT NULL,
-			role            VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+			organization_id ` + key(191) + ` NOT NULL,
+			account_id      ` + key(191) + ` NOT NULL,
+			role            ` + key(64) + ` NOT NULL,
 			joined_at       DATETIME(6) NOT NULL,
 			PRIMARY KEY (organization_id, account_id)
 		)`
 		invDDL = `CREATE TABLE IF NOT EXISTS ` + s.invitationsTable + ` (
 			hash            VARBINARY(64) PRIMARY KEY,
-			organization_id VARCHAR(191) COLLATE utf8mb4_bin NOT NULL,
-			email           VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
-			role            VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
-			invited_by      VARCHAR(191) COLLATE utf8mb4_bin NOT NULL,
+			organization_id ` + key(191) + ` NOT NULL,
+			email           ` + key(255) + ` NOT NULL,
+			role            ` + key(64) + ` NOT NULL,
+			invited_by      ` + key(191) + ` NOT NULL,
 			expiry          DATETIME(6) NOT NULL,
 			used_at         DATETIME(6) NULL,
 			created_at      DATETIME(6) NOT NULL
@@ -130,6 +137,16 @@ func (s *SQLOrganizationStore) Migrate(ctx context.Context) error {
 		schemaObject{name: invIdx, indexOn: s.invitationsTable, ddl: `CREATE INDEX ` + invIdx + ` ON ` + s.invitationsTable + ` (organization_id)`},
 	); err != nil {
 		return fmt.Errorf("auth: migrate organizations: %w", err)
+	}
+	if s.dialect == DialectMySQL {
+		// Tables made before #444 are said how to convert, never converted.
+		return sqlkeys.Advise(ctx, s.db, "auth", collation,
+			sqlkeys.Table{Name: s.membershipsTable, Columns: []sqlkeys.Column{
+				{Name: "organization_id", Size: 191}, {Name: "account_id", Size: 191}, {Name: "role", Size: 64},
+			}},
+			sqlkeys.Table{Name: s.invitationsTable, Columns: []sqlkeys.Column{
+				{Name: "organization_id", Size: 191}, {Name: "email", Size: 255}, {Name: "role", Size: 64}, {Name: "invited_by", Size: 191},
+			}})
 	}
 	return nil
 }
