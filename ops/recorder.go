@@ -99,12 +99,12 @@ func (r *Recorder) OnEnd(s sdktrace.ReadOnlySpan) {
 		switch attr.Key {
 		case "http.route", "http.target":
 			if summary.Route == "" {
-				summary.Route = attr.Value.Emit()
+				summary.Route = attr.Value.String()
 			}
 		case "http.method", "http.request.method":
-			summary.Route = attr.Value.Emit() + " " + summary.Route
+			summary.Route = attr.Value.String() + " " + summary.Route
 		case "db.statement", "db.query.text":
-			summary.Statement = truncate(attr.Value.Emit(), 240)
+			summary.Statement = truncate(attr.Value.String(), 240)
 		case "http.status_code", "http.response.status_code":
 			if attr.Value.Type() == attribute.INT64 && attr.Value.AsInt64() >= 500 {
 				summary.Failed = true

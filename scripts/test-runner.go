@@ -32,26 +32,26 @@ func main() {
 	fmt.Println()
 	blue.Println("🚀 Running Tjo Test Suite")
 	fmt.Println(strings.Repeat("─", 60))
-	
+
 	startTime := time.Now()
-	
+
 	// Run tests with verbose output and coverage
 	args := []string{"test", "./...", "-v", "-cover"}
-	
+
 	// Add any additional arguments passed to the script
 	if len(os.Args) > 1 {
 		args = append(args, os.Args[1:]...)
 	}
-	
+
 	cmd := exec.Command("go", args...)
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
-	
+
 	if err := cmd.Start(); err != nil {
 		red.Printf("❌ Failed to start tests: %v\n", err)
 		os.Exit(1)
 	}
-	
+
 	// Track test results
 	var results []TestResult
 	currentPackage := ""
@@ -59,13 +59,13 @@ func main() {
 	passCount := 0
 	failCount := 0
 	skipCount := 0
-	
+
 	// Process stdout
 	scanner := bufio.NewScanner(stdout)
 	go func() {
 		for scanner.Scan() {
 			line := scanner.Text()
-			
+
 			// Running a test
 			if strings.HasPrefix(line, "=== RUN") {
 				testName := strings.TrimSpace(strings.TrimPrefix(line, "=== RUN"))
@@ -123,11 +123,11 @@ func main() {
 					pkg := parts[1]
 					duration := ""
 					coverage := ""
-					
+
 					if len(parts) >= 3 {
 						duration = parts[2]
 					}
-					
+
 					// Look for coverage info
 					if strings.Contains(line, "coverage:") {
 						idx := strings.Index(line, "coverage:")
@@ -135,9 +135,9 @@ func main() {
 							coverage = strings.TrimSpace(line[idx+9:])
 						}
 					}
-					
+
 					currentPackage = pkg
-					
+
 					fmt.Println()
 					if status == "ok" {
 						green.Printf("📦 %s\n", pkg)
@@ -157,7 +157,7 @@ func main() {
 						}
 						fmt.Println()
 					}
-					
+
 					results = append(results, TestResult{
 						Package:  pkg,
 						Status:   status,
@@ -174,7 +174,7 @@ func main() {
 			}
 		}
 	}()
-	
+
 	// Process stderr
 	errScanner := bufio.NewScanner(stderr)
 	go func() {
@@ -187,25 +187,25 @@ func main() {
 			}
 		}
 	}()
-	
+
 	// Wait for command to finish
 	if err := cmd.Wait(); err != nil {
 		// Tests failed
 	}
-	
+
 	// Print summary
 	fmt.Println()
 	fmt.Println(strings.Repeat("═", 60))
 	blue.Println("📊 Test Summary")
 	fmt.Println(strings.Repeat("─", 60))
-	
+
 	totalPackages := len(results)
 	passedPackages := 0
 	failedPackages := 0
 	noTestPackages := 0
 	totalCoverage := 0.0
 	coverageCount := 0
-	
+
 	for _, result := range results {
 		switch result.Status {
 		case "ok":
@@ -225,7 +225,7 @@ func main() {
 			noTestPackages++
 		}
 	}
-	
+
 	// Package summary
 	fmt.Printf("📦 Packages: ")
 	green.Printf("%d passed", passedPackages)
@@ -238,7 +238,7 @@ func main() {
 		yellow.Printf("%d no tests", noTestPackages)
 	}
 	fmt.Printf(" (total: %d)\n", totalPackages)
-	
+
 	// Test summary
 	fmt.Printf("🧪 Tests: ")
 	if passCount > 0 {
@@ -257,7 +257,7 @@ func main() {
 		yellow.Printf("%d skipped", skipCount)
 	}
 	fmt.Printf(" (total: %d)\n", testCount)
-	
+
 	// Coverage summary
 	if coverageCount > 0 {
 		avgCoverage := totalCoverage / float64(coverageCount)
@@ -270,13 +270,13 @@ func main() {
 			red.Printf("%.1f%%\n", avgCoverage)
 		}
 	}
-	
+
 	// Time
 	elapsed := time.Since(startTime)
 	fmt.Printf("⏱️  Time: %s\n", elapsed.Round(time.Millisecond))
-	
+
 	fmt.Println(strings.Repeat("═", 60))
-	
+
 	// Final status
 	if failCount > 0 || failedPackages > 0 {
 		red.Println("❌ Tests Failed!")

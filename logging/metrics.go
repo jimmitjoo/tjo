@@ -46,13 +46,13 @@ func NewCounter(name string, labels map[string]string) *Counter {
 	}
 }
 
-func (c *Counter) Type() MetricType                { return CounterType }
-func (c *Counter) Name() string                    { return c.name }
-func (c *Counter) Value() interface{}              { return atomic.LoadInt64(&c.value) }
-func (c *Counter) Labels() map[string]string       { return c.labels }
-func (c *Counter) Inc()                            { atomic.AddInt64(&c.value, 1) }
-func (c *Counter) Add(delta int64)                 { atomic.AddInt64(&c.value, delta) }
-func (c *Counter) Get() int64                      { return atomic.LoadInt64(&c.value) }
+func (c *Counter) Type() MetricType          { return CounterType }
+func (c *Counter) Name() string              { return c.name }
+func (c *Counter) Value() interface{}        { return atomic.LoadInt64(&c.value) }
+func (c *Counter) Labels() map[string]string { return c.labels }
+func (c *Counter) Inc()                      { atomic.AddInt64(&c.value, 1) }
+func (c *Counter) Add(delta int64)           { atomic.AddInt64(&c.value, delta) }
+func (c *Counter) Get() int64                { return atomic.LoadInt64(&c.value) }
 
 // Gauge represents a gauge metric
 type Gauge struct {

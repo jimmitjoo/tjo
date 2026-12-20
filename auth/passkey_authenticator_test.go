@@ -125,10 +125,12 @@ func (a *virtualAuthenticator) authenticatorData(t *testing.T, attested bool) []
 func (a *virtualAuthenticator) coseKey(t *testing.T) []byte {
 	t.Helper()
 
-	x := make([]byte, 32)
-	y := make([]byte, 32)
-	a.key.PublicKey.X.FillBytes(x)
-	a.key.PublicKey.Y.FillBytes(y)
+	// 0x04, then X and Y, 32 bytes each.
+	point, err := a.key.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y := point[1:33], point[33:65]
 
 	key, err := cbor.Marshal(map[int]any{
 		1:  2,  // kty: EC2

@@ -166,8 +166,7 @@ type env struct {
 	log *strings.Builder
 }
 
-func (e *env) tjo(args ...string) error   { return e.run(e.dir, e.cli, args...) }
-func (e *env) goCmd(args ...string) error { return e.run(e.dir, "go", args...) }
+func (e *env) tjo(args ...string) error { return e.run(e.dir, e.cli, args...) }
 
 func (e *env) tjoIn(sub string, args ...string) error {
 	return e.run(filepath.Join(e.dir, sub), e.cli, args...)

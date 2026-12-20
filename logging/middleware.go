@@ -76,13 +76,13 @@ func StructuredLoggingMiddleware(logger *Logger) func(next http.Handler) http.Ha
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Get request ID from chi middleware
 			requestID := middleware.GetReqID(r.Context())
-			
+
 			// Create logger with request context
 			contextLogger := logger.WithRequestID(requestID)
-			
+
 			// Add logger to request context
 			ctx := ToContext(r.Context(), contextLogger)
-			
+
 			// Continue with updated context
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

@@ -89,12 +89,6 @@ func (i *testIssuer) issue(code string, claims map[string]any) {
 	i.codes[code] = claims
 }
 
-// bindPKCE records the challenge a code was issued against.
-func (i *testIssuer) bindPKCE(code, verifier string) {
-	sum := sha256.Sum256([]byte(verifier))
-	i.verifiers[code] = base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
 func (i *testIssuer) token(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

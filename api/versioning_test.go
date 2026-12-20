@@ -39,32 +39,32 @@ func TestVersionRouter(t *testing.T) {
 		wantDeprecated bool
 	}{
 		{
-			name:         "v1 from path",
-			path:         "/v1/test",
-			wantVersion:  "v1",
-			wantResponse: "v1 response",
+			name:           "v1 from path",
+			path:           "/v1/test",
+			wantVersion:    "v1",
+			wantResponse:   "v1 response",
 			wantDeprecated: true,
 		},
 		{
-			name:         "v2 from path",
-			path:         "/v2/test",
-			wantVersion:  "v2",
-			wantResponse: "v2 response",
+			name:           "v2 from path",
+			path:           "/v2/test",
+			wantVersion:    "v2",
+			wantResponse:   "v2 response",
 			wantDeprecated: false,
 		},
 		{
-			name:         "v2 from header",
-			path:         "/test",
-			header:       "v2",
-			wantVersion:  "v2",
-			wantResponse: "v2 response",
+			name:           "v2 from header",
+			path:           "/test",
+			header:         "v2",
+			wantVersion:    "v2",
+			wantResponse:   "v2 response",
 			wantDeprecated: false,
 		},
 		{
-			name:         "default version",
-			path:         "/test",
-			wantVersion:  "v1",
-			wantResponse: "v1 response",
+			name:           "default version",
+			path:           "/test",
+			wantVersion:    "v1",
+			wantResponse:   "v1 response",
 			wantDeprecated: true,
 		},
 	}
@@ -101,12 +101,12 @@ func TestVersionRouter(t *testing.T) {
 
 func TestGetVersion(t *testing.T) {
 	tests := []struct {
-		name          string
-		config        *VersionConfig
-		path          string
-		header        string
-		query         string
-		wantVersion   string
+		name        string
+		config      *VersionConfig
+		path        string
+		header      string
+		query       string
+		wantVersion string
 	}{
 		{
 			name: "path priority",
@@ -161,7 +161,7 @@ func TestGetVersion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			vr := NewVersionRouter(tt.config)
-			
+
 			path := tt.path
 			if path == "" {
 				path = "/"
@@ -182,9 +182,9 @@ func TestGetVersion(t *testing.T) {
 
 func TestDeprecateVersion(t *testing.T) {
 	vr := NewVersionRouter(DefaultVersionConfig())
-	
+
 	vr.DeprecateVersion("v1", "2024-12-31")
-	
+
 	if sunset, ok := vr.config.Deprecated["v1"]; !ok || sunset != "2024-12-31" {
 		t.Errorf("DeprecateVersion() failed to set deprecation")
 	}
@@ -192,8 +192,8 @@ func TestDeprecateVersion(t *testing.T) {
 
 func TestExtractVersionFromPath(t *testing.T) {
 	tests := []struct {
-		path    string
-		want    string
+		path string
+		want string
 	}{
 		{"/v1/users", "v1"},
 		{"/api/v2/products", "v2"},
@@ -263,11 +263,11 @@ func TestNormalizeVersion(t *testing.T) {
 
 func TestVersionNegotiator(t *testing.T) {
 	vn := NewVersionNegotiator("v1")
-	
+
 	vn.AddVersion("v1", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("v1 handler"))
 	})
-	
+
 	vn.AddVersion("v2", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("v2 handler"))
 	})
@@ -390,7 +390,7 @@ func TestMount(t *testing.T) {
 	}
 
 	vr := NewVersionRouter(config)
-	
+
 	// Register versions
 	vr.RegisterVersion("v1")
 	vr.RegisterVersion("v2")
@@ -399,19 +399,19 @@ func TestMount(t *testing.T) {
 	testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("mounted"))
 	})
-	
+
 	vr.Mount("/api", testHandler)
 
 	// Test that handler is mounted on both versions
 	tests := []string{"/v1/api", "/v2/api"}
-	
+
 	for _, path := range tests {
 		t.Run(path, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest("GET", path, nil)
-			
+
 			vr.ServeHTTP(w, r)
-			
+
 			if body := w.Body.String(); body != "mounted" {
 				t.Errorf("Mount() path %v = %v, want 'mounted'", path, body)
 			}

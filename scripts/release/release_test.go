@@ -236,17 +236,30 @@ func TestReleaseCommitsOnlyTheVersionReferences(t *testing.T) {
 // TestActionlintIsPinnedOnce: make lint-workflows and CI ran different
 // actionlint releases, so a workflow could pass locally and fail in CI.
 func TestActionlintIsPinnedOnce(t *testing.T) {
+	pinnedOnce(t, `actionlint(?:/cmd/actionlint@v|:)([0-9]+\.[0-9]+\.[0-9]+)`, "Makefile", ".github/workflows/ci.yml")
+}
+
+// TestStaticcheckIsPinnedOnce: make lint and ci.yml's lint job run one
+// staticcheck, or code that passes locally fails in CI (#333).
+func TestStaticcheckIsPinnedOnce(t *testing.T) {
+	pinnedOnce(t, `staticcheck@v([0-9]+\.[0-9]+\.[0-9]+)`, "Makefile", ".github/workflows/ci.yml")
+}
+
+// pinnedOnce checks that every file names the tool's version, and that they
+// all name the same one.
+func pinnedOnce(t *testing.T, pattern string, files ...string) {
+	t.Helper()
 	root := repoRoot(t)
 	versions := map[string]string{}
-	re := regexp.MustCompile(`actionlint(?:/cmd/actionlint@v|:)([0-9]+\.[0-9]+\.[0-9]+)`)
-	for _, rel := range []string{"Makefile", ".github/workflows/ci.yml"} {
+	re := regexp.MustCompile(pattern)
+	for _, rel := range files {
 		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatal(err)
 		}
 		m := re.FindAllStringSubmatch(string(b), -1)
 		if len(m) == 0 {
-			t.Fatalf("%s names no actionlint version", rel)
+			t.Fatalf("%s names no version for %s", rel, pattern)
 		}
 		for _, v := range m {
 			versions[rel+" "+v[1]] = v[1]
@@ -257,6 +270,6 @@ func TestActionlintIsPinnedOnce(t *testing.T) {
 		seen[v] = true
 	}
 	if len(seen) != 1 {
-		t.Errorf("actionlint versions differ: %v", versions)
+		t.Errorf("versions differ: %v", versions)
 	}
 }

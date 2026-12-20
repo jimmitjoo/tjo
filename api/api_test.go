@@ -44,7 +44,7 @@ func TestNew(t *testing.T) {
 
 func TestAPIUse(t *testing.T) {
 	api := New(nil)
-	
+
 	// Add custom middleware
 	called := false
 	customMiddleware := func(next http.Handler) http.Handler {
@@ -53,19 +53,19 @@ func TestAPIUse(t *testing.T) {
 			next.ServeHTTP(w, r)
 		})
 	}
-	
+
 	api.Use(customMiddleware)
-	
+
 	// Test that middleware is applied
 	api.Router.Get("/test", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	
+
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/test", nil)
-	
+
 	api.ServeHTTP(w, r)
-	
+
 	if !called {
 		t.Error("Use() middleware was not called")
 	}
@@ -73,7 +73,7 @@ func TestAPIUse(t *testing.T) {
 
 func TestAPIGroup(t *testing.T) {
 	api := New(nil)
-	
+
 	// Create a group with middleware
 	groupCalled := false
 	groupMiddleware := func(next http.Handler) http.Handler {
@@ -82,24 +82,24 @@ func TestAPIGroup(t *testing.T) {
 			next.ServeHTTP(w, r)
 		})
 	}
-	
+
 	group := api.Group("/api", groupMiddleware)
-	
+
 	// Add route to group
 	group.Get("/users", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("users"))
 	})
-	
+
 	// Test group route
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/api/users", nil)
-	
+
 	api.ServeHTTP(w, r)
-	
+
 	if !groupCalled {
 		t.Error("Group middleware was not called")
 	}
-	
+
 	if body := w.Body.String(); body != "users" {
 		t.Errorf("Group route response = %v, want users", body)
 	}
@@ -107,25 +107,25 @@ func TestAPIGroup(t *testing.T) {
 
 func TestAPIMount(t *testing.T) {
 	api := New(nil)
-	
+
 	// Create a sub-router
 	subRouter := chi.NewRouter()
 	subRouter.Get("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("mounted"))
 	})
-	
+
 	api.Mount("/sub", subRouter)
-	
+
 	// Test mounted route
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/sub/", nil)
-	
+
 	api.ServeHTTP(w, r)
-	
+
 	if w.Code != http.StatusOK {
 		t.Errorf("Mount() status = %v, want %v", w.Code, http.StatusOK)
 	}
-	
+
 	if body := w.Body.String(); body != "mounted" {
 		t.Errorf("Mount() response = %v, want mounted", body)
 	}
@@ -177,27 +177,27 @@ func TestRouterMethods(t *testing.T) {
 			},
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.method, func(t *testing.T) {
 			// Create fresh API for each test
 			api := New(nil)
 			router := api.Group("/api")
-			
+
 			tt.setup(router)
-			
+
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(tt.method, "/api/test", nil)
 			if tt.method == "POST" || tt.method == "PUT" || tt.method == "PATCH" {
 				r.Header.Set("Content-Type", "application/json")
 			}
-			
+
 			api.ServeHTTP(w, r)
-			
+
 			if w.Code != http.StatusOK {
 				t.Errorf("%s status = %v, want %v", tt.method, w.Code, http.StatusOK)
 			}
-			
+
 			if body := w.Body.String(); body != tt.method {
 				t.Errorf("%s response = %v, want %v", tt.method, body, tt.method)
 			}
@@ -233,10 +233,10 @@ func (c *testResourceController) Delete(w http.ResponseWriter, r *http.Request) 
 func TestRouterResource(t *testing.T) {
 	api := New(nil)
 	router := api.Group("/api")
-	
+
 	controller := &testResourceController{}
 	router.Resource("/users", controller)
-	
+
 	tests := []struct {
 		method string
 		path   string
@@ -248,7 +248,7 @@ func TestRouterResource(t *testing.T) {
 		{"PUT", "/api/users/123", "update:123"},
 		{"DELETE", "/api/users/123", "delete:123"},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
 			w := httptest.NewRecorder()
@@ -256,13 +256,13 @@ func TestRouterResource(t *testing.T) {
 			if tt.method == "POST" || tt.method == "PUT" {
 				r.Header.Set("Content-Type", "application/json")
 			}
-			
+
 			api.ServeHTTP(w, r)
-			
+
 			if w.Code != http.StatusOK {
 				t.Errorf("Resource %s %s status = %v, want %v", tt.method, tt.path, w.Code, http.StatusOK)
 			}
-			
+
 			if body := w.Body.String(); body != tt.want {
 				t.Errorf("Resource %s %s response = %v, want %v", tt.method, tt.path, body, tt.want)
 			}
@@ -272,16 +272,16 @@ func TestRouterResource(t *testing.T) {
 
 func TestHealth(t *testing.T) {
 	handler := Health()
-	
+
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/health", nil)
-	
+
 	handler(w, r)
-	
+
 	if w.Code != http.StatusOK {
 		t.Errorf("Health() status = %v, want %v", w.Code, http.StatusOK)
 	}
-	
+
 	body := w.Body.String()
 	if !strings.Contains(body, `"status":"healthy"`) {
 		t.Error("Health() should return healthy status")
@@ -293,16 +293,16 @@ func TestHealth(t *testing.T) {
 
 func TestNotFoundHandler(t *testing.T) {
 	handler := NotFoundHandler()
-	
+
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/not-found", nil)
-	
+
 	handler(w, r)
-	
+
 	if w.Code != http.StatusNotFound {
 		t.Errorf("NotFoundHandler() status = %v, want %v", w.Code, http.StatusNotFound)
 	}
-	
+
 	body := w.Body.String()
 	if !strings.Contains(body, "NOT_FOUND") {
 		t.Error("NotFoundHandler() should return NOT_FOUND error code")
@@ -311,16 +311,16 @@ func TestNotFoundHandler(t *testing.T) {
 
 func TestMethodNotAllowedHandler(t *testing.T) {
 	handler := MethodNotAllowedHandler()
-	
+
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("POST", "/", nil)
-	
+
 	handler(w, r)
-	
+
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("MethodNotAllowedHandler() status = %v, want %v", w.Code, http.StatusMethodNotAllowed)
 	}
-	
+
 	body := w.Body.String()
 	if !strings.Contains(body, "METHOD_NOT_ALLOWED") {
 		t.Error("MethodNotAllowedHandler() should return METHOD_NOT_ALLOWED error code")
@@ -330,7 +330,7 @@ func TestMethodNotAllowedHandler(t *testing.T) {
 func TestSetupRoutes(t *testing.T) {
 	api := New(&APIConfig{Version: "v2"})
 	api.SetupRoutes()
-	
+
 	tests := []struct {
 		path       string
 		wantStatus int
@@ -357,29 +357,29 @@ func TestSetupRoutes(t *testing.T) {
 			contains:   "NOT_FOUND",
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest("GET", tt.path, nil)
-			
+
 			api.ServeHTTP(w, r)
-			
+
 			if w.Code != tt.wantStatus {
 				t.Errorf("SetupRoutes() %s status = %v, want %v", tt.path, w.Code, tt.wantStatus)
 			}
-			
+
 			if body := w.Body.String(); !strings.Contains(body, tt.contains) {
 				t.Errorf("SetupRoutes() %s should contain %v", tt.path, tt.contains)
 			}
 		})
 	}
-	
+
 	// Test API info has correct version
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/api", nil)
 	api.ServeHTTP(w, r)
-	
+
 	body := w.Body.String()
 	if !strings.Contains(body, `"version":"v2"`) {
 		t.Error("SetupRoutes() /api should return configured version")
@@ -388,17 +388,17 @@ func TestSetupRoutes(t *testing.T) {
 
 func TestParam(t *testing.T) {
 	api := New(nil)
-	
+
 	api.Router.Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := Param(r, "id")
 		w.Write([]byte(id))
 	})
-	
+
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/users/123", nil)
-	
+
 	api.ServeHTTP(w, r)
-	
+
 	if body := w.Body.String(); body != "123" {
 		t.Errorf("Param() = %v, want 123", body)
 	}
@@ -406,15 +406,15 @@ func TestParam(t *testing.T) {
 
 func TestQuery(t *testing.T) {
 	r := httptest.NewRequest("GET", "/?key=value&other=test", nil)
-	
+
 	if got := Query(r, "key"); got != "value" {
 		t.Errorf("Query(key) = %v, want value", got)
 	}
-	
+
 	if got := Query(r, "other"); got != "test" {
 		t.Errorf("Query(other) = %v, want test", got)
 	}
-	
+
 	if got := Query(r, "missing"); got != "" {
 		t.Errorf("Query(missing) = %v, want empty", got)
 	}
@@ -422,15 +422,15 @@ func TestQuery(t *testing.T) {
 
 func TestQueryInt(t *testing.T) {
 	r := httptest.NewRequest("GET", "/?num=42&invalid=abc", nil)
-	
+
 	if got := QueryInt(r, "num", 0); got != 42 {
 		t.Errorf("QueryInt(num) = %v, want 42", got)
 	}
-	
+
 	if got := QueryInt(r, "invalid", 10); got != 10 {
 		t.Errorf("QueryInt(invalid) = %v, want default 10", got)
 	}
-	
+
 	if got := QueryInt(r, "missing", 5); got != 5 {
 		t.Errorf("QueryInt(missing) = %v, want default 5", got)
 	}
@@ -438,7 +438,7 @@ func TestQueryInt(t *testing.T) {
 
 func TestQueryBool(t *testing.T) {
 	r := httptest.NewRequest("GET", "/?t1=true&t2=1&t3=yes&f1=false&f2=0&f3=no", nil)
-	
+
 	tests := []struct {
 		key          string
 		defaultValue bool
@@ -453,7 +453,7 @@ func TestQueryBool(t *testing.T) {
 		{"missing", true, true},
 		{"missing", false, false},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.key, func(t *testing.T) {
 			if got := QueryBool(r, tt.key, tt.defaultValue); got != tt.want {
@@ -466,7 +466,7 @@ func TestQueryBool(t *testing.T) {
 func TestRouterRoute(t *testing.T) {
 	api := New(nil)
 	router := api.Group("/api")
-	
+
 	router.Route("/v1", func(r chi.Router) {
 		r.Get("/info", func(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte("v1 info"))
@@ -475,7 +475,7 @@ func TestRouterRoute(t *testing.T) {
 			w.Write([]byte("v1 data"))
 		})
 	})
-	
+
 	tests := []struct {
 		method string
 		path   string
@@ -484,7 +484,7 @@ func TestRouterRoute(t *testing.T) {
 		{"GET", "/api/v1/info", "v1 info"},
 		{"POST", "/api/v1/data", "v1 data"},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
 			w := httptest.NewRecorder()
@@ -492,19 +492,20 @@ func TestRouterRoute(t *testing.T) {
 			if tt.method == "POST" {
 				r.Header.Set("Content-Type", "application/json")
 			}
-			
+
 			api.ServeHTTP(w, r)
-			
+
 			if w.Code != http.StatusOK {
 				t.Errorf("Route() %s %s status = %v, want %v", tt.method, tt.path, w.Code, http.StatusOK)
 			}
-			
+
 			if body := w.Body.String(); body != tt.want {
 				t.Errorf("Route() %s %s response = %v, want %v", tt.method, tt.path, body, tt.want)
 			}
 		})
 	}
 }
+
 // TestRateLimiterKeysOnThePeerNotAForgedHeader pins the fix for a rate-limit
 // bypass that survived GHSA-hm83-wmj9-52fm.
 //

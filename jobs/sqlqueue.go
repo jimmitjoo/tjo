@@ -123,14 +123,6 @@ func (q *SQLQueue) clock() time.Time {
 	return time.Now().UTC()
 }
 
-// ph renders placeholder n, one-based.
-func (q *SQLQueue) ph(n int) string {
-	if q.dialect == DialectPostgres {
-		return fmt.Sprintf("$%d", n)
-	}
-	return "?"
-}
-
 // rebind rewrites a query written with ? into the dialect's placeholders.
 func (q *SQLQueue) rebind(query string) string { return rebind(q.dialect, query) }
 
@@ -329,8 +321,8 @@ const (
 // schemaObject is a table, column or index the queue needs, and how to make it.
 type schemaObject struct {
 	name     string
-	indexOn  string   // the table, when this is an index
-	columnOn string   // the table, when this is a column added via ALTER TABLE
+	indexOn  string        // the table, when this is an index
+	columnOn string        // the table, when this is a column added via ALTER TABLE
 	typesOn  string        // the table, when this is the MySQL types of its columns
 	types    []mysqlColumn // those columns
 	required bool          // fail migration instead of warning if an index cannot be created
@@ -918,7 +910,14 @@ func (q *SQLQueue) sweep(ctx context.Context, now time.Time) error {
 				}
 				batchJobs = append(batchJobs, item)
 			}
-			if err := rows.Close(); err != nil {
+			// Rows that ended on an error are not all of them, and the
+			// UPDATE below fails every abandoned job, so one not settled
+			// here would leave its batch waiting for ever.
+			err := rows.Err()
+			if cerr := rows.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
 				return err
 			}
 			for _, item := range batchJobs {

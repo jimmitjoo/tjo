@@ -54,7 +54,7 @@ func TestTokenBucketReset(t *testing.T) {
 
 	// Use up the token
 	tb.Allow("test-key")
-	
+
 	// Should be denied
 	allowed, _ := tb.Allow("test-key")
 	if allowed {
@@ -131,7 +131,7 @@ func TestSlidingWindowReset(t *testing.T) {
 
 	// Use up the limit
 	sw.Allow("test-key")
-	
+
 	// Should be denied
 	allowed, _ := sw.Allow("test-key")
 	if allowed {
@@ -150,7 +150,7 @@ func TestSlidingWindowReset(t *testing.T) {
 
 func TestRateLimitMiddleware(t *testing.T) {
 	limiter := NewTokenBucket(2, 2, time.Hour)
-	
+
 	handler := RateLimitMiddleware(limiter, IPKeyFunc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("success"))
@@ -161,18 +161,18 @@ func TestRateLimitMiddleware(t *testing.T) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = "192.168.1.1:1234"
-		
+
 		handler.ServeHTTP(w, r)
-		
+
 		if w.Code != http.StatusOK {
 			t.Errorf("RateLimitMiddleware request %d status = %v, want %v", i+1, w.Code, http.StatusOK)
 		}
-		
+
 		// Check headers
 		if limit := w.Header().Get("X-RateLimit-Limit"); limit != "2" {
 			t.Errorf("RateLimitMiddleware X-RateLimit-Limit = %v, want 2", limit)
 		}
-		
+
 		expectedRemaining := fmt.Sprintf("%d", 1-i)
 		if remaining := w.Header().Get("X-RateLimit-Remaining"); remaining != expectedRemaining {
 			t.Errorf("RateLimitMiddleware X-RateLimit-Remaining = %v, want %v", remaining, expectedRemaining)
@@ -183,17 +183,17 @@ func TestRateLimitMiddleware(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "192.168.1.1:1234"
-	
+
 	handler.ServeHTTP(w, r)
-	
+
 	if w.Code != http.StatusTooManyRequests {
 		t.Errorf("RateLimitMiddleware 3rd request status = %v, want %v", w.Code, http.StatusTooManyRequests)
 	}
-	
+
 	if retryAfter := w.Header().Get("Retry-After"); retryAfter == "" {
 		t.Error("RateLimitMiddleware missing Retry-After header when rate limited")
 	}
-	
+
 	// Check error response
 	body := w.Body.String()
 	if !strings.Contains(body, "RATE_LIMIT_EXCEEDED") {
@@ -275,7 +275,7 @@ func TestTrustedProxyIPKeyFunc(t *testing.T) {
 		},
 		{
 			name:           "from trusted proxy with X-Forwarded-For single",
-			remoteAddr:     "10.0.0.1:1234", 
+			remoteAddr:     "10.0.0.1:1234",
 			headers:        map[string]string{"X-Forwarded-For": "203.0.113.2"},
 			trustedProxies: []string{"10.0.0.1"},
 			wantIP:         "203.0.113.2",
@@ -350,9 +350,9 @@ func TestUserKeyFunc(t *testing.T) {
 	keyFunc := UserKeyFunc(userIDFunc)
 
 	tests := []struct {
-		name     string
-		userID   string
-		wantKey  string
+		name    string
+		userID  string
+		wantKey string
 	}{
 		{
 			name:    "with user ID",

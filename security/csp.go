@@ -253,8 +253,8 @@ func isBareWildcardHostSource(t string) bool {
 	rest := t
 	if idx := strings.Index(rest, "://"); idx >= 0 {
 		rest = rest[idx+3:]
-	} else if strings.HasPrefix(rest, "//") {
-		rest = rest[2:]
+	} else {
+		rest = strings.TrimPrefix(rest, "//")
 	}
 	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 		rest = rest[:slash]

@@ -524,10 +524,10 @@ type batchScanner interface {
 
 func scanBatch(s batchScanner) (Batch, error) {
 	var (
-		batch      Batch
-		statusStr  string
-		cancelled  sql.NullTime
-		finished   sql.NullTime
+		batch     Batch
+		statusStr string
+		cancelled sql.NullTime
+		finished  sql.NullTime
 	)
 	if err := s.Scan(
 		&batch.ID, &batch.Name, &batch.TotalJobs, &batch.PendingJobs, &batch.FailedJobs,

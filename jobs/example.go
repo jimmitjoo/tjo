@@ -15,29 +15,29 @@ func EmailJobHandler(ctx context.Context, job *Job) error {
 	if err != nil {
 		return fmt.Errorf("missing recipient: %v", err)
 	}
-	
+
 	subject, err := job.GetPayloadString("subject")
 	if err != nil {
 		return fmt.Errorf("missing subject: %v", err)
 	}
-	
+
 	body, err := job.GetPayloadString("body")
 	if err != nil {
 		return fmt.Errorf("missing body: %v", err)
 	}
-	
+
 	// Simulate email sending
 	log.Printf("Sending email to %s with subject: %s (body length: %d)", recipient, subject, len(body))
 	time.Sleep(500 * time.Millisecond) // Simulate network delay
 	log.Printf("Email sent successfully to %s", recipient)
-	
+
 	// Return result that can be stored
 	job.Result = map[string]interface{}{
 		"status":    "sent",
 		"timestamp": time.Now(),
 		"recipient": recipient,
 	}
-	
+
 	return nil
 }
 
@@ -47,14 +47,14 @@ func ImageProcessingJobHandler(ctx context.Context, job *Job) error {
 	if err != nil {
 		return fmt.Errorf("missing image_path: %v", err)
 	}
-	
+
 	operation, err := job.GetPayloadString("operation")
 	if err != nil {
 		return fmt.Errorf("missing operation: %v", err)
 	}
-	
+
 	log.Printf("Processing image %s with operation: %s", imagePath, operation)
-	
+
 	// Simulate image processing time based on operation
 	switch operation {
 	case "thumbnail":
@@ -66,17 +66,17 @@ func ImageProcessingJobHandler(ctx context.Context, job *Job) error {
 	default:
 		return fmt.Errorf("unknown operation: %s", operation)
 	}
-	
+
 	outputPath := fmt.Sprintf("%s_%s_processed.jpg", imagePath, operation)
 	log.Printf("Image processed successfully, saved to: %s", outputPath)
-	
+
 	job.Result = map[string]interface{}{
 		"status":      "processed",
 		"input_path":  imagePath,
 		"output_path": outputPath,
 		"operation":   operation,
 	}
-	
+
 	return nil
 }
 
@@ -86,19 +86,19 @@ func DataExportJobHandler(ctx context.Context, job *Job) error {
 	if err != nil {
 		return fmt.Errorf("missing format: %v", err)
 	}
-	
+
 	query, err := job.GetPayloadString("query")
 	if err != nil {
 		return fmt.Errorf("missing query: %v", err)
 	}
-	
+
 	recordCount, err := job.GetPayloadInt("record_count")
 	if err != nil {
 		recordCount = 1000 // default
 	}
-	
+
 	log.Printf("Starting data export: %d records in %s format using query: %s", recordCount, format, query)
-	
+
 	// Simulate export progress
 	total := recordCount
 	for i := 0; i < total; i += 100 {
@@ -114,17 +114,17 @@ func DataExportJobHandler(ctx context.Context, job *Job) error {
 			log.Printf("Export progress: %d%%", progress)
 		}
 	}
-	
+
 	exportFile := fmt.Sprintf("export_%s_%d.%s", time.Now().Format("20060102_150405"), recordCount, format)
 	log.Printf("Data export completed: %s", exportFile)
-	
+
 	job.Result = map[string]interface{}{
 		"status":       "completed",
 		"file":         exportFile,
 		"record_count": recordCount,
 		"format":       format,
 	}
-	
+
 	return nil
 }
 
@@ -134,9 +134,9 @@ func NotificationCleanupJobHandler(ctx context.Context, job *Job) error {
 	if err != nil {
 		daysOld = 30 // default to 30 days
 	}
-	
+
 	log.Printf("Starting cleanup of notifications older than %d days", daysOld)
-	
+
 	// Simulate cleanup process
 	cleaned := 0
 	for i := 0; i < 10; i++ {
@@ -148,15 +148,15 @@ func NotificationCleanupJobHandler(ctx context.Context, job *Job) error {
 			cleaned += 15 + (i * 3) // Simulate variable cleanup counts
 		}
 	}
-	
+
 	log.Printf("Cleanup completed: removed %d old notifications", cleaned)
-	
+
 	job.Result = map[string]interface{}{
-		"status":           "completed",
+		"status":                "completed",
 		"notifications_removed": cleaned,
-		"days_old":         daysOld,
+		"days_old":              daysOld,
 	}
-	
+
 	return nil
 }
 
@@ -167,7 +167,7 @@ func ExampleSetup(manager *JobManager) {
 	manager.RegisterHandlerFunc("process_image", ImageProcessingJobHandler)
 	manager.RegisterHandlerFunc("export_data", DataExportJobHandler)
 	manager.RegisterHandlerFunc("cleanup_notifications", NotificationCleanupJobHandler)
-	
+
 	// Add event listeners for monitoring
 	manager.AddEventListenerFunc(func(event *JobEvent) {
 		switch event.Type {
@@ -179,7 +179,7 @@ func ExampleSetup(manager *JobManager) {
 			log.Printf("Job %s (%s) retrying (attempt %d)", event.Job.ID, event.Job.Type, event.Job.Attempts)
 		}
 	})
-	
+
 	// A recurring job is scheduled on app.Schedule, which enqueues one job
 	// per tick across instances when the app has a shared cache
 	// (CACHE=database or CACHE=redis), and returns scheduler.ErrNoLocker
@@ -190,7 +190,7 @@ func ExampleSetup(manager *JobManager) {
 	//	}, scheduler.OnOneInstance()); err != nil {
 	//		return err
 	//	}
-	
+
 	log.Println("Background job system initialized with example handlers")
 }
 
@@ -203,7 +203,7 @@ func ExampleUsage(manager *JobManager) {
 		"body":      "Thank you for signing up.",
 	})
 	manager.Enqueue(emailJob)
-	
+
 	// Enqueue a high-priority image processing job
 	imageJob := NewJob("process_image", "media", map[string]interface{}{
 		"image_path": "/uploads/photo.jpg",
@@ -211,7 +211,7 @@ func ExampleUsage(manager *JobManager) {
 	})
 	imageJob.WithPriority(PriorityHigh)
 	manager.Enqueue(imageJob)
-	
+
 	// Schedule a delayed data export (1 hour from now)
 	exportJob := NewJob("export_data", "exports", map[string]interface{}{
 		"format":       "csv",
@@ -219,7 +219,7 @@ func ExampleUsage(manager *JobManager) {
 		"record_count": 5000,
 	})
 	manager.EnqueueIn(exportJob, time.Hour)
-	
+
 	log.Println("Example jobs enqueued successfully")
 }
 
@@ -230,11 +230,11 @@ func ErrorProneJobHandler(ctx context.Context, job *Job) error {
 	if err != nil {
 		attemptLimit = 2
 	}
-	
+
 	if shouldFail && job.Attempts < attemptLimit {
 		return fmt.Errorf("simulated failure on attempt %d", job.Attempts)
 	}
-	
+
 	log.Printf("Job %s succeeded on attempt %d", job.ID, job.Attempts)
 	return nil
 }
@@ -249,9 +249,9 @@ func ExampleCustomRetrySetup() *JobManager {
 		BackoffFactor: 1.5,
 		EnableJitter:  true,
 	}
-	
+
 	manager := NewJobManager(config)
 	manager.RegisterHandlerFunc("error_prone", ErrorProneJobHandler)
-	
+
 	return manager
 }

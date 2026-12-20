@@ -1,5 +1,7 @@
 package s3filesystem
 
+//lint:file-ignore SA1019 feature/s3/transfermanager is a new module for the dependency budget, #475
+
 import (
 	"context"
 	"errors"

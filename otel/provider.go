@@ -1,5 +1,7 @@
 package otel
 
+//lint:file-ignore SA1019 the Zipkin exporter is kept until it is dropped or replaced, #475
+
 import (
 	"context"
 	"fmt"

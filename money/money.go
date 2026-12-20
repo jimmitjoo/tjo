@@ -435,7 +435,7 @@ func (m Money) MarshalJSON() ([]byte, error) {
 	if err := m.check(); err != nil {
 		return nil, err
 	}
-	return json.Marshal(jsonMoney{m.Amount, m.Currency})
+	return json.Marshal(jsonMoney(m))
 }
 
 // check refuses an unknown currency; the zero value is allowed, so that
@@ -453,7 +453,7 @@ func (m *Money) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
 	}
-	v := Money{j.Amount, j.Currency}
+	v := Money(j)
 	if err := v.check(); err != nil {
 		return err
 	}

@@ -259,7 +259,9 @@ func TestHandleRefusesMistakesAtSetup(t *testing.T) {
 	}
 	for name, setup := range map[string]func(){
 		"nil validator": func() { Handle(nil, Op{}, func(context.Context, createOrder) (order, error) { return order{}, nil }) },
-		"bad tag":       func() { Handle(validate.New(), Op{}, func(context.Context, bad) (order, error) { return order{}, nil }) },
+		"bad tag": func() {
+			Handle(validate.New(), Op{}, func(context.Context, bad) (order, error) { return order{}, nil })
+		},
 	} {
 		func() {
 			defer func() {

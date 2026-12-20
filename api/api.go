@@ -12,11 +12,11 @@ import (
 
 // API represents the main API structure
 type API struct {
-	Router         *chi.Mux
-	Config         *APIConfig
-	VersionRouter  *VersionRouter
-	RateLimiter    RateLimiter
-	middlewares    []func(http.Handler) http.Handler
+	Router        *chi.Mux
+	Config        *APIConfig
+	VersionRouter *VersionRouter
+	RateLimiter   RateLimiter
+	middlewares   []func(http.Handler) http.Handler
 }
 
 // New creates a new API instance
@@ -31,12 +31,12 @@ func New(config *APIConfig) *API {
 			Debug:           false,
 		}
 	}
-	
+
 	api := &API{
 		Router: chi.NewRouter(),
 		Config: config,
 	}
-	
+
 	// Setup version router
 	versionConfig := &VersionConfig{
 		DefaultVersion:    config.Version,
@@ -45,7 +45,7 @@ func New(config *APIConfig) *API {
 		VersionInPath:     true,
 	}
 	api.VersionRouter = NewVersionRouter(versionConfig)
-	
+
 	// Setup rate limiter: the configured one, else a TokenBucket for
 	// RateLimitPerMin.
 	if config.RateLimiter != nil {
@@ -57,10 +57,10 @@ func New(config *APIConfig) *API {
 			time.Minute,
 		)
 	}
-	
+
 	// Setup default middleware
 	api.setupMiddleware()
-	
+
 	return api
 }
 
@@ -85,34 +85,34 @@ func (api *API) setupMiddleware() {
 	if api.Config.Debug {
 		api.Router.Use(debugRequestLogger)
 	}
-	
+
 	// Recoverer
 	api.Router.Use(middleware.Recoverer)
 	api.Router.Use(ErrorHandler(api.Config.Debug))
-	
+
 	// Security headers
 	api.Router.Use(SecureHeaders)
-	
+
 	// CORS
 	if api.Config.EnableCORS {
 		api.Router.Use(CORS(api.Config.AllowedOrigins))
 	}
-	
+
 	// Request timer
 	if api.Config.EnableMetrics {
 		api.Router.Use(RequestTimer)
 	}
-	
+
 	// API Version
 	api.Router.Use(APIVersion(api.Config.Version))
-	
+
 	// Rate limiting, with whatever api.RateLimiter is when the request
 	// arrives. Mounting RateLimitMiddleware(api.RateLimiter, ...) here took
 	// the value of the moment, so a limiter assigned after New, as
 	// docs/extending.md shows, was never asked; with RateLimitPerMin 0 the
 	// API had no limit at all (#346). Assign it before serving.
 	api.Router.Use(api.rateLimit)
-	
+
 	// Content type checking
 	api.Router.Use(ContentTypeJSON)
 }
@@ -214,23 +214,23 @@ func (r *Router) Delete(pattern string, handler http.HandlerFunc) {
 // handle registers a route with middleware
 func (r *Router) handle(method, pattern string, handler http.HandlerFunc) {
 	fullPattern := r.pattern + pattern
-	
+
 	// Apply group middleware
 	h := http.Handler(handler)
 	for i := len(r.middlewares) - 1; i >= 0; i-- {
 		h = r.middlewares[i](h)
 	}
-	
+
 	r.mux.Method(method, fullPattern, h)
 }
 
 // Resource creates RESTful routes for a resource
 func (r *Router) Resource(pattern string, controller ResourceController) {
 	r.Route(pattern, func(router chi.Router) {
-		router.Get("/", controller.List)       // GET /resources
-		router.Post("/", controller.Create)    // POST /resources
-		router.Get("/{id}", controller.Get)    // GET /resources/{id}
-		router.Put("/{id}", controller.Update) // PUT /resources/{id}
+		router.Get("/", controller.List)          // GET /resources
+		router.Post("/", controller.Create)       // POST /resources
+		router.Get("/{id}", controller.Get)       // GET /resources/{id}
+		router.Put("/{id}", controller.Update)    // PUT /resources/{id}
 		router.Delete("/{id}", controller.Delete) // DELETE /resources/{id}
 	})
 }
@@ -248,7 +248,7 @@ type ResourceController interface {
 func Health() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		JSON(w, http.StatusOK, map[string]interface{}{
-			"status": "healthy",
+			"status":    "healthy",
 			"timestamp": time.Now().Unix(),
 		})
 	}
@@ -274,7 +274,7 @@ func (api *API) SetupRoutes() {
 	// Health check
 	api.Router.Get("/health", Health())
 	api.Router.Get("/api/health", Health())
-	
+
 	// API info
 	api.Router.Get("/api", func(w http.ResponseWriter, r *http.Request) {
 		JSON(w, http.StatusOK, map[string]interface{}{
@@ -283,10 +283,10 @@ func (api *API) SetupRoutes() {
 			"docs":    "/api/docs",
 		})
 	})
-	
+
 	// Not found handler
 	api.Router.NotFound(NotFoundHandler())
-	
+
 	// Method not allowed handler
 	api.Router.MethodNotAllowed(MethodNotAllowedHandler())
 }
@@ -307,7 +307,7 @@ func QueryInt(r *http.Request, key string, defaultValue int) int {
 	if value == "" {
 		return defaultValue
 	}
-	
+
 	if intValue, err := strconv.Atoi(value); err == nil {
 		return intValue
 	}
@@ -320,6 +320,6 @@ func QueryBool(r *http.Request, key string, defaultValue bool) bool {
 	if value == "" {
 		return defaultValue
 	}
-	
+
 	return value == "true" || value == "1" || value == "yes"
 }

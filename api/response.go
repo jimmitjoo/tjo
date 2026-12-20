@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"sort"
 	"time"
@@ -24,6 +25,45 @@ type ErrorInfo struct {
 	Code    string                 `json:"code" xml:"code"`
 	Message string                 `json:"message" xml:"message"`
 	Details map[string]interface{} `json:"details,omitempty" xml:"details,omitempty"`
+}
+
+// MarshalXML writes the details, which encoding/xml cannot marshal as a map,
+// as one <detail name="key"> element per key, in key order. A slice value
+// gives one element per item.
+func (e ErrorInfo) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
+	if err := enc.EncodeToken(start); err != nil {
+		return err
+	}
+	if err := enc.EncodeElement(e.Code, xml.StartElement{Name: xml.Name{Local: "code"}}); err != nil {
+		return err
+	}
+	if err := enc.EncodeElement(e.Message, xml.StartElement{Name: xml.Name{Local: "message"}}); err != nil {
+		return err
+	}
+	if len(e.Details) > 0 {
+		details := xml.StartElement{Name: xml.Name{Local: "details"}}
+		if err := enc.EncodeToken(details); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(e.Details))
+		for k := range e.Details {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			detail := xml.StartElement{
+				Name: xml.Name{Local: "detail"},
+				Attr: []xml.Attr{{Name: xml.Name{Local: "name"}, Value: k}},
+			}
+			if err := enc.EncodeElement(e.Details[k], detail); err != nil {
+				return fmt.Errorf("api: detail %q: %w", k, err)
+			}
+		}
+		if err := enc.EncodeToken(details.End()); err != nil {
+			return err
+		}
+	}
+	return enc.EncodeToken(start.End())
 }
 
 // Meta contains pagination and other metadata
@@ -95,11 +135,11 @@ func JSON(w http.ResponseWriter, status int, data interface{}, opts ...ResponseO
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	
+
 	for _, opt := range opts {
 		opt(response)
 	}
-	
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	return json.NewEncoder(w).Encode(response)
@@ -112,11 +152,11 @@ func XML(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOp
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	
+
 	for _, opt := range opts {
 		opt(response)
 	}
-	
+
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	return xml.NewEncoder(w).Encode(response)
@@ -133,11 +173,11 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 		},
 		Timestamp: time.Now().Unix(),
 	}
-	
+
 	for _, opt := range opts {
 		opt(response)
 	}
-	
+
 	// Check Accept header for response format
 	accept := w.Header().Get("Accept")
 	if accept == "application/xml" {
@@ -145,7 +185,7 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 		w.WriteHeader(status)
 		return xml.NewEncoder(w).Encode(response)
 	}
-	
+
 	// Default to JSON
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -156,7 +196,7 @@ func Error(w http.ResponseWriter, status int, code, message string, details map[
 func ValidationErrors(w http.ResponseWriter, errors []ValidationError, opts ...ResponseOption) error {
 	details := make(map[string]interface{})
 	details["validation_errors"] = errors
-	
+
 	return Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Validation failed", details, opts...)
 }
 
@@ -208,6 +248,7 @@ func RawJSON(w http.ResponseWriter, status int, data interface{}) error {
 	w.WriteHeader(status)
 	return json.NewEncoder(w).Encode(data)
 }
+
 // Invalid answers 422 with each field's message, for input that was readable
 // but broke validation rules. It uses the same envelope as ValidationErrors,
 // which answers 400 for applications written before 422 was used.

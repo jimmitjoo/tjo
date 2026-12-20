@@ -31,13 +31,13 @@ func TestVonage_Send(t *testing.T) {
 				// Verify request
 				body, _ := io.ReadAll(req.Body)
 				values, _ := url.ParseQuery(string(body))
-				
+
 				assert.Equal(t, "test-key", values.Get("api_key"))
 				assert.Equal(t, "test-secret", values.Get("api_secret"))
 				assert.Equal(t, "+1234567890", values.Get("from"))
 				assert.Equal(t, "+0987654321", values.Get("to"))
 				assert.Equal(t, "Test message", values.Get("text"))
-				
+
 				response := `{
 					"message-count": "1",
 					"messages": [{
@@ -47,7 +47,7 @@ func TestVonage_Send(t *testing.T) {
 						"remaining-balance": "15.50"
 					}]
 				}`
-				
+
 				return &http.Response{
 					StatusCode: 200,
 					Body:       io.NopCloser(bytes.NewBufferString(response)),
@@ -63,14 +63,14 @@ func TestVonage_Send(t *testing.T) {
 			mockResponse: func(req *http.Request) (*http.Response, error) {
 				body, _ := io.ReadAll(req.Body)
 				values, _ := url.ParseQuery(string(body))
-				
+
 				assert.Equal(t, "unicode", values.Get("type"))
-				
+
 				response := `{
 					"message-count": "1",
 					"messages": [{"status": "0"}]
 				}`
-				
+
 				return &http.Response{
 					StatusCode: 200,
 					Body:       io.NopCloser(bytes.NewBufferString(response)),
@@ -91,7 +91,7 @@ func TestVonage_Send(t *testing.T) {
 						"error-text": "Invalid credentials"
 					}]
 				}`
-				
+
 				return &http.Response{
 					StatusCode: 401,
 					Body:       io.NopCloser(bytes.NewBufferString(response)),
@@ -115,7 +115,7 @@ func TestVonage_Send(t *testing.T) {
 			errorContains: "network error",
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := &Vonage{
@@ -124,9 +124,9 @@ func TestVonage_Send(t *testing.T) {
 				FromNumber: "+1234567890",
 				httpClient: newMockHTTPClient(tt.mockResponse),
 			}
-			
+
 			err := client.Send(tt.to, tt.message, tt.unicode)
-			
+
 			if tt.expectError {
 				require.Error(t, err)
 				if tt.errorContains != "" {
@@ -154,20 +154,20 @@ func TestTwilio_Send(t *testing.T) {
 			mockResponse: func(req *http.Request) (*http.Response, error) {
 				// Verify request
 				assert.Equal(t, "/2010-04-01/Accounts/AC123456789/Messages.json", req.URL.Path)
-				
+
 				// Check basic auth
 				username, password, ok := req.BasicAuth()
 				assert.True(t, ok)
 				assert.Equal(t, "test-key", username)
 				assert.Equal(t, "test-secret", password)
-				
+
 				// Check body
 				body, _ := io.ReadAll(req.Body)
 				values, _ := url.ParseQuery(string(body))
 				assert.Equal(t, "+0987654321", values.Get("To"))
 				assert.Equal(t, "+1234567890", values.Get("From"))
 				assert.Equal(t, "Test message", values.Get("Body"))
-				
+
 				response := `{
 					"sid": "SM123456789",
 					"status": "queued",
@@ -175,7 +175,7 @@ func TestTwilio_Send(t *testing.T) {
 					"from": "+1234567890",
 					"body": "Test message"
 				}`
-				
+
 				return &http.Response{
 					StatusCode: 201,
 					Body:       io.NopCloser(bytes.NewBufferString(response)),
@@ -212,7 +212,7 @@ func TestTwilio_Send(t *testing.T) {
 			errorContains: "connection refused",
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := &Twilio{
@@ -222,9 +222,9 @@ func TestTwilio_Send(t *testing.T) {
 				FromNumber: "+1234567890",
 				httpClient: newMockHTTPClient(tt.mockResponse),
 			}
-			
+
 			err := client.Send(tt.to, tt.message, tt.unicode)
-			
+
 			if tt.expectError {
 				require.Error(t, err)
 				if tt.errorContains != "" {
@@ -292,7 +292,7 @@ func TestCreateSMSProvider(t *testing.T) {
 			expectNil: true,
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Save and restore environment
@@ -310,15 +310,15 @@ func TestCreateSMSProvider(t *testing.T) {
 						}
 					}
 				}()
-				
+
 				// Set test environment
 				for k, v := range tt.env {
 					os.Setenv(k, v)
 				}
 			}
-			
+
 			provider := CreateSMSProvider(tt.provider)
-			
+
 			if tt.expectNil {
 				assert.Nil(t, provider)
 			} else {
@@ -345,26 +345,26 @@ func TestMockHTTPClient(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader("I'm a teapot")),
 			}, nil
 		})
-		
+
 		req, _ := http.NewRequest("GET", "http://example.com", nil)
 		resp, err := client.Do(req)
-		
+
 		assert.NoError(t, err)
 		assert.Equal(t, 418, resp.StatusCode)
-		
+
 		body, _ := io.ReadAll(resp.Body)
 		assert.Equal(t, "I'm a teapot", string(body))
 	})
-	
+
 	t.Run("Default response", func(t *testing.T) {
 		client := newMockHTTPClient(nil)
-		
+
 		req, _ := http.NewRequest("GET", "http://example.com", nil)
 		resp, err := client.Do(req)
-		
+
 		assert.NoError(t, err)
 		assert.Equal(t, 200, resp.StatusCode)
-		
+
 		body, _ := io.ReadAll(resp.Body)
 		assert.Equal(t, `{"status":"success"}`, string(body))
 	})
@@ -476,7 +476,7 @@ func BenchmarkVonage_Send(b *testing.B) {
 			}, nil
 		}),
 	}
-	
+
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = client.Send("+123", "test", false)
@@ -496,7 +496,7 @@ func BenchmarkTwilio_Send(b *testing.B) {
 			}, nil
 		}),
 	}
-	
+
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = client.Send("+123", "test", false)
@@ -512,7 +512,7 @@ func BenchmarkCreateSMSProvider(b *testing.B) {
 		os.Unsetenv("VONAGE_API_SECRET")
 		os.Unsetenv("VONAGE_FROM_NUMBER")
 	}()
-	
+
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = CreateSMSProvider("vonage")

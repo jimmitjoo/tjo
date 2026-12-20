@@ -13,12 +13,12 @@ import (
 
 // VersionConfig holds versioning configuration
 type VersionConfig struct {
-	DefaultVersion   string
+	DefaultVersion    string
 	SupportedVersions []string
-	VersionHeader    string
-	VersionInPath    bool
-	VersionInQuery   bool
-	Deprecated       map[string]string // Maps deprecated versions to sunset dates
+	VersionHeader     string
+	VersionInPath     bool
+	VersionInQuery    bool
+	Deprecated        map[string]string // Maps deprecated versions to sunset dates
 }
 
 // DefaultVersionConfig returns a default version configuration
@@ -45,7 +45,7 @@ func NewVersionRouter(config *VersionConfig) *VersionRouter {
 	if config == nil {
 		config = DefaultVersionConfig()
 	}
-	
+
 	return &VersionRouter{
 		config:   config,
 		routers:  make(map[string]*chi.Mux),
@@ -58,7 +58,7 @@ func (vr *VersionRouter) RegisterVersion(version string) *chi.Mux {
 	if vr.routers[version] == nil {
 		vr.routers[version] = chi.NewRouter()
 		vr.handlers[version] = make(map[string]http.HandlerFunc)
-		
+
 		// Add version to supported versions if not present
 		found := false
 		for _, v := range vr.config.SupportedVersions {
@@ -71,7 +71,7 @@ func (vr *VersionRouter) RegisterVersion(version string) *chi.Mux {
 			vr.config.SupportedVersions = append(vr.config.SupportedVersions, version)
 		}
 	}
-	
+
 	return vr.routers[version]
 }
 
@@ -83,7 +83,7 @@ func (vr *VersionRouter) DeprecateVersion(version, sunsetDate string) {
 // GetVersion extracts API version from request
 func (vr *VersionRouter) GetVersion(r *http.Request) string {
 	var version string
-	
+
 	// Check path first (highest priority)
 	if vr.config.VersionInPath {
 		// Extract version from path like /v1/users or /api/v2/users
@@ -92,7 +92,7 @@ func (vr *VersionRouter) GetVersion(r *http.Request) string {
 			version = pathVersion
 		}
 	}
-	
+
 	// Check header (medium priority)
 	if version == "" && vr.config.VersionHeader != "" {
 		headerVersion := r.Header.Get(vr.config.VersionHeader)
@@ -100,7 +100,7 @@ func (vr *VersionRouter) GetVersion(r *http.Request) string {
 			version = normalizeVersion(headerVersion)
 		}
 	}
-	
+
 	// Check query parameter (lowest priority)
 	if version == "" && vr.config.VersionInQuery {
 		queryVersion := r.URL.Query().Get("version")
@@ -111,34 +111,34 @@ func (vr *VersionRouter) GetVersion(r *http.Request) string {
 			version = normalizeVersion(queryVersion)
 		}
 	}
-	
+
 	// Use default version if none specified
 	if version == "" {
 		version = vr.config.DefaultVersion
 	}
-	
+
 	// Validate version is supported
 	if !vr.isVersionSupported(version) {
 		return vr.config.DefaultVersion
 	}
-	
+
 	return version
 }
 
 // ServeHTTP implements http.Handler
 func (vr *VersionRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	version := vr.GetVersion(r)
-	
+
 	// Add deprecation warning if applicable
 	if sunsetDate, deprecated := vr.config.Deprecated[version]; deprecated {
 		w.Header().Set("Sunset", sunsetDate)
 		w.Header().Set("Deprecation", "true")
 		w.Header().Set("Link", fmt.Sprintf("</api/%s>; rel=\"successor-version\"", vr.config.DefaultVersion))
 	}
-	
+
 	// Set version header in response
 	w.Header().Set(vr.config.VersionHeader, version)
-	
+
 	// Route to appropriate version handler
 	if router, exists := vr.routers[version]; exists {
 		// Strip version from path if it's in the path
@@ -148,11 +148,11 @@ func (vr *VersionRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rctx.Reset()
 			r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
 		}
-		
+
 		router.ServeHTTP(w, r)
 	} else {
 		// Version not found
-		Error(w, http.StatusNotFound, "VERSION_NOT_FOUND", 
+		Error(w, http.StatusNotFound, "VERSION_NOT_FOUND",
 			fmt.Sprintf("API version '%s' is not supported", version),
 			map[string]interface{}{
 				"supported_versions": vr.config.SupportedVersions,
@@ -200,12 +200,12 @@ func stripVersionFromPath(path string) string {
 // normalizeVersion normalizes version string
 func normalizeVersion(version string) string {
 	version = strings.ToLower(strings.TrimSpace(version))
-	
+
 	// Add 'v' prefix if it's just a number
 	if matched, _ := regexp.MatchString(`^\d+$`, version); matched {
 		version = "v" + version
 	}
-	
+
 	// Remove dots and convert to v1, v2 format
 	if strings.Contains(version, ".") {
 		parts := strings.Split(version, ".")
@@ -215,20 +215,20 @@ func normalizeVersion(version string) string {
 			}
 		}
 	}
-	
+
 	return version
 }
 
 // VersionNegotiator handles version negotiation
 type VersionNegotiator struct {
-	versions map[string]http.HandlerFunc
+	versions       map[string]http.HandlerFunc
 	defaultVersion string
 }
 
 // NewVersionNegotiator creates a new version negotiator
 func NewVersionNegotiator(defaultVersion string) *VersionNegotiator {
 	return &VersionNegotiator{
-		versions: make(map[string]http.HandlerFunc),
+		versions:       make(map[string]http.HandlerFunc),
 		defaultVersion: defaultVersion,
 	}
 }
@@ -244,7 +244,7 @@ func (vn *VersionNegotiator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if version == "" {
 		version = vn.defaultVersion
 	}
-	
+
 	if handler, exists := vn.versions[version]; exists {
 		handler(w, r)
 	} else {
@@ -271,17 +271,17 @@ func VersionMiddleware(config *VersionConfig) func(next http.Handler) http.Handl
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			vr := NewVersionRouter(config)
 			version := vr.GetVersion(r)
-			
+
 			// Add version to context
 			ctx := r.Context()
 			ctx = context.WithValue(ctx, ContextKeyAPIVersion, version)
-			
+
 			// Check if version is deprecated
 			if sunsetDate, deprecated := config.Deprecated[version]; deprecated {
 				w.Header().Set("Sunset", sunsetDate)
 				w.Header().Set("Deprecation", "true")
 			}
-			
+
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

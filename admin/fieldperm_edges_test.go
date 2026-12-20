@@ -676,6 +676,7 @@ func TestTheFormsOwnTimeFormatIsAFilter(t *testing.T) {
 // A model that embeds a pointer to itself is walked once, not forever.
 type selfEmbedding struct {
 	ID int `db:"id"`
+	//lint:ignore U1000 never read: the walk over it is what is tested
 	*selfEmbedding
 }
 

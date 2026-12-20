@@ -21,9 +21,9 @@ type RateLimiter interface {
 
 // RateLimitInfo contains rate limit information
 type RateLimitInfo struct {
-	Limit     int
-	Remaining int
-	Reset     time.Time
+	Limit      int
+	Remaining  int
+	Reset      time.Time
 	RetryAfter int // seconds
 }
 
@@ -40,7 +40,7 @@ type TokenBucket struct {
 }
 
 type bucket struct {
-	tokens    int
+	tokens     int
 	lastRefill time.Time
 }
 
@@ -55,10 +55,10 @@ func NewTokenBucket(rate, capacity int, interval time.Duration) *TokenBucket {
 		stop:     make(chan struct{}),
 		stopped:  false,
 	}
-	
+
 	// Start cleanup goroutine
 	go tb.cleanupRoutine()
-	
+
 	return tb
 }
 
@@ -66,10 +66,10 @@ func NewTokenBucket(rate, capacity int, interval time.Duration) *TokenBucket {
 func (tb *TokenBucket) Allow(key string) (bool, *RateLimitInfo) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
-	
+
 	now := time.Now()
 	b, exists := tb.buckets[key]
-	
+
 	if !exists {
 		// Create new bucket
 		b = &bucket{
@@ -78,21 +78,21 @@ func (tb *TokenBucket) Allow(key string) (bool, *RateLimitInfo) {
 		}
 		tb.buckets[key] = b
 	}
-	
+
 	// Refill tokens
 	elapsed := now.Sub(b.lastRefill)
-	tokensToAdd := int(elapsed / tb.interval) * tb.rate
+	tokensToAdd := int(elapsed/tb.interval) * tb.rate
 	if tokensToAdd > 0 {
 		b.tokens = min(b.tokens+tokensToAdd, tb.capacity)
 		b.lastRefill = now
 	}
-	
+
 	// Check if request is allowed
 	allowed := b.tokens > 0
 	if allowed {
 		b.tokens--
 	}
-	
+
 	// Calculate reset time
 	resetTime := b.lastRefill.Add(tb.interval)
 	retryAfter := 0
@@ -102,14 +102,14 @@ func (tb *TokenBucket) Allow(key string) (bool, *RateLimitInfo) {
 			retryAfter = 1
 		}
 	}
-	
+
 	info := &RateLimitInfo{
-		Limit:     tb.capacity,
-		Remaining: b.tokens,
-		Reset:     resetTime,
+		Limit:      tb.capacity,
+		Remaining:  b.tokens,
+		Reset:      resetTime,
 		RetryAfter: retryAfter,
 	}
-	
+
 	return allowed, info
 }
 
@@ -124,7 +124,7 @@ func (tb *TokenBucket) Reset(key string) {
 func (tb *TokenBucket) cleanupRoutine() {
 	ticker := time.NewTicker(tb.cleanup)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-tb.stop:
@@ -181,10 +181,10 @@ func NewSlidingWindow(limit int, duration time.Duration) *SlidingWindow {
 		stop:     make(chan struct{}),
 		stopped:  false,
 	}
-	
+
 	// Start cleanup goroutine
 	go sw.cleanupRoutine()
-	
+
 	return sw
 }
 
@@ -192,17 +192,17 @@ func NewSlidingWindow(limit int, duration time.Duration) *SlidingWindow {
 func (sw *SlidingWindow) Allow(key string) (bool, *RateLimitInfo) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	
+
 	now := time.Now()
 	w, exists := sw.windows[key]
-	
+
 	if !exists {
 		w = &window{
 			requests: make([]time.Time, 0, sw.limit),
 		}
 		sw.windows[key] = w
 	}
-	
+
 	// Remove old requests outside the window
 	cutoff := now.Add(-sw.duration)
 	validRequests := make([]time.Time, 0, len(w.requests))
@@ -212,13 +212,13 @@ func (sw *SlidingWindow) Allow(key string) (bool, *RateLimitInfo) {
 		}
 	}
 	w.requests = validRequests
-	
+
 	// Check if request is allowed
 	allowed := len(w.requests) < sw.limit
 	if allowed {
 		w.requests = append(w.requests, now)
 	}
-	
+
 	// Calculate reset time and retry after
 	resetTime := now.Add(sw.duration)
 	retryAfter := 0
@@ -230,14 +230,14 @@ func (sw *SlidingWindow) Allow(key string) (bool, *RateLimitInfo) {
 		}
 		resetTime = oldestRequest.Add(sw.duration)
 	}
-	
+
 	info := &RateLimitInfo{
-		Limit:     sw.limit,
-		Remaining: sw.limit - len(w.requests),
-		Reset:     resetTime,
+		Limit:      sw.limit,
+		Remaining:  sw.limit - len(w.requests),
+		Reset:      resetTime,
 		RetryAfter: retryAfter,
 	}
-	
+
 	return allowed, info
 }
 
@@ -252,7 +252,7 @@ func (sw *SlidingWindow) Reset(key string) {
 func (sw *SlidingWindow) cleanupRoutine() {
 	ticker := time.NewTicker(sw.cleanup)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-sw.stop:
@@ -291,32 +291,32 @@ func RateLimitMiddleware(limiter RateLimiter, keyFunc func(*http.Request) string
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := keyFunc(r)
 			allowed, info := limiter.Allow(key)
-			
+
 			// Set rate limit headers
 			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(info.Limit))
 			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(info.Remaining))
 			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(info.Reset.Unix(), 10))
-			
+
 			if !allowed {
 				w.Header().Set("Retry-After", strconv.Itoa(info.RetryAfter))
-				
+
 				// Log the rate limit violation
 				if info.RetryAfter > 0 {
 					// This would require importing the security package
 					// For now, we'll add a comment indicating where security logging should go
 					// security.DefaultSecurityLogger.LogRateLimitExceeded(r, info.Limit, time.Duration(info.RetryAfter) * time.Second)
 				}
-				
+
 				Error(w, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED",
 					"Rate limit exceeded. Please try again later.",
 					map[string]interface{}{
-						"limit":      info.Limit,
+						"limit":       info.Limit,
 						"retry_after": info.RetryAfter,
-						"reset":      info.Reset.Unix(),
+						"reset":       info.Reset.Unix(),
 					})
 				return
 			}
-			
+
 			next.ServeHTTP(w, r)
 		})
 	}

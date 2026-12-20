@@ -67,7 +67,8 @@ func TestTheSchemaFollowsTheJSONTags(t *testing.T) {
 		Lookup   map[string]int `json:"lookup"`
 		Anything any            `json:"anything"`
 		When     time.Time      `json:"when"`
-		hidden   string
+		//lint:ignore U1000 unexported on purpose: the schema must leave it out
+		hidden string
 	}
 
 	body, _ := schemaJSON(t, Outer{})

@@ -29,12 +29,12 @@ const (
 
 // APIConfig holds API configuration
 type APIConfig struct {
-	Version        string
+	Version         string
 	RateLimitPerMin int
-	EnableCORS     bool
-	AllowedOrigins []string
-	EnableMetrics  bool
-	Debug          bool
+	EnableCORS      bool
+	AllowedOrigins  []string
+	EnableMetrics   bool
+	Debug           bool
 
 	// RateLimiter, when set, limits every request instead of the
 	// process-local TokenBucket that RateLimitPerMin builds: a limiter
@@ -58,13 +58,13 @@ func ErrorHandler(debug bool) func(next http.Handler) http.Handler {
 						fmt.Printf("Panic: %v\n", err)
 						fmt.Printf("Stack: %s\n", string(rdebug.Stack()))
 					}
-					
+
 					// Send error response
-					InternalServerError(w, "An unexpected error occurred", 
+					InternalServerError(w, "An unexpected error occurred",
 						WithRequestID(middleware.GetReqID(r.Context())))
 				}
 			}()
-			
+
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -75,12 +75,12 @@ func ContentTypeJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
 			contentType := r.Header.Get("Content-Type")
-			if !strings.HasPrefix(contentType, "application/json") && 
-			   !strings.HasPrefix(contentType, "application/xml") &&
-			   !strings.HasPrefix(contentType, "multipart/form-data") {
-				Error(w, http.StatusUnsupportedMediaType, 
-					"UNSUPPORTED_MEDIA_TYPE", 
-					"Content-Type must be application/json, application/xml, or multipart/form-data", 
+			if !strings.HasPrefix(contentType, "application/json") &&
+				!strings.HasPrefix(contentType, "application/xml") &&
+				!strings.HasPrefix(contentType, "multipart/form-data") {
+				Error(w, http.StatusUnsupportedMediaType,
+					"UNSUPPORTED_MEDIA_TYPE",
+					"Content-Type must be application/json, application/xml, or multipart/form-data",
 					nil)
 				return
 			}
@@ -105,11 +105,11 @@ func RequestTimer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx := context.WithValue(r.Context(), ContextKeyStartTime, start)
-		
+
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
-		
+
 		next.ServeHTTP(ww, r.WithContext(ctx))
-		
+
 		duration := time.Since(start)
 		w.Header().Set("X-Response-Time", fmt.Sprintf("%dms", duration.Milliseconds()))
 	})
@@ -179,12 +179,12 @@ func SecureHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		
+
 		// Only set HSTS on HTTPS
 		if r.TLS != nil {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
-		
+
 		next.ServeHTTP(w, r)
 	})
 }
@@ -197,7 +197,7 @@ func JSONRequest(dst interface{}) func(next http.Handler) http.Handler {
 				Error(w, http.StatusBadRequest, "INVALID_REQUEST", "Request body is empty", nil)
 				return
 			}
-			
+
 			// Read once so the body can be checked for duplicate member names
 			// before decoding. encoding/json silently takes the last one, which
 			// means this middleware and anything else parsing the same body can
@@ -223,7 +223,7 @@ func JSONRequest(dst interface{}) func(next http.Handler) http.Handler {
 				Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON in request body", details)
 				return
 			}
-			
+
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -238,12 +238,12 @@ func RequireAuth(authFunc func(r *http.Request) (bool, error)) func(next http.Ha
 				InternalServerError(w, "Authentication check failed")
 				return
 			}
-			
+
 			if !authorized {
 				Unauthorized(w, "Authentication required")
 				return
 			}
-			
+
 			next.ServeHTTP(w, r)
 		})
 	}

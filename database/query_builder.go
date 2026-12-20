@@ -1164,28 +1164,29 @@ func (qb *QueryBuilder) Chunk(ctx context.Context, size int, fn func(rows *sql.R
 			return err
 		}
 
-		// Check if we got any rows
-		hasRows := false
-		if rows.Next() {
-			hasRows = true
-			// Reset the cursor so the callback can iterate from the start
-			rows.Close()
-
-			// Re-execute the query for the callback
-			rows, err = chunkQB.Get(ctx)
-			if err != nil {
-				return err
-			}
+		// Check if we got any rows. Next is also false for rows that ended
+		// on an error, which is not the end of the table.
+		hasRows := rows.Next()
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
 		}
-
 		if !hasRows {
-			rows.Close()
 			break
 		}
 
-		// Call the callback function
+		// Re-execute the query so the callback iterates from the start
+		rows, err = chunkQB.Get(ctx)
+		if err != nil {
+			return err
+		}
 		shouldContinue := fn(rows)
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return err
+		}
 
 		if !shouldContinue {
 			break
@@ -1224,12 +1225,12 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 			return err
 		}
 
-		hasRows := false
-		for rows.Next() {
-			hasRows = true
+		// The chunk's last id is where the next one starts. Without it
+		// every chunk was the first (#333).
+		last, hasRows, err := lastValue(rows, column)
+		if err != nil {
+			return err
 		}
-		rows.Close()
-
 		if !hasRows {
 			break
 		}
@@ -1241,17 +1242,64 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 		}
 
 		shouldContinue := fn(rows)
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return err
+		}
 
 		if !shouldContinue {
 			break
 		}
-
-		// Note: The callback should update lastID, or we need to track it
-		// For simplicity, we'll just use offset-based pagination in this case
+		lastID = last
 	}
 
 	return nil
+}
+
+// lastValue reads rows to the end and returns column's value in the last
+// row, whether there was one, and the error that ended the rows if any. It
+// closes rows.
+func lastValue(rows *sql.Rows, column string) (any, bool, error) {
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil {
+		return nil, false, err
+	}
+	// rows.Columns gives the bare name: "id" for users.id, "id", `id`.
+	bare := column
+	if i := strings.LastIndexByte(bare, '.'); i >= 0 && !isQuoted(bare) {
+		bare = bare[i+1:]
+	}
+	if isQuoted(bare) {
+		bare = bare[1 : len(bare)-1]
+	}
+	at := -1
+	for i, name := range names {
+		if strings.EqualFold(name, bare) {
+			at = i
+		}
+	}
+	if at < 0 {
+		return nil, false, fmt.Errorf("ChunkByID: column %q is not selected", column)
+	}
+	vals := make([]any, len(names))
+	dest := make([]any, len(names))
+	for i := range vals {
+		dest[i] = &vals[i]
+	}
+	var last any
+	found := false
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, false, err
+		}
+		last, found = vals[at], true
+		if b, ok := last.([]byte); ok {
+			last = string(b) // MySQL's text protocol; a copy, as Scan's bytes are reused
+		}
+	}
+	return last, found, rows.Err()
 }
 
 // ============================================================================
@@ -1281,4 +1329,9 @@ func Published(qb *QueryBuilder) *QueryBuilder {
 // Draft is a predefined scope for draft/unpublished content.
 func Draft(qb *QueryBuilder) *QueryBuilder {
 	return qb.Where("published", "=", false)
+}
+
+// isQuoted reports whether s is one identifier in double quotes or backticks.
+func isQuoted(s string) bool {
+	return len(s) >= 2 && (s[0] == '"' && s[len(s)-1] == '"' || s[0] == '`' && s[len(s)-1] == '`')
 }
