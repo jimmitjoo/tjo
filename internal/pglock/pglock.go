@@ -45,6 +45,8 @@ var (
 	FlagsSchema = newKey("tjo:schema:flags")
 	// InventorySchema serializes the inventory and its reservations.
 	InventorySchema = newKey("tjo:schema:inventory")
+	// GDPRSchema serializes tjo_gdpr_requests.
+	GDPRSchema = newKey("tjo:schema:gdpr")
 	// NotifySchema serializes the database notification channel.
 	NotifySchema = newKey("tjo:schema:notify")
 	// PaymentsSchema serializes the payment intents, refunds and methods.

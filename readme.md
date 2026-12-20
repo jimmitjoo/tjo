@@ -61,6 +61,7 @@ macOS binaries are unsigned, so Gatekeeper will ask before the first run.
 - Payments - Stripe, Klarna, and Swish payment intents, captures, refunds, and webhooks ([docs](docs/payments.md))
 - Money & Tax - Integer minor-unit money arithmetic with locale formatting, plus EU/Nordic VAT calculation and reverse charge ([money docs](docs/money.md), [tax docs](docs/tax.md))
 - Feature Flags - Flags defined in code, stored rules, sticky percentage rollouts per user or tenant ([docs](docs/feature-flags.md))
+- GDPR - Data export and erasure requests run as jobs, over a registry of personal-data sources ([docs](docs/gdpr.md))
 - Inventory & State Machine - Atomic stock reservations with expiry, and compare-and-set state transitions with audit history ([docs](docs/inventory.md))
 - PDF Invoices - Pure-Go PDF invoice and receipt generation ([docs](docs/pdf.md))
 - Image Pipeline - Upload, resizing, WebP/JPEG variants, and responsive `srcset` helpers ([docs](docs/images.md))
