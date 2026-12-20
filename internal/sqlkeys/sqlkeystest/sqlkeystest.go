@@ -106,6 +106,17 @@ func CheckOldTables(t *testing.T, db *sql.DB, migrate func() error, migrateAs fu
 			t.Fatalf("running %q: %v", ddl, err)
 		}
 	}
+	// Every key column the test names is exact now: a column the store
+	// left out of what it says would stay as it was.
+	for _, tb := range tables {
+		names := make([]string, len(tb.Columns))
+		for i, c := range tb.Columns {
+			names[i] = c.Name
+		}
+		if bad, err := sqlkeys.Inexact(ctx, db, tb.Name, names...); err != nil || len(bad) != 0 {
+			t.Errorf("after the logged ALTER, %s still has inexact keys %v (%v)", tb.Name, bad, err)
+		}
+	}
 	after := shapes(t, db, tables)
 	for k, want := range fresh {
 		if after[k] != want {
