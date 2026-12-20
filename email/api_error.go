@@ -20,7 +20,7 @@ const maxAPIErrorBody = 512
 // not be read or parsed to confirm acceptance. None of SendGrid, SparkPost, or
 // Mailgun accept an idempotency key on send, so retrying blindly may send the
 // same email twice.
-var ErrOutcomeUnknown = errors.New("email: the provider's answer was lost, the message may have been sent")
+var ErrOutcomeUnknown = errors.New("the provider's answer was lost, the message may have been sent")
 
 // APIError is a mail API answering a send with a status outside 2xx, or a 2xx
 // response that reports the recipient was rejected (such as SparkPost with

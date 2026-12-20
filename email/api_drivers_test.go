@@ -246,12 +246,16 @@ func TestModuleInitializeRejectsInvalidAPIURLAndTimeout(t *testing.T) {
 	t.Run("placeholder sendgrid MAILER_URL refused at startup", func(t *testing.T) {
 		t.Setenv("MAILER_API", "sendgrid")
 		t.Setenv("MAILER_KEY", "SG.key")
-		t.Setenv("MAILER_URL", "not-a-valid-url")
+		t.Setenv("MAILER_URL", "true")
 		mod := NewModule()
 		app := &tjo.Tjo{RootPath: t.TempDir(), Background: &tjo.BackgroundService{}}
-		if err := mod.Initialize(app); err == nil {
+		err := mod.Initialize(app)
+		if err == nil {
 			_ = mod.Shutdown(context.Background())
 			t.Fatal("Initialize accepted invalid MAILER_URL, want startup error")
+		}
+		if !strings.Contains(err.Error(), "https://api.sendgrid.com") {
+			t.Errorf("startup error %q should list accepted sendgrid URL forms", err.Error())
 		}
 	})
 
@@ -287,7 +291,7 @@ func TestAPIStrictProviderFakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := Message{
-		To:          "ada@example.com",
+		To:          "Ada Lovelace <ada@example.com>",
 		Subject:     "Order #42",
 		HTML:        "<p>Thanks</p>",
 		Text:        "Thanks",
@@ -309,7 +313,7 @@ func TestAPIStrictProviderFakes(t *testing.T) {
 			}
 			var body struct {
 				Personalizations []struct {
-					To []struct{ Email string } `json:"to"`
+					To []struct{ Email, Name string } `json:"to"`
 				} `json:"personalizations"`
 				From    struct{ Email, Name string } `json:"from"`
 				Subject string                       `json:"subject"`
@@ -330,7 +334,9 @@ func TestAPIStrictProviderFakes(t *testing.T) {
 			if body.From.Email != "shop@example.com" || body.From.Name != "Shop" {
 				t.Errorf("from = %+v", body.From)
 			}
-			if len(body.Personalizations) != 1 || len(body.Personalizations[0].To) != 1 || body.Personalizations[0].To[0].Email != "ada@example.com" {
+			if len(body.Personalizations) != 1 || len(body.Personalizations[0].To) != 1 ||
+				body.Personalizations[0].To[0].Email != "ada@example.com" ||
+				body.Personalizations[0].To[0].Name != "Ada Lovelace" {
 				t.Errorf("personalizations = %+v", body.Personalizations)
 			}
 			if len(body.Content) != 2 || body.Content[0].Type != "text/plain" || body.Content[1].Type != "text/html" {
@@ -371,7 +377,7 @@ func TestAPIStrictProviderFakes(t *testing.T) {
 			}
 			var body struct {
 				Recipients []struct {
-					Address struct{ Email string } `json:"address"`
+					Address struct{ Email, Name string } `json:"address"`
 				} `json:"recipients"`
 				Content struct {
 					From        struct{ Email, Name string } `json:"from"`
@@ -388,7 +394,7 @@ func TestAPIStrictProviderFakes(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Fatalf("decode sparkpost body: %v", err)
 			}
-			if len(body.Recipients) != 1 || body.Recipients[0].Address.Email != "ada@example.com" {
+			if len(body.Recipients) != 1 || body.Recipients[0].Address.Email != "ada@example.com" || body.Recipients[0].Address.Name != "Ada Lovelace" {
 				t.Errorf("recipients = %+v", body.Recipients)
 			}
 			if body.Content.From.Email != "shop@example.com" || body.Content.From.Name != "Shop" {
@@ -457,7 +463,11 @@ func TestAPIStrictProviderFakes(t *testing.T) {
 			if err != nil || addr.Address != "shop@example.com" || addr.Name != "Shop" {
 				t.Errorf("from = %q (err=%v)", fields["from"], err)
 			}
-			if fields["to"] != "ada@example.com" || fields["subject"] != "Order #42" || fields["text"] != "Thanks" {
+			toParsed, err := netmail.ParseAddress(fields["to"])
+			if err != nil || toParsed.Address != "ada@example.com" || toParsed.Name != "Ada Lovelace" {
+				t.Errorf("to = %q (err=%v)", fields["to"], err)
+			}
+			if fields["subject"] != "Order #42" || fields["text"] != "Thanks" {
 				t.Errorf("fields = %+v", fields)
 			}
 			if attName != "invoice.pdf" || string(attBytes) != "%PDF-1.7 invoice" {
@@ -552,70 +562,95 @@ func TestAPINeverRetriesPOST(t *testing.T) {
 }
 
 // A misconfigured proxy or verbose provider that echoes the entire request
-// (headers including Authorization and body including recipient) in a 400
-// must never leak the API key or recipient address into APIError or logs.
+// (headers including Authorization and body including recipient, whether bare
+// or with a display name) in a 400 must never leak the API key, recipient
+// address, or recipient display name into APIError or logs.
 func TestAPIErrorRedactsKeyAndRecipient(t *testing.T) {
 	const (
-		secretKey = "SG.super-secret-api-key-999"
-		recipient = "Ada.Private@Example.com"
+		secretKey     = "SG.super-secret-api-key-999"
+		recipientAddr = "Ada.Private@Example.com"
+		recipientName = "Ada Private"
 	)
 	basicToken := base64.StdEncoding.EncodeToString([]byte("api:" + secretKey))
 
+	recipientCases := []struct {
+		label       string
+		to          string
+		mustNotLeak []string
+	}{
+		{
+			label:       "bare",
+			to:          recipientAddr,
+			mustNotLeak: []string{secretKey, basicToken, recipientAddr},
+		},
+		{
+			label:       "display-name",
+			to:          recipientName + " <" + recipientAddr + ">",
+			mustNotLeak: []string{secretKey, basicToken, recipientAddr, recipientName},
+		},
+	}
+
 	for _, provider := range []string{"sendgrid", "sparkpost", "mailgun"} {
-		t.Run(provider, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				reqBody, _ := io.ReadAll(r.Body)
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, "echo auth="+r.Header.Get("Authorization")+
-					" to="+strings.ToLower(recipient)+
-					" orig="+recipient+
-					" body="+string(reqBody))
-			}))
-			defer srv.Close()
+		for _, rc := range recipientCases {
+			t.Run(provider+"/"+rc.label, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reqBody, _ := io.ReadAll(r.Body)
+					// JSON-encode the echoed request too, which escapes < and >
+					// to \u003c and \u003e just like a real JSON error response.
+					jsonEcho, _ := json.Marshal(map[string]string{
+						"auth": r.Header.Get("Authorization"),
+						"to":   rc.to,
+						"body": string(reqBody),
+					})
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write(jsonEcho)
+				}))
+				defer srv.Close()
 
-			var logBuf bytes.Buffer
-			prev := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-			t.Cleanup(func() { slog.SetDefault(prev) })
+				var logBuf bytes.Buffer
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+				t.Cleanup(func() { slog.SetDefault(prev) })
 
-			m := &Mail{
-				Domain:   "mg.example.com",
-				From:     "shop@example.com",
-				FromName: "Shop",
-				API:      provider,
-				APIKey:   secretKey,
-				APIUrl:   srv.URL,
-				Jobs:     make(chan Message, 1),
-				Results:  make(chan Result, 1),
-			}
-			m.Jobs <- Message{To: recipient, Subject: "Hi", HTML: "<p>Hi</p>", Text: "Hi"}
-			close(m.Jobs)
-			m.ListenForMail()
+				m := &Mail{
+					Domain:   "mg.example.com",
+					From:     "shop@example.com",
+					FromName: "Shop",
+					API:      provider,
+					APIKey:   secretKey,
+					APIUrl:   srv.URL,
+					Jobs:     make(chan Message, 1),
+					Results:  make(chan Result, 1),
+				}
+				m.Jobs <- Message{To: rc.to, Subject: "Hi", HTML: "<p>Hi</p>", Text: "Hi"}
+				close(m.Jobs)
+				m.ListenForMail()
 
-			res := <-m.Results
-			if res.Success || res.Error == nil {
-				t.Fatalf("expected error from 400 echo stub, got %+v", res)
-			}
-			var apiErr *APIError
-			if !errors.As(res.Error, &apiErr) {
-				t.Fatalf("error %v is not *APIError", res.Error)
-			}
-			for _, surface := range []struct {
-				name string
-				text string
-			}{
-				{"APIError.Error()", apiErr.Error()},
-				{"APIError.Body", apiErr.Body},
-				{"slog output", logBuf.String()},
-			} {
-				lower := strings.ToLower(surface.text)
-				for _, leaked := range []string{secretKey, basicToken, strings.ToLower(recipient)} {
-					if strings.Contains(surface.text, leaked) || strings.Contains(lower, strings.ToLower(leaked)) {
-						t.Errorf("%s leaked %q: %s", surface.name, leaked, surface.text)
+				res := <-m.Results
+				if res.Success || res.Error == nil {
+					t.Fatalf("expected error from 400 echo stub, got %+v", res)
+				}
+				var apiErr *APIError
+				if !errors.As(res.Error, &apiErr) {
+					t.Fatalf("error %v is not *APIError", res.Error)
+				}
+				for _, surface := range []struct {
+					name string
+					text string
+				}{
+					{"APIError.Error()", apiErr.Error()},
+					{"APIError.Body", apiErr.Body},
+					{"slog output", logBuf.String()},
+				} {
+					lower := strings.ToLower(surface.text)
+					for _, leaked := range rc.mustNotLeak {
+						if strings.Contains(surface.text, leaked) || strings.Contains(lower, strings.ToLower(leaked)) {
+							t.Errorf("%s leaked %q: %s", surface.name, leaked, surface.text)
+						}
 					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 

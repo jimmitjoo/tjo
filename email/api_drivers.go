@@ -39,10 +39,42 @@ type apiTransmission struct {
 	From        string
 	FromName    string
 	To          string
+	ToName      string
 	Subject     string
 	HTML        string
 	PlainText   string
 	Attachments []apiAttachment
+}
+
+func expectedURLForms(provider string) string {
+	switch provider {
+	case "sendgrid":
+		return "https://api.sendgrid.com, https://api.eu.sendgrid.com, .../v3, or .../v3/mail/send"
+	case "sparkpost":
+		return "https://api.sparkpost.com, https://api.eu.sparkpost.com, .../api/v1, or .../api/v1/transmissions"
+	case "mailgun":
+		return "https://api.mailgun.net/v3, https://api.eu.mailgun.net/v3, or the base host without /v3"
+	default:
+		return "a valid https provider URL"
+	}
+}
+
+// parseRecipient parses a single recipient address (bare or "Name <addr>"),
+// rejecting empty values or group syntax so the bare address and display name
+// can be sent in each provider's native fields and redacted independently.
+func parseRecipient(raw string) (addr, name string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", fmt.Errorf("email: recipient address is empty")
+	}
+	if isGroup(raw) {
+		return "", "", fmt.Errorf("email: recipient must be a single address")
+	}
+	parsed, err := netmail.ParseAddress(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("email: invalid recipient address: %w", err)
+	}
+	return parsed.Address, strings.TrimSpace(parsed.Name), nil
 }
 
 // normalizeAPIURL validates MAILER_URL and returns the full send endpoint URL
@@ -50,30 +82,36 @@ type apiTransmission struct {
 // tests) without userinfo, query parameters, or fragments are accepted, and
 // only the documented base paths for each provider are allowed (#383, #385).
 func normalizeAPIURL(provider, rawURL, domain string) (string, error) {
+	switch provider {
+	case "sendgrid", "sparkpost", "mailgun":
+	default:
+		return "", fmt.Errorf("API %s is not supported", provider)
+	}
+	forms := expectedURLForms(provider)
 	if rawURL == "" {
-		return "", fmt.Errorf("email: %s requires MAILER_URL", provider)
+		return "", fmt.Errorf("email: %s requires MAILER_URL (use %s)", provider, forms)
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("email: invalid MAILER_URL for %s: %w", provider, err)
+		return "", fmt.Errorf("email: invalid MAILER_URL for %s (use %s): %w", provider, forms, err)
 	}
 	if u.User != nil {
-		return "", fmt.Errorf("email: MAILER_URL for %s must not contain userinfo", provider)
+		return "", fmt.Errorf("email: MAILER_URL for %s must not contain userinfo (use %s)", provider, forms)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("email: MAILER_URL for %s must include a host", provider)
+		return "", fmt.Errorf("email: MAILER_URL for %s must include a host (use %s)", provider, forms)
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("email: MAILER_URL for %s must not include query parameters or a fragment", provider)
+		return "", fmt.Errorf("email: MAILER_URL for %s must not include query parameters or a fragment (use %s)", provider, forms)
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
 		if !isLoopbackHost(u.Hostname()) {
-			return "", fmt.Errorf("email: MAILER_URL for %s must use https (http is allowed only for loopback test servers)", provider)
+			return "", fmt.Errorf("email: MAILER_URL for %s must use https (http is allowed only for loopback test servers; use %s)", provider, forms)
 		}
 	default:
-		return "", fmt.Errorf("email: MAILER_URL for %s must use https", provider)
+		return "", fmt.Errorf("email: MAILER_URL for %s must use https (use %s)", provider, forms)
 	}
 
 	origin := strings.ToLower(u.Scheme) + "://" + u.Host
@@ -85,14 +123,14 @@ func normalizeAPIURL(provider, rawURL, domain string) (string, error) {
 		case "", "/v3", "/v3/mail/send":
 			return origin + "/v3/mail/send", nil
 		default:
-			return "", fmt.Errorf("email: unsupported MAILER_URL path %q for sendgrid (use https://api.sendgrid.com, https://api.eu.sendgrid.com, .../v3, or .../v3/mail/send)", u.Path)
+			return "", fmt.Errorf("email: unsupported MAILER_URL path %q for sendgrid (use %s)", u.Path, forms)
 		}
 	case "sparkpost":
 		switch path {
 		case "", "/api/v1", "/api/v1/transmissions":
 			return origin + "/api/v1/transmissions", nil
 		default:
-			return "", fmt.Errorf("email: unsupported MAILER_URL path %q for sparkpost (use https://api.sparkpost.com, https://api.eu.sparkpost.com, .../api/v1, or .../api/v1/transmissions)", u.Path)
+			return "", fmt.Errorf("email: unsupported MAILER_URL path %q for sparkpost (use %s)", u.Path, forms)
 		}
 	case "mailgun":
 		if strings.TrimSpace(domain) == "" {
@@ -102,7 +140,7 @@ func normalizeAPIURL(provider, rawURL, domain string) (string, error) {
 		case "", "/v3":
 			return origin + "/v3/" + url.PathEscape(domain) + "/messages", nil
 		default:
-			return "", fmt.Errorf("email: unsupported MAILER_URL path %q for mailgun (use https://api.mailgun.net/v3, https://api.eu.mailgun.net/v3, or the base host without /v3)", u.Path)
+			return "", fmt.Errorf("email: unsupported MAILER_URL path %q for mailgun (use %s)", u.Path, forms)
 		}
 	default:
 		return "", fmt.Errorf("API %s is not supported", provider)
@@ -207,7 +245,7 @@ func buildSendGridRequest(ctx context.Context, endpoint, apiKey string, tx *apiT
 	}
 
 	body, err := json.Marshal(sgPayload{
-		Personalizations: []sgPersonalization{{To: []sgEmail{{Email: tx.To}}}},
+		Personalizations: []sgPersonalization{{To: []sgEmail{{Email: tx.To, Name: tx.ToName}}}},
 		From:             sgEmail{Email: tx.From, Name: tx.FromName},
 		Subject:          tx.Subject,
 		Content:          content,
@@ -229,6 +267,7 @@ func buildSendGridRequest(ctx context.Context, endpoint, apiKey string, tx *apiT
 func buildSparkPostRequest(ctx context.Context, endpoint, apiKey string, tx *apiTransmission) (*http.Request, error) {
 	type spAddress struct {
 		Email string `json:"email"`
+		Name  string `json:"name,omitempty"`
 	}
 	type spRecipient struct {
 		Address spAddress `json:"address"`
@@ -264,7 +303,7 @@ func buildSparkPostRequest(ctx context.Context, endpoint, apiKey string, tx *api
 	}
 
 	body, err := json.Marshal(spPayload{
-		Recipients: []spRecipient{{Address: spAddress{Email: tx.To}}},
+		Recipients: []spRecipient{{Address: spAddress{Email: tx.To, Name: tx.ToName}}},
 		Content: spContent{
 			From:        spFrom{Email: tx.From, Name: tx.FromName},
 			Subject:     tx.Subject,
@@ -291,11 +330,15 @@ func buildMailgunRequest(ctx context.Context, endpoint, apiKey string, tx *apiTr
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 
-	// Mailgun takes From as a single RFC 5322 header value.
+	// Mailgun takes From and To as RFC 5322 header values.
 	fromHeader := (&netmail.Address{Name: tx.FromName, Address: tx.From}).String()
+	toHeader := tx.To
+	if tx.ToName != "" {
+		toHeader = (&netmail.Address{Name: tx.ToName, Address: tx.To}).String()
+	}
 	fields := [][2]string{
 		{"from", fromHeader},
-		{"to", tx.To},
+		{"to", toHeader},
 		{"subject", tx.Subject},
 	}
 	if tx.HTML != "" {
@@ -334,7 +377,7 @@ func buildMailgunRequest(ctx context.Context, endpoint, apiKey string, tx *apiTr
 // doAPIRequest executes req with client, wrapping post-write transport errors
 // in ErrOutcomeUnknown and turning non-2xx (or SparkPost rejected-recipient)
 // responses into redacted *APIError values.
-func doAPIRequest(ctx context.Context, client *http.Client, transport, apiKey, recipient string, req *http.Request) error {
+func doAPIRequest(ctx context.Context, client *http.Client, transport, apiKey string, redactValues []string, req *http.Request) error {
 	// WroteRequest runs on the transport's write goroutine.
 	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{
@@ -365,11 +408,11 @@ func doAPIRequest(ctx context.Context, client *http.Client, transport, apiKey, r
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return fmt.Errorf("email: %s: %w: reading the answer: %w", transport, ErrOutcomeUnknown, readErr)
 		}
-		return newAPIError(transport, resp.StatusCode, body, resp.Header, exactSecrets, recipient)
+		return newAPIError(transport, resp.StatusCode, body, resp.Header, exactSecrets, redactValues...)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return newAPIError(transport, resp.StatusCode, body, resp.Header, exactSecrets, recipient)
+		return newAPIError(transport, resp.StatusCode, body, resp.Header, exactSecrets, redactValues...)
 	}
 
 	if transport == "sparkpost" {
@@ -386,7 +429,7 @@ func doAPIRequest(ctx context.Context, client *http.Client, transport, apiKey, r
 			return fmt.Errorf("email: sparkpost: %w: unreadable answer: %w", ErrOutcomeUnknown, err)
 		}
 		if spResp.Results.TotalAcceptedRecipients != 1 || spResp.Results.TotalRejectedRecipients > 0 {
-			return newAPIError("sparkpost", resp.StatusCode, body, resp.Header, exactSecrets, recipient)
+			return newAPIError("sparkpost", resp.StatusCode, body, resp.Header, exactSecrets, redactValues...)
 		}
 	}
 

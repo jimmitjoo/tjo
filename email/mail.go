@@ -37,7 +37,8 @@ type Mail struct {
 	APIKey     string
 	APIUrl     string
 	// Timeout bounds an API send (including uploading attachments and reading
-	// the response). Zero defaults to 10s.
+	// the response). Zero defaults to 10s. Read once on the first API send;
+	// changes after that have no effect unless HTTPClient is replaced.
 	Timeout time.Duration
 	// HTTPClient overrides the default httpclient.New client used for API sends.
 	HTTPClient *http.Client
@@ -272,8 +273,9 @@ func (m *Mail) sendUsingAPI(ctx context.Context, msg Message, transport string) 
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(msg.To) == "" {
-		return errors.New("email: recipient address is empty")
+	toAddr, toName, err := parseRecipient(msg.To)
+	if err != nil {
+		return err
 	}
 
 	formattedMessage, err := m.buildHTMLMessage(msg)
@@ -288,7 +290,8 @@ func (m *Mail) sendUsingAPI(ctx context.Context, msg Message, transport string) 
 	tx := &apiTransmission{
 		From:      msg.From,
 		FromName:  msg.FromName,
-		To:        msg.To,
+		To:        toAddr,
+		ToName:    toName,
 		Subject:   msg.Subject,
 		HTML:      formattedMessage,
 		PlainText: plainTextMessage,
@@ -304,7 +307,14 @@ func (m *Mail) sendUsingAPI(ctx context.Context, msg Message, transport string) 
 		return err
 	}
 
-	return doAPIRequest(ctx, m.apiClient(), transport, m.APIKey, msg.To, req)
+	redactValues := []string{toAddr}
+	if toName != "" {
+		redactValues = append(redactValues, toName, (&netmail.Address{Name: toName, Address: toAddr}).String())
+	}
+	if rawTo := strings.TrimSpace(msg.To); rawTo != "" && rawTo != toAddr {
+		redactValues = append(redactValues, rawTo)
+	}
+	return doAPIRequest(ctx, m.apiClient(), transport, m.APIKey, redactValues, req)
 }
 
 // addAPIAttachments takes the transmission by pointer: given a copy, the
