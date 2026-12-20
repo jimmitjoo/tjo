@@ -71,6 +71,7 @@ type faultSQLStore struct {
 	failNextLockOnce bool // take the lock in SQLite, then return context.DeadlineExceeded
 	lockCalls        int
 	onLockAcquired   func(lockCalls int)
+	beforeLockReturn func(ctx context.Context, lockCalls int) error
 }
 
 func newSynctestIdempStore(t *testing.T) *faultSQLStore {
@@ -143,7 +144,15 @@ func (s *faultSQLStore) Lock(ctx context.Context, key string, ttl time.Duration)
 	s.lockCalls++
 	n := s.lockCalls
 	cb := s.onLockAcquired
+	hook := s.beforeLockReturn
 	s.mu.Unlock()
+	if hook != nil {
+		if hookErr := hook(ctx, n); hookErr != nil {
+			// Simulate the server having committed the lock before the client
+			// observed ctx cancellation/error while reading the reply.
+			return nil, hookErr
+		}
+	}
 	if cb != nil {
 		cb(n)
 	}
@@ -497,6 +506,87 @@ func TestIdempotencyPanicAfterReacquireRetainsNewLock(t *testing.T) {
 		retry := postIdemp(r, "panic-reacquire")
 		if retry.Code != http.StatusConflict || calls.Load() != 1 {
 			t.Fatalf("retry after panic with re-acquired lock = (%d, calls=%d), want (409, 1)", retry.Code, calls.Load())
+		}
+	})
+}
+
+// Regression (#284, PR #537): if the handler exits and calls stopExtender()
+// while the renewer's re-acquire locker.Lock is in flight after the store has
+// already committed the new lock token, cancelling Lock's context mid-flight
+// orphans the new token in the store: stopExtender() returns the stale lock,
+// finishAfterGiveUp fails reclaimLock against its own orphan, nothing is
+// stored, and retries get 409 IDEMPOTENCY_KEY_IN_PROGRESS.
+func TestIdempotencyStopExtenderDoesNotOrphanInFlightReacquireLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSynctestIdempStore(t)
+		defer s.close()
+
+		reacquireStarted := make(chan struct{})
+		releaseReacquire := make(chan struct{})
+		s.beforeLockReturn = func(ctx context.Context, n int) error {
+			if n != 2 {
+				return nil
+			}
+			close(reacquireStarted)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-releaseReacquire:
+				return ctx.Err()
+			}
+		}
+
+		entered := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		var calls atomic.Int32
+		r := newTestIdempRouter(s, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"run":"second"}`))
+				return
+			}
+			close(entered)
+			<-r.Context().Done()
+			<-releaseHandler
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"run":"first"}`))
+		})
+
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- postIdemp(r, "stop-mid-reacquire") }()
+
+		<-entered
+		s.evictLocks(t)
+
+		// Advance to the first renewal tick -> ErrLockNotHeld -> onLost ->
+		// renewer enters Lock and writes token T2 to SQLite.
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+		<-reacquireStarted
+
+		// Handler returns and calls stopExtender() while Lock is still awaiting
+		// the server's reply. Wait for stopExtender() to block on <-done.
+		close(releaseHandler)
+		synctest.Wait()
+
+		// Now the store's reply arrives. If stopExtender() cancelled Lock's
+		// context, beforeLockReturn already returned context.Canceled and
+		// orphaned T2; otherwise it returns nil and stopExtender() hands T2 to
+		// finishAfterGiveUp.
+		close(releaseReacquire)
+		first := <-done
+		if first.Code != http.StatusCreated {
+			t.Fatalf("first response = %d, want 201", first.Code)
+		}
+		if got := s.lockCount(t); got != 0 {
+			t.Fatalf("remaining locks = %d, want 0 (orphaned re-acquired lock)", got)
+		}
+
+		retry := postIdemp(r, "stop-mid-reacquire")
+		if retry.Code != http.StatusCreated || retry.Body.String() != `{"run":"first"}` ||
+			retry.Header().Get(IdempotencyReplayedHeader) != "true" || calls.Load() != 1 {
+			t.Fatalf("retry = (%d, %q, replayed=%q, calls=%d), want (201, first, true, 1)",
+				retry.Code, retry.Body.String(), retry.Header().Get(IdempotencyReplayedHeader), calls.Load())
 		}
 	})
 }

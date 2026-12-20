@@ -998,10 +998,14 @@ func startIdempotencyLockExtender(
 
 			attemptStart := time.Now()
 			if lockLost {
-				if locker == nil {
+				if locker == nil || ctx.Err() != nil {
 					return
 				}
-				reacqCtx, reacqCancel := context.WithTimeout(ctx, opTimeout)
+				// Detach cancellation while Lock is in flight: stopExtender()
+				// cancelling Lock right after the store accepted SET NX / INSERT
+				// would hide the new token, leaving an orphan lock that blocks
+				// our own finishAfterGiveUp from reclaiming the key (#284).
+				reacqCtx, reacqCancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
 				fresh, err := locker.Lock(reacqCtx, lockKey, ttl)
 				reacqCancel()
 
