@@ -35,6 +35,28 @@ func TestSafeFilename(t *testing.T) {
 	}
 }
 
+// A name cut to its last 128 bytes follows the same rules as a short one: it
+// neither starts nor ends with '.' or '-', wherever the cut falls.
+func TestSafeFilenameShortenedNameKeepsTheRules(t *testing.T) {
+	for _, cut := range []string{".", "-", "..", "-.", ".-"} {
+		// The last 128 bytes are cut, then the b's, then ".png".
+		input := strings.Repeat("a", 40) + cut + strings.Repeat("b", 124-len(cut)) + ".png"
+		got := safeFilename(input)
+		if len(got) > 128 {
+			t.Errorf("safeFilename(%q) is %d bytes, want at most 128", input, len(got))
+		}
+		if strings.Trim(got, "-.") != got {
+			t.Errorf("safeFilename(%q) = %q, which starts or ends with '.' or '-'", input, got)
+		}
+		if !strings.HasSuffix(got, ".png") {
+			t.Errorf("safeFilename(%q) = %q, lost its extension", input, got)
+		}
+	}
+	if got, want := safeFilename("photo"+strings.Repeat("-", 200)), "photo"; got != want {
+		t.Errorf("a name with a long run of '-' after it: got %q, want %q", got, want)
+	}
+}
+
 // uploads through a file field reach the uploader, and what it returns is what
 // lands in the column.
 func TestFileFieldWritesWhatTheUploaderReturns(t *testing.T) {
