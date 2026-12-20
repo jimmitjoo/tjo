@@ -553,6 +553,35 @@ The skeleton embeds both, so a deploy is the binary, its environment and
 in the project names it. `all:` keeps a `.gitkeep`, without which an empty
 `migrations/` cannot be embedded.
 
+### Seeing a migration before it runs
+
+`tjo migrate status` prints the database's version, says when it is dirty (a
+migration failed part way and needs force), and lists every migration file as
+applied or pending.
+
+`--dry-run` on `up`, `down` and `reset`, with or without a number of steps,
+prints the migrations that run would apply, in order, each under a
+`-- <file>` line with its SQL, and changes nothing: it reads
+`schema_migrations` with one plain `SELECT`, without the migration lock, and a
+database that has none yet is left without one. Its exit code is the answer,
+for a pipeline that stops for approval:
+
+| Exit | Meaning |
+|---|---|
+| 0 | nothing would run |
+| 3 | migrations would run: they are printed |
+| 4 | the database is dirty: nothing is planned until it is fixed |
+| 1 | the state could not be read |
+
+```bash
+tjo migrate up --dry-run > plan.sql; status=$?
+[ "$status" -eq 3 ] && echo "approve plan.sql, then run tjo migrate up"
+```
+
+`tjo mcp`'s `tjo_run_migrations` and `tjo_rollback` take `dry_run: true` for
+the same plan, and `tjo_migrate_status` gives the status, so an agent can ask
+before it migrates.
+
 ### Migrating on the server
 
 `tjo migrate` is the development command: it reads `RootPath/migrations` from

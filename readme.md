@@ -167,6 +167,8 @@ tjo run -w               # Run with hot-reload
 tjo migrate              # Run migrations up
 tjo migrate down         # Rollback last migration
 tjo migrate reset        # Reset all migrations
+tjo migrate status       # Version, dirty flag, applied and pending
+tjo migrate up --dry-run # Print what would run; exit 3 if anything would
 tjo make model <name>    # Create model
 tjo make handler <name>  # Create handler
 tjo make migration <name># Create migration
@@ -205,8 +207,9 @@ Add to your MCP config:
 | `tjo_create_migration` | Create a database migration |
 | `tjo_create_middleware` | Create middleware |
 | `tjo_create_mail` | Create email template |
-| `tjo_run_migrations` | Run pending migrations |
-| `tjo_rollback` | Rollback migrations |
+| `tjo_run_migrations` | Run pending migrations (`dry_run` lists them with their SQL instead) |
+| `tjo_rollback` | Rollback migrations (`dry_run` lists them with their SQL instead) |
+| `tjo_migrate_status` | The database's migration version, dirty flag, and each migration applied or pending |
 | `tjo_setup_auth` | Setup auth with 2FA |
 | `tjo_create_session_table` | Create session table |
 | `tjo_setup_docker` | Generate Docker config |
