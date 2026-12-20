@@ -44,6 +44,7 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/internal/sqlerr":     true,
 	modulePath + "/jobs":                true,
 	modulePath + "/logging":             true,
+	modulePath + "/redact":              true, // stdlib only; the logger redacts by default (#173)
 	modulePath + "/render":              true,
 	modulePath + "/scheduler":           true,
 	modulePath + "/security":            true,

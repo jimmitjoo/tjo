@@ -50,6 +50,7 @@ appear in generated code because the training data predates them.
 - [Configuration](https://github.com/jimmitjoo/tjo/blob/main/docs/configuration.md): environment variables and the config struct
 - [Query builder](https://github.com/jimmitjoo/tjo/blob/main/docs/query-builder.md): the fluent API over database/sql, and the only way generated code queries
 - [Modules](https://github.com/jimmitjoo/tjo/blob/main/docs/modules.md): opt-in `email`, `llm`, `otel`, `sms` and `websocket` packages (part of the single module since v0.15.0)
+- [Activity log and redaction](https://github.com/jimmitjoo/tjo/blob/main/docs/activity.md): who changed what, in the change's transaction, and masking secrets and personal data in logs
 - [Admin and ops](https://github.com/jimmitjoo/tjo/blob/main/docs/admin.md): model-driven CRUD panel and self-hosted ops dashboard
 - [Authorization](https://github.com/jimmitjoo/tjo/blob/main/docs/authorization.md): policy helpers and role checks
 - [Events](https://github.com/jimmitjoo/tjo/blob/main/docs/events.md): typed in-process event bus
@@ -85,6 +86,7 @@ appear in generated code because the training data predates them.
 
 ## Packages
 
+- `activity`: opt-in activity log (actor, subject, change set, request ID) written in the change's transaction
 - `admin`: model-driven CRUD panel, reflection over your structs
 - `api`: REST helpers, typed handlers, OpenAPI 3.1 generation, versioning, idempotency, rate limiting
 - `auth`: passwords, login, single-use tokens, TOTP, recovery codes, passkeys, OAuth/OIDC, organizations, roles
@@ -111,6 +113,7 @@ appear in generated code because the training data predates them.
 - `payments`: multi-provider payment intents, customers (`CreateCustomer` / `CustomerDriver`), saved methods (`SetupFutureUsage`, `MethodID`), off-session charges (`OffSession`), refunds, and verified webhooks (Stripe, Klarna, Swish, Fake)
 - `pdf`: pure-Go invoice and receipt PDF generation
 - `pubsub`: in-memory and Redis pub/sub relays for SSE and WebSockets
+- `redact`: masks secrets, card numbers, Swedish personnummer and e-mail in logs and change sets
 - `render`: `html/template` rendering with typed page data
 - `sanitize`: HTML sanitization helpers
 - `scheduler`: cron scheduler with distributed locking and last-run status

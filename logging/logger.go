@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"github.com/jimmitjoo/tjo/redact"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -85,6 +87,7 @@ type Logger struct {
 	enableJSON bool
 	mu         sync.RWMutex
 	fields     map[string]interface{}
+	redactor   *redact.Redactor
 }
 
 // Config holds logger configuration
@@ -93,12 +96,19 @@ type Config struct {
 	Writer     io.Writer
 	Service    string
 	EnableJSON bool
+	// Redact masks secrets and personal data in every entry: the message,
+	// the fields and the user ID (#173). Nil means redact.New with the
+	// defaults; redact.Off() turns it off.
+	Redact *redact.Redactor
 }
 
 // New creates a new Logger instance
 func New(config Config) *Logger {
 	if config.Writer == nil {
 		config.Writer = os.Stdout
+	}
+	if config.Redact == nil {
+		config.Redact = redact.New(redact.Options{})
 	}
 
 	return &Logger{
@@ -107,6 +117,7 @@ func New(config Config) *Logger {
 		service:    config.Service,
 		enableJSON: config.EnableJSON,
 		fields:     make(map[string]interface{}),
+		redactor:   config.Redact,
 	}
 }
 
@@ -139,6 +150,7 @@ func (l *Logger) WithFields(fields map[string]interface{}) *Logger {
 		service:    l.service,
 		enableJSON: l.enableJSON,
 		fields:     newFields,
+		redactor:   l.redactor,
 	}
 }
 
@@ -192,7 +204,7 @@ func (l *Logger) emit(level LogLevel, message string, fields map[string]interfac
 	entry := LogEntry{
 		Timestamp: time.Now().UTC(),
 		Level:     level.String(),
-		Message:   message,
+		Message:   l.redactor.String(message),
 		Service:   l.service,
 	}
 
@@ -205,6 +217,9 @@ func (l *Logger) emit(level LogLevel, message string, fields map[string]interfac
 		}
 		for k, v := range fields {
 			entry.Fields[k] = v
+		}
+		for k, v := range entry.Fields {
+			entry.Fields[k] = l.redactor.Value(k, v)
 		}
 	}
 
