@@ -41,6 +41,8 @@ var (
 	AdminSchema = newKey("tjo:schema:admin")
 	// CacheSchema serializes the SQL cache and its locks.
 	CacheSchema = newKey("tjo:schema:cache")
+	// FlagsSchema serializes the feature flags' rules.
+	FlagsSchema = newKey("tjo:schema:flags")
 	// InventorySchema serializes the inventory and its reservations.
 	InventorySchema = newKey("tjo:schema:inventory")
 	// NotifySchema serializes the database notification channel.
