@@ -6,6 +6,7 @@ tjo make handler <Name>
 tjo make controller <Name>          # resource controller
 tjo make api-controller <Name>
 tjo make model <Name>
+tjo make columns [table]            # regenerate data/*_columns.go from live DB
 tjo make migration <name>
 tjo make auth                       # users, tokens, login, 2FA, remember-me, views, routes
 tjo make session                    # session table migration (postgres, mysql, mariadb; not sqlite)

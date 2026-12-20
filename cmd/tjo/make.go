@@ -191,6 +191,7 @@ func makeCommands() []makeCommand {
 		{name: "api-controller", args: "<name>", help: "creates a JSON API controller", run: doAPIController},
 		{name: "middleware", args: "<name>", help: "creates a middleware", run: doMiddleware},
 		{name: "model", args: "<name>", help: "creates a new model", run: doModel},
+		{name: "columns", args: "[table]", help: "regenerates column constants from the database", run: doMakeColumns},
 		{name: "migration", args: "<name>", help: "creates up/down migrations", run: doMigration},
 		{name: "factory", args: "<name>", help: "creates a test factory", run: doFactory},
 		{name: "event", args: "<name>", help: "creates a domain event", run: doEvent},
@@ -405,22 +406,7 @@ func doModel(name string) error {
 		return errors.New("model name is required")
 	}
 
-	data, err := templateFS.ReadFile("templates/data/model.go.txt")
-	if err != nil {
-		return err
-	}
-
-	model := string(data)
-	plural := pluralize.NewClient()
-	var modelName = name
-	var tableName = name
-
-	if plural.IsPlural(name) {
-		modelName = plural.Singular(name)
-		tableName = strings.ToLower(name)
-	} else {
-		tableName = strings.ToLower(plural.Plural(name))
-	}
+	modelFileBase, modelCamelName, modelCamelNamePlural, tableName := resolveModelAndTable(name)
 
 	rootPath := getRootPath()
 
@@ -429,62 +415,89 @@ func doModel(name string) error {
 		return err
 	}
 
-	fileName := rootPath + "/data/" + strings.ToLower(modelName) + ".go"
+	fileName := rootPath + "/data/" + modelFileBase + ".go"
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
+	colsFileName := rootPath + "/data/" + modelFileBase + "_columns.go"
+	if err := checkWritableColumnsFile(rootPath, colsFileName); err != nil {
+		return err
+	}
 
-	modelCamelName := strcase.ToCamel(name)
-	modelCamelNamePlural := pluralize.NewClient().Plural(modelCamelName)
-	model = strings.ReplaceAll(model, "$MODELNAME$", modelCamelName)
-	model = strings.ReplaceAll(model, "$TABLENAME$", tableName)
+	cols, foundTable, fromDB := introspectProjectTable(rootPath, tableName, strings.ToLower(name))
+	if fromDB {
+		tableName = foundTable
+	} else {
+		cols = defaultModelColumns()
+	}
 
-	err = copyDataToFile([]byte(model), fileName)
+	td := buildModelTemplateData(modelCamelName, tableName, cols)
+	if err := checkPackageCollisions(filepath.Join(rootPath, "data"), colsFileName, modelAndColumnPackageDecls(td)); err != nil {
+		return err
+	}
+
+	modelSrc, err := renderModelSource(modelCamelName, tableName, cols, fromDB)
+	if err != nil {
+		return err
+	}
+	colsSrc, err := renderColumnsSource(modelCamelName, tableName, cols)
 	if err != nil {
 		return err
 	}
 
+	if err := copyDataToFile(modelSrc, fileName); err != nil {
+		return err
+	}
 	color.Green(modelCamelName+" created: %s", fileName)
 
-	// create a migration for the model - prompt for database if not configured
-	dbType, err := promptForDatabase()
-	if err != nil {
-		color.Yellow("Skipping migration creation: %v", err)
-		return nil
-	}
-
-	// A project that has not run yet has no migrations directory: before
-	// issue #95 it was tjo.New that created it, on first boot.
-	if err := os.MkdirAll(rootPath+"/migrations", 0755); err != nil {
+	if err := os.WriteFile(colsFileName, colsSrc, 0644); err != nil {
 		return err
 	}
+	color.Green(modelCamelName+" columns created: %s", colsFileName)
 
-	migrationFileName := fmt.Sprintf("%d_%s.%s", time.Now().UnixMicro(), "create_"+tableName+"_table", dbType)
+	// When the table already exists in the configured database, skip creating a
+	// duplicate create_<table>_table migration (#396).
+	if !fromDB {
+		// create a migration for the model - prompt for database if not configured
+		dbType, err := promptForDatabase()
+		if err != nil {
+			color.Yellow("Skipping migration creation: %v", err)
+			return nil
+		}
 
-	migrationUpFile := rootPath + "/migrations/" + migrationFileName + ".up.sql"
-	migrationDownFile := rootPath + "/migrations/" + migrationFileName + ".down.sql"
+		// A project that has not run yet has no migrations directory: before
+		// issue #95 it was tjo.New that created it, on first boot.
+		if err := os.MkdirAll(rootPath+"/migrations", 0755); err != nil {
+			return err
+		}
 
-	err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".up.sql", migrationUpFile)
-	if err != nil {
-		return err
+		migrationFileName := fmt.Sprintf("%d_%s.%s", time.Now().UnixMicro(), "create_"+tableName+"_table", dbType)
+
+		migrationUpFile := rootPath + "/migrations/" + migrationFileName + ".up.sql"
+		migrationDownFile := rootPath + "/migrations/" + migrationFileName + ".down.sql"
+
+		err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".up.sql", migrationUpFile)
+		if err != nil {
+			return err
+		}
+
+		err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".down.sql", migrationDownFile)
+		if err != nil {
+			return err
+		}
+
+		err = reformatMigration(migrationUpFile, tableName)
+		if err != nil {
+			return err
+		}
+
+		err = reformatMigration(migrationDownFile, tableName)
+		if err != nil {
+			return err
+		}
+
+		color.Green("Migrations for model %s created: %s", modelCamelName, migrationFileName)
 	}
-
-	err = copyFileFromTemplate("templates/migrations/migration."+migrationDialect(dbType)+".down.sql", migrationDownFile)
-	if err != nil {
-		return err
-	}
-
-	err = reformatMigration(migrationUpFile, tableName)
-	if err != nil {
-		return err
-	}
-
-	err = reformatMigration(migrationDownFile, tableName)
-	if err != nil {
-		return err
-	}
-
-	color.Green("Migrations for model %s created: %s", modelCamelName, migrationFileName)
 
 	// add model to models.go
 	modelsContent, err := os.ReadFile(rootPath + "/data/models.go")
