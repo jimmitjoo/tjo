@@ -94,7 +94,9 @@ executed by the worker pool with full retries, lease fencing and ops visibility.
 Two older methods schedule with a cron inside the process, with no lock:
 
 - `app.Background.ScheduleCron(name, expr, fn)` calls `fn` on every instance,
-  in the server's local time.
+  in the server's local time. It is deprecated (#498): use `app.Schedule.Add`,
+  which takes the same five-field expression in UTC, with `OnOneInstance()`
+  to run each tick once.
 - `app.Background.Jobs.ScheduleCron(expr, jobType, queue, payload)` enqueues a
   job on every instance and tick. With a queue the instances share, three
   instances run a nightly job three times. It is deprecated (#363).
