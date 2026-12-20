@@ -384,3 +384,89 @@ func TestUnionPlaceholdersAreNumberedOnce(t *testing.T) {
 		}
 	})
 }
+
+// A builder without tenancy that UNIONs a tenant-owned side is still scoped:
+// the scope is the statement's, not its left side's (review of #549).
+func TestUnscopedLeftUnionsAScopedRight(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db, newQB := tenantDB(t, e)
+		plain := func() *QueryBuilder {
+			return NewQueryBuilder(db).WithDialect(qbDialect(e.Kind)).Table("notes").Select("id").Where("id", "=", 99)
+		}
+		if _, err := plain().Union(newQB().Table("orders").Select("id")).Get(context.Background()); !errors.Is(err, ErrNoTenant) {
+			t.Errorf("no tenant: %v", err)
+		}
+		got := getIDs(t, tenant.With(context.Background(), "org_1"), plain().Union(newQB().Table("orders").Select("id")))
+		if !slices.Equal(got, []int64{1, 2}) {
+			t.Errorf("org_1: %v", got)
+		}
+	})
+}
+
+// A WithTenancy that was refused stays refused on every builder made from
+// it: it never becomes a builder with no tenancy at all (review of #549).
+func TestARefusedTenancyFailsClosedEverywhere(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db, _ := tenantDB(t, e)
+		ctx := tenant.With(context.Background(), "org_1")
+		bad := func() *QueryBuilder {
+			return NewQueryBuilder(db).WithDialect(qbDialect(e.Kind)).WithTenancy(TenantScope{Column: "bad;col", Tables: []string{"orders"}})
+		}
+		b := bad()
+		for i := range 2 {
+			if n, err := b.Table("orders").Count(ctx); err == nil {
+				t.Errorf("Table #%d: count %d", i+1, n)
+			}
+		}
+		if n, err := bad().HasMany("orders", "customer_id", 2).Count(ctx); err == nil {
+			t.Errorf("HasMany: count %d", n)
+		}
+		if n, err := bad().Table("customers").BelongsTo("orders", "id", 1).Count(ctx); err == nil {
+			t.Errorf("BelongsTo: count %d", n)
+		}
+		err := bad().Transaction(ctx, func(tx *QueryBuilder) error {
+			n, err := tx.Table("orders").Count(ctx)
+			if err == nil {
+				t.Errorf("Transaction: count %d", n)
+			}
+			return err
+		})
+		if err == nil {
+			t.Error("Transaction ran")
+		}
+		if _, err := NewQueryBuilder(db).WithDialect(qbDialect(e.Kind)).Table("notes").Union(bad().Table("orders")).Get(ctx); err == nil {
+			t.Error("UNION side with a refused tenancy ran")
+		}
+		// A second Table clears the side's own error, never its tenancy.
+		side := bad()
+		side.Table("notes")
+		side.Table("orders").Select("id")
+		if _, err := NewQueryBuilder(db).WithDialect(qbDialect(e.Kind)).Table("notes").Select("id").Union(side).Get(ctx); err == nil {
+			t.Error("UNION side with a refused tenancy, after a second Table, ran")
+		}
+	})
+}
+
+// Every spelling of the tenant column in an insert is checked, not the one
+// map order visits last (review of #549).
+func TestInsertChecksEveryCaseOfTheTenantColumn(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		_, newQB := tenantDB(t, e)
+		ctx := tenant.With(context.Background(), "org_1")
+		for i := range 40 {
+			_, err := newQB().Table("orders").Insert(ctx, map[string]interface{}{"id": 100 + i, "total": 1, "organization_id": "org_1", "Organization_ID": "org_2"})
+			if !errors.Is(err, ErrTenantMismatch) {
+				t.Fatalf("try %d: %v", i, err)
+			}
+		}
+		all := tenant.All(context.Background(), "backfill")
+		if _, err := newQB().Table("orders").Insert(all, map[string]interface{}{"id": 201, "total": 1}); !errors.Is(err, ErrNoTenant) {
+			t.Errorf("across tenants without the column: %v", err)
+		}
+		for _, v := range []interface{}{nil, ""} {
+			if _, err := newQB().Table("orders").Insert(all, map[string]interface{}{"id": 200, "total": 1, "organization_id": v}); !errors.Is(err, ErrNoTenant) {
+				t.Errorf("across tenants with %#v: %v", v, err)
+			}
+		}
+	})
+}

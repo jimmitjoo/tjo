@@ -51,3 +51,19 @@ func TestTenantMembersThroughTheMiddleware(t *testing.T) {
 		}
 	}
 }
+
+func TestTenantMembersNeedsAStoreAndAnAccount(t *testing.T) {
+	for name, f := range map[string]func(){
+		"store":   func() { TenantMembers(nil, func(*http.Request) (string, bool) { return "", false }) },
+		"account": func() { TenantMembers(membersOnly{}, nil) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("no %s: no panic", name)
+				}
+			}()
+			f()
+		}()
+	}
+}

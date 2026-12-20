@@ -31,10 +31,12 @@ type TenantScope struct {
 	Columns map[string]string
 }
 
-// tenancy is a validated TenantScope. It is never changed once made, so
-// builders share it.
+// tenancy is a validated TenantScope, or the reason one was refused. It is
+// never changed once made, so builders share it. A refused one travels with
+// the builder like a valid one, so no builder made from it runs unscoped.
 type tenancy struct {
 	owned map[string]string // normalised table name -> column
+	err   error             // why WithTenancy refused its TenantScope
 }
 
 // normTable is a table name without quotes, in lower case.
@@ -103,7 +105,7 @@ func (qb *QueryBuilder) WithTenancy(s TenantScope) *QueryBuilder {
 	t, err := newTenancy(s)
 	if err != nil {
 		qb.err = err
-		return qb
+		t = &tenancy{err: err}
 	}
 	qb.tenancy = t
 	return qb
@@ -169,9 +171,24 @@ func (qb *QueryBuilder) ownsAny() bool {
 	return false
 }
 
-// mode is the statement's scope: its override, else its context's.
+// tenancyErr is a refused tenancy anywhere in the statement.
+func (qb *QueryBuilder) tenancyErr() error {
+	for b := qb; b != nil; b = b.unionSide() {
+		if b.tenancy != nil && b.tenancy.err != nil {
+			return b.tenancy.err
+		}
+	}
+	return nil
+}
+
+// mode is the statement's scope: its override, else its context's. It is
+// the statement's, not its left side's: a builder without tenancy that
+// UNIONs a tenant-owned side is scoped too.
 func (qb *QueryBuilder) mode(ctx context.Context) (scopeMode, error) {
-	if qb.tenancy == nil || !qb.ownsAny() {
+	if err := qb.tenancyErr(); err != nil {
+		return scopeMode{}, err
+	}
+	if !qb.ownsAny() {
 		return scopeMode{}, nil
 	}
 	m := scopeMode{owned: true}
@@ -250,22 +267,25 @@ func (qb *QueryBuilder) tenantData(m scopeMode, data map[string]interface{}) (ma
 	if !m.owned || col == "" {
 		return data, nil
 	}
-	named, value := "", interface{}(nil)
+	// Every spelling of the column is checked: map order is random, so
+	// checking the last one seen would pass a mismatch now and then.
+	named := false
 	for k, v := range data {
-		if strings.EqualFold(k, col) {
-			named, value = k, v
+		if !strings.EqualFold(k, col) {
+			continue
 		}
-	}
-	if m.all {
-		if named == "" {
+		named = true
+		switch {
+		case m.all && (v == nil || fmt.Sprint(v) == ""):
 			return nil, fmt.Errorf("%w: an insert across tenants must name %s", ErrNoTenant, col)
-		}
-		return data, nil
-	}
-	if named != "" {
-		if value == nil || fmt.Sprint(value) != m.id {
+		case !m.all && (v == nil || fmt.Sprint(v) != m.id):
 			return nil, ErrTenantMismatch
 		}
+	}
+	if m.all && !named {
+		return nil, fmt.Errorf("%w: an insert across tenants must name %s", ErrNoTenant, col)
+	}
+	if named {
 		return data, nil
 	}
 	out := make(map[string]interface{}, len(data)+1)
