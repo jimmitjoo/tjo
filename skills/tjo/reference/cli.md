@@ -16,6 +16,8 @@ tjo migrate up|down|reset [n|all]
 tjo run                             # build and run (add -w / --watch for live reload)
 tjo deploy                          # build and deploy the application binary
 tjo mcp                             # Model Context Protocol server over stdio
+tjo doctor                          # static checks on validate tags and generated files
+tjo upgrade [--to <ver>] [--dry-run] # guided upgrade of framework, CLI and mechanical rewrites
 tjo version
 ```
 
