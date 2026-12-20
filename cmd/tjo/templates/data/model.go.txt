@@ -25,12 +25,12 @@ func (m $MODELNAME$Model) table() *database.QueryBuilder {
 
 // All returns every row, oldest first.
 func (m $MODELNAME$Model) All(ctx context.Context) ([]*$MODELNAME$, error) {
-	return database.All[*$MODELNAME$](ctx, m.table().OrderBy("id", "ASC"))
+	return database.All[*$MODELNAME$](ctx, m.table().OrderBy($MODELNAME$ID, "ASC"))
 }
 
 // Find returns one row by id, or sql.ErrNoRows.
 func (m $MODELNAME$Model) Find(ctx context.Context, id int) (*$MODELNAME$, error) {
-	return database.One[*$MODELNAME$](ctx, m.table().Where("id", "=", id))
+	return database.One[*$MODELNAME$](ctx, m.table().Where($MODELNAME$ID, "=", id))
 }
 
 // Create inserts a row and returns its id.
@@ -46,13 +46,13 @@ func (m $MODELNAME$Model) Create(ctx context.Context, row $MODELNAME$) (int, err
 func (m $MODELNAME$Model) Update(ctx context.Context, row $MODELNAME$) error {
 	row.UpdatedAt = time.Now().UTC()
 	values := database.Values(row)
-	delete(values, "created_at")
-	_, err := m.table().Where("id", "=", row.ID).Update(ctx, values)
+	delete(values, $MODELNAME$CreatedAt)
+	_, err := m.table().Where($MODELNAME$ID, "=", row.ID).Update(ctx, values)
 	return err
 }
 
 // Delete removes a row by id.
 func (m $MODELNAME$Model) Delete(ctx context.Context, id int) error {
-	_, err := m.table().Where("id", "=", id).Delete(ctx)
+	_, err := m.table().Where($MODELNAME$ID, "=", id).Delete(ctx)
 	return err
 }

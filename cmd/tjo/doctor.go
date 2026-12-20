@@ -105,6 +105,11 @@ func runDoctor(root string, opts doctorOptions) ([]doctorFinding, error) {
 	if err != nil {
 		return nil, err
 	}
+	colFindings, err := checkGeneratedColumns(root)
+	if err != nil {
+		return nil, err
+	}
+	findings = append(findings, colFindings...)
 	sort.Slice(findings, func(i, j int) bool {
 		if findings[i].File != findings[j].File {
 			return findings[i].File < findings[j].File

@@ -661,8 +661,14 @@ err = database.LoadOne(ctx, qb().Table("users"), posts, "id",
 
 ## Models in an Application
 
-`tjo make model Post` writes a row struct and a `PostModel` that queries
-through the builder:
+`tjo make model Post` (or `tjo make model posts` after running `tjo migrate`)
+reads the table's columns from the configured database when the table exists
+and writes both the row struct with `db` tags (`data/post.go`) and a generated
+column-constants file (`data/post_columns.go`, with `PostID`, `PostTitle`, and
+`PostColumns`). After later migrations, run `tjo make columns [table]` to
+regenerate only the constants file without touching the hand-edited model;
+`tjo doctor` reports any generated `*_columns.go` file that has drifted from
+the database.
 
 ```go
 type Post struct {
@@ -677,7 +683,7 @@ type PostModel struct {
 }
 
 func (m PostModel) Find(ctx context.Context, id int) (*Post, error) {
-    return database.One[*Post](ctx, m.db.Table("posts").Where("id", "=", id))
+    return database.One[*Post](ctx, m.db.Table("posts").Where(PostID, "=", id))
 }
 ```
 
