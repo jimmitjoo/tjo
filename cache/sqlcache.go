@@ -513,7 +513,22 @@ func (c *SQLCache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lo
 				return err
 			}
 			if n == 0 {
-				return ErrLockNotHeld
+				if c.dialect != DialectMySQL {
+					return ErrLockNotHeld
+				}
+				// MySQL and MariaDB report changed rows rather than matched
+				// rows unless clientFoundRows=true is set, so an Extend whose
+				// new expires_at equals the stored one (for instance under a
+				// frozen test clock) returns 0 rows affected even while held.
+				// Confirm ownership before reporting the lock as lost (#282).
+				var held int
+				err = c.db.QueryRowContext(ectx,
+					`SELECT 1 FROM tjo_cache_locks WHERE lock_key = ? AND owner = ? AND expires_at > ?`,
+					stored, tok, now).Scan(&held)
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrLockNotHeld
+				}
+				return err
 			}
 			return nil
 		},
