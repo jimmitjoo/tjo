@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -199,6 +200,21 @@ func TestMakeModelAndColumnsAcrossDatabases(t *testing.T) {
 			if !strings.Contains(colsSrc, want) {
 				t.Errorf("data/post_columns.go missing %q:\n%s", want, colsSrc)
 			}
+		}
+
+		// Pin exact table ordinal order (not alphabetical: title before body,
+		// views after published) across every database engine.
+		wantOrder := []string{"id", "title", "body", "published", "views", "published_at", "created_at", "updated_at"}
+		info, ok, parseErr := parseGeneratedColumnsFile(root, colsPath)
+		if parseErr != nil || !ok {
+			t.Fatalf("parseGeneratedColumnsFile(%s) = ok:%v err:%v", colsPath, ok, parseErr)
+		}
+		if !slices.Equal(info.Columns, wantOrder) {
+			t.Fatalf("column order = %v, want %v", info.Columns, wantOrder)
+		}
+		wantSlice := "var PostColumns = []string{\n\tPostID,\n\tPostTitle,\n\tPostBody,\n\tPostPublished,\n\tPostViews,\n\tPostPublishedAt,\n\tPostCreatedAt,\n\tPostUpdatedAt,\n}"
+		if !strings.Contains(colsSrc, wantSlice) {
+			t.Fatalf("PostColumns slice order mismatch:\n%s", colsSrc)
 		}
 
 		// Table already exists in the DB, so no duplicate create_posts_table migration.
@@ -406,4 +422,119 @@ func TestMakeModelTableShapesCompile(t *testing.T) {
 	if !strings.Contains(stderr.String(), "extra: legacy") {
 		t.Fatalf("expected doctor to report extra: legacy, got:\n%s", stderr.String())
 	}
+}
+
+func TestMakeModelCollisionShapesAndGuards(t *testing.T) {
+	t.Run("same-model reserved and duplicate names compile", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "collisions.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+
+		ddls := []string{
+			// cars.model collides with type CarModel struct if not disambiguated.
+			`CREATE TABLE cars (id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, price DECIMAL(10,2) NOT NULL, weight NUMERIC(8,3))`,
+			// posts.columns collides with var PostColumns if not disambiguated.
+			`CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, columns TEXT NOT NULL)`,
+			// a, a_, a2 collide on both field name and constant if suffix doesn't loop.
+			`CREATE TABLE things (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT NOT NULL, a_ TEXT NOT NULL, a2 TEXT NOT NULL)`,
+		}
+		for _, ddl := range ddls {
+			if _, err := db.Exec(ddl); err != nil {
+				t.Fatalf("ddl %q: %v", ddl, err)
+			}
+		}
+
+		root := setupColumnTestProject(t, "sqlite", dbPath)
+		for _, tbl := range []string{"cars", "posts", "things"} {
+			if err := doMake("model", tbl); err != nil {
+				t.Fatalf("doMake(model, %s): %v", tbl, err)
+			}
+		}
+		goBuildAndVet(t, root)
+
+		// DECIMAL and NUMERIC must map to string (not float64) to avoid rounding traps.
+		carSrc, err := os.ReadFile(filepath.Join(root, "data", "car.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(carSrc), "float64") {
+			t.Fatalf("car.go mapped DECIMAL/NUMERIC to float64:\n%s", carSrc)
+		}
+		if !strings.Contains(string(carSrc), "Price  string") || !strings.Contains(string(carSrc), "Weight *string") {
+			t.Fatalf("car.go expected Price string and Weight *string:\n%s", carSrc)
+		}
+	})
+
+	t.Run("cross-model constant collision is refused naming both files", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "cross.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+
+		if _, err := db.Exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY, tag_id INTEGER NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE post_tags (id INTEGER PRIMARY KEY, label TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+
+		root := setupColumnTestProject(t, "sqlite", dbPath)
+		if err := doMake("model", "posts"); err != nil {
+			t.Fatalf("doMake(model, posts): %v", err)
+		}
+		err = doMake("model", "post_tags")
+		if err == nil {
+			t.Fatal("doMake(model, post_tags) succeeded despite PostTagID collision with data/post_columns.go, want error")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "PostTagID") || !strings.Contains(msg, "post_columns.go") || !strings.Contains(msg, "post_tag_columns.go") {
+			t.Fatalf("collision error should name symbol and both files, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(root, "data", "post_tag.go")); statErr == nil {
+			t.Fatal("doMake(model, post_tags) left partial post_tag.go on disk after collision refusal")
+		}
+		goBuildAndVet(t, root)
+	})
+
+	t.Run("hand-written _columns.go is never overwritten by make model or make columns", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "handwritten.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+
+		if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+
+		root := setupColumnTestProject(t, "sqlite", dbPath)
+		handPath := filepath.Join(root, "data", "note_columns.go")
+		handContent := "package data\n\n// hand-written constants, do not overwrite\nconst CustomNoteCol = \"body\"\n"
+		if err := os.WriteFile(handPath, []byte(handContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := doMake("model", "notes"); err == nil {
+			t.Fatal("doMake(model, notes) overwrote hand-written data/note_columns.go, want error")
+		}
+		if _, statErr := os.Stat(filepath.Join(root, "data", "note.go")); statErr == nil {
+			t.Fatal("doMake(model, notes) wrote data/note.go even though data/note_columns.go was hand-written")
+		}
+		if err := doMake("columns", "notes"); err == nil {
+			t.Fatal("doMake(columns, notes) overwrote hand-written data/note_columns.go, want error")
+		}
+		got, err := os.ReadFile(handPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != handContent {
+			t.Fatalf("hand-written note_columns.go was modified:\n%s", got)
+		}
+	})
 }

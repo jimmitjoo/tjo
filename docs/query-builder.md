@@ -665,10 +665,11 @@ err = database.LoadOne(ctx, qb().Table("users"), posts, "id",
 reads the table's columns from the configured database when the table exists
 and writes both the row struct with `db` tags (`data/post.go`) and a generated
 column-constants file (`data/post_columns.go`, with `PostID`, `PostTitle`, and
-`PostColumns`). After later migrations, run `tjo make columns [table]` to
-regenerate only the constants file without touching the hand-edited model;
-`tjo doctor` reports any generated `*_columns.go` file that has drifted from
-the database.
+`PostColumns`). `NUMERIC` and `DECIMAL` columns map to `string` rather than
+`float64` so exact decimal values such as prices are not rounded. After later
+migrations, run `tjo make columns [table]` to regenerate only the constants
+file without touching the hand-edited model; `tjo doctor` reports any
+generated `*_columns.go` file that has drifted from the database.
 
 ```go
 type Post struct {

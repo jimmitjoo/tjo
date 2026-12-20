@@ -419,12 +419,21 @@ func doModel(name string) error {
 	if fileExists(fileName) {
 		return errors.New(fileName + " already exists.")
 	}
+	colsFileName := rootPath + "/data/" + modelFileBase + "_columns.go"
+	if err := checkWritableColumnsFile(rootPath, colsFileName); err != nil {
+		return err
+	}
 
 	cols, foundTable, fromDB := introspectProjectTable(rootPath, tableName, strings.ToLower(name))
 	if fromDB {
 		tableName = foundTable
 	} else {
 		cols = defaultModelColumns()
+	}
+
+	td := buildModelTemplateData(modelCamelName, tableName, cols)
+	if err := checkPackageCollisions(filepath.Join(rootPath, "data"), colsFileName, modelAndColumnPackageDecls(td)); err != nil {
+		return err
 	}
 
 	modelSrc, err := renderModelSource(modelCamelName, tableName, cols, fromDB)
@@ -441,7 +450,6 @@ func doModel(name string) error {
 	}
 	color.Green(modelCamelName+" created: %s", fileName)
 
-	colsFileName := rootPath + "/data/" + modelFileBase + "_columns.go"
 	if err := os.WriteFile(colsFileName, colsSrc, 0644); err != nil {
 		return err
 	}
