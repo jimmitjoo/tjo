@@ -403,14 +403,23 @@ func TestAnOrdersScreenSaysWhereItsRefundAndReceiptAre(t *testing.T) {
 	c.st.set(func(f *stripeFake) { f.refundStatus = "pending" })
 	paid := c.paid(t)
 	screen := fmt.Sprintf("/admin/r/orders/%d", paid.ID)
-	if page := o.get(t, staffAdmin, screen); strings.Contains(page, `class="status"`) {
+	page := o.get(t, staffAdmin, screen)
+	if strings.Contains(page, `class="status"`) {
 		t.Errorf("a paid order with no refund and receipts off has a status line:\n%s", page)
+	}
+	if actionForm(page, paid.ID, "refund") == "" {
+		t.Error("a paid order with no refund is not offered Refund")
 	}
 	if err := c.s.RefundOrder(context.Background(), paid.PublicID); err != nil {
 		t.Fatal(err)
 	}
-	if page := o.get(t, staffAdmin, screen); !strings.Contains(page, `<p class="status">Refund: pending at the provider.</p>`) {
+	page = o.get(t, staffAdmin, screen)
+	if !strings.Contains(page, `<p class="status">Refund: pending at the provider.</p>`) {
 		t.Errorf("a pending refund is not on the order's screen:\n%s", page)
+	}
+	// One under way is not offered again (#269).
+	if actionForm(page, paid.ID, "refund") != "" {
+		t.Error("Refund is offered while a refund is pending")
 	}
 
 	f := newReceipts(t)

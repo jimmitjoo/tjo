@@ -782,6 +782,9 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 		return ErrOrderState
 	}
 	if o.PaymentIntentID == "" {
+		if s.cancelling != nil {
+			s.cancelling()
+		}
 		if err := s.cancelUnsent(ctx, o); err != nil {
 			return err
 		}

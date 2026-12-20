@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -854,4 +855,98 @@ func TestStripeASlowCreateRacingACancel(t *testing.T) {
 			t.Errorf("%s: available %d of 1000 after every order was cancelled", who, n)
 		}
 	}
+}
+
+// history is the order's moves, oldest first, as "from>to".
+func (c *stripeCheckout) history(t *testing.T, o *shop.Order) []string {
+	t.Helper()
+	rows, err := c.s.DB.QueryContext(context.Background(), rebindFor(c.s.DBType,
+		`SELECT from_state, to_state FROM tjo_state_history WHERE entity = 'order' AND entity_id = ? ORDER BY id`), o.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var moves []string
+	for rows.Next() {
+		var from, to string
+		if err := rows.Scan(&from, &to); err != nil {
+			t.Fatal(err)
+		}
+		moves = append(moves, from+">"+to)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return moves
+}
+
+// A refund made in Stripe's dashboard that is pending at first arrives as
+// the total-only charge.refunded (from API 2022-11-15 a charge lists no
+// refunds) and as refund.created and refund.updated, in any order. A late
+// refund event is not a failed refund: the order never goes to review on
+// the way, a full refund ends refunded and a partial one paid (#269).
+func TestStripeRefundEventsInAnyOrderNeverGoToReview(t *testing.T) {
+	type event struct{ typ, status string }
+	total := event{"charge.refunded", ""}
+	created := event{"refund.created", "pending"}
+	succeeded := event{"refund.updated", "succeeded"}
+	for _, tc := range []struct {
+		name   string
+		amount int64
+		events []event
+		want   shop.OrderStatus
+	}{
+		{"full, refund events first", 12500, []event{created, total, succeeded}, shop.OrderRefunded},
+		{"full, total first", 12500, []event{total, created, succeeded}, shop.OrderRefunded},
+		{"full, success before created", 12500, []event{succeeded, total, created}, shop.OrderRefunded},
+		{"partial, total first", 2500, []event{total, created, succeeded}, shop.OrderPaid},
+		{"partial, refund events first", 2500, []event{created, succeeded, total}, shop.OrderPaid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newStripeCheckout(t)
+			o := c.paid(t)
+			id := c.providerID(t, o)
+			for _, e := range tc.events {
+				obj := map[string]any{"id": "re_dash", "object": "refund", "amount": tc.amount, "currency": "sek", "status": e.status, "payment_intent": id}
+				if e.typ == "charge.refunded" {
+					obj = map[string]any{"object": "charge", "payment_intent": id, "currency": "sek", "amount_refunded": tc.amount}
+				}
+				c.deliver(t, e.typ, obj)
+				for _, move := range c.history(t, o) {
+					if strings.HasSuffix(move, ">needs_review") {
+						t.Fatalf("after %s (%s) the order went to review: %v", e.typ, e.status, c.history(t, o))
+					}
+				}
+			}
+			c.wantStatus(t, o, tc.want)
+		})
+	}
+}
+
+// Refunds are judged on the payment as it is now, not on the picture an
+// event carries: a late event from before a refund that has succeeded
+// makes the order refunded, as a judgement on its picture would not.
+func TestStripeRefundsAreJudgedOnThePaymentAsItIsNow(t *testing.T) {
+	c := newStripeCheckout(t)
+	ctx := context.Background()
+	o := c.paid(t)
+	before, err := c.s.Payments.GetIntent(ctx, c.get(t, o.PublicID).PaymentIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.s.RefundOrder(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
+
+	// The refund succeeded and is recorded, but the order's move to
+	// refunded is lost, as after a crash between the two.
+	execSQL(t, c.s, "UPDATE orders SET status = ? WHERE public_id = ?", string(shop.OrderPaid), o.PublicID)
+	if before.RefundedAmount.Amount != 0 {
+		t.Fatalf("the picture from before the refund has %d refunded", before.RefundedAmount.Amount)
+	}
+	if err := c.s.ApplyIntent(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	c.wantStatus(t, o, shop.OrderRefunded)
 }
