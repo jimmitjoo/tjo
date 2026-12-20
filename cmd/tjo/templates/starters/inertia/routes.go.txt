@@ -15,8 +15,14 @@ func (a *application) routes() *chi.Mux {
 	// Middleware goes here, above the first route: chi panics on a Use after
 	// one.
 
+	// The cookie banner (consent.go) adds a middleware, so it comes first.
+	consent := a.cookieConsent()
+
 	// Inertia pages and task actions (React + Vite).
 	inertiaRoutes(a.App.HTTP.Router, a.Handlers)
+
+	// The banner's form posts here and returns the visitor to the page.
+	a.App.HTTP.Router.Post("/consent", consent.ServeHTTP)
 
 	// Static files (including Vite's production output in public/build/).
 	fileServer := http.FileServer(http.Dir("./public"))

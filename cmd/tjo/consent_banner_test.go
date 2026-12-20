@@ -4,6 +4,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"html/template"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -127,15 +129,15 @@ func TestTheSkeletonBannerAsksUntilAnswered(t *testing.T) {
 }
 
 // Every starter mounts the banner's middleware and form: the layout they
-// share calls its template functions.
+// share calls its template functions, and each one gets the skeleton's
+// consent.go. The list is read from the starters themselves, so a new one
+// cannot leave consent.go unused, as inertia did (#175).
 func TestEveryStarterMountsTheConsentBanner(t *testing.T) {
-	for _, p := range []string{
-		"skeleton/routes.go.txt",
-		"templates/starters/api/routes.go.txt",
-		"templates/starters/blog/routes.go.txt",
-		"templates/starters/saas/routes.go.txt",
-		"templates/starters/shop/routes.go.txt",
-	} {
+	starters, err := fs.Glob(templateFS, "templates/starters/*/routes.go.txt")
+	if err != nil || len(starters) < 5 {
+		t.Fatalf("starters with routes.go.txt: %v, %v", starters, err)
+	}
+	for _, p := range append([]string{"skeleton/routes.go.txt"}, starters...) {
 		fsys := templateFS
 		if strings.HasPrefix(p, "skeleton/") {
 			fsys = skeletonFS
@@ -145,9 +147,58 @@ func TestEveryStarterMountsTheConsentBanner(t *testing.T) {
 			t.Fatal(err)
 		}
 		src := string(b)
-		mount, first := strings.Index(src, "a.cookieConsent()"), strings.Index(src, "a.App.HTTP.Router.Get(")
+		mount, first := strings.Index(src, "a.cookieConsent()"), firstRoute(src)
 		if mount < 0 || first < 0 || mount > first || !strings.Contains(src, `Router.Post("/consent", consent.ServeHTTP)`) {
 			t.Errorf("%s: want a.cookieConsent() above the first route and POST /consent mounted", p)
 		}
+	}
+}
+
+// firstRoute is where src registers its first route: a Get on the router,
+// or the call that mounts the Inertia pages.
+func firstRoute(src string) int {
+	first := -1
+	for _, call := range []string{"a.App.HTTP.Router.Get(", "inertiaRoutes("} {
+		if i := strings.Index(src, call); i >= 0 && (first < 0 || i < first) {
+			first = i
+		}
+	}
+	return first
+}
+
+// The Inertia starter's root view is a page of its own, outside the shared
+// layout, so it calls the banner itself: with a purpose configured a first
+// visit shows the form next to the React root, and without one it shows
+// nothing, as every other starter.
+func TestTheInertiaRootViewShowsTheBanner(t *testing.T) {
+	root, err := templateFS.ReadFile("templates/starters/inertia/views/app.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	views := consentViews(t)
+	views["app.html"] = &fstest.MapFile{Data: root}
+	page := func(purposes []string) string {
+		cc, err := gdpr.NewCookieConsent(gdpr.CookieConfig{Purposes: purposes, Version: 1, Secret: []byte("0123456789abcdef")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		renderer := &render.Render{
+			Views:        views,
+			Funcs:        template.FuncMap{"vite": func(string) template.HTML { return "" }},
+			RequestFuncs: cc.RequestFuncs(),
+		}
+		rec := httptest.NewRecorder()
+		cc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := renderer.Page(w, r, "app", struct{ Data, PageJSON any }{PageJSON: "{}"}); err != nil {
+				t.Fatal(err)
+			}
+		})).ServeHTTP(rec, httptest.NewRequest("GET", "/tasks", nil))
+		return rec.Body.String()
+	}
+	if body := page([]string{"analytics"}); !strings.Contains(body, `action="/consent"`) || !strings.Contains(body, `name="return_to" value="/tasks"`) || !strings.Contains(body, `id="app"`) {
+		t.Errorf("with a purpose the root view shows no banner:\n%s", body)
+	}
+	if body := page(nil); strings.Contains(body, `action="/consent"`) {
+		t.Error("without a purpose the root view shows the banner")
 	}
 }
