@@ -576,7 +576,8 @@ func TestShopMigrationsApplyOnExternalDBs(t *testing.T) {
 // tjo new numbers a starter's migrations in the order it walks their files,
 // which is by name (#257). The customers migration alters orders, so its
 // name must sort after create_shop_orders and create_shop_tables, for every
-// database, whether up and down share a version or not.
+// database, whether up and down share a version or not. So must the paid_at
+// migration (#274), which alters orders too.
 func TestShopCustomersMigrationIsNumberedAfterTheOrders(t *testing.T) {
 	for _, dbType := range []string{"sqlite", "postgres", "mysql"} {
 		t.Run(dbType, func(t *testing.T) {
@@ -622,10 +623,15 @@ func TestShopCustomersMigrationIsNumberedAfterTheOrders(t *testing.T) {
 				}
 				return v
 			}
-			customers := first("create_shop_zcustomers")
-			for _, before := range []string{"create_shop_orders", "create_shop_tables"} {
-				if last(before) >= customers {
-					t.Errorf("the customers migration is numbered before %s", before)
+			for _, alter := range []string{"create_shop_zcustomers", "create_shop_zpaid_at"} {
+				v := first(alter)
+				if v == math.MaxInt64 {
+					t.Fatalf("no %s migration for %s", alter, dbType)
+				}
+				for _, before := range []string{"create_shop_orders", "create_shop_tables"} {
+					if last(before) >= v {
+						t.Errorf("%s is numbered before %s", alter, before)
+					}
 				}
 			}
 		})
@@ -734,6 +740,8 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				"--- PASS: TestAMailOutageOfAnHourDoesNotLoseTheReceipt",
 				"--- PASS: TestAReceiptJobsLastFailureIsAnError",
 				"--- PASS: TestTheSweepEnqueuesAReceiptWhoseJobEnded",
+				"--- PASS: TestPaidAtIsWhenThePaymentMovedTheOrder",
+				"--- PASS: TestTheSweepNeverTakesAnOrderNeverPaid",
 				"--- PASS: TestKlarnaPaysTheOrderWhenItsKlarnaOrderIsCaptured",
 				"--- PASS: TestKlarnaALostPlaceAnswerIsOneOrder",
 				"--- PASS: TestKlarnaFraudReviewKeepsTheOrderUntilKlarnaDecides",
