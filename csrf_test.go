@@ -699,3 +699,50 @@ func TestCSRFLeavesAFormItDidNotParse(t *testing.T) {
 		t.Error("the middleware removed temporary files of a form it did not parse")
 	}
 }
+
+// A path is exempt as the router reads it: a same-origin POST with no token
+// that the router sends to a protected route is refused, however its path
+// is written. CrossOriginProtection stops a cross-origin one first; this is
+// the layer behind it.
+func TestCSRFExemptionFollowsTheRoute(t *testing.T) {
+	g := &Tjo{
+		HTTP:   &HTTPService{Router: chi.NewRouter(), Session: scs.New()},
+		Config: &config.Config{},
+	}
+	mux, err := g.routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.ExemptCSRF("/webhooks/stripe")
+	var reached string
+	exempt := func(w http.ResponseWriter, _ *http.Request) { reached = "exempt" }
+	protected := func(w http.ResponseWriter, _ *http.Request) { reached = "protected" }
+	mux.Post("/api/*", exempt)
+	mux.Post("/webhooks/stripe", exempt)
+	mux.Post("/{page}", protected)
+	mux.Post("/{page}/*", protected)
+
+	post := func(target string) int {
+		u, err := url.ParseRequestURI(target)
+		if err != nil {
+			t.Fatalf("%q: %v", target, err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.URL, req.RequestURI, req.Host = u, target, "example.test"
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		reached = ""
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for _, target := range []string{"/api/x", "/webhooks/stripe"} {
+		if code := post(target); code != http.StatusOK || reached != "exempt" {
+			t.Errorf("POST %s with no token: %d, reached %q; want the exempt route", target, code, reached)
+		}
+	}
+	for _, target := range []string{"/%61pi/x", "/webhooks/%73tripe", "/%77ebhooks/stripe", "/other/x"} {
+		if code := post(target); code != http.StatusForbidden || reached != "" {
+			t.Errorf("POST %s with no token: %d, reached %q; want 403", target, code, reached)
+		}
+	}
+}

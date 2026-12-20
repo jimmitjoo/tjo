@@ -145,20 +145,9 @@ func DoubleSubmitCSRFMiddleware(config CSRFConfig) func(next http.Handler) http.
 				}
 			}
 
-			// Skip exempt paths
-			for _, path := range config.ExemptPaths {
-				if r.URL.Path == path {
-					next.ServeHTTP(w, r)
-					return
-				}
-			}
-
-			// Skip exempt globs
-			for _, glob := range config.ExemptGlobs {
-				if matchGlob(glob, r.URL.Path) {
-					next.ServeHTTP(w, r)
-					return
-				}
+			if exemptPath(config, r.URL.Path) && exemptPath(config, routePath(r)) {
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			// Get CSRF token from cookie
@@ -184,6 +173,33 @@ func DoubleSubmitCSRFMiddleware(config CSRFConfig) func(next http.Handler) http.
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// exemptPath reports whether path is one of config's ExemptPaths or matches
+// one of its ExemptGlobs.
+func exemptPath(config CSRFConfig, path string) bool {
+	for _, p := range config.ExemptPaths {
+		if path == p {
+			return true
+		}
+	}
+	for _, glob := range config.ExemptGlobs {
+		if matchGlob(glob, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// routePath is the path a router such as chi matches routes on: the path as
+// the request wrote it when that differs from the decoded one. A request is
+// exempt only when both are, so that a path cannot be exempt as one and
+// routed as another.
+func routePath(r *http.Request) string {
+	if r.URL.RawPath != "" {
+		return r.URL.RawPath
+	}
+	return r.URL.Path
 }
 
 // matchGlob performs secure glob pattern matching

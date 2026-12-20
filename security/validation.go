@@ -114,7 +114,8 @@ func (iv *InputValidator) ValidateRequest(r *http.Request) *ValidationResult {
 	}
 
 	// Check if path is exempt
-	if iv.isExemptPath(r.URL.Path) || iv.isExemptMethod(r.Method) {
+	// Exempt only when the path is, both decoded and as chi routes on it.
+	if (iv.isExemptPath(r.URL.Path) && iv.isExemptPath(routePath(r))) || iv.isExemptMethod(r.Method) {
 		return result
 	}
 
