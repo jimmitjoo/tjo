@@ -9,7 +9,11 @@
 //	    Dev:       app.Debug,
 //	    DevServer: "http://localhost:5173",
 //	})
-//	maps.Copy(app.HTTP.Render.Funcs, v.Funcs()) // {{ vite "resources/js/app.js" }}
+//	if app.HTTP.Render.Funcs == nil {
+//	    app.HTTP.Render.Funcs = v.Funcs() // {{ vite "resources/js/app.js" }}
+//	} else {
+//	    maps.Copy(app.HTTP.Render.Funcs, v.Funcs()) // keeps the application's own
+//	}
 //
 // vite.config.js sets build.manifest to true and build.outDir to
 // public/build, and lists the same entries in build.rollupOptions.input.

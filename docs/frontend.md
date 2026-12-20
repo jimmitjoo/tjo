@@ -56,11 +56,14 @@ v, err := vite.New(vite.Config{
 if err != nil {
 	return err // a missing or broken manifest fails here, at start
 }
-maps.Copy(app.HTTP.Render.Funcs, v.Funcs())
+if app.HTTP.Render.Funcs == nil {
+	app.HTTP.Render.Funcs = v.Funcs()
+} else {
+	maps.Copy(app.HTTP.Render.Funcs, v.Funcs()) // keeps the application's own
+}
 ```
 
-If `Render.Funcs` is still nil, assign `v.Funcs()` to it instead. `maps.Copy`
-keeps any functions the application already has.
+`maps.Copy` into a nil map panics, hence the two branches.
 
 In the layout, name every entry the page needs in one call:
 
