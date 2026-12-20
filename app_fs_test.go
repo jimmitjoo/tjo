@@ -1,6 +1,7 @@
 package tjo
 
 import (
+	"context"
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
@@ -92,7 +93,7 @@ func TestMigrationsRunFromAFileSystem(t *testing.T) {
 	}}
 
 	path := filepath.Join(dir, "app.db")
-	if err := g.MigrateUp("sqlite://" + path); err != nil {
+	if err := g.MigrateUp(context.Background(), "sqlite://"+path); err != nil {
 		t.Fatalf("MigrateUp: %v", err)
 	}
 

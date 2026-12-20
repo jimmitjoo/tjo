@@ -207,7 +207,7 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 			}
 		}
 
-		db, err := g.OpenDB(g.Config.Database.Type, dsn)
+		db, err := g.OpenDB(context.Background(), g.Config.Database.Type, dsn)
 		if err != nil {
 			return fmt.Errorf("failed to connect to database: %w", err)
 		}

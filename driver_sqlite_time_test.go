@@ -15,7 +15,7 @@ import (
 // it, with a tokens table whose expiry the generated auth code filters on.
 func openSQLiteTokens(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := (&Tjo{}).OpenDB("sqlite", filepath.Join(t.TempDir(), "x.db"))
+	db, err := (&Tjo{}).OpenDB(context.Background(), "sqlite", filepath.Join(t.TempDir(), "x.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestOpenDBSQLiteRecentOrdersAppAndDefaultTimes(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	db, err := (&Tjo{}).OpenDB("sqlite", filepath.Join(t.TempDir(), "x.db"))
+	db, err := (&Tjo{}).OpenDB(context.Background(), "sqlite", filepath.Join(t.TempDir(), "x.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

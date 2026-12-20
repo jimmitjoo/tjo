@@ -3,14 +3,19 @@
 package tjo
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 var sqliteMigrateLocks sync.Map
 
-func lockSQLiteMigrate(dsn string, _ func(lockPath string)) (func(), error) {
+func lockSQLiteMigrate(ctx context.Context, dsn string, _ func(lockPath string)) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	path := strings.TrimSpace(dsn)
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {
 		if strings.Contains(path[idx+1:], "mode=memory") {
@@ -27,6 +32,20 @@ func lockSQLiteMigrate(dsn string, _ func(lockPath string)) (func(), error) {
 	}
 	muAny, _ := sqliteMigrateLocks.LoadOrStore(path, &sync.Mutex{})
 	mu := muAny.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock, nil
+	if mu.TryLock() {
+		return mu.Unlock, nil
+	}
+	// Polled, so that ctx can end the wait.
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+		if mu.TryLock() {
+			return mu.Unlock, nil
+		}
+	}
 }

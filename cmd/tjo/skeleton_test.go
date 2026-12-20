@@ -146,7 +146,7 @@ func TestSkeletonShipsEverythingInTheBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(main), `"migrate"`) || !strings.Contains(string(main), "app.App.Migrate()") {
+	if !strings.Contains(string(main), `"migrate"`) || !strings.Contains(string(main), "app.App.Migrate(ctx)") {
 		t.Error("main.go has no migrate argument, so a deployed binary cannot run its own migrations")
 	}
 }

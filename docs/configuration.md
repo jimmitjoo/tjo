@@ -592,8 +592,12 @@ that directory. On the server the binary migrates itself, through
 func main() {
 	app := initApplication() // calls app.App.New
 
+	// Ctrl-C or SIGTERM (a deploy that is aborted or times out) stops it
+	// between two migrations rather than in the middle of the sequence.
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
-		if err := app.App.Migrate(); err != nil {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := app.App.Migrate(ctx); err != nil {
 			log.Fatalf("migrate: %v", err)
 		}
 		return

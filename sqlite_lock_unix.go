@@ -3,11 +3,13 @@
 package tjo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // lockSQLiteMigrate serializes concurrent Migrate() calls targeting the same
@@ -23,7 +25,14 @@ import (
 // separate processes, and the kernel releases it automatically if the process
 // crashes. The lock file is left in place rather than unlinked so waiters
 // never lock a deleted inode.
-func lockSQLiteMigrate(dsn string, onWait func(lockPath string)) (func(), error) {
+//
+// A ctx that is already done takes no lock and creates no lock file, and one
+// that ends while the lock is held elsewhere ends the wait: the lock is
+// polled, since flock(2) itself cannot be interrupted by a context.
+func lockSQLiteMigrate(ctx context.Context, dsn string, onWait func(lockPath string)) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dbPath, ok := sqliteFilePath(dsn)
 	if !ok {
 		return func() {}, nil
@@ -47,12 +56,7 @@ func lockSQLiteMigrate(dsn string, onWait func(lockPath string)) (func(), error)
 		if onWait != nil {
 			onWait(lockPath)
 		}
-		for {
-			err = syscall.Flock(fd, syscall.LOCK_EX)
-			if !errors.Is(err, syscall.EINTR) {
-				break
-			}
-		}
+		err = waitForFlock(ctx, fd)
 	}
 	if err != nil {
 		_ = f.Close()
@@ -63,6 +67,25 @@ func lockSQLiteMigrate(dsn string, onWait func(lockPath string)) (func(), error)
 		_ = syscall.Flock(fd, syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// waitForFlock polls for the exclusive lock on fd until it is taken or ctx
+// ends.
+func waitForFlock(ctx context.Context, fd int) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return err
+	}
 }
 
 func sqliteFilePath(dsn string) (string, bool) {

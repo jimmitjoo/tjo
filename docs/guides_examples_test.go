@@ -568,11 +568,14 @@ func docAuthorization(app *tjo.Tjo, r chi.Router, orgStore auth.OrganizationStor
 	writeVirtual("docs/guidecheck/guides/configuration.go", `package guides
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"io/fs"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"

@@ -252,7 +252,7 @@ func New(t testing.TB, opts ...Option) *App {
 	// a directory holding only .gitkeep, which MigrateUp reports as an error.
 	// Skip when the database was already cloned from a migrated template (#401).
 	if migrations != nil && !migratedByTemplate {
-		if err := app.Migrate(); err != nil {
+		if err := app.Migrate(t.Context()); err != nil {
 			t.Fatalf("tjotest: migrations: %v", err)
 		}
 	}
