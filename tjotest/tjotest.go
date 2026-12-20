@@ -56,7 +56,12 @@
 //
 // The application's migrations. They are run when given through an Option,
 // and not looked for on disk: migrations written for PostgreSQL or MySQL do
-// not run on the SQLite database a test application uses.
+// not run on the SQLite database a test application uses by default. Pass
+// WithDatabase(dsn) or set TJOTEST_DATABASE_URL to give each test a fresh
+// PostgreSQL, MySQL, or MariaDB database cloned from a migrated template
+// built once per (server, migrations hash). Store tables created lazily at
+// runtime (jobs, cache, payments, etc.) are created per test database on
+// demand rather than in the template.
 //
 // The application's .env. Configuration comes from the environment of the
 // test process and from what New sets.
@@ -143,6 +148,7 @@ func New(t testing.TB, opts ...Option) *App {
 		// A file, not :memory:. database/sql pools connections and each
 		// in-memory SQLite connection is a separate, empty database.
 		"DATABASE_TYPE": "sqlite",
+		"DATABASE_URL":  "",
 		"DATABASE_NAME": filepath.Join(root, "test.db"),
 	}
 
@@ -159,6 +165,15 @@ func New(t testing.TB, opts ...Option) *App {
 		opt(app.Tjo)
 	}
 	migrations := app.Migrations
+
+	migratedByTemplate := false
+	if dsn, _ := app.Env(databaseURLEnv); strings.TrimSpace(dsn) != "" {
+		dbSettings, cloned := provisionDatabase(t, dsn, migrations)
+		for k, v := range dbSettings {
+			settings[k] = v
+		}
+		migratedByTemplate = cloned
+	}
 
 	// The root is an empty temporary directory, so left alone New would look
 	// for views in it and find none.
@@ -198,7 +213,8 @@ func New(t testing.TB, opts ...Option) *App {
 
 	// Migrate, not MigrateUp: an application that has no migrations yet has
 	// a directory holding only .gitkeep, which MigrateUp reports as an error.
-	if migrations != nil {
+	// Skip when the database was already cloned from a migrated template (#401).
+	if migrations != nil && !migratedByTemplate {
 		if err := app.Migrate(); err != nil {
 			t.Fatalf("tjotest: migrations: %v", err)
 		}

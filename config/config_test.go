@@ -224,3 +224,21 @@ func TestBothOTelMetricsSpellingsEnableMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseURLPreservedVerbatimInDSN(t *testing.T) {
+	pgURL := "postgres://tjo:p%40ss%3A%20word@db.example:5432/app?sslmode=verify-full&sslrootcert=/ca.pem"
+	setEnv(t, map[string]string{
+		"DATABASE_TYPE": "postgres",
+		"DATABASE_URL":  pgURL,
+	})
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.URL != pgURL {
+		t.Fatalf("Database.URL = %q, want %q", cfg.Database.URL, pgURL)
+	}
+	if got := cfg.Database.DSN("/srv/app"); got != pgURL {
+		t.Fatalf("Database.DSN() = %q, want %q", got, pgURL)
+	}
+}

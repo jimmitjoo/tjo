@@ -151,6 +151,16 @@ func TestMigrateURL(t *testing.T) {
 			config.DatabaseConfig{Type: "mariadb", Host: "db", Port: 3306, User: "app", Password: "secret", Name: "shop"},
 			"mysql://app:secret@tcp(db:3306)/shop?collation=utf8mb4_unicode_ci&parseTime=true&loc=UTC&timeout=5s",
 		},
+		{
+			"postgres with DATABASE_URL",
+			config.DatabaseConfig{Type: "postgres", URL: "postgres://app:p%40ss%3A%20word@db:5432/shop?sslmode=verify-full&sslrootcert=/ca.pem"},
+			"postgres://app:p%40ss%3A%20word@db:5432/shop?sslmode=verify-full&sslrootcert=/ca.pem",
+		},
+		{
+			"mysql with DATABASE_URL",
+			config.DatabaseConfig{Type: "mysql", URL: "app:p@ss: word@tcp(db:3306)/shop?tls=skip-verify&clientFoundRows=true"},
+			"mysql://app:p@ss: word@tcp(db:3306)/shop?tls=skip-verify&clientFoundRows=true",
+		},
 	}
 
 	for _, c := range cases {

@@ -51,6 +51,7 @@ type ServerConfig struct {
 // DatabaseConfig holds database connection settings
 type DatabaseConfig struct {
 	Type        string
+	URL         string
 	Host        string
 	Port        int
 	User        string
@@ -175,6 +176,7 @@ func LoadFrom(lookup func(key string) (string, bool)) (*Config, error) {
 
 	// Database config
 	cfg.Database.Type = s.get("DATABASE_TYPE")
+	cfg.Database.URL = s.get("DATABASE_URL")
 	cfg.Database.Host = s.get("DATABASE_HOST")
 	cfg.Database.Port = s.int("DATABASE_PORT", 5432)
 	cfg.Database.User = s.get("DATABASE_USER")
@@ -471,8 +473,14 @@ func (s *source) float(key string, defaultVal float64) float64 {
 	return f
 }
 
-// DSN returns the database connection string for the configured database type
+// DSN returns the database connection string for the configured database type.
+// When URL is set (for example via DATABASE_URL or tjotest.WithDatabase), it
+// is returned verbatim so TLS settings, query parameters, and special password
+// characters are never lost (#401).
 func (c *DatabaseConfig) DSN(rootPath string) string {
+	if c.URL != "" {
+		return c.URL
+	}
 	switch strings.ToLower(c.Type) {
 	case "postgres", "postgresql", "pgx":
 		dsn := fmt.Sprintf("host=%s port=%d user=%s dbname=%s sslmode=%s timezone=UTC connect_timeout=5",

@@ -136,9 +136,18 @@ func migrateURL(c config.DatabaseConfig, rootPath string) (string, error) {
 		return "sqlite://" + withBusyTimeout(c.DSN(rootPath)), nil
 
 	case "mysql", "mariadb":
+		if c.URL != "" {
+			if strings.HasPrefix(c.URL, "mysql://") {
+				return c.URL, nil
+			}
+			return "mysql://" + c.URL, nil
+		}
 		return "mysql://" + c.DSN(rootPath), nil
 
 	case "postgres", "postgresql", "pgx":
+		if c.URL != "" {
+			return c.URL, nil
+		}
 		u := url.URL{
 			Scheme: "postgres",
 			User:   url.User(c.User),
