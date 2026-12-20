@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jimmitjoo/tjo/internal/csphtml"
@@ -1440,8 +1441,14 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 		}
 		cmd := exec.Command(cli, "new", "app", "-d", "sqlite")
 		cmd.Dir = parentDir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("tjo new app: %w\n%s", err, out)
+		out, newErr := cmd.CombinedOutput()
+		// The CLI's go.mod pins the last released tjo, so from a checkout
+		// with packages that release lacks its own go mod tidy fails before
+		// the replace below points at the checkout. Everything else is
+		// written by then: add the replace and tidy here instead.
+		tidyLeft := newErr != nil && strings.Contains(string(out), "go mod tidy failed")
+		if newErr != nil && !tidyLeft {
+			return fmt.Errorf("tjo new app: %w\n%s", newErr, out)
 		}
 		if root, err := repoRoot(); err == nil {
 			// Copy the framework module into parentDir without evals/ (or .git/dist/site)
@@ -1456,6 +1463,13 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 				updated := string(mod) + "\nreplace github.com/jimmitjoo/tjo => " + modCopyDir + "\n"
 				_ = os.WriteFile(goModPath, []byte(updated), 0o644)
 			}
+			if tidyLeft {
+				tidy := exec.Command("go", "mod", "tidy")
+				tidy.Dir = appDir
+				if out, err := tidy.CombinedOutput(); err != nil {
+					return fmt.Errorf("go mod tidy against the checkout: %w\n%s", err, out)
+				}
+			}
 			if skills {
 				src := filepath.Join(root, "skills", "tjo")
 				dst := filepath.Join(appDir, ".claude", "skills", "tjo")
@@ -1463,6 +1477,8 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 					return err
 				}
 			}
+		} else if tidyLeft {
+			return fmt.Errorf("tjo new app: %w\n%s", newErr, out)
 		}
 		return nil
 
@@ -1479,9 +1495,23 @@ func runAgentInDir(agentCmd, workDir, prompt string, timeout time.Duration) erro
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	// A module cache of the run's own, beside the app: the machine's holds
+	// every published tjo version, and with it evals/comparative.go.
+	// -modcacherw keeps it removable once the run is over.
+	cache := filepath.Join(filepath.Dir(workDir), "gomodcache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
+	// At the timeout, SIGTERM: evals/sandbox/agent.sh traps it to remove its
+	// container and its copy of the login, which a SIGKILL would leave. An
+	// agent that does not stop is killed after WaitDelay, and its pipes are
+	// closed then even if a child of it still holds them.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
 	cmd.Dir = workDir
 	cmd.Stdin = strings.NewReader(prompt)
+	cmd.Env = append(os.Environ(), "GOMODCACHE="+cache, "GOFLAGS="+strings.TrimSpace(os.Getenv("GOFLAGS")+" -modcacherw"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("agent exited with error: %w\n%s", err, tail(string(out), 15))
@@ -1507,9 +1537,10 @@ func (b *lockedBuffer) String() string {
 }
 
 // copyModuleWithoutEvals copies only the library build inputs (go.mod, go.sum,
-// non-test *.go files, and embedded runtime assets) into dst so the tjo arm
-// can build against the checkout without any access to evals/, changes/,
-// CHANGELOG.md, docs/, or hidden check names (#469).
+// non-test *.go files, and embedded runtime assets) and the docs into dst, so
+// the tjo arm can build against the checkout and read what AGENTS.md points
+// to, without any access to evals/, changes/, CHANGELOG.md, tests, or hidden
+// check names (#469).
 func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 	skipTop := map[string]bool{
 		".git":       true,
@@ -1519,7 +1550,6 @@ func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 		"changes":    true,
 		"cmd":        true,
 		"dist":       true,
-		"docs":       true,
 		"evals":      true,
 		"scripts":    true,
 		"site":       true,
@@ -1569,7 +1599,8 @@ func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 		} else {
 			isGo := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
 			isAsset := allowedAssetExt[strings.ToLower(filepath.Ext(name))]
-			if !isGo && !isAsset {
+			isDoc := top == "docs" && strings.HasSuffix(name, ".md")
+			if !isGo && !isAsset && !isDoc {
 				return nil
 			}
 		}

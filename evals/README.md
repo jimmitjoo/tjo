@@ -148,16 +148,37 @@ and optional `-skills`) and once in an empty Go module (`go mod init app`) with
 free choice of standard library or third-party packages.
 
 ```bash
-# Pass a non-interactive edit permission flag for your agent CLI in a sandbox
+# The agent runs in a container that sees only its arm (evals/sandbox)
+docker build -t tjo-evalbox evals/sandbox
 go run ./evals -compare -cli ./dist/tjo \
-  -agent 'claude -p --permission-mode acceptEdits' \
-  -label 'Claude Code / claude-opus' -out evals/results
+  -agent "$(pwd)/evals/sandbox/agent.sh --model claude-opus-5-5" \
+  -label 'Claude Code 2.1.353 / claude-opus-5-5' -out evals/results
 ```
 
+Run the agent in the sandbox, not on the host. An agent on the host can read
+this checkout, `evals/` and its hidden checks included, and anything else in
+your home directory. `evals/sandbox/agent.sh` runs `claude -p` in a container
+that mounts only the arm's directory (the app, the sanitized tjo copy and the
+arm's module cache, at the same absolute path so the `replace` resolves) and a
+copy of the Claude login made for that run. Inside, it may run any command,
+which is what building and testing an application takes.
+
+The container has no Linux capabilities, cannot gain privileges, runs at most
+512 processes, and sees the `tjo` arm's copy of the framework read-only. The
+login copy (mode 600) and the container are removed when the agent exits, and
+also when the harness stops it at its timeout: it sends SIGTERM, which
+`agent.sh` traps, and kills it only if it has not stopped 10 s later. The
+container runs as UID 1000, the image's `agent` user, so the arm and the login
+copy are readable inside only when that is your UID too. Otherwise, change
+`useradd -u` in the Dockerfile and `--user` in `agent.sh`.
+
 Both arms receive the same framework-agnostic task prompt and are never shown
-the hidden failure-case checks (the `tjo` arm's local `go.mod` replace points
-to an allow-listed copy of the library build inputs only, excluding `evals/`,
-`changes/`, `CHANGELOG.md`, `docs/`, and tests). After each arm exits,
+the hidden failure-case checks. The `tjo` arm's local `go.mod` replace points
+to an allow-listed copy of the library build inputs and `docs/`, which
+`AGENTS.md` points to, excluding `evals/`, `changes/`, `CHANGELOG.md` and
+tests. Each arm's agent runs with a Go module cache of its own beside the app,
+because the machine's cache holds every published tjo version, `evals/`
+included. After each arm exits,
 the harness runs `builds` and `vets` as separate checks (a `go vet` warning
 fails `vets` without skipping the live checks), starts the binary under
 `DEBUG=false`, and grades it against the hidden checks:
