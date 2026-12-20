@@ -343,13 +343,15 @@ type Database struct {
 	TablePrefix string
 }
 
+var loadTimeFuncRe = regexp.MustCompile(`\.(.*)$`)
+
 // LoadTime logs how long the calling function has taken since start.
 func (g *Tjo) LoadTime(start time.Time) {
 	elapsed := time.Since(start)
 
 	pc, _, _, _ := runtime.Caller(1)
 	funcObj := runtime.FuncForPC(pc)
-	funcName := regexp.MustCompile(`\.(.*)$`).ReplaceAllString(funcObj.Name(), "$1")
+	funcName := loadTimeFuncRe.ReplaceAllString(funcObj.Name(), "$1")
 
 	if g.Logging != nil && g.Logging.Logger != nil {
 		g.Logging.Logger.Info("load time", map[string]interface{}{

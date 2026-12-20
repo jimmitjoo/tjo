@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jimmitjoo/tjo/cache"
 )
@@ -214,5 +215,29 @@ func TestBackgroundScheduleCronIsDeprecatedForTheScheduler(t *testing.T) {
 	}
 	if doc := docs["ScheduleCron"]; !strings.Contains(doc, "every instance") || !strings.Contains(doc, "OnOneInstance") || !strings.Contains(doc, "UTC") {
 		t.Errorf("ScheduleCron's doc should say it runs on every instance, and that app.Schedule runs in UTC and once with OnOneInstance:\n%s", doc)
+	}
+}
+
+func TestLoadTimeDoesNotCompileRegexpPerCall(t *testing.T) {
+	app := &Tjo{}
+	start := time.Now()
+	app.LoadTime(start)
+
+	// testing.AllocsPerRun reads process-wide runtime.MemStats, so background
+	// goroutines from earlier tests in the package can add a few allocs/op.
+	// Per-call regexp.Compile in LoadTime costs ~28+ allocs/op.
+	if allocs := testing.AllocsPerRun(100, func() {
+		app.LoadTime(start)
+	}); allocs >= 16 {
+		t.Errorf("LoadTime allocated %.0f times/op, want < 16 (regexp compiled per call?)", allocs)
+	}
+}
+
+func BenchmarkLoadTime(b *testing.B) {
+	app := &Tjo{}
+	start := time.Now()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		app.LoadTime(start)
 	}
 }
