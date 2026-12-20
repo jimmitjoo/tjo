@@ -56,14 +56,22 @@ func cursorDB(t *testing.T, e testdb.Engine, n int) (*sql.DB, *cursorCountingDB,
 		t.Fatal(err)
 	}
 	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	// One transaction: 1,000 autocommits were most of the walk's time.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 1; i <= n; i++ {
 		org := "org_1"
 		if i%7 == 0 {
 			org = "org_2"
 		}
-		if _, err := db.Exec(d.rebind(`INSERT INTO items (id, score, organization_id, at) VALUES (?, ?, ?, ?)`), i, i%10, org, base.Add(time.Duration(i%13)*time.Minute+time.Duration(i%3)*1234*time.Microsecond)); err != nil {
+		if _, err := tx.Exec(d.rebind(`INSERT INTO items (id, score, organization_id, at) VALUES (?, ?, ?, ?)`), i, i%10, org, base.Add(time.Duration(i%13)*time.Minute+time.Duration(i%3)*1234*time.Microsecond)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	c := &cursorCountingDB{DB: db}
 	return db, c, func() *QueryBuilder { return newQueryBuilderWithDB(c, db).WithDialect(d) }
