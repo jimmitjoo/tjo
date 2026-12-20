@@ -16,6 +16,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -157,4 +158,51 @@ func Inexact(ctx context.Context, q Querier, table string, columns ...string) ([
 	}
 	sort.Strings(bad)
 	return bad, nil
+}
+
+// Table is a table's key columns, for Advise.
+type Table struct {
+	Name    string
+	Columns []Column
+}
+
+// Advise logs, for each table whose key columns an older version made in
+// another collation, the ALTER TABLE that converts them, and never runs it.
+// Changing a column's collation rebuilds the table with ALGORITHM=COPY, which
+// blocks writes to it until the copy is done, and Migrate runs at start. The
+// ALTER cannot collide (see the package comment). A table that is not there
+// is skipped; only information_schema is read, so a role with rights to the
+// rows alone can run it.
+func Advise(ctx context.Context, q Querier, store, collation string, tables ...Table) error {
+	return advise(ctx, q, collation, func(table, ddl string) {
+		slog.Warn(store+": the key columns of this table compare without case and accents, or without trailing spaces, so different keys can be taken for one; run the ddl once, at a quiet moment",
+			"table", table, "ddl", ddl)
+	}, tables...)
+}
+
+func advise(ctx context.Context, q Querier, collation string, say func(table, ddl string), tables ...Table) error {
+	for _, t := range tables {
+		names := make([]string, len(t.Columns))
+		for i, c := range t.Columns {
+			names[i] = c.Name
+		}
+		bad, err := Inexact(ctx, q, t.Name, names...)
+		if errors.Is(err, ErrNoTable) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(bad) == 0 {
+			continue
+		}
+		var cols []Column
+		for _, c := range t.Columns {
+			if slices.Contains(bad, strings.ToLower(c.Name)) {
+				cols = append(cols, c)
+			}
+		}
+		say(t.Name, Modify(t.Name, collation, cols...))
+	}
+	return nil
 }
