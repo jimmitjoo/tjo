@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="{{ .Lang }}" dir="{{ .Dir }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf_token" content="{{ .CSRFToken }}">
+  <title>{{ if .Data.Data }}{{ .Data.Data.Title }}{{ else }}${APP_NAME}{{ end }}</title>
+  {{ vite "resources/js/app.tsx" }}
+</head>
+<body>
+  <div id="app" data-page="{{ .Data.PageJSON }}"></div>
+</body>
+</html>

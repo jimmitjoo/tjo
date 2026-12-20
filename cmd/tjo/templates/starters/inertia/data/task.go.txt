@@ -1,0 +1,87 @@
+package data
+
+import (
+	"context"
+	"database/sql"
+	"time"
+
+	"github.com/jimmitjoo/tjo/database"
+)
+
+// Task is a single user-owned to-do item rendered by the Inertia tasks page.
+type Task struct {
+	ID        int       `db:"id,omitempty" json:"id"`
+	UserID    int       `db:"user_id" json:"-"`
+	Title     string    `db:"title" json:"title"`
+	Done      bool      `db:"done" json:"done"`
+	CreatedAt time.Time `db:"created_at" json:"created_at"`
+	UpdatedAt time.Time `db:"updated_at" json:"updated_at"`
+}
+
+// TaskModel reads and writes the tasks table, scoped by user_id.
+type TaskModel struct {
+	db DB
+}
+
+func (m TaskModel) table() *database.QueryBuilder {
+	return m.db.Table("tasks")
+}
+
+// ListByUser returns all tasks belonging to userID, newest first.
+func (m TaskModel) ListByUser(ctx context.Context, userID int) ([]*Task, error) {
+	return database.All[*Task](ctx, m.table().Where("user_id", "=", userID).OrderBy("id", "DESC"))
+}
+
+// Insert creates a new task for userID and returns its ID.
+func (m TaskModel) Insert(ctx context.Context, userID int, title string) (int, error) {
+	now := time.Now().UTC()
+	id, err := m.table().InsertGetID(ctx, database.Values(Task{
+		UserID:    userID,
+		Title:     title,
+		Done:      false,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	return int(id), err
+}
+
+// ToggleDone flips done for a task owned by userID using a compare-and-set
+// update on the observed done value so concurrent toggles do not lose an
+// update. Returns sql.ErrNoRows if the task does not exist or belongs to
+// another user.
+func (m TaskModel) ToggleDone(ctx context.Context, id, userID int) error {
+	for range 3 {
+		task, err := database.One[*Task](ctx, m.table().Where("id", "=", id).Where("user_id", "=", userID))
+		if err != nil {
+			return err
+		}
+		res, err := m.table().
+			Where("id", "=", task.ID).
+			Where("user_id", "=", userID).
+			Where("done", "=", task.Done).
+			Update(ctx, map[string]any{
+				"done":       !task.Done,
+				"updated_at": time.Now().UTC(),
+			})
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
+		}
+	}
+	return sql.ErrNoRows
+}
+
+// Delete removes a task owned by userID. Returns sql.ErrNoRows if the task
+// does not exist or belongs to another user.
+func (m TaskModel) Delete(ctx context.Context, id, userID int) error {
+	res, err := m.table().Where("id", "=", id).Where("user_id", "=", userID).Delete(ctx)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}

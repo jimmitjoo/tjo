@@ -1,0 +1,9 @@
+### Inertia starter directories
+
+- `routes-inertia.go`: Inertia + Vite wiring and task routes
+- `handlers/tasks/`: Inertia page handlers (`Home`, `Index`, `Create`, `Toggle`, `Delete`) and router tests
+- `data/task.go`: user-scoped task model and SQL queries
+- `views/app.html`: root HTML shell carrying `data-page="{{ .Data.PageJSON }}"` and `{{ vite "resources/js/app.tsx" }}`
+- `resources/js/`: React + `@inertiajs/react` entry (`app.tsx` with `progress: { includeCSS: false }` and `X-CSRF-Token` header wiring) and page components (`pages/Home.tsx`, `pages/Tasks/Index.tsx`)
+- `resources/css/app.css`: external stylesheet (no inline `style=` under production CSP)
+- `package.json`, `package-lock.json`, `vite.config.ts`, `tsconfig.json`: run `npm ci && npm run build` for production builds or `npm run dev` with `DEBUG=true`

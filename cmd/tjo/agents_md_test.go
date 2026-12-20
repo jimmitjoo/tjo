@@ -41,23 +41,27 @@ func TestDoNewWritesAgentsAndClaudeMDForEveryTemplate(t *testing.T) {
 	}{
 		"default": {
 			wantPaths:   []string{"routes.go", "handlers/", "data/", "views/", "migrations/"},
-			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-saas.go", "routes-shop.go", "handlers/billing/", "handlers/storefront/"},
+			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-saas.go", "routes-shop.go", "routes-inertia.go", "handlers/billing/", "handlers/storefront/"},
 		},
 		"blog": {
 			wantPaths:   []string{"routes.go", "routes-blog.go", "handlers/", "data/", "views/posts/", "migrations/"},
-			forbidPaths: []string{"routes-api.go", "routes-saas.go", "routes-shop.go", "handlers/billing/", "handlers/storefront/"},
+			forbidPaths: []string{"routes-api.go", "routes-saas.go", "routes-shop.go", "routes-inertia.go", "handlers/billing/", "handlers/storefront/"},
 		},
 		"api": {
 			wantPaths:   []string{"routes.go", "routes-api.go", "handlers/api/", "middleware/jwt.go", "data/", "migrations/"},
-			forbidPaths: []string{"routes-blog.go", "routes-saas.go", "routes-shop.go", "views/posts/", "handlers/billing/"},
+			forbidPaths: []string{"routes-blog.go", "routes-saas.go", "routes-shop.go", "routes-inertia.go", "views/posts/", "handlers/billing/"},
 		},
 		"saas": {
 			wantPaths:   []string{"routes.go", "routes-saas.go", "handlers/billing/", "handlers/dashboard/", "views/billing/", "views/dashboard/", "data/", "migrations/"},
-			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-shop.go", "handlers/storefront/"},
+			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-shop.go", "routes-inertia.go", "handlers/storefront/"},
 		},
 		"shop": {
 			wantPaths:   []string{"routes.go", "routes-shop.go", "shop/", "handlers/storefront/", "handlers/backoffice/", "policies/", "views/shop/", "views/mail/", "migrations/"},
-			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-saas.go", "handlers/billing/"},
+			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-saas.go", "routes-inertia.go", "handlers/billing/"},
+		},
+		"inertia": {
+			wantPaths:   []string{"routes.go", "routes-inertia.go", "handlers/tasks/", "data/task.go", "views/app.html", "resources/js/", "vite.config.ts", "package.json", "migrations/"},
+			forbidPaths: []string{"routes-blog.go", "routes-api.go", "routes-saas.go", "routes-shop.go", "handlers/billing/", "handlers/storefront/"},
 		},
 	}
 

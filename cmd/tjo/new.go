@@ -25,6 +25,7 @@ var validTemplates = map[string]bool{
 	"api":     true,
 	"saas":    true,
 	"shop":    true,
+	"inertia": true,
 }
 
 // Available databases
@@ -46,7 +47,7 @@ func doNew(appName string, template string, dbType string) error {
 
 	// Validate template
 	if !validTemplates[template] {
-		return fmt.Errorf("unknown template: %s. Available templates: default, blog, api, saas, shop", template)
+		return fmt.Errorf("unknown template: %s. Available templates: default, blog, api, saas, shop, inertia", template)
 	}
 
 	// Validate database if specified

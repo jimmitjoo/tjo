@@ -100,8 +100,13 @@ if [ "$template" = "api" ]; then
   exit 0
 fi
 
-# HTML starters: default, blog, saas.
-PORT="$port" "$bin" >"$log" 2>&1 &
+# HTML starters: default, blog, saas, inertia.
+# Inertia serves its built Vite manifest and asset version checks in production mode.
+if [ "$template" = "inertia" ]; then
+  DEBUG=false PORT="$port" "$bin" >"$log" 2>&1 &
+else
+  PORT="$port" "$bin" >"$log" 2>&1 &
+fi
 pid=$!
 wait_ready "/"
 
@@ -148,6 +153,21 @@ case "$template" in
     webhook_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/webhooks/stripe")
     echo "POST /webhooks/stripe (no Stripe keys) -> $webhook_code"
     [ "$webhook_code" = "503" ] || fail "POST /webhooks/stripe returned $webhook_code, want 503"
+    ;;
+  inertia)
+    grep -q 'data-page="' "$work/page.html" || fail "GET / missing data-page attribute"
+
+    tasks_anon=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$base/tasks")
+    echo "GET /tasks (anonymous) -> $tasks_anon"
+    case "$tasks_anon" in
+      "303 "*"/login") ;;
+      *) fail "GET /tasks returned $tasks_anon, want 303 to /login" ;;
+    esac
+
+    stale_code=$(curl -s -o /dev/null -w '%{http_code}' \
+      -H 'X-Inertia: true' -H 'X-Inertia-Version: outdated' "$base/")
+    echo "GET / (X-Inertia stale version) -> $stale_code"
+    [ "$stale_code" = "409" ] || fail "stale Inertia GET / returned $stale_code, want 409"
     ;;
   default)
     ;;

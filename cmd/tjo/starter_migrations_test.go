@@ -41,6 +41,11 @@ func TestStarterMigrationsRoundTrip(t *testing.T) {
 			// takes the column away and leaves every table.
 			stepDownColumn: [2]string{"orders", "paid_at"},
 		},
+		{
+			starter:        "inertia",
+			wantMigrations: 1,
+			tables:         []string{"tasks"},
+		},
 	} {
 		t.Run(tc.starter, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "app")

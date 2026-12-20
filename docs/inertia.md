@@ -185,13 +185,36 @@ keys.
 ## CSP and Vite dev note
 
 In production (`DEBUG=false`), `<div id="app" data-page="{{ .Data.PageJSON }}"></div>`
-and `{{ vite "src/main.tsx" }}` require no inline scripts or styles and pass
+and `{{ vite "resources/js/app.tsx" }}` require no inline scripts or styles and pass
 `tjo`'s default production CSP (`script-src 'self'; style-src 'self'`).
 
-In development (`DEBUG=true`), use `vite.DevCSP()` with `security.ExtendCSP` as
-described in [docs/frontend.md](frontend.md). Note that `@vitejs/plugin-react`
-injects a small inline Fast Refresh preamble in dev mode; production builds
-(`vite build`) emit external module scripts only.
+Two client-side CSP details to keep in mind:
+
+- **Disable Inertia's injected progress `<style>`**: pass
+  `progress: { includeCSS: false }` to `createInertiaApp` (or `progress: false`).
+  By default Inertia injects an inline `<style>` tag into `<head>`, which
+  `style-src 'self'` blocks in production.
+- **Vite dev server (`DEBUG=true`)**: use `vite.DevCSP()` with
+  `security.ExtendCSP` as described in [docs/frontend.md](frontend.md). Note
+  that `@vitejs/plugin-react` injects a small inline Fast Refresh preamble in
+  dev mode; production builds (`vite build`) emit external module scripts only.
+
+## Starter template
+
+Scaffold a working React + Vite + Inertia application with:
+
+```bash
+tjo new myapp -t inertia -d sqlite
+cd myapp
+tjo make auth
+npm ci && npm run build
+./myapp migrate
+```
+
+The starter wires `vite.New`, `inertia.New`, `X-CSRF-Token` forwarding, a
+`tasks` table across SQLite, PostgreSQL, MySQL and MariaDB, and a `/tasks` page
+showing `validate.Errors` as Inertia props, partial reloads, and `PATCH`/`DELETE`
+303 redirects. Node is required for this starter only.
 
 ## Protocol scope
 

@@ -293,12 +293,12 @@ func registerTools(server *mcp.Server) {
 	// Tool 1: Create new project
 	type CreateProjectArgs struct {
 		Name     string `json:"name" jsonschema_description:"Name of the project"`
-		Template string `json:"template,omitempty" jsonschema_description:"Starter template (default/blog/api/saas/shop)"`
+		Template string `json:"template,omitempty" jsonschema_description:"Starter template (default/blog/api/saas/shop/inertia)"`
 		Database string `json:"database,omitempty" jsonschema_description:"Database type (postgres/mysql/mariadb/sqlite)"`
 	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tjo_create_project",
-		Description: "Create a new Tjo project with full scaffolding. Templates: default, blog, api, saas, shop. Databases: postgres, mysql, mariadb, sqlite",
+		Description: "Create a new Tjo project with full scaffolding. Templates: default, blog, api, saas, shop, inertia. Databases: postgres, mysql, mariadb, sqlite",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args CreateProjectArgs) (*mcp.CallToolResult, any, error) {
 		template := args.Template
 		if template == "" {

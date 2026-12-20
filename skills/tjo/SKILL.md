@@ -16,7 +16,7 @@ output is deterministic and compiles. Hand-written equivalents drift from the
 templates.
 
 ```bash
-tjo new myapp -t default -d postgres   # default | blog | api | saas | shop
+tjo new myapp -t default -d postgres   # default | blog | api | saas | shop | inertia
 tjo make handler Thing
 tjo make controller Widget
 tjo make model User

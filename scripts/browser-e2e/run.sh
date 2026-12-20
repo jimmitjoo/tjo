@@ -4,7 +4,7 @@
 # headless Chromium (flows.cjs). Mail goes to smtpsink, so the activation and
 # reset links are followed like a user follows them.
 #
-#   scripts/browser-e2e/run.sh <default|blog|saas|api|shop>
+#   scripts/browser-e2e/run.sh <default|blog|saas|api|shop|inertia>
 #
 # Locally, point E2E_CHROMIUM at a Chromium binary to skip Playwright's
 # browser download, e.g. E2E_CHROMIUM=/usr/bin/chromium.
@@ -15,7 +15,7 @@
 # starter CI job builds it. Without it the CLI is built on a copy.
 set -euo pipefail
 
-template=${1:?usage: run.sh <default|blog|saas|api|shop>}
+template=${1:?usage: run.sh <default|blog|saas|api|shop|inertia>}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 here="$repo/scripts/browser-e2e"
 work=${E2E_WORKDIR:-$(mktemp -d)}
@@ -85,6 +85,10 @@ if [ "$template" = shop ]; then
   # gives the storefront products to show and the panel rows to list.
   set_env SHOP_ADMIN_USER_IDS 1
   ./e2eapp seed >/dev/null
+fi
+if [ "$template" = inertia ]; then
+  npm ci --no-audit --no-fund >/dev/null
+  npm run build >/dev/null
 fi
 
 mail="$work/mail-$template"

@@ -1,0 +1,3 @@
+# Vite / Inertia frontend build output
+node_modules/
+public/build/

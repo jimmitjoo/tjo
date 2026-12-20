@@ -367,7 +367,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        template: [default, blog, saas, api, shop]
+        template: [default, blog, saas, api, shop, inertia]
 
     env:
       PLAYWRIGHT_VERSION: 1.66.1
@@ -407,6 +407,13 @@ jobs:
         run: |
           go build ./...
           go vet ./...
+
+      - name: Build Inertia frontend assets
+        if: matrix.template == 'inertia'
+        working-directory: ${{ runner.temp }}/demo
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
 
       # go build cannot see templates and go test proves nothing about the
       # running app. Carried over from tjo-bare/.github/workflows/build.yml when
