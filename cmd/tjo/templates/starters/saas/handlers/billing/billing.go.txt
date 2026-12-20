@@ -1111,6 +1111,8 @@ const (
 	orphanRenewalMinAge = 15 * time.Minute
 	// orphanRenewalWindow covers Stripe's days of webhook retries.
 	orphanRenewalWindow = 7 * 24 * time.Hour
+	// orphanRenewalPageSize is the number of unsettled intents read per SQL page.
+	orphanRenewalPageSize = 100
 	// orphanRenewalReconciles bounds the Stripe reads of one sweep.
 	orphanRenewalReconciles = 50
 )
@@ -1134,9 +1136,14 @@ func (h *Handlers) reconcileOrphanRenewals(ctx context.Context) {
 	wrapped := false
 	reconciled := 0
 	for {
-		page, err := h.Payments.ListUnsettledIntents(ctx, from, to, h.orphanCursor, 100)
+		if ctx.Err() != nil {
+			return
+		}
+		page, err := h.Payments.ListUnsettledIntents(ctx, from, to, h.orphanCursor, orphanRenewalPageSize)
 		if err != nil {
-			h.logError("billing: list unsettled intents", err)
+			if ctx.Err() == nil {
+				h.logError("billing: list unsettled intents", err)
+			}
 			return
 		}
 		if len(page) == 0 {
@@ -1150,22 +1157,35 @@ func (h *Handlers) reconcileOrphanRenewals(ctx context.Context) {
 			continue
 		}
 		for _, intent := range page {
-			if wrapped && !cursorBefore(intent, start) {
+			if ctx.Err() != nil {
+				return
+			}
+			if wrapped && cursorAfter(intent, start) {
 				return // back where this sweep began
 			}
-			h.orphanCursor = payments.IntentCursor{CreatedAt: intent.CreatedAt, ID: intent.ID}
+			cursor := payments.IntentCursor{CreatedAt: intent.CreatedAt, ID: intent.ID}
 			if intent.Metadata["renewal"] != "true" {
+				h.orphanCursor = cursor
 				continue
 			}
 			if _, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID); err == nil {
+				h.orphanCursor = cursor
 				continue // staged: SyncPendingActivations owns it
 			} else if !errors.Is(err, sql.ErrNoRows) {
+				if ctx.Err() != nil {
+					return
+				}
 				h.logError("billing: look up orphan renewal", err)
+				h.orphanCursor = cursor
 				continue
 			}
 			if _, err := h.Payments.Reconcile(ctx, intent.ID); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				h.logError("billing: reconcile orphan renewal", err)
 			}
+			h.orphanCursor = cursor
 			reconciled++
 			if reconciled >= orphanRenewalReconciles {
 				return
@@ -1174,13 +1194,13 @@ func (h *Handlers) reconcileOrphanRenewals(ctx context.Context) {
 	}
 }
 
-// cursorBefore reports whether intent comes before cursor in the order
+// cursorAfter reports whether intent comes strictly after cursor in the order
 // ListUnsettledIntents reads: by creation, then by ID.
-func cursorBefore(intent payments.Intent, cursor payments.IntentCursor) bool {
+func cursorAfter(intent payments.Intent, cursor payments.IntentCursor) bool {
 	if !intent.CreatedAt.Equal(cursor.CreatedAt) {
-		return intent.CreatedAt.Before(cursor.CreatedAt)
+		return intent.CreatedAt.After(cursor.CreatedAt)
 	}
-	return intent.ID < cursor.ID
+	return intent.ID > cursor.ID
 }
 
 // tryAutoRenew attempts one idempotent off-session renewal charge for an
