@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,17 +65,15 @@ func TestTwoAppInstancesShareDistributedSchedulerAndReportToOps(t *testing.T) {
 	appA := newDatabaseCacheApp(t, dbPath)
 	appB := newDatabaseCacheApp(t, dbPath)
 
-	var (
-		runs   atomic.Int32
-		perSec = map[int64]int{}
-		secMu  sync.Mutex
-	)
+	var runs atomic.Int32
+	var stalled atomic.Bool
 	tickTask := func(context.Context) error {
+		// The first run stalls past the next tick, as a starved runner does
+		// in CI: tick N then ends in second N+1, next to tick N+1 (#584).
+		if stalled.CompareAndSwap(false, true) {
+			time.Sleep(1100 * time.Millisecond)
+		}
 		runs.Add(1)
-		sec := time.Now().UTC().Unix()
-		secMu.Lock()
-		perSec[sec]++
-		secMu.Unlock()
 		return nil
 	}
 
@@ -91,6 +88,12 @@ func TestTwoAppInstancesShareDistributedSchedulerAndReportToOps(t *testing.T) {
 		}
 	}
 
+	// The ticks of "@every 1s" fall on whole seconds, and the scheduler
+	// only plans ones after Start. Every tick in (started, stopped] runs on
+	// exactly one instance, however late it starts: counting runs against
+	// ticks, not runs per wall-clock second, tells a late tick from a tick
+	// run twice (#584).
+	started := time.Now()
 	appA.Schedule.Start()
 	appB.Schedule.Start()
 
@@ -102,17 +105,15 @@ func TestTwoAppInstancesShareDistributedSchedulerAndReportToOps(t *testing.T) {
 	defer cancel()
 	_ = appA.Schedule.Stop(stopCtx)
 	_ = appB.Schedule.Stop(stopCtx)
+	ticks := time.Now().Unix() - started.Unix()
 
-	if got := runs.Load(); got < 2 {
+	got := runs.Load()
+	if got < 2 {
 		t.Fatalf("expected at least 2 ticks across two Tjo instances, got %d", got)
 	}
-	secMu.Lock()
-	for sec, count := range perSec {
-		if count > 1 {
-			t.Errorf("second %d ran %d times across two Tjo instances, want 1", sec, count)
-		}
+	if int64(got) > ticks {
+		t.Errorf("%d runs across two Tjo instances for %d ticks: a tick ran on both", got, ticks)
 	}
-	secMu.Unlock()
 
 	// Verify app.Background.CronStatus() converts directly into ops.CronRun
 	// and renders Schedule + Next run through the admin router.
