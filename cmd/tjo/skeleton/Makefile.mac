@@ -3,14 +3,13 @@ BINARY_NAME=tjoApp
 build:
 	@echo "Building Tjo..."
 	@go build -o tmp/${BINARY_NAME} .
-	@npm install
-	@npm run build
+	@tjo tailwind build
 	@echo "Tjo built!"
 
 run: build start_compose
 	@echo "Starting Tjo..."
 	@./tmp/${BINARY_NAME} &
-	@npm run watch
+	@tjo tailwind build --watch
 	@echo "Tjo started!"
 
 clean:

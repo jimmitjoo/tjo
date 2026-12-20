@@ -106,6 +106,11 @@ func main() {
 			message = "Migrations completed"
 		}
 
+	case "tailwind":
+		if err := doTailwind(arg2, arg3); err != nil {
+			exitGracefully(err)
+		}
+
 	case "run":
 		watch := arg2 == "--watch" || arg2 == "-w"
 		err = doRun(watch)
