@@ -66,6 +66,7 @@ appear in generated code because the training data predates them.
 - [Mail](https://github.com/jimmitjoo/tjo/blob/main/docs/mail.md): views-based mailables, previews and SMTP/API delivery
 - [Migrating from Jet](https://github.com/jimmitjoo/tjo/blob/main/docs/migrating-from-jet.md): moving templates to stdlib `html/template`
 - [Money](https://github.com/jimmitjoo/tjo/blob/main/docs/money.md): exact minor-unit currency arithmetic and formatting
+- [Multi-tenancy](https://github.com/jimmitjoo/tjo/blob/main/docs/multi-tenancy.md): resolving the tenant, and query builder scoping that fails closed
 - [Notifications](https://github.com/jimmitjoo/tjo/blob/main/docs/notifications.md): multi-channel user notifications
 - [OpenAPI](https://github.com/jimmitjoo/tjo/blob/main/docs/openapi.md): OpenAPI 3.1 generation from registered routes and drift tests
 - [OpenTelemetry](https://github.com/jimmitjoo/tjo/blob/main/docs/opentelemetry.md): tracing, metrics and the ops dashboard
@@ -126,6 +127,7 @@ appear in generated code because the training data predates them.
 - `sse`: server-sent events and topic broadcast
 - `statemachine`: typed finite state machines with guarded transitions
 - `tax`: VAT breakdown calculation (exclusive, inclusive, reverse charge, per-order largest remainder)
+- `tenant`: the tenant a request is for (subdomain, path or header), with required authorization
 - `tjotest`: test harness for driving real Tjo routers, forms, sessions and clocks
 - `urlsigner`: HMAC-signed expiring URLs
 - `validate`: declarative input validation with database rules
