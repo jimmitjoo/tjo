@@ -25,8 +25,8 @@ type DB interface {
 // ErrNoConnection is returned by a builder created without a database.
 var ErrNoConnection = errors.New("database: no connection")
 
-// validIdentifier matches valid SQL identifiers (letters, digits, underscores)
-// Also allows table.column syntax and quoted identifiers
+// validIdentifier matches unquoted SQL identifiers (letters, digits, underscores)
+// and optional table.column qualification.
 var validIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
 
 // validOrderDirection matches valid ORDER BY directions
@@ -38,30 +38,12 @@ var validAggregate = regexp.MustCompile(`(?i)^(COUNT|SUM|AVG|MIN|MAX|GROUP_CONCA
 // validAliasPattern matches column AS alias syntax
 var validAliasPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?\s+(?i)AS\s+[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-// isValidIdentifier checks if a string is a valid SQL identifier
+// isValidIdentifier reports whether s is a safe unquoted SQL identifier
+// (column or table.column). Quoted forms ("col" and `col`) are rejected:
+// without ANSI_QUOTES, MySQL and MariaDB read double quotes as string literals,
+// PostgreSQL rejects backticks as a syntax error, and a quoted form would also
+// let '?' slip through to DialectDollar.rebind (#376).
 func isValidIdentifier(s string) bool {
-	if len(s) < 1 {
-		return false
-	}
-
-	// Allow quoted identifiers (backticks or double quotes)
-	if (strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`")) ||
-		(strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")) {
-		if len(s) < 3 {
-			return false // Need at least one char between quotes
-		}
-		inner := s[1 : len(s)-1]
-		// Quoted identifiers must not contain SQL injection attempts
-		// Block: quotes, semicolons, comments, and common SQL keywords in suspicious positions
-		if strings.ContainsAny(inner, "`\";--/*") {
-			return false
-		}
-		// Block newlines which could be used to break out of queries
-		if strings.ContainsAny(inner, "\n\r") {
-			return false
-		}
-		return len(inner) > 0
-	}
 	return validIdentifier.MatchString(s)
 }
 
@@ -1316,13 +1298,10 @@ func lastValue(rows *sql.Rows, column string) (any, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	// rows.Columns gives the bare name: "id" for users.id, "id", `id`.
+	// rows.Columns gives the bare name: "id" for users.id.
 	bare := column
-	if i := strings.LastIndexByte(bare, '.'); i >= 0 && !isQuoted(bare) {
+	if i := strings.LastIndexByte(bare, '.'); i >= 0 {
 		bare = bare[i+1:]
-	}
-	if isQuoted(bare) {
-		bare = bare[1 : len(bare)-1]
 	}
 	at := -1
 	for i, name := range names {
@@ -1379,9 +1358,4 @@ func Published(qb *QueryBuilder) *QueryBuilder {
 // Draft is a predefined scope for draft/unpublished content.
 func Draft(qb *QueryBuilder) *QueryBuilder {
 	return qb.Where("published", "=", false)
-}
-
-// isQuoted reports whether s is one identifier in double quotes or backticks.
-func isQuoted(s string) bool {
-	return len(s) >= 2 && (s[0] == '"' && s[len(s)-1] == '"' || s[0] == '`' && s[len(s)-1] == '`')
 }

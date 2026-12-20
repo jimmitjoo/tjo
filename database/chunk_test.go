@@ -47,11 +47,17 @@ func TestChunkByIDWalksEveryChunkOnce(t *testing.T) {
 	})
 }
 
-// A quoted column is accepted too, and rows.Columns gives it unquoted.
-func TestChunkByIDTakesAQuotedColumn(t *testing.T) {
-	db := chunkTable(t, 25)
+// Quoted column names are rejected across all dialects (#376).
+func TestChunkByIDRejectsQuotedColumn(t *testing.T) {
+	db := chunkTable(t, 5)
 	for _, column := range []string{`"id"`, "`id`"} {
-		t.Run(column, func(t *testing.T) { walkChunksByID(t, db, DialectQuestion, column) })
+		t.Run(column, func(t *testing.T) {
+			err := NewQueryBuilder(db).WithDialect(DialectQuestion).Table("tjo_qb_chunk").Select("id", "name").
+				ChunkByID(context.Background(), 10, column, func(rows *sql.Rows) bool { return true })
+			if err == nil {
+				t.Fatalf("ChunkByID(%q) returned nil error, want error", column)
+			}
+		})
 	}
 }
 
