@@ -705,6 +705,10 @@ SHOP_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/db?parseTime=true&loc=UTC' go test 
 
 Each test works in a schema (PostgreSQL) or database (MySQL, MariaDB) with a
 name of its own and drops only that, so a shared server is safe; the user
-needs the right to create them. The router tests in the project's root
-package use `tjotest`, which is SQLite only, so they skip on a project for
+needs the right to create them. On MySQL and MariaDB a test's database is
+emptied when the test ends and handed to the next one, because making one
+costs seconds of DDL on a server that syncs to disk; the run drops them when
+it ends. A test that drops or renames a table has its database dropped
+instead, and the next test gets a new one. The router tests in the project's
+root package use `tjotest`, which is SQLite only, so they skip on a project for
 another database.

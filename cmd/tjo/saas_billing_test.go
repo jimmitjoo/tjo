@@ -124,7 +124,7 @@ func TestSaaSStarterBuildsAndPassesBillingTests(t *testing.T) {
 	runGo("build", "-o", filepath.Join(work, "demo-bin"), ".")
 	runGo("build", "./...")
 	runGo("vet", "./...")
-	testOut := runGo("test", "-race", "-count=1", "-v", "./...")
+	testOut := runGo("test", goTestTimeout(t), "-race", "-count=1", "-v", "./...")
 
 	// The team access and route tests (#240) skip on a project that is not on
 	// SQLite; here they must have run.

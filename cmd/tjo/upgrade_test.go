@@ -214,7 +214,7 @@ func TestUpgradedLegacyCodeWorks(t *testing.T) {
 	for _, args := range [][]string{
 		{"build", "./..."},
 		{"vet", "./..."},
-		{"test", "-race", "./..."},
+		{"test", goTestTimeout(t), "-race", "./..."},
 	} {
 		if out, err := runGo(args...); err != nil {
 			gotSrc, _ := os.ReadFile(filepath.Join(dir, "legacy", "legacy.go"))
@@ -275,7 +275,7 @@ func TestUpgradePreviousMinorGeneratedAppBuildsAndPassesTests(t *testing.T) {
 		t.Fatalf("expected only v0.24.0 notes when upgrading from v0.23.0, got:\n%s", out)
 	}
 
-	for _, args := range [][]string{{"build", "./..."}, {"vet", "./..."}, {"test", "-race", "./..."}} {
+	for _, args := range [][]string{{"build", "./..."}, {"vet", "./..."}, {"test", goTestTimeout(t), "-race", "./..."}} {
 		cmd := exec.Command("go", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")

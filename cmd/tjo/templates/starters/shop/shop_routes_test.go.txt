@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -248,7 +249,7 @@ func TestAddToCartRefusesWhatIsNotForSale(t *testing.T) {
 	f := addFixture(t, a.Shop)
 
 	for name, form := range map[string]url.Values{
-		"unknown variant":     {"variant_id": {"999"}},
+		"unknown variant":     {"variant_id": {strconv.Itoa(math.MaxInt32)}},
 		"inactive variant":    {"variant_id": {strconv.FormatInt(f.retired, 10)}},
 		"unpublished product": {"variant_id": {strconv.FormatInt(f.hiddenVar, 10)}},
 		"out of stock":        {"variant_id": {strconv.FormatInt(f.mugSand, 10)}},

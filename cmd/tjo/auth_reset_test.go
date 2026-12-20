@@ -27,7 +27,7 @@ func TestMakeAuthGeneratedTestsRun(t *testing.T) {
 	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
 	// Run with -count=2 so multiple test apps in one process verify ResetTokens,
 	// Identities, and rememberStore do not cache a closed *sql.DB across apps (#262).
-	cmd := exec.Command("go", "test", "-race", "-count=2", "-v", "./handlers", "./middleware")
+	cmd := exec.Command("go", "test", goTestTimeout(t), "-race", "-count=2", "-v", "./handlers", "./middleware")
 	cmd.Dir = appDir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
@@ -98,7 +98,7 @@ func TestMakeAuthGeneratedTestsRunOnExternalDatabases(t *testing.T) {
 			}
 
 			// Without TJOTEST_DATABASE_URL, the generated tests skip cleanly.
-			skipCmd := exec.Command("go", "test", "-count=1", "-v", "./handlers")
+			skipCmd := exec.Command("go", "test", goTestTimeout(t), "-count=1", "-v", "./handlers")
 			skipCmd.Dir = appDir
 			skipCmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "TJOTEST_DATABASE_URL=")
 			skipOut, err := skipCmd.CombinedOutput()
@@ -110,7 +110,7 @@ func TestMakeAuthGeneratedTestsRunOnExternalDatabases(t *testing.T) {
 			}
 
 			// With TJOTEST_DATABASE_URL, every generated auth test runs and passes.
-			runCmd := exec.Command("go", "test", "-race", "-count=1", "-v", "./handlers")
+			runCmd := exec.Command("go", "test", goTestTimeout(t), "-race", "-count=1", "-v", "./handlers")
 			runCmd.Dir = appDir
 			runCmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "TJOTEST_DATABASE_URL="+dsn)
 			runOut, err := runCmd.CombinedOutput()
@@ -162,7 +162,7 @@ func TestMakeAuthTwoFactorTestsRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("go", "test", "-race", "-count=1", "-v", "-run", "TestTurningTwoFactor|TestTheSecurityPage", "./handlers")
+	cmd := exec.Command("go", "test", goTestTimeout(t), "-race", "-count=1", "-v", "-run", "TestTurningTwoFactor|TestTheSecurityPage", "./handlers")
 	cmd.Dir = appDir
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
 	out, err := cmd.CombinedOutput()

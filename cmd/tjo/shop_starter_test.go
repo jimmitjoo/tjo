@@ -200,7 +200,7 @@ func TestShopStarterBuildsAndPassesItsTests(t *testing.T) {
 	bin := filepath.Join(work, "demo-bin")
 	runGo("build", "-o", bin, ".")
 	runGo("vet", "./...")
-	out := runGo("test", "-race", "-count=1", "-v", "./...")
+	out := runGo("test", goTestTimeout(t), "-race", "-count=1", "-v", "./...")
 	if strings.Contains(out, "--- SKIP") {
 		t.Errorf("a generated shop test skipped on SQLite:\n%s", out)
 	}
@@ -665,7 +665,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 			}
 			_, appDir := scaffoldStarterForTest(t, "shop", tc.dbType)
 
-			cmd := exec.Command("go", "test", "-count=1", "-v", "./shop/")
+			cmd := exec.Command("go", "test", goTestTimeout(t), "-count=1", "-v", "./shop/")
 			cmd.Dir = appDir
 			cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off",
 				"SHOP_TEST_DSN="+dsn, "SHOP_TEST_DATABASE_TYPE="+tc.dbType)
@@ -677,6 +677,7 @@ func TestShopPackageTestsPassOnExternalDBs(t *testing.T) {
 				t.Errorf("a shop test skipped on %s:\n%s", tc.name, out)
 			}
 			for _, want := range []string{
+				"--- PASS: TestEveryTestGetsAnEmptyDatabaseWithEveryTable",
 				"--- PASS: TestPriceCartTakesPricesAndVATFromTheDatabase",
 				"--- PASS: TestAddToCartChecksSaleAndStock",
 				"--- PASS: TestSearchShowsOnlyPublishedProducts",
