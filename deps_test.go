@@ -39,6 +39,7 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/filesystems":         true,
 	modulePath + "/i18n":                true,
 	modulePath + "/internal/clientip":   true,
+	modulePath + "/internal/httpheader": true,
 	modulePath + "/internal/jsonstrict": true,
 	modulePath + "/internal/pglock":     true,
 	modulePath + "/internal/reqid":      true,

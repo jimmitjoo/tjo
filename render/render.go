@@ -17,6 +17,7 @@ import (
 	"github.com/alexedwards/scs/v2"
 	"github.com/jimmitjoo/tjo/authz"
 	"github.com/jimmitjoo/tjo/i18n"
+	"github.com/jimmitjoo/tjo/internal/httpheader"
 )
 
 // Render renders HTML views using Go's standard html/template package.
@@ -294,22 +295,10 @@ func (g *Render) page(w http.ResponseWriter, r *http.Request, view, block string
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}
 	if block != "" {
-		addVary(w.Header(), "HX-Request")
+		httpheader.AddVary(w.Header(), "HX-Request")
 	}
 	_, err = buf.WriteTo(w)
 	return err
-}
-
-// addVary adds name to Vary unless it is there, keeping the other values.
-func addVary(h http.Header, name string) {
-	for _, v := range h.Values("Vary") {
-		for _, f := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(f), name) {
-				return
-			}
-		}
-	}
-	h.Add("Vary", name)
 }
 
 // builtinFuncs are the functions every render binds to its request, which

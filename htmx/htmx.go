@@ -24,6 +24,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/jimmitjoo/tjo/internal/httpheader"
 )
 
 // IsRequest reports whether htmx sent the request (HX-Request: true).
@@ -54,18 +56,7 @@ func CurrentURL(r *http.Request) string { return r.Header.Get("HX-Current-URL") 
 // Vary says the response depends on HX-Request, so a cache keeps the page
 // and its fragment apart. It adds to Vary and keeps what is there. Call it
 // before branching on IsRequest, so the page says it as well as the block.
-func Vary(w http.ResponseWriter) { addVary(w.Header(), "HX-Request") }
-
-func addVary(h http.Header, name string) {
-	for _, v := range h.Values("Vary") {
-		for _, f := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(f), name) {
-				return
-			}
-		}
-	}
-	h.Add("Vary", name)
-}
+func Vary(w http.ResponseWriter) { httpheader.AddVary(w.Header(), "HX-Request") }
 
 // ErrBadHeaderValue is a value a header cannot carry: net/http would drop
 // it without a word, so it is refused here.
