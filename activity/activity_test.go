@@ -278,3 +278,22 @@ func TestDiff(t *testing.T) {
 		t.Errorf("Diff = %+v", d)
 	}
 }
+
+// SetClock(nil), as with an app whose Clock is unset, means time.Now.
+func TestSetClockNilIsTimeNow(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		log, db := newLog(t, e)
+		log.SetClock(nil)
+		ctx := context.Background()
+		if err := log.Record(ctx, db, activity.Entry{Action: "a", Subject: "s", SubjectID: "1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Prune(ctx, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := log.For(ctx, "s", "1", 1)
+		if len(entries) != 1 || time.Since(entries[0].At) > time.Minute {
+			t.Errorf("entries %+v", entries)
+		}
+	})
+}

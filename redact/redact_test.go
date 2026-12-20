@@ -133,3 +133,48 @@ func TestOffRedactsNothing(t *testing.T) {
 		t.Errorf("Off: %v", got)
 	}
 }
+
+// A group's name is part of the key, both from WithGroup and from
+// slog.Group, so api.key and password.raw are redacted (#542 review).
+func TestHandlerRedactsUnderGroupNames(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(redact.New(redact.Options{}).Handler(slog.NewJSONHandler(&buf, nil)))
+	log.WithGroup("api").Info("a", "key", "sk_live_group_1")
+	log.WithGroup("password").Info("b", "raw", "hunter2_group_2")
+	log.Info("c", slog.Group("api", slog.String("key", "sk_live_group_3")))
+	log.WithGroup("api").With("key", "sk_live_group_4").Info("d")
+	log.WithGroup("api").With("x", "1").Info("f", "key", "sk_live_group_7")
+	log.WithGroup("req").Info("e", slog.Group("password", slog.String("raw", "pw_group_5")), "id", "kept-6")
+	out := buf.String()
+	for _, leak := range []string{"sk_live_group_1", "hunter2_group_2", "sk_live_group_3", "sk_live_group_4", "pw_group_5", "sk_live_group_7"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %s", leak, out)
+		}
+	}
+	if !strings.Contains(out, "kept-6") {
+		t.Errorf("a harmless key under a group was redacted: %s", out)
+	}
+}
+
+// A personnummer after another number is masked as one, not read as a card
+// that keeps its last four digits.
+func TestAPersonnummerAfterANumberIsNotACard(t *testing.T) {
+	got := redact.New(redact.Options{}).String("order 1007 19811228-9874")
+	if strings.Contains(got, "9874") || !strings.Contains(got, "[PERSONNUMMER]") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestPhrasesOfAnyLengthAndJoinedInsideGroups(t *testing.T) {
+	r := redact.New(redact.Options{Keys: []string{"bank_account_number"}})
+	for _, key := range []string{"bank_account_number", "user.bank_account_number", "user.bankAccountNumber", "user.bankaccountnumber", "user.cardnumber", "user.CardNumber", "billing.api_key"} {
+		if !r.Sensitive(key) {
+			t.Errorf("%s is not sensitive", key)
+		}
+	}
+	for _, key := range []string{"bank_name", "account_id", "number", "user.account"} {
+		if r.Sensitive(key) {
+			t.Errorf("%s is sensitive", key)
+		}
+	}
+}

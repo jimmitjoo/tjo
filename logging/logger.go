@@ -1,8 +1,6 @@
 package logging
 
 import (
-	"github.com/jimmitjoo/tjo/redact"
-
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/redact"
 )
 
 // LogLevel represents the severity of a log entry

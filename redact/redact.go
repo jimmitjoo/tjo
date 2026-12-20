@@ -13,6 +13,7 @@ import (
 	"context"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -33,10 +34,10 @@ type Options struct {
 // Redactor masks values. Its methods are safe for concurrent use. The zero
 // value and a nil *Redactor redact nothing.
 type Redactor struct {
-	on     bool
-	words  map[string]bool // one word that makes a key sensitive
-	pairs  map[string]bool // two words in a row that do: "api key", "card number"
-	emails bool
+	on      bool
+	words   map[string]bool // one word that makes a key sensitive
+	phrases [][]string      // words in a row that do: "api key", "bank account number"
+	emails  bool
 }
 
 // defaultWords are sensitive on their own, as any word of a key: password,
@@ -44,26 +45,25 @@ type Redactor struct {
 var defaultWords = []string{"password", "passwd", "passphrase", "secret", "token", "authorization",
 	"cookie", "cvc", "cvv", "pan", "ssn", "personnummer", "samordningsnummer", "apikey", "pin"}
 
-// defaultPairs are sensitive as two words in a row: api_key, cardNumber.
-var defaultPairs = []string{"api key", "card number", "private key", "access key"}
+// defaultPhrases are sensitive as words in a row: api_key, cardNumber. Each
+// is also sensitive written as one word: apikey, user.cardnumber.
+var defaultPhrases = []string{"api key", "card number", "private key", "access key"}
 
 // New returns a Redactor with the defaults and opts.
 func New(opts Options) *Redactor {
-	r := &Redactor{on: true, words: map[string]bool{}, pairs: map[string]bool{}, emails: opts.Emails}
+	r := &Redactor{on: true, words: map[string]bool{}, emails: opts.Emails}
 	for _, w := range defaultWords {
 		r.words[w] = true
 	}
-	for _, p := range defaultPairs {
-		r.pairs[p] = true
-	}
-	for _, k := range opts.Keys {
+	for _, k := range append(append([]string{}, defaultPhrases...), opts.Keys...) {
 		ws := words(k)
 		switch len(ws) {
 		case 0:
 		case 1:
 			r.words[ws[0]] = true
 		default:
-			r.pairs[strings.Join(ws, " ")] = true
+			r.phrases = append(r.phrases, ws)
+			r.words[strings.Join(ws, "")] = true
 		}
 	}
 	return r
@@ -106,15 +106,13 @@ func (r *Redactor) Sensitive(key string) bool {
 	}
 	ws := words(key)
 	for i, w := range ws {
-		if r.words[w] || (i > 0 && r.pairs[ws[i-1]+" "+w]) {
+		if r.words[w] {
 			return true
 		}
-	}
-	// A key written as one run, such as "apikey" or "cardnumber".
-	joined := strings.Join(ws, "")
-	for p := range r.pairs {
-		if joined == strings.ReplaceAll(p, " ", "") {
-			return true
+		for _, p := range r.phrases {
+			if i+len(p) <= len(ws) && slices.Equal(ws[i:i+len(p)], p) {
+				return true
+			}
 		}
 	}
 	return false
@@ -157,13 +155,15 @@ func (r *Redactor) String(s string) string {
 	if r == nil || !r.on || s == "" {
 		return s
 	}
-	s = replaceBounded(s, digitRun, maskCards)
+	// Personnummer first: one after another number would otherwise make a
+	// span that passes Luhn as a card, which keeps its last four digits.
 	s = replaceBounded(s, pnrRun, func(m string) (string, bool) {
 		if !personnummer(m) {
 			return "", false
 		}
 		return "[PERSONNUMMER]", true
 	})
+	s = replaceBounded(s, digitRun, maskCards)
 	if r.emails {
 		s = emailAddr.ReplaceAllStringFunc(s, func(m string) string {
 			at := strings.IndexByte(m, '@')
@@ -319,9 +319,12 @@ func (r *Redactor) Handler(next slog.Handler) slog.Handler {
 	return &handler{r: r, next: next}
 }
 
+// handler keeps the open groups' names, "a.b." inside WithGroup("a") and
+// WithGroup("b"), because a key under them is that key: password.raw.
 type handler struct {
-	r    *Redactor
-	next slog.Handler
+	r      *Redactor
+	next   slog.Handler
+	prefix string
 }
 
 func (h *handler) Enabled(ctx context.Context, l slog.Level) bool { return h.next.Enabled(ctx, l) }
@@ -329,7 +332,7 @@ func (h *handler) Enabled(ctx context.Context, l slog.Level) bool { return h.nex
 func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 	out := slog.NewRecord(rec.Time, rec.Level, h.r.String(rec.Message), rec.PC)
 	rec.Attrs(func(a slog.Attr) bool {
-		out.AddAttrs(h.r.Attr(a))
+		out.AddAttrs(h.r.attr(h.prefix, a))
 		return true
 	})
 	return h.next.Handle(ctx, out)
@@ -338,30 +341,41 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	red := make([]slog.Attr, len(attrs))
 	for i, a := range attrs {
-		red[i] = h.r.Attr(a)
+		red[i] = h.r.attr(h.prefix, a)
 	}
-	return &handler{r: h.r, next: h.next.WithAttrs(red)}
+	return &handler{r: h.r, next: h.next.WithAttrs(red), prefix: h.prefix}
 }
 
 func (h *handler) WithGroup(name string) slog.Handler {
-	return &handler{r: h.r, next: h.next.WithGroup(name)}
+	if name == "" {
+		return h
+	}
+	return &handler{r: h.r, next: h.next.WithGroup(name), prefix: h.prefix + name + "."}
 }
 
 // Attr is a with its value redacted, through groups and LogValuers.
-func (r *Redactor) Attr(a slog.Attr) slog.Attr {
+func (r *Redactor) Attr(a slog.Attr) slog.Attr { return r.attr("", a) }
+
+// attr redacts a under the open groups in prefix: a key is sensitive with
+// the names of the groups it is in.
+func (r *Redactor) attr(prefix string, a slog.Attr) slog.Attr {
 	if r == nil || !r.on {
 		return a
 	}
-	if r.Sensitive(a.Key) {
+	if r.Sensitive(prefix + a.Key) {
 		return slog.String(a.Key, Redacted)
 	}
 	v := a.Value.Resolve()
 	switch v.Kind() {
 	case slog.KindGroup:
 		group := v.Group()
+		inner := prefix
+		if a.Key != "" {
+			inner += a.Key + "."
+		}
 		red := make([]slog.Attr, len(group))
 		for i, g := range group {
-			red[i] = r.Attr(g)
+			red[i] = r.attr(inner, g)
 		}
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(red...)}
 	case slog.KindString:

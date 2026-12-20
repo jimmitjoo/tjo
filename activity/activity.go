@@ -101,8 +101,14 @@ func (l *Log) WithRedactor(r *redact.Redactor) *Log {
 	return l
 }
 
-// SetClock replaces time.Now, as the application's Clock does.
-func (l *Log) SetClock(now func() time.Time) { l.clock = now }
+// SetClock replaces time.Now, as the application's Clock does. Nil, an
+// application without a Clock, means time.Now.
+func (l *Log) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	l.clock = now
+}
 
 type actorKey struct{}
 
