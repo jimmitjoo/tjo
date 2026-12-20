@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -590,6 +591,134 @@ func TestAuditCopyFromAfterGDPRErasureDoesNotResurrect(t *testing.T) {
 		}
 		if left != 0 {
 			t.Fatalf("legacy table still has %d rows, want 0", left)
+		}
+	})
+}
+
+// Fail-first regressions (#592 Round 2 review):
+//  1. Concurrent CopyFrom callers (e.g. multiple instances starting together)
+//     must move each legacy row at most once (DELETE first, Record only if
+//     RowsAffected == 1).
+//  2. Ambient actor and request ID in ctx must not overwrite empty actor or
+//     request_id on historical rows moved by CopyFrom.
+func TestAuditCopyFromConcurrentAndNoAmbientCtx(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db := e.Open(t)
+		driver := auditActivityDriver(e.Kind)
+		if e.Kind != testdb.KindSQLite {
+			db.SetMaxOpenConns(16)
+		}
+		ctx := context.Background()
+
+		ns := time.Now().UnixNano() % 1_000_000_000
+		legacyTable := fmt.Sprintf("legacy_conc_audit_%d", ns)
+		actTable := fmt.Sprintf("tjo_act_conc_%d", ns)
+		t.Cleanup(func() {
+			_, _ = db.Exec("DROP TABLE IF EXISTS " + legacyTable)
+			_, _ = db.Exec("DROP TABLE IF EXISTS " + actTable)
+		})
+
+		var legacyDDL string
+		switch driver {
+		case "postgres":
+			legacyDDL = `CREATE TABLE ` + legacyTable + ` (
+				id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ NOT NULL, actor TEXT,
+				action TEXT NOT NULL, resource TEXT NOT NULL, record_id TEXT, changes TEXT)`
+		case "mysql":
+			legacyDDL = `CREATE TABLE ` + legacyTable + ` (
+				id BIGINT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL, actor VARCHAR(191),
+				action VARCHAR(32) NOT NULL, resource VARCHAR(191) NOT NULL, record_id VARCHAR(191), changes TEXT)`
+		default:
+			legacyDDL = `CREATE TABLE ` + legacyTable + ` (
+				id INTEGER PRIMARY KEY AUTOINCREMENT, at DATETIME NOT NULL, actor TEXT,
+				action TEXT NOT NULL, resource TEXT NOT NULL, record_id TEXT, changes TEXT)`
+		}
+		if _, err := db.Exec(legacyDDL); err != nil {
+			t.Fatalf("create legacy table: %v", err)
+		}
+
+		const totalRows = 300
+		t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		insertSQL := auditRebind(e.Kind, `INSERT INTO `+legacyTable+` (at, actor, action, resource, record_id, changes) VALUES (?, ?, ?, ?, ?, ?)`)
+		for i := range totalRows {
+			actor := "admin:1"
+			if i == 0 {
+				actor = "" // must remain empty even when CopyFrom ctx carries WithActor
+			}
+			if _, err := tx.ExecContext(ctx, insertSQL, t0.Add(time.Duration(i)*time.Second), actor, "update", "items", fmt.Sprint(i), `{"v":["a","b"]}`); err != nil {
+				t.Fatalf("seed row %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		actLog := activity.New(db, driver).WithTable(actTable)
+		audit := admin.NewAuditOn(db, actLog)
+		if err := audit.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate: %v", err)
+		}
+
+		copyCtx := activity.WithActor(activity.WithRequestID(ctx, "req-ambient"), "actor-ambient")
+
+		const workers = 3
+		start := make(chan struct{})
+		var (
+			wg    sync.WaitGroup
+			mu    sync.Mutex
+			moved int64
+			errs  []error
+		)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				n, err := audit.CopyFrom(copyCtx, legacyTable)
+				mu.Lock()
+				moved += n
+				if err != nil {
+					errs = append(errs, err)
+				}
+				mu.Unlock()
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if len(errs) != 0 {
+			t.Fatalf("concurrent CopyFrom errors: %v", errs)
+		}
+		if moved != totalRows {
+			t.Errorf("sum of moved counts = %d, want %d", moved, totalRows)
+		}
+		var actCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + actTable).Scan(&actCount); err != nil {
+			t.Fatalf("count activity table: %v", err)
+		}
+		if actCount != totalRows {
+			t.Errorf("activity table rows = %d, want %d (duplicate moves?)", actCount, totalRows)
+		}
+		var legacyLeft int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + legacyTable).Scan(&legacyLeft); err != nil {
+			t.Fatalf("count legacy table: %v", err)
+		}
+		if legacyLeft != 0 {
+			t.Errorf("legacy table rows left = %d, want 0", legacyLeft)
+		}
+
+		// Row 0 had empty actor and no request ID: ambient ctx values must not leak.
+		row0, err := actLog.About(ctx, "items", "0")
+		if err != nil || len(row0) != 1 {
+			t.Fatalf("actLog.About(items, 0) = %+v, %v", row0, err)
+		}
+		if row0[0].Actor != "" || row0[0].RequestID != "" {
+			t.Errorf("ambient ctx leaked onto historical row: Actor=%q RequestID=%q, want both empty", row0[0].Actor, row0[0].RequestID)
 		}
 	})
 }

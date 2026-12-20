@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/activity"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
 
 // adminActionPrefix namespaces admin panel writes inside the shared
@@ -253,39 +254,66 @@ func (a *Audit) CopyFrom(ctx context.Context, oldTable string) (int64, error) {
 			return moved, err
 		}
 		moved += n
-		if len(batch) < batchSize {
-			return moved, nil
-		}
 	}
 }
 
-func (a *Audit) moveBatch(ctx context.Context, oldTable string, batch []legacyAuditRow) (int64, error) {
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("admin: copy audit begin tx: %w", err)
-	}
-	defer tx.Rollback()
+// copyRecordContext preserves cancellation and deadlines from ctx while hiding
+// ambient WithActor / WithRequestID values so historical legacy rows with an
+// empty actor or no request ID do not inherit the migration caller's context.
+type copyRecordContext struct{ context.Context }
 
-	for _, row := range batch {
-		e := row.entry
-		if err := a.log.Record(ctx, tx, activity.Entry{
-			At:        e.At,
-			Actor:     e.Actor,
-			Action:    prefixAdminAction(e.Action),
-			Subject:   e.Resource,
-			SubjectID: e.RecordID,
-			Changes:   encodeAuditChanges(e.Changes),
-		}); err != nil {
-			return 0, fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
+func (copyRecordContext) Value(any) any { return nil }
+
+func (a *Audit) moveBatch(ctx context.Context, oldTable string, batch []legacyAuditRow) (int64, error) {
+	var batchMoved int64
+	err := sqlerr.Retry(ctx, func() error {
+		tx, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("admin: copy audit begin tx: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+oldTable+` WHERE id = `+strconv.FormatInt(row.id, 10)); err != nil {
-			return 0, fmt.Errorf("admin: copy audit delete legacy row %d: %w", row.id, err)
+		defer tx.Rollback()
+
+		recordCtx := copyRecordContext{ctx}
+		var n int64
+		for _, row := range batch {
+			// Delete first and check RowsAffected so concurrent CopyFrom
+			// callers (such as multiple instances starting together) never
+			// record the same legacy row twice.
+			res, err := tx.ExecContext(ctx, `DELETE FROM `+oldTable+` WHERE id = `+strconv.FormatInt(row.id, 10))
+			if err != nil {
+				return fmt.Errorf("admin: copy audit delete legacy row %d: %w", row.id, err)
+			}
+			aff, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("admin: copy audit delete legacy row %d rows affected: %w", row.id, err)
+			}
+			if aff == 0 {
+				continue
+			}
+
+			e := row.entry
+			if err := a.log.Record(recordCtx, tx, activity.Entry{
+				At:        e.At,
+				Actor:     e.Actor,
+				Action:    prefixAdminAction(e.Action),
+				Subject:   e.Resource,
+				SubjectID: e.RecordID,
+				Changes:   encodeAuditChanges(e.Changes),
+			}); err != nil {
+				return fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
+			}
+			n++
 		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("admin: copy audit commit: %w", err)
+		}
+		batchMoved = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("admin: copy audit commit: %w", err)
-	}
-	return int64(len(batch)), nil
+	return batchMoved, nil
 }
 
 func prefixAdminAction(a Action) string {
