@@ -1,10 +1,15 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo/validate"
 )
 
 // TestReadJSONRejectsDuplicateKeys pins the strictness encoding/json does not
@@ -98,6 +103,63 @@ func TestReadJSONRejectsDuplicateKeys(t *testing.T) {
 
 		if err := ReadJSON(httptest.NewRecorder(), r, &got); err == nil {
 			t.Fatal("expected an error for body larger than DefaultMaxBodyBytes")
+		}
+	})
+}
+
+func TestRouterRejectsCaseVariantDuplicateJSONKeys(t *testing.T) {
+	type payload struct {
+		Role string `json:"role"`
+	}
+
+	bodies := []string{
+		`{"role":"user","ROLE":"admin"}`,
+		"{\"status\":\"ok\",\"\u017ftatus\":\"bad\"}",
+		"{\"k\":1,\"\u212a\":2}",
+	}
+
+	t.Run("api.Handle through chi router", func(t *testing.T) {
+		r := chi.NewRouter()
+		r.Method(http.MethodPost, "/items", Handle(validate.New(), Op{Summary: "Create"}, func(_ context.Context, in payload) (payload, error) {
+			return in, nil
+		}))
+
+		for _, body := range bodies {
+			req := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("Handle(%s) = %d %s, want 400", body, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("JSONRequest middleware through chi router", func(t *testing.T) {
+		r := chi.NewRouter()
+		r.Use(JSONRequest(&payload{}))
+		r.Post("/items", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		for _, body := range bodies {
+			req := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("JSONRequest(%s) = %d %s, want 400", body, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("ReadJSON", func(t *testing.T) {
+		for _, body := range bodies {
+			var got payload
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			if err := ReadJSON(httptest.NewRecorder(), req, &got); !errors.Is(err, ErrDuplicateJSONKey) {
+				t.Errorf("ReadJSON(%s) = %v, want ErrDuplicateJSONKey", body, err)
+			}
 		}
 	})
 }
