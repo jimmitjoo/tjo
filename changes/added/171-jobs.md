@@ -1,0 +1,3 @@
+- **Jobs, cache keys and files per tenant (#171):**
+  - **Jobs.** A job runs for its tenant. `Job.Tenant` is set with `WithTenant`, or taken from the context by `EnqueueTx`, `PushTx` and a batch's `Dispatch` and `DispatchTx`. It is stored in a new `tenant` column of `tjo_jobs`, which `Migrate` adds. The handler runs under `tenant.With`. A job naming another tenant than its context's is refused with `ErrTenantMismatch`, and an invalid ID with `ErrInvalidTenant`.
+  - **Cache and files.** `cache/tenantcache` and `filesystems/tenantfs` wrap a cache and a filesystem so each tenant's keys and paths are its own. Without a tenant, both fail closed.

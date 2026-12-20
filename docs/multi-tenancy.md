@@ -115,7 +115,66 @@ n, err := m.qb().Table("orders").AllTenants("backfill #812").Count(ctx)
   tenant-owned table names the tenant itself. No regex over SQL could do that
   reliably, so none pretends to.
 - **Other database handles.** Anything not built with `WithTenancy`: a
-  `*sql.DB` used directly, and stores with their own SQL (jobs, cache,
-  sessions).
+  `*sql.DB` used directly, and stores with their own SQL (cache, sessions).
+  The wrappers below cover the cache and files.
 
-Jobs, cache keys and file paths per tenant follow in the next part of #171.
+## Jobs
+
+A job runs for the tenant it was enqueued for:
+
+```go
+// In a request scoped by the middleware: the job takes the tenant from ctx.
+err := app.Background.Jobs.EnqueueTx(ctx, tx, jobs.NewJob("invoice.send", "default", payload))
+
+// Without a context, name it:
+err := app.Background.Jobs.Enqueue(jobs.NewJob("invoice.send", "default", payload).WithTenant("org_42"))
+```
+
+- **Stored with the job.** The tenant is kept in `Job.Tenant` and in the
+  `tenant` column of `tjo_jobs`, which `Migrate` adds to an existing table.
+  The handler runs under `tenant.With(ctx, job.Tenant)`, so its tenant-owned
+  queries are scoped to that tenant.
+- **No tenant, no scope.** A job without a tenant runs with none, whatever
+  the worker's own context says, and its tenant-owned queries fail closed.
+- **Taken from the context.** `EnqueueTx`, `PushTx`, and a batch's `Dispatch`
+  and `DispatchTx` take the context's tenant when the job names none.
+- **Refused enqueues.** A job naming another tenant than its context's is
+  refused with `jobs.ErrTenantMismatch`. An ID that is not valid is refused
+  with `jobs.ErrInvalidTenant` on every queue.
+- **Across tenants.** Under `tenant.All` a job gets no tenant. A handler that
+  works across tenants says `tenant.All` itself, so the reason is logged
+  where the work is done.
+- **Batches.** A batch's jobs, its `ThenJob`, `CatchJob` and `FinallyJob`,
+  and the context of its in-process `Then`, `Catch` and `Finally` callbacks
+  all have the dispatch's tenant.
+
+## Cache keys and files
+
+```go
+c := tenantcache.New(app.Data.Cache) // keys under the context's tenant
+
+s3, _ := app.Data.Files.Get("s3")
+files := tenantfs.New(s3) // paths under tenants/<id>/
+```
+
+**`tenantcache.New(cache)`**
+- **Keys.** Every key is stored under a hash of the context's tenant ID, so
+  the stored key does not spell the tenant. An ID such as `*` is no pattern.
+- **`EmptyByMatch` and `Flush`.** They reach only the tenant's keys. On
+  `cache.SQLCache`, whose patterns are `path.Match` globs, `Flush` does not
+  match a key with a `/` in it.
+
+**`tenantfs.New(fs)`**
+- **Paths.** Every path is under `tenants/<id>/`. The paths are the tenant's
+  own: `List` returns them without the prefix, and `Get` and `Delete` take
+  them that way.
+- **Leaving the folder.** An absolute path, a backslash, or a `..` segment is
+  refused with `tenantfs.ErrPath`.
+- **Optional methods.** The wrapper has `PutExclusive` and `TemporaryURL`
+  when the wrapped filesystem has them.
+
+**Without a tenant,** and under `tenant.All`, both return their
+`ErrNoTenant` before the wrapped store is reached. Work across tenants uses
+the wrapped store itself.
+
+The admin panel and generated code follow in the last part of #171.
