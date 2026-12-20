@@ -330,6 +330,61 @@ qb.Table("users").Paginate(3, 15)
 // SELECT * FROM users LIMIT 15 OFFSET 30
 ```
 
+### Cursor Pagination
+
+`Paginate` counts rows from the start. Each page further in reads and throws
+away more rows. A row inserted or deleted between two requests also shifts
+every later page, so an API client or an infinite-scroll list skips or
+repeats items. `CursorPaginate` pages from a position instead: the sort
+values of the last row seen. A page deep in a large table costs what the
+first one does, and writes between requests move no page.
+
+```go
+// At setup. The key signs the cursors, so it must be at least 32 bytes.
+cursors, err := database.NewCursors([]byte(app.EncryptionKey))
+
+func posts(w http.ResponseWriter, r *http.Request) {
+	page, err := database.CursorPaginate(r.Context(), cursors,
+		database.NewQueryBuilder(db).WithDialect(dialect).
+			Table("posts").Where("status", "=", "published"),
+		r.URL.Query().Get("cursor"), 20,
+		[]database.SortKey{{Column: "published_at", Desc: true}, {Column: "id", Desc: true}},
+		func(p Post) []any { return []any{p.PublishedAt, p.ID} })
+	if errors.Is(err, database.ErrInvalidCursor) {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// page.Items are the posts. page.Next and page.Prev are the cursors of
+	// the pages after and before this one, or "" when there is none.
+	render(w, page)
+}
+```
+
+- **The keys are the order.** They must end in a column that is unique for
+  the listing, such as `id`, so that two rows never tie. Nothing is added
+  for you.
+- **Sort keys must be NOT NULL columns.** A NULL value is an error. So is a
+  float that is NaN or infinite, and an unsigned value above `MaxInt64`.
+- **`values` returns a row's values for the keys, in their order.** It is
+  plain Go, and nothing is found by name.
+- **Store a `time.Time` key in UTC.** SQLite compares timestamps as text.
+  On MySQL and MariaDB, use `DATETIME(6)` to keep sub-second values.
+- **The builder keeps its scope.** Its `Where`, `OrWhere`, joins, `Require`
+  and `WithTenancy` all apply, and an `OrWhere` cannot widen the cursor's
+  condition. The builder is not changed.
+- **The builder cannot have `OrderBy`, `Limit`, `Offset` or `Union`.** The
+  keys give the order and the page gives the limit.
+- **A page is 1 to 1,000 rows** (`MaxCursorPerPage`).
+- **A cursor is signed.** A changed or truncated cursor, one signed with
+  another key, or one from another table or sort order is
+  `ErrInvalidCursor`, before any query runs. Answer it with 400.
+- **A cursor is not encrypted.** Its sort values can be read by whoever
+  holds it, so do not sort on a column the user may not see.
+
 ---
 
 ## Aggregates
