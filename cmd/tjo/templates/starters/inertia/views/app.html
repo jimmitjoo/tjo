@@ -9,5 +9,9 @@
 </head>
 <body>
   <div id="app" data-page="{{ .Data.PageJSON }}"></div>
+  {{/* The cookie banner (consent.go), outside the React root: a plain form,
+  shown until the visitor answers, and not at all while optionalCookies is
+  empty. */}}
+  {{template "consentBanner" .}}
 </body>
 </html>

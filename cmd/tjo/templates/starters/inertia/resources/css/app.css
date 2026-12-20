@@ -143,3 +143,53 @@ body {
   display: flex;
   gap: 0.5rem;
 }
+
+/* The cookie banner (views/partials/consent.html). Its Tailwind classes come
+   from the skeleton, which this starter's CSS does not use, so it is styled
+   here by its role. */
+section[aria-label="Cookie consent"] {
+  position: fixed;
+  inset: auto 0 0 0;
+  z-index: 50;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -4px 12px rgb(15 23 42 / 0.08);
+  padding: 1rem 1.5rem;
+}
+
+section[aria-label="Cookie consent"] form {
+  max-width: 44rem;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+}
+
+section[aria-label="Cookie consent"] form > div:first-of-type {
+  flex: 1 1 18rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+section[aria-label="Cookie consent"] label {
+  display: inline-flex;
+  gap: 0.4rem;
+  margin-right: 1rem;
+}
+
+section[aria-label="Cookie consent"] button {
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--text);
+  color: #ffffff;
+  cursor: pointer;
+  font: inherit;
+  margin-right: 0.5rem;
+}
+
+section[aria-label="Cookie consent"] button[value="custom"] {
+  background: var(--surface);
+  color: var(--text);
+}
