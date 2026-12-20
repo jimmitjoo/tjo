@@ -191,14 +191,27 @@ func (s *SQLOrganizationStore) MembershipsFor(ctx context.Context, accountID str
 }
 
 // InvitationsInvolving returns the invitations sent to email or by
-// accountID, for a data-access request (GDPR article 15). They come back
-// without Hash and PlainText: an invitation's hash is a credential.
+// accountID, for a data-access request (GDPR article 15). An empty
+// accountID or email matches nothing: an invitation the system sent has an
+// empty invited_by, and is no one's. They come back without Hash and
+// PlainText: an invitation's hash is a credential.
 func (s *SQLOrganizationStore) InvitationsInvolving(ctx context.Context, accountID, email string) ([]*Invitation, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
+	var where []string
+	var args []any
+	if email != "" {
+		where, args = append(where, "email = ?"), append(args, email)
+	}
+	if accountID != "" {
+		where, args = append(where, "invited_by = ?"), append(args, accountID)
+	}
+	if len(where) == 0 {
+		return nil, nil
+	}
 	rows, err := s.db.QueryContext(ctx, s.rebind(
 		`SELECT organization_id, email, role, invited_by, expiry FROM `+s.invitationsTable+
-			` WHERE email = ? OR invited_by = ? ORDER BY created_at`),
-		email, accountID)
+			` WHERE `+strings.Join(where, " OR ")+` ORDER BY created_at`),
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -223,13 +236,17 @@ func (s *SQLOrganizationStore) InvitationsInvolving(ctx context.Context, account
 // ForgetInvitations removes accountID and email from the invitations, for an
 // erasure (GDPR article 17): those sent to email are deleted, and those sent
 // by accountID keep the invitee and the organization's record with
-// pseudonym in place of who sent them.
+// pseudonym in place of who sent them. An empty accountID or email matches
+// nothing, as in InvitationsInvolving.
 func (s *SQLOrganizationStore) ForgetInvitations(ctx context.Context, accountID, email, pseudonym string) error {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email != "" {
 		if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM `+s.invitationsTable+` WHERE email = ?`), email); err != nil {
 			return err
 		}
+	}
+	if accountID == "" {
+		return nil
 	}
 	_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE `+s.invitationsTable+` SET invited_by = ? WHERE invited_by = ?`), pseudonym, accountID)
 	return err

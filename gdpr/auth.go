@@ -74,6 +74,7 @@ type invitationRecord struct {
 	Expiry         time.Time `json:"expiry"`
 }
 
+// authExport leaves out the sections that are empty.
 type authExport struct {
 	Identities  []identityRecord   `json:"identities,omitempty"`
 	Passkeys    []passkeyRecord    `json:"passkeys,omitempty"`
@@ -88,7 +89,6 @@ func (a authSource) Export(ctx context.Context, sub Subject) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("identities: %w", err)
 		}
-		out.Identities = []identityRecord{}
 		for _, i := range ids {
 			out.Identities = append(out.Identities, identityRecord{i.Provider, i.Subject, i.Email, i.EmailVerified, i.Name, i.AvatarURL})
 		}
@@ -98,7 +98,6 @@ func (a authSource) Export(ctx context.Context, sub Subject) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("passkeys: %w", err)
 		}
-		out.Passkeys = []passkeyRecord{}
 		for _, k := range keys {
 			out.Passkeys = append(out.Passkeys, passkeyRecord{base64.RawURLEncoding.EncodeToString(k.CredentialID), k.Transports})
 		}
@@ -108,7 +107,6 @@ func (a authSource) Export(ctx context.Context, sub Subject) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("memberships: %w", err)
 		}
-		out.Memberships = []membershipRecord{}
 		for _, m := range ms {
 			out.Memberships = append(out.Memberships, membershipRecord{m.OrganizationID, string(m.Role), m.JoinedAt})
 		}
@@ -116,7 +114,6 @@ func (a authSource) Export(ctx context.Context, sub Subject) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invitations: %w", err)
 		}
-		out.Invitations = []invitationRecord{}
 		for _, i := range invs {
 			out.Invitations = append(out.Invitations, invitationRecord{i.OrganizationID, i.Email, string(i.Role), i.InvitedBy, i.Expiry})
 		}

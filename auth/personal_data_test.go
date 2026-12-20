@@ -96,3 +96,54 @@ func testRebind(d Dialect, q string) string {
 	}
 	return q
 }
+
+// An invitation sent by no one (by the system, or the CLI) has an empty
+// invited_by. A request answered by email alone, for an invitee who never
+// had an account, must neither return it nor rewrite it.
+func TestInvitationsByEmailAloneLeaveTheSystemsAlone(t *testing.T) {
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		db := d.open(t, 1)
+		ctx := context.Background()
+		orgs := NewSQLOrganizationStore(db, d.dialect)
+		resets := NewSQLResetStore(db, d.dialect)
+		if err := orgs.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := resets.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, inv := range []struct{ org, email string }{{"org1", "ada@example.com"}, {"org-other", "bob@example.com"}} {
+			i, err := NewInvitation(inv.org, inv.email, RoleMember, "", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := orgs.SaveInvitation(ctx, i); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		got, err := orgs.InvitationsInvolving(ctx, "", "ada@example.com")
+		if err != nil || len(got) != 1 || got[0].Email != "ada@example.com" {
+			t.Fatalf("InvitationsInvolving by email alone = %+v, %v; want ada's only", got, err)
+		}
+		for _, who := range []struct{ id, email string }{{"", ""}, {"7", ""}} {
+			if got, err := orgs.InvitationsInvolving(ctx, who.id, who.email); err != nil || len(got) != 0 {
+				t.Errorf("InvitationsInvolving(%q, %q) = %+v, %v; want none", who.id, who.email, got, err)
+			}
+		}
+
+		if err := orgs.ForgetInvitations(ctx, "", "ada@example.com", "erased:r1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := orgs.ForgetInvitations(ctx, "", "", "erased:r1"); err != nil {
+			t.Fatal(err)
+		}
+		var by string
+		if err := db.QueryRow(testRebind(d.dialect, `SELECT invited_by FROM tjo_org_invitations WHERE email = ?`), "bob@example.com").Scan(&by); err != nil || by != "" {
+			t.Errorf("the system's invitation to bob: invited_by = %q (%v), want it untouched", by, err)
+		}
+		if err := resets.DeleteUser(ctx, ""); err != nil {
+			t.Errorf("DeleteUser of no one: %v", err)
+		}
+	})
+}

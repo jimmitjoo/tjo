@@ -210,6 +210,9 @@ func (s *SQLResetStore) InvalidateUser(ctx context.Context, userID string, purpo
 // erasure (GDPR article 17). The tokens are credentials, so they are not
 // part of a data-access export.
 func (s *SQLResetStore) DeleteUser(ctx context.Context, userID string) error {
+	if userID == "" {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM `+s.table+` WHERE user_id = ?`), userID)
 	return err
 }
