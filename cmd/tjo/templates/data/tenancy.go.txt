@@ -1,0 +1,17 @@
+package data
+
+import "github.com/jimmitjoo/tjo/database"
+
+// Tenancy says which tables belong to a tenant, and by which column (#171).
+// A query on one of them with no tenant in its context, from tenant.With or
+// tenant.Middleware, fails with database.ErrNoTenant before any SQL runs;
+// tenant.All(ctx, reason) reaches every tenant's rows, and logs the reason.
+//
+// tjo make model adds each new table here. Pass --shared for one that is no
+// tenant's, such as a list of countries.
+var Tenancy = database.TenantScope{
+	Column: "$COLUMN$",
+	Tables: []string{
+		"$TABLE$",
+	},
+}

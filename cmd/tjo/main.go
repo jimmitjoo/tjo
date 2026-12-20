@@ -87,7 +87,8 @@ func main() {
 		if arg2 == "" {
 			exitGracefully(errors.New("make requires a subcommand"))
 		}
-		err = doMake(arg2, arg3)
+		sub, rest := makeArgs(os.Args)
+		err = doMake(sub, rest...)
 		if err != nil {
 			exitGracefully(err)
 		}

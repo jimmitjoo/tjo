@@ -190,7 +190,7 @@ func makeCommands() []makeCommand {
 		{name: "controller", args: "<name>", help: "creates a resource controller", run: doResourceController},
 		{name: "api-controller", args: "<name>", help: "creates a JSON API controller", run: doAPIController},
 		{name: "middleware", args: "<name>", help: "creates a middleware", run: doMiddleware},
-		{name: "model", args: "<name>", help: "creates a new model", run: doModel},
+		{name: "model", args: "<name> [--tenant|--shared]", help: "creates a new model; --tenant makes its table a tenant's (#171)", run: doModel},
 		{name: "columns", args: "[table]", help: "regenerates column constants from the database", run: doMakeColumns},
 		{name: "migration", args: "<name>", help: "creates up/down migrations", run: doMigration},
 		{name: "factory", args: "<name>", help: "creates a test factory", run: doFactory},
@@ -207,7 +207,20 @@ func makeCommands() []makeCommand {
 	}
 }
 
-func doMake(arg2, arg3 string) error {
+// makeArgs is make's subcommand and everything after it, from the command
+// line, so a generator's flags reach it.
+func makeArgs(osArgs []string) (sub string, rest []string) {
+	if len(osArgs) < 3 {
+		return "", nil
+	}
+	return osArgs[2], osArgs[3:]
+}
+
+func doMake(arg2 string, args ...string) error {
+	arg3 := ""
+	if len(args) > 0 {
+		arg3 = args[0]
+	}
 	if writesFrameworkCode[arg2] {
 		pinned, err := pinnedFrameworkVersion()
 		if err != nil {
@@ -218,6 +231,9 @@ func doMake(arg2, arg3 string) error {
 		}
 	}
 
+	if arg2 == "model" {
+		return doModelArgs(args)
+	}
 	for _, cmd := range makeCommands() {
 		if cmd.name == arg2 {
 			return cmd.run(arg3)
@@ -401,7 +417,10 @@ func reformatMigration(migrationFile string, tableName string) error {
 	return nil
 }
 
-func doModel(name string) error {
+func doModel(name string) error { return doModelWith(name, tenancyDefault) }
+
+// doModelWith is make model, told whether the table is a tenant's (#171).
+func doModelWith(name string, tenancy modelTenancy) error {
 	if name == "" {
 		return errors.New("model name is required")
 	}
@@ -431,12 +450,29 @@ func doModel(name string) error {
 		cols = defaultModelColumns()
 	}
 
+	// Before any file is written: a tenant's table the app cannot scope
+	// would be queried unscoped (#171).
+	plan, err := planTenancy(rootPath, tenancy)
+	if err != nil {
+		return err
+	}
+	tenantCol := ""
+	if plan.owned {
+		tenantCol = plan.column
+		if fromDB && !hasColumn(cols, tenantCol) {
+			return fmt.Errorf("table %s has no %s column, so its rows name no tenant: add the column, or pass --shared", tableName, tenantCol)
+		}
+		if !fromDB {
+			cols = withTenantColumn(cols, tenantCol)
+		}
+	}
+
 	td := buildModelTemplateData(modelCamelName, tableName, cols)
 	if err := checkPackageCollisions(filepath.Join(rootPath, "data"), colsFileName, modelAndColumnPackageDecls(td)); err != nil {
 		return err
 	}
 
-	modelSrc, err := renderModelSource(modelCamelName, tableName, cols, fromDB)
+	modelSrc, err := renderModelSource(modelCamelName, tableName, cols, fromDB, tenantCol)
 	if err != nil {
 		return err
 	}
@@ -454,6 +490,16 @@ func doModel(name string) error {
 		return err
 	}
 	color.Green(modelCamelName+" columns created: %s", colsFileName)
+
+	if err := plan.apply(rootPath, tableName); err != nil {
+		return err
+	}
+	switch {
+	case plan.owned:
+		color.Green("%s: tenant-owned (%s)", tableName, tenancyFile)
+	case plan.announce:
+		color.Green("%s: shared", tableName)
+	}
 
 	// When the table already exists in the configured database, skip creating a
 	// duplicate create_<table>_table migration (#396).
@@ -489,6 +535,11 @@ func doModel(name string) error {
 		err = reformatMigration(migrationUpFile, tableName)
 		if err != nil {
 			return err
+		}
+		if plan.owned {
+			if err := tenantMigrationLines(migrationUpFile, migrationDialect(dbType), tableName, tenantCol); err != nil {
+				return err
+			}
 		}
 
 		err = reformatMigration(migrationDownFile, tableName)

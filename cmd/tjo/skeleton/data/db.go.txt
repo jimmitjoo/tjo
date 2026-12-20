@@ -15,6 +15,7 @@ import (
 type DB struct {
 	pool    *sql.DB
 	dialect database.Dialect
+	tenancy *database.TenantScope
 }
 
 // NewDB wraps a connection pool. databaseType is the framework's resolved
@@ -25,8 +26,21 @@ func NewDB(pool *sql.DB, databaseType string) DB {
 	return DB{pool: pool, dialect: database.DialectFor(databaseType)}
 }
 
+// WithTenancy makes the tables in s a tenant's for every query through db
+// (#171). A query on one of them is scoped to the tenant in its context, and
+// fails with database.ErrNoTenant without one. bootstrap.go hands the models
+// a DB with data.Tenancy once tjo make model has made a tenant's table.
+func (db DB) WithTenancy(s database.TenantScope) DB {
+	db.tenancy = &s
+	return db
+}
+
 // Table starts a query on one table. A builder collects one query and is then
-// spent, so every query starts here.
+// spent, so every query starts here, and every one gets the tenancy.
 func (db DB) Table(name string) *database.QueryBuilder {
-	return database.NewQueryBuilder(db.pool).WithDialect(db.dialect).Table(name)
+	qb := database.NewQueryBuilder(db.pool).WithDialect(db.dialect)
+	if db.tenancy != nil {
+		qb = qb.WithTenancy(*db.tenancy)
+	}
+	return qb.Table(name)
 }
