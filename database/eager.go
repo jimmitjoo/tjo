@@ -148,11 +148,11 @@ func eagerLoad[C any, K comparable](ctx context.Context, qb *QueryBuilder, colum
 		}
 		c := qb.clone()
 		c.requiredConds = append(c.requiredConds, whereCondition{
-			column:   column,
-			operator: "IN",
-			value:    "(" + strings.TrimSuffix(strings.Repeat("?, ", len(chunk)), ", ") + ")",
-			params:   params,
-			logic:    "AND",
+			column:       column,
+			operator:     "IN",
+			placeholders: "(" + strings.TrimSuffix(strings.Repeat("?, ", len(chunk)), ", ") + ")",
+			params:       params,
+			logic:        "AND",
 		})
 		rows, err := All[C](ctx, c)
 		if err != nil {

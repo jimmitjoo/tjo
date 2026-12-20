@@ -1,0 +1,3 @@
+- **`Where` and `OrWhere` take `IN`, `NOT IN` and `BETWEEN` values as bound parameters**: the value is a list, a slice or an array (two values for `BETWEEN`), and each element is a parameter, as with `WhereIn` and `WhereBetween`. `NOT IN` and a lower-case operator such as `"in"` now render correctly, and an empty list matches no rows (`IN`) or every row (`NOT IN`). Any other value with these operators is an error before any SQL runs.
+
+  **Upgrading:** a call that passed the right-hand side as text, `Where("id", "IN", "(1, 2)")` or `Where("age", "BETWEEN", "18 AND 65")`, now returns an error. Pass the values instead: `Where("id", "IN", []int{1, 2})` or `WhereIn`, and `Where("age", "BETWEEN", []int{18, 65})` or `WhereBetween`.
