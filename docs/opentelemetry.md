@@ -54,9 +54,34 @@ Open http://localhost:16686 to see your traces in Jaeger UI.
 | `OTEL_INSECURE` | Disable TLS | `false` |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` |
 | `OTEL_SAMPLE_RATIO` | Sample ratio (0.0-1.0) when using `ratio` | `1.0` |
-| `OTEL_ENABLE_METRICS` | Enable OTel metrics (`OTEL_METRICS_ENABLED` is accepted too) | `false` |
+| `OTEL_ENABLE_METRICS` | Export metrics over OTLP, see [Metrics](#metrics) (`OTEL_METRICS_ENABLED` is accepted too) | `false` |
 
 ---
+
+## Metrics
+
+`OTEL_ENABLE_METRICS=true` (or `Config.EnableMetrics`) exports metrics over OTLP, to the same `OTEL_ENDPOINT`, with the same headers and resource as traces.
+
+**What is exported:**
+- **`app.Logging.Metrics`**, the application's registry. It holds the request metrics tjo's router records (`http_requests_total`, `http_request_duration_seconds`, `http_active_connections`, `application_errors_total`) and any metric the application registers. The names are the registry's own, and labels become attributes:
+  - counters are cumulative monotonic sums;
+  - gauges are gauges;
+  - histograms are cumulative histograms with the registry's bucket bounds, and their sum is in seconds.
+- **Any instrument made through the OTel metrics API.** The meter provider is registered globally with `otel.SetMeterProvider`, so libraries such as `otelhttp` and `otelsql` report to it too.
+
+**When:** every `OTEL_METRIC_EXPORT_INTERVAL` (60 seconds by default), or every `Config.MetricInterval` when it is set. On `Shutdown` the provider exports once more, so a process that exits before its first interval still sends what it counted. `ForceFlush` exports at once.
+
+**Each signal has its own consent:**
+- `OTEL_ENABLED` turns on tracing;
+- `OTEL_ENABLE_METRICS` turns on metrics;
+- with only the second, the module exports metrics and does not trace.
+
+**With `otel.New` directly,** tracing is on unless `DisableTracing` is set:
+- `otel.Config{..., EnableMetrics: true}` traces and exports metrics;
+- `otel.Config{..., EnableMetrics: true, DisableTracing: true}` exports metrics only;
+- `DisableTracing` without `EnableMetrics` is an error, since it leaves nothing to export.
+
+`Config.MetricRegistry` names the registry to export. The module sets it to `app.Logging.Metrics` when it is nil, and keeps one the configuration names.
 
 ## Automatic Tracing
 

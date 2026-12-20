@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/otel"
 )
 
@@ -117,5 +118,49 @@ func TestAnOptionOutranksTheEnvironmentOnTLS(t *testing.T) {
 	}
 	if m.Provider.Config().Insecure {
 		t.Error("the exporter option asked for TLS and the provider exports without it")
+	}
+}
+
+// TestModuleExportsMetricsWithoutTracing: OTEL_ENABLE_METRICS is consent to
+// export metrics, and only that (#325). Before, the module built nothing
+// without OTEL_ENABLED, and the flag was read and never used.
+func TestModuleExportsMetricsWithoutTracing(t *testing.T) {
+	m := otel.NewModule()
+	app := newFromDotEnv(t, m, map[string]string{
+		"OTEL_ENABLE_METRICS": "true", "OTEL_SERVICE_NAME": "svc", "OTEL_EXPORTER": "none",
+	})
+	if m.Provider == nil || !m.Provider.MetricsEnabled() {
+		t.Fatal("OTEL_ENABLE_METRICS=true built no meter provider")
+	}
+	if app.Logging.Tracer != nil || m.Provider.IsEnabled() {
+		t.Error("OTEL_ENABLE_METRICS alone turned tracing on")
+	}
+	if m.Provider.Config().MetricRegistry != app.Logging.Metrics {
+		t.Error("the module does not export app.Logging.Metrics")
+	}
+}
+
+// TestModuleTracingAloneExportsNoMetrics: OTEL_ENABLED is not consent to
+// export metrics.
+func TestModuleTracingAloneExportsNoMetrics(t *testing.T) {
+	m := otel.NewModule()
+	app := newFromDotEnv(t, m, map[string]string{
+		"OTEL_ENABLED": "true", "OTEL_SERVICE_NAME": "svc", "OTEL_EXPORTER": "none",
+	})
+	if app.Logging.Tracer == nil || m.Provider.MetricsEnabled() {
+		t.Errorf("tracer %v, metrics %v: want tracing only", app.Logging.Tracer != nil, m.Provider.MetricsEnabled())
+	}
+}
+
+// TestModuleKeepsAnExplicitMetricRegistry: a registry the configuration
+// names is the one exported, not app.Logging.Metrics.
+func TestModuleKeepsAnExplicitMetricRegistry(t *testing.T) {
+	own := logging.NewMetricRegistry()
+	m := otel.NewModule(otel.WithConfig(otel.Config{
+		ServiceName: "svc", Exporter: otel.ExporterNone, EnableMetrics: true, MetricRegistry: own,
+	}))
+	newFromDotEnv(t, m, nil)
+	if m.Provider == nil || m.Provider.Config().MetricRegistry != own {
+		t.Error("the module replaced the configured registry")
 	}
 }

@@ -137,8 +137,10 @@ func (m *Module) Name() string {
 	return "otel"
 }
 
-// Initialize creates the OpenTelemetry provider when tracing is enabled and
-// makes it app.Logging.Tracer, which the router wraps every request in.
+// Initialize creates the OpenTelemetry provider when tracing or metrics are
+// enabled. With tracing it becomes app.Logging.Tracer, which the router wraps
+// every request in. With metrics it exports app.Logging.Metrics, unless the
+// configuration names another registry.
 //
 // NewModule reads OTEL_* when it is called, which is as an argument to app.New,
 // before New has loaded .env. Settings it did not find come from the
@@ -151,11 +153,23 @@ func (m *Module) Initialize(app *tjo.Tjo) error {
 	// A service name alone is not consent to trace. Building the provider
 	// for it built an exporter too, so an application with tracing off and
 	// no collector failed New over an endpoint it never meant to use.
-	if !m.config.EnableTracing || m.config.ServiceName == "" {
+	//
+	// Each signal has its own consent: OTEL_ENABLED (or EnableTracing) for
+	// tracing, OTEL_ENABLE_METRICS (or EnableMetrics) for metrics. Metrics
+	// alone build a provider that does not trace (#325).
+	if (!m.config.EnableTracing && !m.config.EnableMetrics) || m.config.ServiceName == "" {
 		return nil
 	}
 
-	provider, err := New(m.config)
+	cfg := m.config
+	if !cfg.EnableTracing {
+		cfg.DisableTracing = true
+	}
+	if cfg.EnableMetrics && cfg.MetricRegistry == nil && app != nil && app.Logging != nil {
+		cfg.MetricRegistry = app.Logging.Metrics
+	}
+
+	provider, err := New(cfg)
 	if err != nil {
 		return err
 	}
