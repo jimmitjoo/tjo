@@ -496,7 +496,7 @@ func docGDPR(ctx context.Context, db *sql.DB, app *tjo.Tjo, a *application, w io
 	resets *auth.SQLResetStore, identities *auth.SQLIdentityStore, orgs *auth.SQLOrganizationStore, passkeys *auth.SQLPasskeyStore) error {
 `+gdprBody.String()+"return nil\n}\n")
 
-	// multi-tenancy.md (all 5 blocks)
+	// multi-tenancy.md (all 6 blocks)
 	mark("multi-tenancy.md")
 	mtBlock2 := nthGoBlock("multi-tenancy.md", 2)
 	mtDecls, mtQuery, _ := strings.Cut(mtBlock2, "\norders, err :=")
@@ -515,6 +515,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/admin"
 	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/cache/tenantcache"
 	"github.com/jimmitjoo/tjo/database"
@@ -534,7 +535,8 @@ func docMultiTenancy(ctx context.Context, r chi.Router, orgs auth.OrganizationSt
 `+nthGoBlock("multi-tenancy.md", 1)+"\n{\norders, err :="+mtQuery+"\n_, _ = orders, err\n}\n{\n"+
 		nthGoBlock("multi-tenancy.md", 3)+"\n_, _, _ = total, n, err\n}\n{\n"+
 		mtBlock4+"\n_ = err\n}\n{\n"+
-		nthGoBlock("multi-tenancy.md", 5)+"\n_, _ = c, files\n}\n}\n")
+		nthGoBlock("multi-tenancy.md", 5)+"\n_, _ = c, files\n}\n{\nvar db *sql.DB\nvar staff, members admin.Authorizer\n"+
+		nthGoBlock("multi-tenancy.md", 6)+"\n_, _ = operators, backOffice\n}\n}\n")
 
 	// authorization.md
 	mark("authorization.md")
