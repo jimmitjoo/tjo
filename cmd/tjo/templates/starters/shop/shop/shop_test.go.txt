@@ -42,6 +42,17 @@ import (
 // own, with a name nobody else uses, and drops only that, so the server can
 // be shared. The DSN's user must be allowed to create them. The migrations
 // are this project's, so the type is the one it was generated for.
+//
+// On MySQL and MariaDB making a database is seconds of DDL on a server that
+// syncs to disk, which was most of the run (#609). So a test's database is
+// emptied when it ends and handed to the next test (see mysqlPool), and
+// TestMain drops them all at the end.
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	mysqlPool.dropAll()
+	os.Exit(code)
+}
 
 // dbFamily is the migrations a database type takes.
 func dbFamily(dbType string) string {
@@ -121,6 +132,8 @@ func openTestDB(t *testing.T) (*sql.DB, string, func() time.Time) {
 	name := "shop_test_" + hex.EncodeToString(suffix[:])
 
 	var driver, own, migrateURL string
+	var pooled *pooledDB
+	fresh := true
 	switch dbFamily(dbType) {
 	case "postgres":
 		driver = "pgx"
@@ -145,25 +158,215 @@ func openTestDB(t *testing.T) (*sql.DB, string, func() time.Time) {
 		if i := strings.Index(rest, "?"); i >= 0 {
 			query = rest[i:]
 		}
-		own = dsn[:slash+1] + name + query
-		migrateURL = "mysql://" + own
-		exec(t, driver, dsn, "CREATE DATABASE "+name)
-		t.Cleanup(func() { exec(t, driver, dsn, "DROP DATABASE IF EXISTS "+name) })
+		d := mysqlPool.take()
+		if fresh = d == nil; fresh {
+			d = &pooledDB{name: name, dsn: dsn[:slash+1] + name + query, admin: dsn}
+			exec(t, driver, dsn, "CREATE DATABASE "+name)
+		}
+		own, migrateURL, pooled = d.dsn, "mysql://"+d.dsn, d
+		t.Cleanup(func() { mysqlPool.give(t, d) })
 	default:
 		t.Fatalf("SHOP_TEST_DATABASE_TYPE %q: want postgres, mysql or mariadb", dbType)
 	}
 
-	migrator := &tjo.Tjo{}
-	tjo.WithMigrations(os.DirFS("../migrations"))(migrator)
-	if err := migrator.MigrateUp(migrateURL); err != nil {
-		t.Fatalf("migrate %s: %v", name, err)
+	if fresh {
+		migrator := &tjo.Tjo{}
+		tjo.WithMigrations(os.DirFS("../migrations"))(migrator)
+		if err := migrator.MigrateUp(migrateURL); err != nil {
+			t.Fatalf("migrate %s: %v", name, err)
+		}
 	}
 	db, err := sql.Open(driver, own)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	if pooled != nil && fresh {
+		if pooled.tables, err = baseTables(context.Background(), db); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return db, dbType, nil
+}
+
+// Every test gets an empty database with every table, whatever the test
+// before it did to its own. On MySQL and MariaDB it is the same database,
+// emptied, instead of one made again: making one is seconds of DDL on a
+// server that syncs to disk (#609). A test that took a table away leaves
+// one that is not used again.
+func TestEveryTestGetsAnEmptyDatabaseWithEveryTable(t *testing.T) {
+	pooled := dbFamily(os.Getenv("SHOP_TEST_DATABASE_TYPE")) == "mysql"
+	database := func(s *shop.Shop) string {
+		t.Helper()
+		if !pooled {
+			return ""
+		}
+		var name string
+		if err := s.DB.QueryRow("SELECT DATABASE()").Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	count := func(s *shop.Shop, table string) int64 {
+		t.Helper()
+		n, err := s.Table(table).Count(context.Background())
+		if err != nil {
+			t.Fatalf("%s: %v", table, err)
+		}
+		return n
+	}
+	var first, second string
+	t.Run("a test leaves rows", func(t *testing.T) {
+		s := newShop(t)
+		first = database(s)
+		addProduct(t, s, "mug", "standard", true)
+	})
+	t.Run("the next test gets an empty database", func(t *testing.T) {
+		s := newShop(t)
+		if got := database(s); got != first {
+			t.Errorf("database %s, want %s again", got, first)
+		}
+		if n := count(s, "products"); n != 0 {
+			t.Errorf("%d products, want none", n)
+		}
+		// A table the shop makes itself (Prepare), not the migrations.
+		execSQL(t, s, "ALTER TABLE tjo_search_documents RENAME TO tjo_search_documents_gone")
+	})
+	t.Run("a test after one that took a table away gets another", func(t *testing.T) {
+		s := newShop(t)
+		if second = database(s); pooled && second == first {
+			t.Errorf("database %s again, without its search table", second)
+		}
+		addProduct(t, s, "mug", "standard", true)
+		execSQL(t, s, "ALTER TABLE orders RENAME TO orders_gone")
+	})
+	t.Run("so does a test after a new database lost a table", func(t *testing.T) {
+		s := newShop(t)
+		if got := database(s); pooled && got == second {
+			t.Errorf("database %s again, without its orders table", got)
+		}
+		if n := count(s, "orders"); n != 0 {
+			t.Errorf("%d orders, want none", n)
+		}
+	})
+}
+
+// mysqlPool is the MySQL and MariaDB test databases no test is using:
+// migrated, and empty. Tests run one at a time, so it rarely holds more
+// than one.
+var mysqlPool pool
+
+type pool struct {
+	mu   sync.Mutex
+	free []*pooledDB
+}
+
+// pooledDB is one MySQL or MariaDB test database: dsn reaches it, admin is
+// the server's DSN it was made with, and tables are the tables it had when
+// it was handed out.
+type pooledDB struct {
+	name, dsn, admin string
+	tables           map[string]bool
+}
+
+func (p *pool) take() *pooledDB {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.free) == 0 {
+		return nil
+	}
+	d := p.free[len(p.free)-1]
+	p.free = p.free[:len(p.free)-1]
+	return d
+}
+
+// give empties d when its test has ended and keeps it for the next one. A
+// test that took away a table d had (dropped or renamed it) leaves a
+// database the migrations no longer describe: that one is dropped.
+func (p *pool) give(t *testing.T, d *pooledDB) {
+	t.Helper()
+	db, err := sql.Open("mysql", d.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	tables, err := baseTables(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range d.tables {
+		if !tables[name] {
+			exec(t, "mysql", d.admin, "DROP DATABASE IF EXISTS "+d.name)
+			return
+		}
+	}
+	if err := empty(ctx, db, tables); err != nil {
+		t.Fatalf("empty %s: %v", d.name, err)
+	}
+	d.tables = tables
+	p.mu.Lock()
+	p.free = append(p.free, d)
+	p.mu.Unlock()
+}
+
+// dropAll drops every database in the pool, at the end of the run.
+func (p *pool) dropAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, d := range p.free {
+		if db, err := sql.Open("mysql", d.admin); err == nil {
+			_, _ = db.Exec("DROP DATABASE IF EXISTS " + d.name)
+			_ = db.Close()
+		}
+	}
+	p.free = nil
+}
+
+func baseTables(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tables := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tables[name] = true
+	}
+	return tables, rows.Err()
+}
+
+// empty deletes every row but the migrations' own, in one transaction on
+// one session with the foreign keys off: DML, so one sync to disk, where
+// dropping the tables and making them again is one for each.
+func empty(ctx context.Context, db *sql.DB, tables map[string]bool) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1")
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	for name := range tables {
+		if name == "schema_migrations" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM `"+name+"`"); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // exec runs one statement on its own connection to dsn.

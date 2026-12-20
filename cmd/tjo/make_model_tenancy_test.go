@@ -196,7 +196,7 @@ func TestGeneratedModelsAreScoped(t *testing.T) {
 }
 `)
 	goBuildAndVet(t, root)
-	cmd := exec.Command("go", "test", "-count=1", "./data/")
+	cmd := exec.Command("go", "test", goTestTimeout(t), "-count=1", "./data/")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
 	if out, err := cmd.CombinedOutput(); err != nil {

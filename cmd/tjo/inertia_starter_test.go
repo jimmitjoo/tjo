@@ -166,7 +166,7 @@ func TestInertiaStarterBuildsAndPassesTestsOffline(t *testing.T) {
 	runGo("build", "-o", filepath.Join(work, "demo-bin"), ".")
 	runGo("build", "./...")
 	runGo("vet", "./...")
-	testOut := runGo("test", "-race", "-count=1", "-v", "./...")
+	testOut := runGo("test", goTestTimeout(t), "-race", "-count=1", "-v", "./...")
 	if !strings.Contains(testOut, "--- PASS: TestInertiaStarterProtocolAndTasksFlowThroughRouter") {
 		t.Errorf("generated inertia tests did not pass TestInertiaStarterProtocolAndTasksFlowThroughRouter:\n%s", testOut)
 	}

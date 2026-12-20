@@ -108,7 +108,7 @@ func TestAPIStarterRoutesAuthAndCORS(t *testing.T) {
 
 	runGo("build", "./...")
 	runGo("vet", "./...")
-	runGo("test", "-race", "-v", "./...")
+	runGo("test", goTestTimeout(t), "-race", "-v", "./...")
 
 	// `go run . openapi` must emit clean OpenAPI 3.1 JSON on stdout without
 	// exposing /openapi.json over HTTP, and `tjo make ts` must convert it
@@ -182,7 +182,7 @@ func (h *Handlers) TwoFactorDisablePost(w http.ResponseWriter, r *http.Request) 
 
 	runGo("build", "./...")
 	runGo("vet", "./...")
-	runGo("test", "-race", ".")
+	runGo("test", goTestTimeout(t), "-race", ".")
 }
 
 const apiStarterRegressionTest = `package main

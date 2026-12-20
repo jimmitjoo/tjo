@@ -900,7 +900,7 @@ func TestGeneratedCORSBehavior(t *testing.T) {
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "middleware", "cors_test.go"), []byte(testSrc), 0o644))
 
-	cmd := exec.Command("go", "test", "-race", "-v", "./middleware")
+	cmd := exec.Command("go", "test", goTestTimeout(t), "-race", "-v", "./middleware")
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "generated CORS middleware tests failed:\n%s", out)

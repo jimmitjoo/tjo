@@ -67,7 +67,7 @@ func TestGeneratedTestsRunThroughTheRouter(t *testing.T) {
 	// developer's machine and false on a CI runner: tidy also resolves the
 	// tests of every dependency, and nothing else in the run had fetched those.
 	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
-	for _, args := range [][]string{{"mod", "tidy"}, {"test", "-count=1", "-v", "./handlers", "./policies"}} {
+	for _, args := range [][]string{{"mod", "tidy"}, {"test", goTestTimeout(t), "-count=1", "-v", "./handlers", "./policies"}} {
 		cmd := exec.Command(gobin, args...)
 		cmd.Dir = dir
 		cmd.Env = env
