@@ -1,4 +1,4 @@
-.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint lint-workflows comparison-check
+.PHONY: test test-simple cover coverage build_cli build clean changelog release release-push release-check release-test vuln lint lint-workflows comparison-check bench
 
 # Get version from git tag (exact match), fallback to "dev"
 VERSION := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
@@ -46,7 +46,12 @@ lint:
 # that the two agree (#331).
 lint-workflows:
 	@docker run --rm -v "$(PWD):/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
-		.github/workflows/ci.yml .github/workflows/release.yml
+		.github/workflows/ci.yml .github/workflows/release.yml .github/workflows/benchmarks.yml
+
+## bench: runs the core benchmark suite and checks benchmarks/budget.json
+bench:
+	@go test -run='^$$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 \
+		. ./render ./validate ./database ./jobs | go run ./scripts/benchcheck -budget benchmarks/budget.json
 
 ## cover: open coverage in browser
 cover:
