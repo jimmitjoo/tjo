@@ -1478,8 +1478,14 @@ func (qb *QueryBuilder) ChunkByID(ctx context.Context, size int, column string, 
 			break
 		}
 
-		// Re-execute for callback
-		rows, err = chunkQB.Get(ctx)
+		// Re-execute for callback, bounded to the key range the probe saw
+		// (lastID, last] with no LIMIT so concurrent inserts below last cannot
+		// push a row past the page boundary and concurrent deletes cannot pull
+		// the next chunk's rows into this page (#373).
+		cbQB := chunkQB.clone()
+		cbQB.requiredConds = append(cbQB.requiredConds, whereCondition{column: column, operator: "<=", value: last, logic: "AND"})
+		cbQB.limitCount = 0
+		rows, err = cbQB.Get(ctx)
 		if err != nil {
 			return err
 		}

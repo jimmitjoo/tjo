@@ -401,3 +401,95 @@ func TestChunkByIDStopsOnPartialChunk(t *testing.T) {
 		t.Fatalf("queries = %d, want <= 4 (trailing empty chunk query was not skipped)", cdb.queries)
 	}
 }
+
+type hookDB struct {
+	DB
+	n    int
+	hook func(n int)
+}
+
+func (h *hookDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	h.n++
+	if h.hook != nil {
+		h.hook(h.n)
+	}
+	return h.DB.QueryContext(ctx, query, args...)
+}
+
+// Regression (#373): if a row is inserted below lastID between ChunkByID's
+// probe query and its callback query, an unbounded LIMIT query shifts the
+// window and silently skips rows at the end of the chunk (and a delete shifts
+// the window forward and duplicates the next chunk's first row). Bounding the
+// callback query with column <= last keeps both queries on the exact same key
+// range.
+func TestChunkByIDConcurrentWriteBetweenProbeAndCallback(t *testing.T) {
+	t.Run("insert below last does not skip row", func(t *testing.T) {
+		db := chunkTable(t, 4)
+		h := &hookDB{DB: db}
+		h.hook = func(n int) {
+			if n == 2 { // callback re-query of chunk 1
+				if _, err := db.Exec(`INSERT INTO tjo_qb_chunk (id, name) VALUES (0, 'late')`); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		seen := map[int64]int{}
+		calls := 0
+		err := newQueryBuilderWithDB(h, db).Table("tjo_qb_chunk").
+			ChunkByID(context.Background(), 2, "id", func(rows *sql.Rows) bool {
+				calls++
+				for rows.Next() {
+					var id int64
+					var name string
+					if err := rows.Scan(&id, &name); err != nil {
+						t.Fatal(err)
+					}
+					seen[id]++
+				}
+				return calls < 10
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int64{1, 2, 3, 4} {
+			if seen[id] != 1 {
+				t.Errorf("row %d seen %d times (seen %v), want 1", id, seen[id], seen)
+			}
+		}
+	})
+
+	t.Run("delete inside chunk does not duplicate next chunk row", func(t *testing.T) {
+		db := chunkTable(t, 4)
+		h := &hookDB{DB: db}
+		h.hook = func(n int) {
+			if n == 2 { // callback re-query of chunk 1
+				if _, err := db.Exec(`DELETE FROM tjo_qb_chunk WHERE id = 1`); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		seen := map[int64]int{}
+		calls := 0
+		err := newQueryBuilderWithDB(h, db).Table("tjo_qb_chunk").
+			ChunkByID(context.Background(), 2, "id", func(rows *sql.Rows) bool {
+				calls++
+				for rows.Next() {
+					var id int64
+					var name string
+					if err := rows.Scan(&id, &name); err != nil {
+						t.Fatal(err)
+					}
+					seen[id]++
+				}
+				return calls < 10
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int64{2, 3, 4} {
+			if seen[id] != 1 {
+				t.Errorf("row %d seen %d times (seen %v), want 1", id, seen[id], seen)
+			}
+		}
+	})
+}
