@@ -12,7 +12,7 @@ import (
 )
 
 func setup(arg1, arg2 string) {
-	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" {
+	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" {
 		err := godotenv.Load()
 		if err != nil {
 			exitGracefully(err)
@@ -112,6 +112,7 @@ func helpText() string {
 	run                          - run the application
 	run --watch (-w)             - run with built-in hot-reload watcher
 	mcp                          - start MCP server for AI assistants
+	doctor                       - check the application for common mistakes
 	migrate, migrate up [n|all]  - runs all migrations up (or n steps)
 	migrate down [n]             - runs the last migration down (or n steps)
 	migrate down all             - rolls back all migrations

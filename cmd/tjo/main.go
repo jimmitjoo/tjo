@@ -124,6 +124,15 @@ func main() {
 			exitGracefully(err)
 		}
 
+	case "doctor":
+		root, wderr := os.Getwd()
+		if wderr != nil {
+			exitGracefully(wderr)
+		}
+		if err := doDoctor(root, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			exitGracefully(err)
+		}
+
 	default:
 		showHelp()
 	}
