@@ -51,6 +51,8 @@ var (
 	SearchSchema = newKey("tjo:schema:search")
 	// StateMachineSchema serializes the state machine's history.
 	StateMachineSchema = newKey("tjo:schema:statemachine")
+	// ActivitySchema serializes the activity log.
+	ActivitySchema = newKey("tjo:schema:activity")
 	// WebhookSchema serializes the inbound webhook log.
 	WebhookSchema = newKey("tjo:schema:webhook")
 )
