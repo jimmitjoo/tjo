@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alexedwards/scs/v2"
@@ -474,16 +475,17 @@ func TestIdempotencyStoresResponseEvenIfFirstClientDisconnects(t *testing.T) {
 }
 
 // Slow handlers automatically extend their distributed lock past lockTTL.
+// SQL backends run inside a testing/synctest bubble so runner stalls cannot eat
+// the 1.2s lock TTL (#562); Redis (miniredis) runs on its own real-time clock.
 func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
-	eachIdempotencyStore(t, func(t *testing.T, store cache.Cache) {
+	run := func(t *testing.T, store cache.Cache, inBubble bool) {
 		var calls atomic.Int32
+		entered := make(chan struct{})
 		r := newIdempotencyRouter(store, func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			// Exceed lockTTL so the lock must be extended to stay held. The TTL
-			// is 1.2s, so each renewal has 600ms before the renewer gives up (a
-			// sixth of the TTL before expiry). With 400ms that budget was 200ms,
-			// and a stalled CI runner exceeded it on SQLite and MySQL at once
-			// (#232).
+			if calls.Add(1) == 1 {
+				close(entered)
+			}
+			// Exceed lockTTL (1.2s) so the lock must be extended to stay held.
 			select {
 			case <-time.After(2400 * time.Millisecond):
 			case <-r.Context().Done():
@@ -503,9 +505,14 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 			done <- rec
 		}()
 
+		<-entered
+
 		// Wait past the initial lockTTL: the lock must still be held, so the
 		// duplicate gets 409.
 		time.Sleep(1500 * time.Millisecond)
+		if inBubble {
+			synctest.Wait()
+		}
 		reqDup := authPost("/orders", `{}`, "slow-1", "alice")
 		recDup := httptest.NewRecorder()
 		r.ServeHTTP(recDup, reqDup)
@@ -520,6 +527,49 @@ func TestIdempotencyExtendsLockForSlowHandler(t *testing.T) {
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("calls = %d, want 1", got)
 		}
+	}
+
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		// Create the isolated database outside the bubble so driver global
+		// resolvers belong to no bubble, then open and close sql.DB inside the
+		// bubble so driver context-watcher goroutines (such as go-sql-driver/mysql)
+		// share the bubble with synctest context channels (#562).
+		dsn := e.DSN(t)
+		dialect := cache.DialectSQLite
+		switch e.Driver {
+		case "pgx":
+			dialect = cache.DialectPostgres
+		case "mysql":
+			dialect = cache.DialectMySQL
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			db, err := sql.Open(e.Driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+
+			c := cache.NewSQLCache(db, dialect, "idemp:")
+			c.SetClock(time.Now)
+			if err := c.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			run(t, c, true)
+		})
+	})
+
+	t.Run("redis", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		runMiniredisInRealTime(t, mr)
+		pool := &redis.Pool{
+			Dial: func() (redis.Conn, error) {
+				return redis.Dial("tcp", mr.Addr())
+			},
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		run(t, &cache.RedisCache{Conn: pool, Prefix: "idemp:"}, false)
 	})
 }
 
