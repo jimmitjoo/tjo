@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -18,7 +19,7 @@ func NewHealthChecker(db *sql.DB, timeout time.Duration) *HealthChecker {
 	if timeout == 0 {
 		timeout = 5 * time.Second // Default timeout
 	}
-	
+
 	return &HealthChecker{
 		db:      db,
 		timeout: timeout,
@@ -48,13 +49,13 @@ func (hc *HealthChecker) Check(ctx context.Context) *HealthStatus {
 		Checks:    make(map[string]string),
 		Timestamp: time.Now(),
 	}
-	
+
 	start := time.Now()
-	
+
 	// Create context with timeout
 	checkCtx, cancel := context.WithTimeout(ctx, hc.timeout)
 	defer cancel()
-	
+
 	// Check 1: Basic connectivity (ping)
 	if err := hc.checkPing(checkCtx, status); err != nil {
 		status.Status = "unhealthy"
@@ -63,7 +64,7 @@ func (hc *HealthChecker) Check(ctx context.Context) *HealthStatus {
 	} else {
 		status.Checks["ping"] = "passed"
 	}
-	
+
 	// Check 2: Connection pool stats
 	if err := hc.checkConnectionPool(status); err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("connection pool check failed: %v", err))
@@ -71,7 +72,7 @@ func (hc *HealthChecker) Check(ctx context.Context) *HealthStatus {
 	} else {
 		status.Checks["connection_pool"] = "passed"
 	}
-	
+
 	// Check 3: Simple query execution
 	if err := hc.checkSimpleQuery(checkCtx, status); err != nil {
 		status.Status = "unhealthy"
@@ -80,7 +81,7 @@ func (hc *HealthChecker) Check(ctx context.Context) *HealthStatus {
 	} else {
 		status.Checks["query_execution"] = "passed"
 	}
-	
+
 	// Check 4: Database version and type
 	if err := hc.checkDatabaseInfo(checkCtx, status); err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("database info check failed: %v", err))
@@ -88,9 +89,9 @@ func (hc *HealthChecker) Check(ctx context.Context) *HealthStatus {
 	} else {
 		status.Checks["database_info"] = "passed"
 	}
-	
+
 	status.ResponseTime = time.Since(start)
-	
+
 	// Set status based on critical errors
 	if len(status.Errors) > 0 {
 		// If only non-critical errors, mark as degraded
@@ -100,14 +101,14 @@ func (hc *HealthChecker) Check(ctx context.Context) *HealthStatus {
 				criticalErrors++
 			}
 		}
-		
+
 		if criticalErrors > 0 {
 			status.Status = "unhealthy"
 		} else {
 			status.Status = "degraded"
 		}
 	}
-	
+
 	return status
 }
 
@@ -119,18 +120,18 @@ func (hc *HealthChecker) checkPing(ctx context.Context, status *HealthStatus) er
 // checkConnectionPool examines connection pool statistics
 func (hc *HealthChecker) checkConnectionPool(status *HealthStatus) error {
 	stats := hc.db.Stats()
-	
+
 	status.ConnectionsOpen = stats.OpenConnections
 	status.ConnectionsInUse = stats.InUse
 	status.ConnectionsIdle = stats.Idle
 	status.MaxConnections = stats.MaxOpenConnections
-	
+
 	// Check for potential issues
 	if stats.MaxOpenConnections > 0 && stats.OpenConnections >= stats.MaxOpenConnections {
-		return fmt.Errorf("connection pool exhausted: %d/%d connections in use", 
+		return fmt.Errorf("connection pool exhausted: %d/%d connections in use",
 			stats.OpenConnections, stats.MaxOpenConnections)
 	}
-	
+
 	return nil
 }
 
@@ -142,48 +143,44 @@ func (hc *HealthChecker) checkSimpleQuery(ctx context.Context, status *HealthSta
 	if err != nil {
 		return err
 	}
-	
+
 	if result != 1 {
 		return fmt.Errorf("unexpected query result: expected 1, got %d", result)
 	}
-	
+
 	return nil
 }
 
-// checkDatabaseInfo retrieves database type and version information
+// checkDatabaseInfo names the engine and its version by asking each engine a
+// question only it can answer, in this order:
+//
+//   - sqlite_version() exists only in SQLite.
+//   - @@version is MySQL's system-variable syntax, which MariaDB shares and
+//     Postgres rejects. MariaDB says so in the version string.
+//   - version() is left for Postgres. It cannot go first: MySQL and MariaDB
+//     answer it too, since their function names ignore case (#472).
 func (hc *HealthChecker) checkDatabaseInfo(ctx context.Context, status *HealthStatus) error {
-	// Try to determine database type and version
-	// This is database-specific, so we'll try common queries
-	
-	// Try PostgreSQL version query
 	var version string
-	err := hc.db.QueryRowContext(ctx, "SELECT version()").Scan(&version)
-	if err == nil {
-		status.DatabaseType = "PostgreSQL"
-		status.Version = version
-		return nil
+	ask := func(query string) bool {
+		return hc.db.QueryRowContext(ctx, query).Scan(&version) == nil
 	}
-	
-	// Try MySQL version query
-	err = hc.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version)
-	if err == nil {
-		status.DatabaseType = "MySQL"
-		status.Version = version
-		return nil
-	}
-	
-	// Try SQLite version query
-	err = hc.db.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version)
-	if err == nil {
+
+	switch {
+	case ask("SELECT sqlite_version()"):
 		status.DatabaseType = "SQLite"
-		status.Version = version
-		return nil
+	case ask("SELECT @@version"):
+		status.DatabaseType = "MySQL"
+		if strings.Contains(version, "MariaDB") {
+			status.DatabaseType = "MariaDB"
+		}
+	case ask("SELECT version()"):
+		status.DatabaseType = "PostgreSQL"
+	default:
+		status.DatabaseType = "Unknown"
+		version = "Unknown"
 	}
-	
-	// If all specific queries fail, just mark as unknown
-	status.DatabaseType = "Unknown"
-	status.Version = "Unknown"
-	
+	status.Version = version
+
 	return nil // Not a critical error
 }
 
@@ -191,7 +188,7 @@ func (hc *HealthChecker) checkDatabaseInfo(ctx context.Context, status *HealthSt
 func (hc *HealthChecker) QuickCheck(ctx context.Context) error {
 	checkCtx, cancel := context.WithTimeout(ctx, hc.timeout)
 	defer cancel()
-	
+
 	return hc.db.PingContext(checkCtx)
 }
 
@@ -204,12 +201,12 @@ func (hc *HealthChecker) IsHealthy(ctx context.Context) bool {
 // WaitForHealthy waits for the database to become healthy
 func (hc *HealthChecker) WaitForHealthy(ctx context.Context, maxWait time.Duration) error {
 	deadline := time.Now().Add(maxWait)
-	
+
 	for time.Now().Before(deadline) {
 		if hc.IsHealthy(ctx) {
 			return nil
 		}
-		
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -217,7 +214,7 @@ func (hc *HealthChecker) WaitForHealthy(ctx context.Context, maxWait time.Durati
 			// Continue checking
 		}
 	}
-	
+
 	return fmt.Errorf("database did not become healthy within %v", maxWait)
 }
 
@@ -225,11 +222,11 @@ func (hc *HealthChecker) WaitForHealthy(ctx context.Context, maxWait time.Durati
 func (hc *HealthChecker) MonitorHealth(ctx context.Context, interval time.Duration, callback func(*HealthStatus)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	
+
 	// Initial check
 	status := hc.Check(ctx)
 	callback(status)
-	
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -253,7 +250,7 @@ func NewConnectionMonitor(db *sql.DB, maxConnections int, warningThreshold float
 	if warningThreshold == 0 {
 		warningThreshold = 0.8 // 80% by default
 	}
-	
+
 	return &ConnectionMonitor{
 		db:               db,
 		maxConnections:   maxConnections,
@@ -263,7 +260,7 @@ func NewConnectionMonitor(db *sql.DB, maxConnections int, warningThreshold float
 
 // ConnectionStats provides detailed connection statistics
 type ConnectionStats struct {
-	OpenConnections     int     `json:"open_connections"`
+	OpenConnections    int     `json:"open_connections"`
 	InUse              int     `json:"in_use"`
 	Idle               int     `json:"idle"`
 	MaxOpenConnections int     `json:"max_open_connections"`
@@ -277,26 +274,26 @@ type ConnectionStats struct {
 // GetConnectionStats returns detailed connection statistics
 func (cm *ConnectionMonitor) GetConnectionStats() *ConnectionStats {
 	stats := cm.db.Stats()
-	
+
 	utilizationPercent := 0.0
 	if stats.MaxOpenConnections > 0 {
 		utilizationPercent = float64(stats.OpenConnections) / float64(stats.MaxOpenConnections) * 100
 	}
-	
+
 	connStats := &ConnectionStats{
-		OpenConnections:     stats.OpenConnections,
+		OpenConnections:    stats.OpenConnections,
 		InUse:              stats.InUse,
 		Idle:               stats.Idle,
 		MaxOpenConnections: stats.MaxOpenConnections,
 		MaxIdleConnections: 0, // Not available in sql.DBStats
 		UtilizationPercent: utilizationPercent,
 	}
-	
+
 	// Add warning if utilization is high
 	if utilizationPercent > cm.warningThreshold*100 {
 		connStats.Warning = fmt.Sprintf("High connection utilization: %.1f%%", utilizationPercent)
 	}
-	
+
 	return connStats
 }
 
@@ -304,25 +301,25 @@ func (cm *ConnectionMonitor) GetConnectionStats() *ConnectionStats {
 func (cm *ConnectionMonitor) OptimizeConnections() []string {
 	stats := cm.db.Stats()
 	var suggestions []string
-	
+
 	// High idle connections
 	if stats.Idle > stats.InUse*2 {
-		suggestions = append(suggestions, 
+		suggestions = append(suggestions,
 			"Consider reducing MaxIdleConns - too many idle connections")
 	}
-	
+
 	// Frequent connection creation/destruction
 	if stats.MaxOpenConnections > 0 && stats.OpenConnections < stats.MaxOpenConnections/2 {
-		suggestions = append(suggestions, 
+		suggestions = append(suggestions,
 			"Consider reducing MaxOpenConns - connection limit is too high")
 	}
-	
+
 	// No idle connections but high usage
 	if stats.Idle == 0 && stats.InUse > 10 {
-		suggestions = append(suggestions, 
+		suggestions = append(suggestions,
 			"Consider increasing MaxIdleConns - frequent connection creation detected")
 	}
-	
+
 	return suggestions
 }
 
