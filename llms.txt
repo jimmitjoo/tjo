@@ -56,6 +56,7 @@ appear in generated code because the training data predates them.
 - [Modules](https://github.com/jimmitjoo/tjo/blob/main/docs/modules.md): opt-in `email`, `llm`, `otel`, `sms` and `websocket` packages (part of the single module since v0.15.0)
 - [Activity log and redaction](https://github.com/jimmitjoo/tjo/blob/main/docs/activity.md): who changed what, in the change's transaction, and masking secrets and personal data in logs
 - [Admin and ops](https://github.com/jimmitjoo/tjo/blob/main/docs/admin.md): model-driven CRUD panel and self-hosted ops dashboard
+- [API review (pre-v1.0)](https://github.com/jimmitjoo/tjo/blob/main/docs/api-review.md): programmatic inventory of public packages, deprecated symbols, context-first and option decisions before v1.0
 - [Authorization](https://github.com/jimmitjoo/tjo/blob/main/docs/authorization.md): policy helpers and role checks
 - [Benchmarks](https://github.com/jimmitjoo/tjo/blob/main/docs/benchmarks.md): published benchmarks, allocation ceilings and PR regression budget
 - [Events](https://github.com/jimmitjoo/tjo/blob/main/docs/events.md): typed in-process event bus
