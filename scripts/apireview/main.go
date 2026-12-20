@@ -42,6 +42,8 @@ type ExportSymbol struct {
 	Kind       string `json:"kind"` // const, var, func, type, method, field, interface_method
 	Name       string `json:"name"`
 	Signature  string `json:"signature"`
+	TypeParams string `json:"type_params,omitempty"`
+	Sealed     bool   `json:"sealed,omitempty"`
 	File       string `json:"file,omitempty"`
 	Line       int    `json:"line,omitempty"`
 	Deprecated string `json:"deprecated,omitempty"`
@@ -440,10 +442,14 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 		switch o := obj.(type) {
 		case *types.Const:
 			m := meta["const:"+o.Name()]
+			sig := formatType(o.Type(), qual, nil)
+			if o.Val() != nil {
+				sig += " = " + o.Val().ExactString()
+			}
 			syms = append(syms, ExportSymbol{
 				Kind:       "const",
 				Name:       o.Name(),
-				Signature:  types.TypeString(o.Type(), qual),
+				Signature:  sig,
 				File:       m.file,
 				Line:       m.line,
 				Deprecated: m.deprecated,
@@ -453,7 +459,7 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 			syms = append(syms, ExportSymbol{
 				Kind:       "var",
 				Name:       o.Name(),
-				Signature:  types.TypeString(o.Type(), qual),
+				Signature:  formatType(o.Type(), qual, nil),
 				File:       m.file,
 				Line:       m.line,
 				Deprecated: m.deprecated,
@@ -463,21 +469,39 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 			syms = append(syms, ExportSymbol{
 				Kind:       "func",
 				Name:       o.Name(),
-				Signature:  types.TypeString(o.Type(), qual),
+				Signature:  formatType(o.Type(), qual, nil),
 				File:       m.file,
 				Line:       m.line,
 				Deprecated: m.deprecated,
 			})
 		case *types.TypeName:
 			m := meta["type:"+o.Name()]
-			typeSig := types.TypeString(o.Type().Underlying(), qual)
+			var (
+				typeParams string
+				tpNames    map[*types.TypeParam]string
+				typeSig    string
+				sealed     bool
+			)
 			if o.IsAlias() {
-				typeSig = "= " + types.TypeString(types.Unalias(o.Type()), qual)
+				if alias, ok := o.Type().(*types.Alias); ok && alias.TypeParams().Len() > 0 {
+					typeParams, tpNames = formatTypeParams(alias.TypeParams(), qual, nil)
+				}
+				typeSig = "= " + formatType(types.Unalias(o.Type()), qual, tpNames)
+			} else {
+				if named, ok := o.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
+					typeParams, tpNames = formatTypeParams(named.TypeParams(), qual, nil)
+				}
+				typeSig = formatType(o.Type().Underlying(), qual, tpNames)
+				if iface, ok := o.Type().Underlying().(*types.Interface); ok {
+					sealed = interfaceHasUnexportedMethod(iface)
+				}
 			}
 			syms = append(syms, ExportSymbol{
 				Kind:       "type",
 				Name:       o.Name(),
 				Signature:  typeSig,
+				TypeParams: typeParams,
+				Sealed:     sealed,
 				File:       m.file,
 				Line:       m.line,
 				Deprecated: m.deprecated,
@@ -498,7 +522,7 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 					syms = append(syms, ExportSymbol{
 						Kind:       "field",
 						Name:       o.Name() + "." + f.Name(),
-						Signature:  types.TypeString(f.Type(), qual),
+						Signature:  formatType(f.Type(), qual, tpNames),
 						File:       fm.file,
 						Line:       fm.line,
 						Deprecated: fm.deprecated,
@@ -517,7 +541,7 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 					syms = append(syms, ExportSymbol{
 						Kind:       "interface_method",
 						Name:       o.Name() + "." + im.Name(),
-						Signature:  types.TypeString(im.Type(), qual),
+						Signature:  formatType(im.Type(), qual, tpNames),
 						File:       mm.file,
 						Line:       mm.line,
 						Deprecated: mm.deprecated,
@@ -534,16 +558,22 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 						continue
 					}
 					recvLabel := o.Name()
-					if sig, ok := meth.Type().(*types.Signature); ok && sig.Recv() != nil {
-						if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
-							recvLabel = "(*" + o.Name() + ")"
+					methTPNames := tpNames
+					if sig, ok := meth.Type().(*types.Signature); ok {
+						if sig.Recv() != nil {
+							if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+								recvLabel = "(*" + o.Name() + ")"
+							}
+						}
+						if sig.RecvTypeParams().Len() > 0 {
+							_, methTPNames = formatTypeParams(sig.RecvTypeParams(), qual, nil)
 						}
 					}
 					mm := meta["method:"+o.Name()+"."+meth.Name()]
 					syms = append(syms, ExportSymbol{
 						Kind:       "method",
 						Name:       recvLabel + "." + meth.Name(),
-						Signature:  types.TypeString(meth.Type(), qual),
+						Signature:  formatType(meth.Type(), qual, methTPNames),
 						File:       mm.file,
 						Line:       mm.line,
 						Deprecated: mm.deprecated,
@@ -560,6 +590,215 @@ func extractPackageSymbols(pkg *types.Package, meta map[string]astSymMeta) []Exp
 		return syms[i].Name < syms[j].Name
 	})
 	return syms
+}
+
+func interfaceHasUnexportedMethod(iface *types.Interface) bool {
+	for i := 0; i < iface.NumMethods(); i++ {
+		if !iface.Method(i).Exported() {
+			return true
+		}
+	}
+	return false
+}
+
+// valueReceiverMethodName converts "(*T).M" to "T.M", reporting whether name
+// used a pointer receiver.
+func valueReceiverMethodName(name string) (string, bool) {
+	if !strings.HasPrefix(name, "(*") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(name, "(*")
+	typeName, methodName, ok := strings.Cut(rest, ").")
+	if !ok || typeName == "" || methodName == "" {
+		return "", false
+	}
+	return typeName + "." + methodName, true
+}
+
+func displayOrNone(s string) string {
+	if s == "" {
+		return "(none)"
+	}
+	return s
+}
+
+// formatTypeParams assigns deterministic names (T0, T1, ...) to tparams and
+// returns both the formatted bracketed list and the extended name map.
+func formatTypeParams(tparams *types.TypeParamList, qual types.Qualifier, base map[*types.TypeParam]string) (string, map[*types.TypeParam]string) {
+	if tparams == nil || tparams.Len() == 0 {
+		return "", base
+	}
+	next := make(map[*types.TypeParam]string, len(base)+tparams.Len())
+	for k, v := range base {
+		next[k] = v
+	}
+	offset := len(base)
+	for i := 0; i < tparams.Len(); i++ {
+		tp := tparams.At(i)
+		next[tp] = fmt.Sprintf("T%d", offset+i)
+	}
+	parts := make([]string, tparams.Len())
+	for i := 0; i < tparams.Len(); i++ {
+		tp := tparams.At(i)
+		parts[i] = next[tp] + " " + formatType(tp.Constraint(), qual, next)
+	}
+	return "[" + strings.Join(parts, ", ") + "]", next
+}
+
+// formatType returns a deterministic, parameter-name-free string for t so
+// renaming function/method parameters or generic type parameters never causes
+// false-positive breaking diffs.
+func formatType(t types.Type, qual types.Qualifier, tpNames map[*types.TypeParam]string) string {
+	switch u := t.(type) {
+	case *types.TypeParam:
+		if name, ok := tpNames[u]; ok {
+			return name
+		}
+		return types.TypeString(u, qual)
+	case *types.Signature:
+		return formatSignature(u, qual, tpNames)
+	case *types.Pointer:
+		return "*" + formatType(u.Elem(), qual, tpNames)
+	case *types.Slice:
+		return "[]" + formatType(u.Elem(), qual, tpNames)
+	case *types.Array:
+		return fmt.Sprintf("[%d]%s", u.Len(), formatType(u.Elem(), qual, tpNames))
+	case *types.Map:
+		return "map[" + formatType(u.Key(), qual, tpNames) + "]" + formatType(u.Elem(), qual, tpNames)
+	case *types.Chan:
+		switch u.Dir() {
+		case types.SendOnly:
+			return "chan<- " + formatType(u.Elem(), qual, tpNames)
+		case types.RecvOnly:
+			return "<-chan " + formatType(u.Elem(), qual, tpNames)
+		default:
+			return "chan " + formatType(u.Elem(), qual, tpNames)
+		}
+	case *types.Named:
+		return formatNamed(u.Obj(), u.TypeArgs(), qual, tpNames)
+	case *types.Alias:
+		// Aliases are identical to their underlying target in Go (e.g. any ==
+		// interface{}, byte == uint8, or type ID = string), so unalias them to
+		// avoid false-positive breaking diffs on modernize/alias refactors.
+		return formatType(types.Unalias(u), qual, tpNames)
+	case *types.Struct:
+		if u.NumFields() == 0 {
+			return "struct{}"
+		}
+		fields := make([]string, u.NumFields())
+		for i := 0; i < u.NumFields(); i++ {
+			f := u.Field(i)
+			ft := formatType(f.Type(), qual, tpNames)
+			var b strings.Builder
+			if f.Embedded() {
+				b.WriteString(ft)
+			} else {
+				b.WriteString(f.Name())
+				b.WriteByte(' ')
+				b.WriteString(ft)
+			}
+			if tag := u.Tag(i); tag != "" {
+				fmt.Fprintf(&b, " %q", tag)
+			}
+			fields[i] = b.String()
+		}
+		return "struct{" + strings.Join(fields, "; ") + "}"
+	case *types.Interface:
+		if u.NumMethods() == 0 && u.NumEmbeddeds() == 0 {
+			return "interface{}"
+		}
+		var elems []string
+		for i := 0; i < u.NumMethods(); i++ {
+			m := u.Method(i)
+			msig := strings.TrimPrefix(formatSignature(m.Type().(*types.Signature), qual, tpNames), "func")
+			elems = append(elems, m.Name()+msig)
+		}
+		for i := 0; i < u.NumEmbeddeds(); i++ {
+			emb := u.EmbeddedType(i)
+			if ei, isIface := emb.Underlying().(*types.Interface); isIface && ei.IsMethodSet() && !ei.IsComparable() {
+				continue
+			}
+			elems = append(elems, formatType(emb, qual, tpNames))
+		}
+		sort.Strings(elems)
+		return "interface{" + strings.Join(elems, "; ") + "}"
+	case *types.Union:
+		terms := make([]string, u.Len())
+		for i := 0; i < u.Len(); i++ {
+			term := u.Term(i)
+			prefix := ""
+			if term.Tilde() {
+				prefix = "~"
+			}
+			terms[i] = prefix + formatType(term.Type(), qual, tpNames)
+		}
+		return strings.Join(terms, " | ")
+	default:
+		return types.TypeString(t, qual)
+	}
+}
+
+func formatNamed(obj *types.TypeName, args *types.TypeList, qual types.Qualifier, tpNames map[*types.TypeParam]string) string {
+	var b strings.Builder
+	if obj.Pkg() != nil {
+		if p := qual(obj.Pkg()); p != "" {
+			b.WriteString(p)
+			b.WriteByte('.')
+		}
+	}
+	b.WriteString(obj.Name())
+	if args != nil && args.Len() > 0 {
+		b.WriteByte('[')
+		for i := 0; i < args.Len(); i++ {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(formatType(args.At(i), qual, tpNames))
+		}
+		b.WriteByte(']')
+	}
+	return b.String()
+}
+
+func formatSignature(sig *types.Signature, qual types.Qualifier, tpNames map[*types.TypeParam]string) string {
+	tpStr, nextTP := formatTypeParams(sig.TypeParams(), qual, tpNames)
+
+	params := sig.Params()
+	pParts := make([]string, params.Len())
+	for i := 0; i < params.Len(); i++ {
+		pt := params.At(i).Type()
+		if sig.Variadic() && i == params.Len()-1 {
+			if sl, ok := pt.(*types.Slice); ok {
+				pParts[i] = "..." + formatType(sl.Elem(), qual, nextTP)
+				continue
+			}
+		}
+		pParts[i] = formatType(pt, qual, nextTP)
+	}
+
+	var b strings.Builder
+	b.WriteString("func")
+	b.WriteString(tpStr)
+	b.WriteByte('(')
+	b.WriteString(strings.Join(pParts, ", "))
+	b.WriteByte(')')
+
+	results := sig.Results()
+	switch results.Len() {
+	case 0:
+	case 1:
+		b.WriteByte(' ')
+		b.WriteString(formatType(results.At(0).Type(), qual, nextTP))
+	default:
+		rParts := make([]string, results.Len())
+		for i := 0; i < results.Len(); i++ {
+			rParts[i] = formatType(results.At(i).Type(), qual, nextTP)
+		}
+		b.WriteString(" (")
+		b.WriteString(strings.Join(rParts, ", "))
+		b.WriteByte(')')
+	}
+	return b.String()
 }
 
 // CompareSnapshots reports breaking removals/changes and compatible additions
@@ -594,11 +833,35 @@ func CompareSnapshots(base, curr APISnapshot) DiffReport {
 		for _, s := range bp.Symbols {
 			baseSyms[s.Kind+":"+s.Name] = s
 		}
+		matchedCurr := make(map[string]bool)
 
 		for _, bs := range bp.Symbols {
 			key := bs.Kind + ":" + bs.Name
 			cs, ok := currSyms[key]
 			if !ok {
+				// Moving a method from pointer receiver (*T).M to value receiver T.M
+				// is backwards-compatible in Go; the reverse (T.M -> (*T).M) is breaking.
+				if bs.Kind == "method" {
+					if valName, isPtr := valueReceiverMethodName(bs.Name); isPtr {
+						if vcs, hasVal := currSyms["method:"+valName]; hasVal {
+							matchedCurr["method:"+valName] = true
+							if bs.Signature != vcs.Signature {
+								diff.Breaking = append(diff.Breaking, DiffItem{
+									ImportPath: bp.ImportPath,
+									Symbol:     bs.Name,
+									Change:     fmt.Sprintf("changed method signature: %s -> %s", bs.Signature, vcs.Signature),
+								})
+							} else {
+								diff.Compatible = append(diff.Compatible, DiffItem{
+									ImportPath: bp.ImportPath,
+									Symbol:     vcs.Name,
+									Change:     fmt.Sprintf("widened receiver from %s to %s (%s)", bs.Name, vcs.Name, vcs.Signature),
+								})
+							}
+							continue
+						}
+					}
+				}
 				diff.Breaking = append(diff.Breaking, DiffItem{
 					ImportPath: bp.ImportPath,
 					Symbol:     bs.Name,
@@ -606,32 +869,57 @@ func CompareSnapshots(base, curr APISnapshot) DiffReport {
 				})
 				continue
 			}
-			// For struct types, field additions/removals are checked individually;
-			// compare underlying signature for non-structs and for all funcs/methods/vars/consts/fields.
+			// For struct/interface types, fields and exported methods are checked
+			// individually; compare type parameters, sealed state, and non-struct/interface
+			// underlying definitions here.
 			if bs.Kind != "type" && bs.Signature != cs.Signature {
 				diff.Breaking = append(diff.Breaking, DiffItem{
 					ImportPath: bp.ImportPath,
 					Symbol:     bs.Name,
 					Change:     fmt.Sprintf("changed %s signature: %s -> %s", bs.Kind, bs.Signature, cs.Signature),
 				})
-			} else if bs.Kind == "type" && !strings.HasPrefix(bs.Signature, "struct{") && !strings.HasPrefix(bs.Signature, "interface{") && bs.Signature != cs.Signature {
-				diff.Breaking = append(diff.Breaking, DiffItem{
-					ImportPath: bp.ImportPath,
-					Symbol:     bs.Name,
-					Change:     fmt.Sprintf("changed type definition: %s -> %s", bs.Signature, cs.Signature),
-				})
+			} else if bs.Kind == "type" {
+				if bs.TypeParams != cs.TypeParams {
+					diff.Breaking = append(diff.Breaking, DiffItem{
+						ImportPath: bp.ImportPath,
+						Symbol:     bs.Name,
+						Change:     fmt.Sprintf("changed type parameters: %s -> %s", displayOrNone(bs.TypeParams), displayOrNone(cs.TypeParams)),
+					})
+				}
+				if !bs.Sealed && cs.Sealed {
+					diff.Breaking = append(diff.Breaking, DiffItem{
+						ImportPath: bp.ImportPath,
+						Symbol:     bs.Name,
+						Change:     "sealed exported interface with unexported method",
+					})
+				} else if bs.Sealed && !cs.Sealed {
+					diff.Compatible = append(diff.Compatible, DiffItem{
+						ImportPath: bp.ImportPath,
+						Symbol:     bs.Name,
+						Change:     "unsealed exported interface",
+					})
+				}
+				if !strings.HasPrefix(bs.Signature, "struct{") && !strings.HasPrefix(bs.Signature, "interface{") && bs.Signature != cs.Signature {
+					diff.Breaking = append(diff.Breaking, DiffItem{
+						ImportPath: bp.ImportPath,
+						Symbol:     bs.Name,
+						Change:     fmt.Sprintf("changed type definition: %s -> %s", bs.Signature, cs.Signature),
+					})
+				}
 			}
 		}
 
 		for _, cs := range cp.Symbols {
 			key := cs.Kind + ":" + cs.Name
-			if _, existed := baseSyms[key]; existed {
+			if _, existed := baseSyms[key]; existed || matchedCurr[key] {
 				continue
 			}
-			// Adding a method to an existing exported interface breaks implementers.
+			// Adding a method to an existing unsealed exported interface breaks
+			// external implementers. An interface already sealed with an unexported
+			// method cannot be implemented outside its package.
 			if cs.Kind == "interface_method" {
 				ifaceName, _, _ := strings.Cut(cs.Name, ".")
-				if _, ifaceExisted := baseSyms["type:"+ifaceName]; ifaceExisted {
+				if baseIface, ifaceExisted := baseSyms["type:"+ifaceName]; ifaceExisted && !baseIface.Sealed {
 					diff.Breaking = append(diff.Breaking, DiffItem{
 						ImportPath: cp.ImportPath,
 						Symbol:     cs.Name,
