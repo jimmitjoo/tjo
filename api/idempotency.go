@@ -314,7 +314,7 @@ func Idempotency(store cache.Cache, opts ...IdempotencyOption) func(http.Handler
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Still inspect whether the request would be covered by idempotency.
 			if r.Header.Get(IdempotencyKeyHeader) != "" || r.Method == http.MethodPost {
-				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is not configured", nil)
+				ErrorFor(w, r, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is not configured", nil)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -401,12 +401,12 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 
 	key, present, err := validateIdempotencyKey(r.Header.Values(IdempotencyKeyHeader))
 	if err != nil {
-		Error(w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", err.Error(), nil)
+		ErrorFor(w, r, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", err.Error(), nil)
 		return
 	}
 	if !present {
 		if c.requireKey {
-			Error(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required", nil)
+			ErrorFor(w, r, http.StatusBadRequest, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required", nil)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -421,11 +421,11 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		raw, readErr := io.ReadAll(limited)
 		_ = r.Body.Close()
 		if readErr != nil {
-			Error(w, http.StatusBadRequest, "INVALID_REQUEST_BODY", "Could not read request body", nil)
+			ErrorFor(w, r, http.StatusBadRequest, "INVALID_REQUEST_BODY", "Could not read request body", nil)
 			return
 		}
 		if int64(len(raw)) > c.maxRequestBody {
-			Error(w, http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "Request body exceeds idempotency limit", nil)
+			ErrorFor(w, r, http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "Request body exceeds idempotency limit", nil)
 			return
 		}
 		bodyBytes = raw
@@ -436,7 +436,7 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	if caller == "" {
 		slog.Warn("api: idempotency middleware rejected request without caller identity; mount after auth or set WithIdempotencyCaller",
 			"path", r.URL.Path)
-		Error(w, http.StatusBadRequest, "IDEMPOTENCY_CALLER_REQUIRED",
+		ErrorFor(w, r, http.StatusBadRequest, "IDEMPOTENCY_CALLER_REQUIRED",
 			"Idempotency-Key requires an authenticated caller", nil)
 		return
 	}
@@ -447,10 +447,10 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	// Fast path: check for an already completed response.
 	if rec, ok, err := c.loadRecord(r.Context(), resKey); err != nil {
 		slog.Error("api: idempotency store read failed", "error", err)
-		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
+		ErrorFor(w, r, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
 		return
 	} else if ok {
-		replayOrConflict(w, rec, fp)
+		replayOrConflict(w, r, rec, fp)
 		return
 	}
 
@@ -461,7 +461,7 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		return
 	}
 	if rec != nil {
-		replayOrConflict(w, rec, fp)
+		replayOrConflict(w, r, rec, fp)
 		return
 	}
 
@@ -470,11 +470,11 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	if existing, ok, err := c.loadRecord(r.Context(), resKey); err != nil {
 		c.releaseLock(lk)
 		slog.Error("api: idempotency store read failed after lock", "error", err)
-		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
+		ErrorFor(w, r, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
 		return
 	} else if ok {
 		c.releaseLock(lk)
-		replayOrConflict(w, existing, fp)
+		replayOrConflict(w, r, existing, fp)
 		return
 	}
 
@@ -660,13 +660,13 @@ func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request
 	}
 	if !errors.Is(err, cache.ErrLockNotAcquired) {
 		slog.Error("api: idempotency lock failed", "error", err)
-		Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
+		ErrorFor(w, r, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
 		return nil, time.Time{}, nil, true
 	}
 
 	if c.concurrentWait <= 0 {
 		w.Header().Set("Retry-After", "1")
-		Error(w, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
+		ErrorFor(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
 		return nil, time.Time{}, nil, true
 	}
 
@@ -681,12 +681,12 @@ func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request
 			return nil, time.Time{}, nil, true
 		case <-deadline.C:
 			w.Header().Set("Retry-After", "1")
-			Error(w, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
+			ErrorFor(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress", nil)
 			return nil, time.Time{}, nil, true
 		case <-ticker.C:
 			if rec, ok, err := c.loadRecord(ctx, resKey); err != nil {
 				slog.Error("api: idempotency store read failed while waiting", "error", err)
-				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
+				ErrorFor(w, r, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency store is temporarily unavailable", nil)
 				return nil, time.Time{}, nil, true
 			} else if ok {
 				return nil, time.Time{}, rec, false
@@ -701,7 +701,7 @@ func (c *idempotencyConfig) acquireOrWait(w http.ResponseWriter, r *http.Request
 			}
 			if !errors.Is(err, cache.ErrLockNotAcquired) {
 				slog.Error("api: idempotency lock retry failed", "error", err)
-				Error(w, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
+				ErrorFor(w, r, http.StatusServiceUnavailable, "IDEMPOTENCY_UNAVAILABLE", "Idempotency lock is temporarily unavailable", nil)
 				return nil, time.Time{}, nil, true
 			}
 		}
@@ -757,14 +757,14 @@ func (c *idempotencyConfig) releaseLock(lk *cache.Lock) {
 	}
 }
 
-func replayOrConflict(w http.ResponseWriter, rec *idempotencyRecord, fp string) {
+func replayOrConflict(w http.ResponseWriter, r *http.Request, rec *idempotencyRecord, fp string) {
 	if subtle.ConstantTimeCompare([]byte(rec.Fingerprint), []byte(fp)) != 1 {
-		Error(w, http.StatusUnprocessableEntity, "IDEMPOTENCY_KEY_MISMATCH",
+		ErrorFor(w, r, http.StatusUnprocessableEntity, "IDEMPOTENCY_KEY_MISMATCH",
 			"Idempotency-Key was already used with a different request payload or endpoint", nil)
 		return
 	}
 	if rec.NotReplayable {
-		Error(w, http.StatusConflict, "IDEMPOTENCY_RESPONSE_NOT_REPLAYABLE",
+		ErrorFor(w, r, http.StatusConflict, "IDEMPOTENCY_RESPONSE_NOT_REPLAYABLE",
 			"Original request already completed, but its response exceeded the cache limit and cannot be replayed", nil)
 		return
 	}

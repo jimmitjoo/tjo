@@ -235,22 +235,30 @@ func XML(w http.ResponseWriter, status int, data interface{}, opts ...ResponseOp
 // (Content-Type: application/problem+json). Status must be in 400..599;
 // WriteProblem returns an error without writing a header otherwise.
 // Empty Type defaults to "about:blank" and empty Title defaults to
-// http.StatusText(p.Status).
+// http.StatusText(p.Status). The payload is encoded before any header is
+// written so a marshaling error leaves the response untouched.
 func WriteProblem(w http.ResponseWriter, p ProblemDetails) error {
 	p, err := normalizeProblem(p)
 	if err != nil {
 		return err
 	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", problemJSONContentType)
 	w.WriteHeader(p.Status)
-	return json.NewEncoder(w).Encode(p)
+	_, err = w.Write(append(body, '\n'))
+	return err
 }
 
 // WriteProblemFor writes p as an RFC 9457 response negotiated from r's Accept
 // header (application/problem+xml when XML is preferred over JSON, otherwise
 // application/problem+json) and sets Vary: Accept. Status must be in 400..599.
 // When p.RequestID is empty and r carries a request ID (via tjo's router or
-// api.New), RequestID is populated automatically.
+// api.New), RequestID is populated automatically. The payload is encoded
+// before any header is written so a marshaling error leaves the response
+// untouched.
 func WriteProblemFor(w http.ResponseWriter, r *http.Request, p ProblemDetails) error {
 	p, err := normalizeProblem(p)
 	if err != nil {
@@ -259,15 +267,26 @@ func WriteProblemFor(w http.ResponseWriter, r *http.Request, p ProblemDetails) e
 	if p.RequestID == "" && r != nil {
 		p.RequestID = reqid.From(r.Context())
 	}
-	addVaryAccept(w.Header())
 	if wantsXML(r) {
+		body, err := xml.Marshal(p)
+		if err != nil {
+			return err
+		}
+		addVaryAccept(w.Header())
 		w.Header().Set("Content-Type", problemXMLContentType)
 		w.WriteHeader(p.Status)
-		return xml.NewEncoder(w).Encode(p)
+		_, err = w.Write(body)
+		return err
 	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	addVaryAccept(w.Header())
 	w.Header().Set("Content-Type", problemJSONContentType)
 	w.WriteHeader(p.Status)
-	return json.NewEncoder(w).Encode(p)
+	_, err = w.Write(append(body, '\n'))
+	return err
 }
 
 func normalizeProblem(p ProblemDetails) (ProblemDetails, error) {

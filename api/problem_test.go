@@ -240,4 +240,184 @@ func TestRFC9457ProblemDetailsWireFormat(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("Idempotency errors negotiate Accept and include request_id", func(t *testing.T) {
+		a := api.New(nil)
+		a.Router.With(api.Idempotency(nil)).Post("/charges", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/charges", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/xml")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503; body: %s", rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/problem+xml" {
+			t.Fatalf("Content-Type = %q, want application/problem+xml; body: %s", ct, rec.Body.String())
+		}
+		var parsed struct {
+			XMLName   xml.Name `xml:"urn:ietf:rfc:7807 problem"`
+			Status    int      `xml:"status"`
+			Code      string   `xml:"code"`
+			RequestID string   `xml:"request_id"`
+		}
+		if err := xml.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("unmarshal problem+xml: %v\nbody: %s", err, rec.Body.String())
+		}
+		if parsed.Status != http.StatusServiceUnavailable || parsed.Code != "IDEMPOTENCY_UNAVAILABLE" {
+			t.Errorf("parsed XML = %+v", parsed)
+		}
+		if parsed.RequestID == "" {
+			t.Errorf("Idempotency error XML missing request_id: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("Unencodable ProblemError does not send partial status before 500 fallback", func(t *testing.T) {
+		// Direct WriteProblem / WriteProblemFor must not write headers on marshal failure.
+		unencodable := api.ProblemDetails{
+			Status:  http.StatusConflict,
+			Detail:  "bad details",
+			Code:    "CONFLICT",
+			Details: map[string]any{"ch": make(chan int)},
+		}
+		recDirect := httptest.NewRecorder()
+		if err := api.WriteProblem(recDirect, unencodable); err == nil {
+			t.Fatal("WriteProblem(chan) = nil, want error")
+		}
+		if recDirect.Header().Get("Content-Type") != "" || recDirect.Body.Len() != 0 {
+			t.Errorf("WriteProblem wrote headers/body on error: ct=%q body=%q", recDirect.Header().Get("Content-Type"), recDirect.Body.String())
+		}
+
+		for _, accept := range []string{"application/problem+json", "application/problem+xml"} {
+			recFor := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/x", nil)
+			req.Header.Set("Accept", accept)
+			if err := api.WriteProblemFor(recFor, req, unencodable); err == nil {
+				t.Fatalf("WriteProblemFor(%s, chan) = nil, want error", accept)
+			}
+			if recFor.Header().Get("Content-Type") != "" || recFor.Body.Len() != 0 {
+				t.Errorf("WriteProblemFor(%s) wrote headers/body on error: ct=%q body=%q", accept, recFor.Header().Get("Content-Type"), recFor.Body.String())
+			}
+		}
+
+		// Through api.Handle: status line and body status must both be 500.
+		type in struct{}
+		type out struct{}
+		a := api.New(nil)
+		a.Router.Method(http.MethodPost, "/bad-details", api.Handle(validate.New(), api.Op{Summary: "Bad details"}, func(context.Context, in) (out, error) {
+			return out{}, &api.ProblemError{
+				Status:  http.StatusConflict,
+				Code:    "CONFLICT",
+				Message: "broken details",
+				Details: map[string]any{"ch": make(chan int)},
+			}
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/bad-details", nil)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body: %s", rec.Code, rec.Body.String())
+		}
+		var body api.ProblemDetails
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Status != http.StatusInternalServerError || body.Detail != "Internal server error" {
+			t.Errorf("fallback body = %+v, want status 500 generic detail", body)
+		}
+	})
+
+	t.Run("Handle preserves ProblemError Type, Title, Instance, and Details", func(t *testing.T) {
+		type in struct{}
+		type out struct{}
+		a := api.New(nil)
+		a.Router.Method(http.MethodPost, "/custom-problem", api.Handle(validate.New(), api.Op{Summary: "Custom"}, func(context.Context, in) (out, error) {
+			return out{}, &api.ProblemError{
+				Type:     "https://example.com/probs/quota",
+				Title:    "Quota exceeded",
+				Status:   http.StatusTooManyRequests,
+				Code:     "QUOTA_EXCEEDED",
+				Message:  "Monthly quota reached",
+				Instance: "/accounts/7/quota",
+				Details:  map[string]any{"limit": float64(100)},
+			}
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/custom-problem", nil)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		a.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body: %s", rec.Code, rec.Body.String())
+		}
+		var got api.ProblemDetails
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Type != "https://example.com/probs/quota" || got.Title != "Quota exceeded" ||
+			got.Instance != "/accounts/7/quota" || got.Code != "QUOTA_EXCEEDED" ||
+			got.Detail != "Monthly quota reached" || got.Details["limit"] != float64(100) {
+			t.Errorf("got = %+v", got)
+		}
+	})
+
+	t.Run("WithRequestID populates request_id and caller RequestID wins over context reqid", func(t *testing.T) {
+		// Error with WithRequestID populates RequestID.
+		rec := httptest.NewRecorder()
+		if err := api.Error(rec, http.StatusBadRequest, "BAD", "bad", nil, api.WithRequestID("req-from-opt")); err != nil {
+			t.Fatal(err)
+		}
+		var got api.ProblemDetails
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.RequestID != "req-from-opt" {
+			t.Errorf("Error WithRequestID: request_id = %q, want req-from-opt", got.RequestID)
+		}
+
+		// Caller's explicit RequestID on WriteProblemFor / ErrorFor is not overwritten by router reqid.
+		a := api.New(nil)
+		a.Router.Get("/explicit-rid", func(w http.ResponseWriter, r *http.Request) {
+			_ = api.ErrorFor(w, r, http.StatusBadRequest, "BAD", "bad", nil, api.WithRequestID("caller-rid"))
+		})
+		recFor := httptest.NewRecorder()
+		a.Router.ServeHTTP(recFor, httptest.NewRequest(http.MethodGet, "/explicit-rid", nil))
+		var gotFor api.ProblemDetails
+		if err := json.Unmarshal(recFor.Body.Bytes(), &gotFor); err != nil {
+			t.Fatal(err)
+		}
+		if gotFor.RequestID != "caller-rid" {
+			t.Errorf("ErrorFor explicit RequestID = %q, want caller-rid", gotFor.RequestID)
+		}
+	})
+
+	t.Run("WriteProblem defaults Type and Title when omitted", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		if err := api.WriteProblem(rec, api.ProblemDetails{Status: http.StatusTeapot}); err != nil {
+			t.Fatal(err)
+		}
+		var got api.ProblemDetails
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Type != "about:blank" || got.Title != http.StatusText(http.StatusTeapot) || got.Status != http.StatusTeapot {
+			t.Errorf("defaulted ProblemDetails = %+v", got)
+		}
+	})
+
+	t.Run("Accept application/problem+json wins over lower-q XML", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set("Accept", "application/problem+json, application/xml;q=0.9")
+		if err := api.WriteProblemFor(rec, req, api.ProblemDetails{Status: http.StatusBadRequest, Detail: "bad"}); err != nil {
+			t.Fatal(err)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
+			t.Errorf("Content-Type = %q, want application/problem+json", ct)
+		}
+	})
 }
