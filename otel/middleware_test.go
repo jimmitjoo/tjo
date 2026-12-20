@@ -211,7 +211,7 @@ func TestResponseWriter_Unwrap(t *testing.T) {
 	}
 }
 
-func TestGetClientIP(t *testing.T) {
+func TestPeerAddr(t *testing.T) {
 	tests := []struct {
 		name     string
 		headers  map[string]string
@@ -219,34 +219,40 @@ func TestGetClientIP(t *testing.T) {
 		want     string
 	}{
 		{
-			name:     "X-Forwarded-For single IP",
-			headers:  map[string]string{"X-Forwarded-For": "192.168.1.1"},
-			remoteIP: "10.0.0.1:12345",
-			want:     "192.168.1.1",
-		},
-		{
-			name:     "X-Forwarded-For multiple IPs",
+			name:     "ignores spoofed X-Forwarded-For",
 			headers:  map[string]string{"X-Forwarded-For": "192.168.1.1, 10.0.0.2"},
 			remoteIP: "10.0.0.1:12345",
-			want:     "192.168.1.1",
+			want:     "10.0.0.1",
 		},
 		{
-			name:     "X-Real-IP",
+			name:     "ignores spoofed X-Real-IP",
 			headers:  map[string]string{"X-Real-IP": "192.168.1.1"},
 			remoteIP: "10.0.0.1:12345",
-			want:     "192.168.1.1",
+			want:     "10.0.0.1",
 		},
 		{
-			name:     "RemoteAddr with port",
+			name:     "RemoteAddr IPv4 with port",
 			headers:  map[string]string{},
 			remoteIP: "192.168.1.1:12345",
 			want:     "192.168.1.1",
 		},
 		{
-			name:     "RemoteAddr without port",
+			name:     "RemoteAddr IPv4 without port",
 			headers:  map[string]string{},
 			remoteIP: "192.168.1.1",
 			want:     "192.168.1.1",
+		},
+		{
+			name:     "RemoteAddr IPv6 with port",
+			headers:  map[string]string{},
+			remoteIP: "[2001:db8::1]:12345",
+			want:     "2001:db8::1",
+		},
+		{
+			name:     "RemoteAddr IPv6 without port",
+			headers:  map[string]string{},
+			remoteIP: "2001:db8::1",
+			want:     "2001:db8::1",
 		},
 	}
 
@@ -258,9 +264,9 @@ func TestGetClientIP(t *testing.T) {
 				req.Header.Set(k, v)
 			}
 
-			got := getClientIP(req)
+			got := peerAddr(req)
 			if got != tt.want {
-				t.Errorf("getClientIP() = %v, want %v", got, tt.want)
+				t.Errorf("peerAddr() = %v, want %v", got, tt.want)
 			}
 		})
 	}

@@ -69,8 +69,7 @@ func (t *TracedDB) Query(ctx context.Context, query string, args ...interface{})
 
 	rows, err := t.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return rows, err
 }
@@ -106,8 +105,7 @@ func (t *TracedDB) Exec(ctx context.Context, query string, args ...interface{}) 
 
 	result, err := t.db.ExecContext(ctx, query, args...)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	} else if result != nil {
 		if rowsAffected, err := result.RowsAffected(); err == nil {
 			span.SetAttributes(attribute.Int64("db.rows_affected", rowsAffected))
@@ -177,8 +175,7 @@ func (t *TracedDB) Ping(ctx context.Context) error {
 
 	err := t.db.PingContext(ctx)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return err
 }
@@ -207,8 +204,7 @@ func (s *TracedStmt) Query(ctx context.Context, args ...interface{}) (*sql.Rows,
 
 	rows, err := s.stmt.QueryContext(ctx, args...)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return rows, err
 }
@@ -224,8 +220,7 @@ func (s *TracedStmt) Exec(ctx context.Context, args ...interface{}) (sql.Result,
 
 	result, err := s.stmt.ExecContext(ctx, args...)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return result, err
 }
@@ -254,8 +249,7 @@ func (t *TracedTx) Query(ctx context.Context, query string, args ...interface{})
 
 	rows, err := t.tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return rows, err
 }
@@ -276,8 +270,7 @@ func (t *TracedTx) Exec(ctx context.Context, query string, args ...interface{}) 
 
 	result, err := t.tx.ExecContext(ctx, query, args...)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return result, err
 }
@@ -287,8 +280,7 @@ func (t *TracedTx) Commit() error {
 	t.span.SetAttributes(attribute.String("db.transaction.status", "commit"))
 	err := t.tx.Commit()
 	if err != nil {
-		t.span.RecordError(err)
-		t.span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(t.span, err)
 	}
 	t.span.End()
 	return err
@@ -299,8 +291,7 @@ func (t *TracedTx) Rollback() error {
 	t.span.SetAttributes(attribute.String("db.transaction.status", "rollback"))
 	err := t.tx.Rollback()
 	if err != nil {
-		t.span.RecordError(err)
-		t.span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(t.span, err)
 	}
 	t.span.End()
 	return err

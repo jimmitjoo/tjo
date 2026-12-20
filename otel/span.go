@@ -2,8 +2,12 @@ package otel
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"runtime"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -101,15 +105,62 @@ func SetAttributes(ctx context.Context, attrs ...attribute.KeyValue) {
 	span.SetAttributes(attrs...)
 }
 
-// RecordError records an error on the current span.
-// The error is recorded as an event and the span status is set to Error.
+// RecordError records an error on the current span after stripping URL
+// credentials, query strings, and fragments (such as those carried by
+// *url.Error) so secrets are not exported to trace collectors (#286).
 func RecordError(ctx context.Context, err error, opts ...trace.EventOption) {
 	span := trace.SpanFromContext(ctx)
 	if span == nil || err == nil {
 		return
 	}
-	span.RecordError(err, opts...)
-	span.SetStatus(codes.Error, err.Error())
+	recordSanitizedError(span, err, opts...)
+}
+
+type sanitizedError struct {
+	msg string
+}
+
+func (e sanitizedError) Error() string { return e.msg }
+
+var urlInErrorRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+
+// sanitizeURLString strips userinfo, opaque payloads, query parameters, and
+// fragments from a URL string (including relative URLs with no scheme).
+func sanitizeURLString(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			return raw[:i]
+		}
+		return raw
+	}
+	u.User = nil
+	u.Opaque = ""
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// sanitizeErrorMessage returns err.Error() with URL credentials, queries, and
+// fragments removed from any *url.Error and from any embedded scheme URLs.
+func sanitizeErrorMessage(err error) string {
+	msg := err.Error()
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.URL != "" {
+		clean := sanitizeURLString(ue.URL)
+		if clean != ue.URL {
+			msg = strings.ReplaceAll(msg, ue.URL, clean)
+		}
+	}
+	return urlInErrorRe.ReplaceAllStringFunc(msg, sanitizeURLString)
+}
+
+func recordSanitizedError(span trace.Span, err error, opts ...trace.EventOption) {
+	msg := sanitizeErrorMessage(err)
+	span.RecordError(sanitizedError{msg: msg}, opts...)
+	span.SetStatus(codes.Error, msg)
 }
 
 // SetStatus sets the status of the current span.
@@ -137,8 +188,7 @@ func WithSpan(ctx context.Context, name string, fn func(context.Context) error, 
 
 	err := fn(ctx)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return err
 }
@@ -151,8 +201,7 @@ func WithSpanResult[T any](ctx context.Context, name string, fn func(context.Con
 
 	result, err := fn(ctx)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 	}
 	return result, err
 }
@@ -256,10 +305,11 @@ func MessagingAttributes(system, destination, operation string) []attribute.KeyV
 	}
 }
 
-// ErrorEvent creates a standard error event.
+// ErrorEvent creates a standard error event with URL secrets scrubbed from
+// exception.message (#286).
 func ErrorEvent(err error) (string, []attribute.KeyValue) {
 	return "exception", []attribute.KeyValue{
 		attribute.String("exception.type", fmt.Sprintf("%T", err)),
-		attribute.String("exception.message", err.Error()),
+		attribute.String("exception.message", sanitizeErrorMessage(err)),
 	}
 }

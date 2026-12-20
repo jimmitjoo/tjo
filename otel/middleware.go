@@ -3,10 +3,12 @@ package otel
 //lint:file-ignore SA1019 semconv v1.24 attribute names are what dashboards match today; moving is a behavior change, #475
 
 import (
-	"fmt"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -54,7 +56,9 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 }
 
 // Middleware returns an HTTP middleware that traces requests.
-// It extracts trace context from incoming requests and creates spans.
+// It extracts trace context from incoming requests, creates server spans named
+// by the matched chi route pattern (falling back to the HTTP method alone),
+// and keeps raw URL paths and query strings off the span (#273, #286).
 func (p *Provider) Middleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,61 +66,82 @@ func (p *Provider) Middleware() func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-
-			// Extract trace context from incoming request
-			ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-
-			// Start span
-			spanName := fmt.Sprintf("%s %s", r.Method, r.URL.Path)
-			ctx, span := p.tracer.Start(ctx, spanName,
-				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(httpServerAttributes(r)...),
-			)
-			defer span.End()
-
-			// Wrap response writer to capture status
-			rw := newResponseWriter(w)
-
-			// Add trace ID to response headers for debugging
-			if span.SpanContext().HasTraceID() {
-				rw.Header().Set("X-Trace-ID", span.SpanContext().TraceID().String())
-			}
-
-			// Serve the request
-			start := time.Now()
-			next.ServeHTTP(rw, r.WithContext(ctx))
-			duration := time.Since(start)
-
-			// Record response attributes
-			span.SetAttributes(
-				semconv.HTTPStatusCode(rw.statusCode),
-				attribute.Int64("http.response.size", rw.bytesWritten),
-				attribute.Float64("http.duration_ms", float64(duration.Milliseconds())),
-			)
-
-			// Set span status based on HTTP status code
-			if rw.statusCode >= 500 {
-				span.SetStatus(codes.Error, http.StatusText(rw.statusCode))
-			} else if rw.statusCode >= 400 {
-				// Client errors are not span errors, but we note them
-				span.SetStatus(codes.Unset, "")
-			} else {
-				span.SetStatus(codes.Ok, "")
-			}
+			traceRequest(p.tracer, next, w, r)
 		})
 	}
 }
 
-// httpServerAttributes returns standard HTTP server span attributes.
+// Middleware returns an HTTP middleware using the global tracer for serviceName.
+func Middleware(serviceName string) func(http.Handler) http.Handler {
+	tracer := otel.Tracer(serviceName)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			traceRequest(tracer, next, w, r)
+		})
+	}
+}
+
+func traceRequest(tracer trace.Tracer, next http.Handler, w http.ResponseWriter, r *http.Request) {
+	// Extract trace context from incoming request
+	ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+
+	// Start with method only; rename to "<METHOD> <route>" once chi matches a
+	// route so raw path segments (tokens, IDs, 404 probes) never enter span
+	// names or blow up cardinality (#286).
+	ctx, span := tracer.Start(ctx, r.Method,
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(httpServerAttributes(r)...),
+	)
+	defer span.End()
+
+	rw := newResponseWriter(w)
+
+	if span.SpanContext().HasTraceID() {
+		rw.Header().Set("X-Trace-ID", span.SpanContext().TraceID().String())
+	}
+
+	start := time.Now()
+	next.ServeHTTP(rw, r.WithContext(ctx))
+	duration := time.Since(start)
+
+	if pattern := routePattern(r); pattern != "" {
+		span.SetName(r.Method + " " + pattern)
+		span.SetAttributes(semconv.HTTPRoute(pattern))
+	}
+
+	span.SetAttributes(
+		semconv.HTTPStatusCode(rw.statusCode),
+		attribute.Int64("http.response.size", rw.bytesWritten),
+		attribute.Float64("http.duration_ms", float64(duration.Milliseconds())),
+	)
+
+	if rw.statusCode >= 500 {
+		span.SetStatus(codes.Error, http.StatusText(rw.statusCode))
+	} else if rw.statusCode >= 400 {
+		// Client errors are not span errors, but we note them
+		span.SetStatus(codes.Unset, "")
+	} else {
+		span.SetStatus(codes.Ok, "")
+	}
+}
+
+// routePattern returns chi's matched route pattern (for example
+// "/posts/{id}"), or "" when no route matched or chi is not in use.
+func routePattern(r *http.Request) string {
+	rctx := chi.RouteContext(r.Context())
+	if rctx == nil {
+		return ""
+	}
+	return rctx.RoutePattern()
+}
+
+// httpServerAttributes returns standard HTTP server span attributes without
+// exporting the raw request path or query string (#273, #286).
 func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{
 		semconv.HTTPMethod(r.Method),
-		semconv.HTTPURL(sanitizeURL(r)),
 		semconv.HTTPScheme(scheme(r)),
 		semconv.NetHostName(r.Host),
-		// The path only: http.target is the request target, query included,
-		// in the conventions, and a query carries secrets (see sanitizeURL).
-		semconv.HTTPTarget(r.URL.Path),
 	}
 
 	if userAgent := r.UserAgent(); userAgent != "" {
@@ -127,37 +152,11 @@ func httpServerAttributes(r *http.Request) []attribute.KeyValue {
 		attrs = append(attrs, semconv.HTTPRequestContentLength(int(contentLength)))
 	}
 
-	if clientIP := getClientIP(r); clientIP != "" {
-		attrs = append(attrs, semconv.NetSockPeerAddr(clientIP))
+	if addr := peerAddr(r); addr != "" {
+		attrs = append(attrs, semconv.NetSockPeerAddr(addr))
 	}
 
 	return attrs
-}
-
-// sanitizeURL returns the request URL without its query, for a span that is
-// exported to a collector, often a third party's. Secrets travel in query
-// strings: Klarna's notification token, password reset tokens, signatures on
-// download links. No part of the query is kept, not even its keys, because a
-// bare key (/confirm?<token>) is a value too. Spans used to carry the raw
-// query as http.query beside this sanitised URL (#273); nothing else in this
-// package may put r.URL.RawQuery or r.RequestURI on a span.
-//
-// The userinfo goes too. A server's r.URL is usually just a path, but a client
-// may send an absolute-form target (GET http://user:pass@host/ HTTP/1.1), and
-// net/http parses its password into r.URL.User. Without the "//"
-// (GET http:user:pass@host/ HTTP/1.1) it parses an opaque URL instead, and
-// the whole of it, password included, is r.URL.Opaque, which is dropped as
-// well. ForceQuery is cleared so an empty query does not leave a bare "?".
-//
-// There is no fragment to clear: http.ReadRequest never parses one, and a
-// "#" in a request target stays in the path.
-func sanitizeURL(r *http.Request) string {
-	u := *r.URL
-	u.User = nil
-	u.Opaque = ""
-	u.RawQuery = ""
-	u.ForceQuery = false
-	return u.String()
 }
 
 // scheme returns the request scheme.
@@ -171,75 +170,15 @@ func scheme(r *http.Request) string {
 	return "http"
 }
 
-// getClientIP extracts the client IP address from the request.
-func getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For header
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// X-Forwarded-For can contain multiple IPs, take the first
-		for i := 0; i < len(xff); i++ {
-			if xff[i] == ',' {
-				return xff[:i]
-			}
-		}
-		return xff
+// peerAddr extracts the socket peer IP from r.RemoteAddr without trusting
+// spoofable forwarding headers such as X-Forwarded-For or X-Real-IP (#286).
+func peerAddr(r *http.Request) string {
+	addr := strings.TrimSpace(r.RemoteAddr)
+	if addr == "" {
+		return ""
 	}
-
-	// Check X-Real-IP header
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
-	}
-
-	// Fall back to RemoteAddr
-	addr := r.RemoteAddr
-	// Remove port if present
-	for i := len(addr) - 1; i >= 0; i-- {
-		if addr[i] == ':' {
-			return addr[:i]
-		}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
 	}
 	return addr
-}
-
-// MiddlewareFunc is a convenience type for middleware without a provider.
-// Use this when you want to use the global tracer.
-func Middleware(serviceName string) func(http.Handler) http.Handler {
-	tracer := otel.Tracer(serviceName)
-
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Extract trace context from incoming request
-			ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-
-			// Start span
-			spanName := fmt.Sprintf("%s %s", r.Method, r.URL.Path)
-			ctx, span := tracer.Start(ctx, spanName,
-				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(httpServerAttributes(r)...),
-			)
-			defer span.End()
-
-			// Wrap response writer
-			rw := newResponseWriter(w)
-
-			// Add trace ID to response header
-			if span.SpanContext().HasTraceID() {
-				rw.Header().Set("X-Trace-ID", span.SpanContext().TraceID().String())
-			}
-
-			// Serve request
-			start := time.Now()
-			next.ServeHTTP(rw, r.WithContext(ctx))
-			duration := time.Since(start)
-
-			// Record response
-			span.SetAttributes(
-				semconv.HTTPStatusCode(rw.statusCode),
-				attribute.Float64("http.duration_ms", float64(duration.Milliseconds())),
-			)
-
-			if rw.statusCode >= 500 {
-				span.SetStatus(codes.Error, http.StatusText(rw.statusCode))
-			}
-		})
-	}
 }
