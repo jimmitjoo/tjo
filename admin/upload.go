@@ -147,7 +147,8 @@ func safeFilename(name string) string {
 
 	out := strings.Trim(b.String(), "-.")
 	if len(out) > 128 {
-		out = out[len(out)-128:]
+		// The cut can land on a '.' or '-', so the name is trimmed again.
+		out = strings.TrimLeft(out[len(out)-128:], "-.")
 	}
 	return out
 }
