@@ -18,7 +18,7 @@ export interface EnvelopeOfTSOrderList {
 
 export interface ErrorInfo {
   code: string;
-  details?: Record<string, unknown>;
+  details?: { [key: string]: unknown };
   message: string;
 }
 
@@ -56,11 +56,11 @@ export interface TSOrder {
   /** Creation timestamp in RFC 3339 */
   created_at: string;
   customer: TSAddress;
-  extra?: Record<string, unknown>;
+  extra?: { [key: string]: unknown };
   /** Order identifier */
   id: number;
   lines: TSOrderLine[];
-  metadata?: Record<string, string>;
+  metadata?: { [key: string]: string };
   priority?: "low" | "high" | null;
   /** Base64-encoded PDF receipt */
   receipt?: string;

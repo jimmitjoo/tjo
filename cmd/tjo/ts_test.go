@@ -265,11 +265,95 @@ func TestMakeTSErrorsAndNonObjectSchemas(t *testing.T) {
 			`/** Allowed account roles */`,
 			`export type Role = "admin" | "member";`,
 			`"x-request-id": string;`,
-			`export interface Problem {`,
 		} {
 			if !strings.Contains(ts, want) {
 				t.Errorf("missing %q in:\n%s", want, ts)
 			}
+		}
+		if strings.Contains(ts, "export interface Problem") || strings.Contains(ts, "export type Problem") {
+			t.Errorf("non-tjo spec without ErrorResponse should not synthesize a tjo Problem type:\n%s", ts)
+		}
+	})
+}
+
+// Regression (#521 review): a user Go type named Record must not shadow TS's
+// global Record<K, V> utility type, and component names colliding with the
+// generator's own Paths or Problem identifiers must be refused cleanly rather
+// than silently merging or replacing them.
+func TestMakeTSComponentNameCollisionsAndRecordType(t *testing.T) {
+	t.Run("Go type named Record with map field compiles without shadowing Record<>", func(t *testing.T) {
+		type Record struct {
+			ID     int               `json:"id"`
+			Labels map[string]string `json:"labels,omitempty"`
+		}
+		v := validate.New()
+		r := chi.NewRouter()
+		r.Method("GET", "/records", api.Handle(v, api.Op{
+			Summary: "List records",
+			Errors:  []int{http.StatusUnauthorized},
+		}, func(_ context.Context, _ struct{}) ([]Record, error) {
+			return nil, nil
+		}))
+		doc, err := api.OpenAPI(r, api.Info{Title: "Records API", Version: "1.0.0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts, err := generateTypeScript(doc, "records.json")
+		if err != nil {
+			t.Fatalf("generateTypeScript: %v", err)
+		}
+		if strings.Contains(ts, "Record<") {
+			t.Fatalf("generated TS uses global Record<...> which collides with user type Record:\n%s", ts)
+		}
+		if !strings.Contains(ts, "labels?: { [key: string]: string };") {
+			t.Errorf("expected index-signature map type in:\n%s", ts)
+		}
+		if !strings.Contains(ts, "details?: { [key: string]: unknown };") {
+			t.Errorf("expected index-signature details map type in:\n%s", ts)
+		}
+		if tsc, err := exec.LookPath("tsc"); err == nil {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "api.d.ts")
+			if err := os.WriteFile(p, []byte(ts), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(tsc, "--noEmit", "--strict", "--target", "ES2022", p)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("tsc --noEmit --strict failed:\n%s", out)
+			}
+		}
+	})
+
+	t.Run("component named Paths is refused", func(t *testing.T) {
+		doc := &api.Document{
+			OpenAPI: "3.1.0",
+			Components: api.Components{
+				Schemas: map[string]*api.Schema{
+					"Paths": {Type: "object", Properties: map[string]*api.Schema{"items": {Type: "string"}}},
+				},
+			},
+			Paths: map[string]map[string]*api.Operation{},
+		}
+		_, err := generateTypeScript(doc, "clash.json")
+		if err == nil || !strings.Contains(err.Error(), "Paths") {
+			t.Fatalf("got err=%v, want error naming Paths collision", err)
+		}
+	})
+
+	t.Run("component named Problem alongside ErrorResponse is refused", func(t *testing.T) {
+		doc := &api.Document{
+			OpenAPI: "3.1.0",
+			Components: api.Components{
+				Schemas: map[string]*api.Schema{
+					"ErrorResponse": {Type: "object", Properties: map[string]*api.Schema{"success": {Type: "boolean"}}},
+					"Problem":       {Type: "object", Properties: map[string]*api.Schema{"title": {Type: "string"}}},
+				},
+			},
+			Paths: map[string]map[string]*api.Operation{},
+		}
+		_, err := generateTypeScript(doc, "clash.json")
+		if err == nil || !strings.Contains(err.Error(), "Problem") {
+			t.Fatalf("got err=%v, want error naming Problem collision", err)
 		}
 	})
 }
