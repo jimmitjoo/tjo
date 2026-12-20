@@ -221,3 +221,29 @@ func TestRedisCounter(t *testing.T) {
 		}
 	}
 }
+
+// Sweep still sweeps on a schema without tjo_cache_counters, which Migrate
+// leaves out for a role that may not create tables.
+func TestSQLSweepWithoutTheCounterTable(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		clock := newFrozenClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		c, _, db := counterCaches(t, e, clock)
+		ctx := context.Background()
+		if err := c.Set(ctx, "old", "v", 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`DROP TABLE tjo_cache_counters`); err != nil {
+			t.Fatal(err)
+		}
+		clock.add(time.Hour)
+		if err := c.Sweep(ctx); err != nil {
+			t.Fatalf("Sweep without the counter table: %v", err)
+		}
+		if ok, _ := c.Has(ctx, "old"); ok {
+			t.Error("Sweep stopped before tjo_cache")
+		}
+		if _, err := c.Incr(ctx, "k", time.Minute); err == nil {
+			t.Error("Incr without its table succeeded")
+		}
+	})
+}

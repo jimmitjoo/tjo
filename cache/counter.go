@@ -158,7 +158,8 @@ func (c *SQLCache) isMissingTable(err error) bool {
 	msg := err.Error()
 	switch c.dialect {
 	case DialectPostgres:
-		return strings.Contains(msg, "SQLSTATE 42P01")
+		// pgx says the SQLSTATE; lib/pq, passed in directly, only the text.
+		return strings.Contains(msg, "SQLSTATE 42P01") || strings.Contains(msg, "does not exist")
 	case DialectMySQL:
 		return strings.Contains(msg, "Error 1146")
 	}

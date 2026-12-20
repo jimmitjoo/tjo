@@ -61,7 +61,7 @@ type CacheLimiterConfig struct {
 // twice the limit can get through around the boundary of two windows.
 //
 // It is a RateLimiter and a ContextRateLimiter, so it can be assigned to
-// api.Config.RateLimiter or passed to RateLimitMiddleware as it is.
+// api.APIConfig.RateLimiter or passed to RateLimitMiddleware as it is.
 type CacheLimiter struct {
 	counter Counter
 	cfg     CacheLimiterConfig
