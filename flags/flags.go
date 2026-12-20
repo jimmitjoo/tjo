@@ -170,8 +170,8 @@ func (s *Set) Migrate(ctx context.Context) error {
 		disabled BOOLEAN NOT NULL DEFAULT FALSE,
 		percent INTEGER NOT NULL DEFAULT 0,
 		bucket_by VARCHAR(16) NOT NULL DEFAULT 'user',
-		users TEXT NOT NULL,
-		tenants TEXT NOT NULL,
+		users TEXT,
+		tenants TEXT,
 		updated_at BIGINT NOT NULL,
 		CONSTRAINT tjo_flags_percent CHECK (percent >= 0 AND percent <= 100))`
 	create := func(q pglock.Querier) error {
@@ -283,6 +283,60 @@ func (s *Set) Rule(ctx context.Context, name string) (Rule, bool, error) {
 
 // rules reads the stored rules: the one for name, or every rule when name
 // is empty.
+// Row is a rule as tjo_flags stores it, for registering the table in the
+// admin panel; flags does not import admin:
+//
+//	panel.Register(admin.Resource{Model: flags.Row{}, Table: "tjo_flags", Name: "flags", PrimaryKey: "name"})
+//
+// Call Sync at start so every defined flag has a row to edit. The panel
+// cannot create one, because the name is the key and a key is never
+// edited, and a name that is not defined would answer nothing. Deleting a
+// row there gives the flag back its default until the next Sync writes it
+// again. The lists are text areas, one ID per line.
+type Row struct {
+	Name      string `db:"name"`
+	Disabled  bool   `db:"disabled"`
+	Percent   int    `db:"percent" admin:"required"`
+	BucketBy  string `db:"bucket_by" admin:"required,choices=user|tenant"`
+	Users     string `db:"users" admin:"widget=longtext"`
+	Tenants   string `db:"tenants" admin:"widget=longtext"`
+	UpdatedAt int64  `db:"updated_at" admin:"readonly"`
+}
+
+// Sync gives every defined flag that has no rule a row that answers as its
+// default (everyone at 100 percent for a flag that is on by default, and
+// nobody for one that is off), and leaves every rule that is there alone.
+// It is for the admin panel, which edits rows and cannot create them; see
+// Row.
+func (s *Set) Sync(ctx context.Context) error {
+	query := `INSERT INTO tjo_flags (name, disabled, percent, bucket_by, users, tenants, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`
+	switch s.dialect {
+	case jobs.DialectMySQL:
+		query += ` ON DUPLICATE KEY UPDATE name = name`
+	case jobs.DialectPostgres:
+		query = rebindPostgres(query + ` ON CONFLICT (name) DO NOTHING`)
+	default:
+		query += ` ON CONFLICT (name) DO NOTHING`
+	}
+	now := s.now().UnixMilli()
+	names := make([]string, 0, len(s.defined))
+	for name := range s.defined {
+		names = append(names, name)
+	}
+	slices.Sort(names) // one order, so instances syncing at once take row locks alike
+	for _, name := range names {
+		percent := 0
+		if s.defined[name].Default {
+			percent = 100
+		}
+		if _, err := s.db.ExecContext(ctx, query, name, false, percent, string(ByUser), "", "", now); err != nil {
+			return fmt.Errorf("flags: sync %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func (s *Set) rules(ctx context.Context, name string) (map[string]Rule, error) {
 	query := `SELECT name, disabled, percent, bucket_by, users, tenants FROM tjo_flags`
 	var args []any
@@ -301,14 +355,15 @@ func (s *Set) rules(ctx context.Context, name string) (map[string]Rule, error) {
 	out := map[string]Rule{}
 	for rows.Next() {
 		var (
-			n, by, users, tenants string
-			disabled              bool
-			percent               int
+			n, by          string
+			users, tenants sql.NullString // NULL is an emptied admin text area
+			disabled       bool
+			percent        int
 		)
 		if err := rows.Scan(&n, &disabled, &percent, &by, &users, &tenants); err != nil {
 			return nil, err
 		}
-		out[n] = Rule{Disabled: disabled, Percent: percent, BucketBy: BucketBy(by), Users: splitIDs(users), Tenants: splitIDs(tenants)}
+		out[n] = Rule{Disabled: disabled, Percent: percent, BucketBy: BucketBy(by), Users: splitIDs(users.String), Tenants: splitIDs(tenants.String)}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

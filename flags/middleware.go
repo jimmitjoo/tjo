@@ -62,6 +62,16 @@ func Enabled(ctx context.Context, name string) bool {
 	return ok && q.enabled(name)
 }
 
+// TemplateFunc is the flag function for render.RequestFuncs, bound to the
+// request being rendered: {{if flag "new-checkout"}} answers as
+// flags.Enabled does in the request's handler.
+//
+//	app.HTTP.Render.RequestFuncs = map[string]func(*http.Request) any{"flag": flags.TemplateFunc}
+func TemplateFunc(r *http.Request) any {
+	ctx := r.Context()
+	return func(name string) bool { return Enabled(ctx, name) }
+}
+
 // ActorSubject is the request's authz actor: its ID as the user, and its
 // organization as the tenant. A request with no actor is an anonymous
 // subject.
