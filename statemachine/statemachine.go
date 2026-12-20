@@ -32,6 +32,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -268,13 +269,18 @@ func conflict(err error) error {
 // apart by entity, skipping what exists so a role that may only read and
 // write rows still starts. created_at is Unix milliseconds.
 func MigrateHistory(ctx context.Context, db *sql.DB, dialect jobs.Dialect) error {
-	id, key, index := "INTEGER PRIMARY KEY AUTOINCREMENT", "VARCHAR(191)", ""
+	id, key, index, collation := "INTEGER PRIMARY KEY AUTOINCREMENT", "VARCHAR(191)", "", ""
 	switch dialect {
 	case jobs.DialectPostgres:
 		id = "BIGSERIAL PRIMARY KEY"
 	case jobs.DialectMySQL:
 		id = "BIGINT AUTO_INCREMENT PRIMARY KEY"
-		key = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" // IDs are case-sensitive everywhere
+		// IDs are exact everywhere: case, accents and trailing spaces (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, db); err != nil {
+			return fmt.Errorf("statemachine: migrate: %w", err)
+		}
+		key = sqlkeys.Type(collation, 191)
 		index = ", INDEX tjo_state_history_entity (entity, entity_id)"
 	}
 	objects := []struct{ name, ddl string }{{"tjo_state_history", `CREATE TABLE tjo_state_history (id ` + id + `,
@@ -305,6 +311,14 @@ func MigrateHistory(ctx context.Context, db *sql.DB, dialect jobs.Dialect) error
 			}
 		}
 		return nil
+	}
+	if dialect == jobs.DialectMySQL {
+		if err := create(db); err != nil {
+			return err
+		}
+		// A table made before #444 is said how to convert, never converted.
+		return sqlkeys.Advise(ctx, db, "statemachine", collation,
+			sqlkeys.Table{Name: "tjo_state_history", Columns: []sqlkeys.Column{{Name: "entity_id", Size: 191}}})
 	}
 	if dialect != jobs.DialectPostgres {
 		return create(db)

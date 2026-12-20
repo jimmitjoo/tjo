@@ -32,6 +32,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/redact"
 )
 
@@ -257,14 +258,19 @@ func (l *Log) Prune(ctx context.Context, olderThan time.Duration) (int64, error)
 // Migrate creates the table and its index when they are missing. Instances
 // starting together may all call it.
 func (l *Log) Migrate(ctx context.Context) error {
-	id, key, text, index := "INTEGER PRIMARY KEY AUTOINCREMENT", "VARCHAR(191)", "TEXT", ""
+	id, key, text, index, collation := "INTEGER PRIMARY KEY AUTOINCREMENT", "VARCHAR(191)", "TEXT", "", ""
 	switch l.driver {
 	case "postgres":
 		id = "BIGSERIAL PRIMARY KEY"
 	case "mysql":
 		id = "BIGINT AUTO_INCREMENT PRIMARY KEY"
-		// IDs are case-sensitive, as they are on the other engines.
-		key = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+		// IDs are exact, as they are on the other engines: case, accents
+		// and trailing spaces (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, l.db); err != nil {
+			return fmt.Errorf("activity: migrate: %w", err)
+		}
+		key = sqlkeys.Type(collation, 191)
 		text = "MEDIUMTEXT"
 		index = ", INDEX " + l.table + "_subject (subject, subject_id, at)"
 	}
@@ -295,6 +301,14 @@ func (l *Log) Migrate(ctx context.Context) error {
 			}
 		}
 		return nil
+	}
+	if l.driver == "mysql" {
+		if err := create(l.db); err != nil {
+			return err
+		}
+		// A table made before #444 is said how to convert, never converted.
+		return sqlkeys.Advise(ctx, l.db, "activity", collation, sqlkeys.Table{Name: l.table, Columns: []sqlkeys.Column{
+			{Name: "subject", Size: 191}, {Name: "subject_id", Size: 191}}})
 	}
 	if l.driver != "postgres" {
 		return create(l.db)
