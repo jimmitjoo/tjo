@@ -1,0 +1,52 @@
+package main
+
+import (
+	"crypto/rand"
+	"log"
+	"maps"
+	"net/http"
+
+	"github.com/jimmitjoo/tjo/gdpr"
+)
+
+// optionalCookies are the purposes the cookie banner asks about: the
+// optional cookies this site sets, such as "analytics" or "marketing".
+// Cookies the site needs to work, such as the session's, need no consent
+// and no purpose here. A new project sets none, so it shows no banner; add
+// a purpose here when the site starts to set such a cookie, and the banner
+// asks every visitor about it.
+var optionalCookies = []string{}
+
+// cookieConsent sets up the cookie banner, views/partials/consent.html. A
+// handler or view checks a purpose with gdpr.Allowed(r.Context(),
+// "analytics") before setting its cookie; nothing is allowed until the
+// visitor says so.
+//
+// Raise Version when what the banner says changes: every visitor is then
+// asked again. With Consents and Subject the answer of a visitor who is
+// signed in is also kept, as proof (see the GDPR guide).
+//
+// It adds a middleware, so routes calls it above the first route, and it
+// returns the handler for the banner's form, POST /consent.
+func (a *application) cookieConsent() http.Handler {
+	secret := []byte(a.App.EncryptionKey)
+	if len(secret) == 0 {
+		// DEBUG=true without a KEY: an answer lasts until a restart.
+		secret = []byte(rand.Text())
+	}
+	consent, err := gdpr.NewCookieConsent(gdpr.CookieConfig{
+		Purposes: optionalCookies,
+		Version:  1,
+		Secret:   secret,
+		Insecure: !a.App.Config.Cookie.Secure, // COOKIE_SECURE, as the session's
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if a.App.HTTP.Render.RequestFuncs == nil {
+		a.App.HTTP.Render.RequestFuncs = map[string]func(*http.Request) any{}
+	}
+	maps.Copy(a.App.HTTP.Render.RequestFuncs, consent.RequestFuncs())
+	a.App.HTTP.Router.Use(consent.Middleware)
+	return consent.Handler()
+}

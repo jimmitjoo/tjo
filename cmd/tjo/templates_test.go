@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/core"
+	"github.com/jimmitjoo/tjo/gdpr"
 	"github.com/jimmitjoo/tjo/internal/csphtml"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/render"
@@ -580,9 +581,15 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	consentHTML, err := skeletonFS.ReadFile("skeleton/views/partials/consent.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	fsys := fstest.MapFS{
-		"layouts/base.html": {Data: baseHTML},
-		"home.html":         {Data: homeHTML},
+		"layouts/base.html":     {Data: baseHTML},
+		"home.html":             {Data: homeHTML},
+		"partials/consent.html": {Data: consentHTML},
 	}
 
 	addFromTemplates := func(src, dst string) {
@@ -612,7 +619,12 @@ func TestAllEmbeddedHTMLViewsRender(t *testing.T) {
 		addFromTemplates("templates/starters/shop/views/shop/"+name, "shop/"+name)
 	}
 
-	renderer := &render.Render{Views: fsys}
+	// The layout shows the cookie banner, as every starter mounts it.
+	consent, err := gdpr.NewCookieConsent(gdpr.CookieConfig{Purposes: []string{"analytics"}, Version: 1, Secret: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer := &render.Render{Views: fsys, RequestFuncs: consent.RequestFuncs()}
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	post := &samplePost{ID: 1, Title: "Hello", Slug: "hello", Content: "Body", CreatedAt: now}
 

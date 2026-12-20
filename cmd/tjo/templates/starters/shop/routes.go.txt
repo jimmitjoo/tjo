@@ -16,6 +16,9 @@ func (a *application) routes() *chi.Mux {
 	// Middleware goes here, above the first route: chi panics on a Use after
 	// one.
 
+	// The cookie banner (consent.go) adds a middleware, so it comes first.
+	consent := a.cookieConsent()
+
 	// The shop: catalogue, search, cart, product images and the admin panel
 	// at /admin. It needs a database; without one the skeleton's home page is
 	// served so the application still starts.
@@ -29,6 +32,9 @@ func (a *application) routes() *chi.Mux {
 		a.App.Logging.Logger.Warn("the shop is disabled: set DATABASE_TYPE in .env")
 		a.App.HTTP.Router.Get("/", a.Handlers.Home)
 	}
+
+	// The cookie banner's form
+	a.App.HTTP.Router.Post("/consent", consent.ServeHTTP)
 
 	// Static files
 	fileServer := http.FileServer(http.Dir("./public"))

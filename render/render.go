@@ -357,6 +357,13 @@ func (g *Render) parseView(views fs.FS, name string) (*cachedTemplate, error) {
 		"t":   func(key string, args ...any) string { return key },
 		"n":   func(key string, count int, args ...any) string { return key },
 		"can": func(ability string, subject ...any) bool { return false },
+
+		// The cookie banner's functions (gdpr.CookieConsent.RequestFuncs)
+		// default to no banner, so a layout that shows it renders where it
+		// is not mounted, such as in a handler's test.
+		"consentAsked":    func() bool { return true },
+		"consentPurposes": func() []string { return nil },
+		"consentReturnTo": func() string { return "/" },
 	}
 	for k, v := range g.Funcs {
 		funcs[k] = v

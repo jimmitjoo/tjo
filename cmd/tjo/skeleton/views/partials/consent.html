@@ -1,0 +1,29 @@
+{{/*
+The cookie banner (consent.go), shown until the visitor answers. It is a
+plain form, so it works without JavaScript and under the strict CSP.
+Rejecting is one click, as accepting is.
+*/}}
+{{define "consentBanner"}}{{if not consentAsked}}
+<section aria-label="Cookie consent" class="fixed inset-x-0 bottom-0 z-50 border-t border-gray-200 bg-white px-6 py-4 shadow-lg">
+    <form method="post" action="/consent" class="mx-auto flex max-w-4xl flex-col gap-4 sm:flex-row sm:items-center">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="return_to" value="{{consentReturnTo}}">
+        <div class="flex-1 text-sm text-gray-700">
+            <p>This site uses the cookies it needs to work. With your consent it also uses:</p>
+            <div class="mt-2 flex flex-wrap gap-4">
+                {{range consentPurposes}}
+                <label class="inline-flex items-center gap-2">
+                    <input type="checkbox" name="purpose" value="{{.}}" class="rounded border-gray-300">
+                    {{.}}
+                </label>
+                {{end}}
+            </div>
+        </div>
+        <div class="flex flex-wrap gap-2">
+            <button type="submit" name="choice" value="none" class="rounded-md bg-gray-900 px-3 py-2 text-sm font-semibold text-white">Reject all</button>
+            <button type="submit" name="choice" value="all" class="rounded-md bg-gray-900 px-3 py-2 text-sm font-semibold text-white">Accept all</button>
+            <button type="submit" name="choice" value="custom" class="rounded-md border border-gray-300 px-3 py-2 text-sm font-semibold text-gray-900">Save choices</button>
+        </div>
+    </form>
+</section>
+{{end}}{{end}}
