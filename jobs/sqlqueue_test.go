@@ -201,9 +201,16 @@ func TestConcurrentClaimsAreExclusive(t *testing.T) {
 
 // A worker that dies mid-job must not strand it. The lock timeout is what
 // bounds that, and it is why jobs have to be idempotent.
+//
+// On the queue's clock, not the wall clock: with a 50 ms lease and a sleep,
+// a slow runner spent the lease inside the first TryPop (the claim is
+// stamped when TryPop starts), and the second TryPop then rightly took the
+// job (#449).
 func TestStaleClaimsBecomeAvailableAgain(t *testing.T) {
 	q := sqliteQueue(t)
-	q.LockTimeout = 50 * time.Millisecond
+	clock := time.Now()
+	q.now = func() time.Time { return clock }
+	q.LockTimeout = 5 * time.Minute
 	ctx := context.Background()
 
 	if err := q.Push(NewJob("work", "default", nil)); err != nil {
@@ -215,13 +222,15 @@ func TestStaleClaimsBecomeAvailableAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Still claimed, so nobody else may take it.
+	// Still claimed until the lock timeout, so nobody else may take it.
+	clock = clock.Add(q.LockTimeout - time.Second)
 	if _, err := q.TryPop(ctx, "other"); !errors.Is(err, ErrNoJob) {
-		t.Fatalf("a claimed job was handed out again: %v", err)
+		t.Fatalf("a claimed job was handed out again before its lease ran out: %v", err)
 	}
 
-	time.Sleep(80 * time.Millisecond)
-
+	// Back in the queue within the lease and one sweep interval: the TryPop
+	// above swept, and the next sweep is due maxSweepEvery after it.
+	clock = clock.Add(maxSweepEvery + time.Second)
 	second, err := q.TryPop(ctx, "recovering-worker")
 	if err != nil {
 		t.Fatalf("a job whose worker died was not recovered: %v", err)
