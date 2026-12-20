@@ -46,8 +46,12 @@ appear in generated code because the training data predates them.
 ## Docs
 
 - [README](https://github.com/jimmitjoo/tjo/blob/main/readme.md): install, quick start, the whole feature list
+- [Getting started](https://github.com/jimmitjoo/tjo/blob/main/docs/getting-started.md): install CLI, create an app, routes, validation, queries and testing
+- [Upgrading](https://github.com/jimmitjoo/tjo/blob/main/docs/upgrading.md): version-by-version upgrade guide index
 - [AGENTS.md](https://github.com/jimmitjoo/tjo/blob/main/AGENTS.md): how to work in this repository, and the traps that have shipped defects
 - [Configuration](https://github.com/jimmitjoo/tjo/blob/main/docs/configuration.md): environment variables and the config struct
+- [Cache](https://github.com/jimmitjoo/tjo/blob/main/docs/cache.md): Redis, SQL and Badger caches, `cache.Remember` and `cache.Locker` distributed locks
+- [Jobs](https://github.com/jimmitjoo/tjo/blob/main/docs/jobs.md): database-backed job queue, `EnqueueTx`, unique jobs, batches and durable workflows
 - [Query builder](https://github.com/jimmitjoo/tjo/blob/main/docs/query-builder.md): the fluent API over database/sql, and the only way generated code queries
 - [Modules](https://github.com/jimmitjoo/tjo/blob/main/docs/modules.md): opt-in `email`, `llm`, `otel`, `sms` and `websocket` packages (part of the single module since v0.15.0)
 - [Activity log and redaction](https://github.com/jimmitjoo/tjo/blob/main/docs/activity.md): who changed what, in the change's transaction, and masking secrets and personal data in logs

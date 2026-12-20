@@ -56,6 +56,9 @@ changing the template, not the output.
   `scripts/browser-e2e/run.sh <template>` drives each starter plus `make auth`
   in headless Chromium with `DEBUG=false`, and the `starter` CI job fails on any
   CSP violation, console error, or 4xx/5xx page, asset or link (#246, #250).
+- Every `docs/*.md` guide with ` ```go ` code blocks must wire its blocks into
+  `docs/guides_examples_test.go` (or `docs/examples_test.go`) so CI compiles
+  them against the real framework packages (#180).
 
 ## Security-sensitive areas
 
