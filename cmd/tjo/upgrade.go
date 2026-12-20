@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"io/fs"
 	"os"
@@ -248,7 +251,7 @@ func doUpgrade(root string, args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Scan and plan Go source rewrites and project-specific manual warnings.
-	goChanges, warnings, jetStillUsed, err := processUpgradeSourceFiles(rootAbs, opts.dryRun)
+	goChanges, warnings, jetStillUsed, err := processUpgradeSourceFiles(rootAbs, modInfo, opts.dryRun)
 	if err != nil {
 		return err
 	}
@@ -288,10 +291,13 @@ func doUpgrade(root string, args []string, stdout, stderr io.Writer) error {
 	// Build go get / go install plan.
 	getArgs := buildGoGetArgs(targetVer.raw, modInfo.folded)
 	cliPkg := tjoModulePath + "/cmd/tjo@" + targetVer.raw
+	alreadyUpToDate := len(allChanges) == 0 && modInfo.tjoVersion == targetVer.raw && len(modInfo.folded) == 0
 
 	if !opts.noGet {
 		if modInfo.hasReplace {
 			fmt.Fprintln(stdout, "\nDependency update: skipped (go.mod has a local replace directive for github.com/jimmitjoo/tjo)")
+		} else if alreadyUpToDate {
+			fmt.Fprintf(stdout, "\nDependency update: skipped (already at %s)\n", targetVer.raw)
 		} else if opts.dryRun {
 			fmt.Fprintf(stdout, "\nCommands that would run:\n  go %s\n  go mod tidy\n", strings.Join(getArgs, " "))
 			if !opts.noCLI {
@@ -308,7 +314,7 @@ func doUpgrade(root string, args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	if !opts.noCLI && !opts.dryRun && !modInfo.hasReplace {
+	if !opts.noCLI && !opts.dryRun && !modInfo.hasReplace && !alreadyUpToDate {
 		if err := upgradeExec(rootAbs, "go", "install", cliPkg); err != nil {
 			return fmt.Errorf("upgrade: %w", err)
 		}
@@ -390,52 +396,123 @@ func buildGoGetArgs(target string, folded []string) []string {
 }
 
 type goModInfo struct {
-	tjoVersion string
-	hasReplace bool
-	folded     []string
-	hasJet     bool
-	goLine     string
+	tjoVersion    string
+	hasReplace    bool
+	replaceTarget string
+	folded        []string
+	hasJet        bool
+	goLine        string
 }
 
 var goDirectiveRe = regexp.MustCompile(`^go\s+(\d+)\.(\d+)(?:\.(\d+))?\s*$`)
 
 func parseGoModInfo(content string) (goModInfo, error) {
 	var info goModInfo
-	info.hasReplace = frameworkReplaced.MatchString(content)
-	if m := frameworkRequirement.FindStringSubmatch(content); m != nil {
-		info.tjoVersion = m[1]
+	foldedSet := make(map[string]bool)
+	section := ""
+	for _, line := range strings.Split(content, "\n") {
+		var kind, body string
+		section, kind, body = classifyGoModLine(line, section)
+		switch kind {
+		case "go":
+			info.goLine = body
+		case "replace":
+			if fields := strings.Fields(body); len(fields) >= 2 && fields[0] == tjoModulePath {
+				info.hasReplace = true
+				for i, f := range fields {
+					if f == "=>" && i+1 < len(fields) {
+						info.replaceTarget = strings.Trim(fields[i+1], `"`)
+						break
+					}
+				}
+			}
+		case "require":
+			fields := strings.Fields(body)
+			if len(fields) < 2 {
+				continue
+			}
+			modPath, modVer := fields[0], fields[1]
+			if modPath == tjoModulePath && info.tjoVersion == "" {
+				info.tjoVersion = modVer
+			}
+			for _, sub := range foldedSubmodules {
+				if modPath == sub && !foldedSet[sub] {
+					foldedSet[sub] = true
+					info.folded = append(info.folded, sub)
+				}
+			}
+			if modPath == jetImportPath {
+				info.hasJet = true
+			}
+		}
 	}
 	if info.tjoVersion == "" && !info.hasReplace {
 		return info, errors.New("upgrade: go.mod does not require github.com/jimmitjoo/tjo")
-	}
-
-	foldedSet := make(map[string]bool)
-	for _, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if goDirectiveRe.MatchString(trimmed) {
-			info.goLine = trimmed
-		}
-		for _, sub := range foldedSubmodules {
-			if isRequireLineFor(trimmed, sub) && !foldedSet[sub] {
-				foldedSet[sub] = true
-				info.folded = append(info.folded, sub)
-			}
-		}
-		if isRequireLineFor(trimmed, jetImportPath) {
-			info.hasJet = true
-		}
 	}
 	sort.Strings(info.folded)
 	return info, nil
 }
 
-func isRequireLineFor(trimmed, modPath string) bool {
-	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "replace ") {
+// stripGoModComment removes any trailing // comment outside double-quoted strings.
+func stripGoModComment(line string) string {
+	inQuote := false
+	for i := 0; i < len(line); i++ {
+		if line[i] == '"' && (i == 0 || line[i-1] != '\\') {
+			inQuote = !inQuote
+		}
+		if !inQuote && line[i] == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+// classifyGoModLine tracks multi-line block state (require, replace, exclude, retract,
+// tool, ignore) so lines inside replace/exclude blocks are never mistaken for requires.
+func classifyGoModLine(line, section string) (nextSection, kind, body string) {
+	trimmed := strings.TrimSpace(stripGoModComment(line))
+	if trimmed == "" {
+		return section, "", ""
+	}
+	if section != "" {
+		if trimmed == ")" {
+			return "", "", ""
+		}
+		return section, section, trimmed
+	}
+
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return "", "", ""
+	}
+	kw := fields[0]
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, kw))
+
+	switch kw {
+	case "require", "replace", "exclude", "retract", "tool", "ignore":
+		if strings.HasPrefix(rest, "(") {
+			if strings.HasSuffix(rest, ")") {
+				inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(rest, "("), ")"))
+				if inner == "" {
+					return "", "", ""
+				}
+				return "", kw, inner
+			}
+			return kw, "", ""
+		}
+		return "", kw, rest
+	case "go":
+		return "", "go", trimmed
+	default:
+		return "", "", ""
+	}
+}
+
+func isRequireMod(kind, body, modPath string) bool {
+	if kind != "require" {
 		return false
 	}
-	s := strings.TrimPrefix(trimmed, "require ")
-	s = strings.TrimSpace(s)
-	fields := strings.Fields(s)
+	fields := strings.Fields(body)
 	return len(fields) >= 2 && fields[0] == modPath
 }
 
@@ -443,67 +520,73 @@ func rewriteGoMod(content string, info goModInfo, target string, dropJet bool) (
 	lines := strings.Split(content, "\n")
 	out := make([]string, 0, len(lines))
 	var changes []upgradeChange
+	section := ""
 
 	for idx, line := range lines {
-		trimmed := strings.TrimSpace(line)
 		lineNo := idx + 1
+		var kind, body string
+		section, kind, body = classifyGoModLine(line, section)
 
 		// Bump go directive if older than the 1.26 floor.
-		if m := goDirectiveRe.FindStringSubmatch(trimmed); m != nil {
-			maj, _ := strconv.Atoi(m[1])
-			min, _ := strconv.Atoi(m[2])
-			if maj < minGoFloorMajor || (maj == minGoFloorMajor && min < minGoFloorMinor) {
-				out = append(out, "go "+minGoFloorStr)
+		if kind == "go" {
+			if m := goDirectiveRe.FindStringSubmatch(body); m != nil {
+				maj, _ := strconv.Atoi(m[1])
+				min, _ := strconv.Atoi(m[2])
+				if maj < minGoFloorMajor || (maj == minGoFloorMajor && min < minGoFloorMinor) {
+					out = append(out, "go "+minGoFloorStr)
+					changes = append(changes, upgradeChange{
+						File:    "go.mod",
+						Line:    lineNo,
+						Rule:    "go-floor",
+						Summary: fmt.Sprintf("bump %s -> go %s", body, minGoFloorStr),
+					})
+					continue
+				}
+			}
+		}
+
+		if kind == "require" {
+			// Drop folded v0.15.0 submodules.
+			dropped := false
+			for _, sub := range foldedSubmodules {
+				if isRequireMod(kind, body, sub) {
+					changes = append(changes, upgradeChange{
+						File:    "go.mod",
+						Line:    lineNo,
+						Rule:    "one-module",
+						Summary: fmt.Sprintf("remove folded submodule require %s", sub),
+					})
+					dropped = true
+					break
+				}
+			}
+			if dropped {
+				continue
+			}
+
+			// Drop legacy Jet module when no source file imports it.
+			if dropJet && isRequireMod(kind, body, jetImportPath) {
 				changes = append(changes, upgradeChange{
 					File:    "go.mod",
 					Line:    lineNo,
-					Rule:    "go-floor",
-					Summary: fmt.Sprintf("bump %s -> go %s", trimmed, minGoFloorStr),
+					Rule:    "drop-jet",
+					Summary: fmt.Sprintf("remove unused require %s", jetImportPath),
 				})
 				continue
 			}
-		}
 
-		// Drop folded v0.15.0 submodules.
-		dropped := false
-		for _, sub := range foldedSubmodules {
-			if isRequireLineFor(trimmed, sub) {
+			// Bump github.com/jimmitjoo/tjo version when different.
+			if isRequireMod(kind, body, tjoModulePath) && info.tjoVersion != "" && info.tjoVersion != target {
+				updated := strings.Replace(line, info.tjoVersion, target, 1)
+				out = append(out, updated)
 				changes = append(changes, upgradeChange{
 					File:    "go.mod",
 					Line:    lineNo,
-					Rule:    "one-module",
-					Summary: fmt.Sprintf("remove folded submodule require %s", sub),
+					Rule:    "bump-tjo",
+					Summary: fmt.Sprintf("bump %s %s -> %s", tjoModulePath, info.tjoVersion, target),
 				})
-				dropped = true
-				break
+				continue
 			}
-		}
-		if dropped {
-			continue
-		}
-
-		// Drop legacy Jet module when no source file imports it.
-		if dropJet && isRequireLineFor(trimmed, jetImportPath) {
-			changes = append(changes, upgradeChange{
-				File:    "go.mod",
-				Line:    lineNo,
-				Rule:    "drop-jet",
-				Summary: fmt.Sprintf("remove unused require %s", jetImportPath),
-			})
-			continue
-		}
-
-		// Bump github.com/jimmitjoo/tjo version when different.
-		if isRequireLineFor(trimmed, tjoModulePath) && info.tjoVersion != "" && info.tjoVersion != target {
-			updated := strings.Replace(line, info.tjoVersion, target, 1)
-			out = append(out, updated)
-			changes = append(changes, upgradeChange{
-				File:    "go.mod",
-				Line:    lineNo,
-				Rule:    "bump-tjo",
-				Summary: fmt.Sprintf("bump %s %s -> %s", tjoModulePath, info.tjoVersion, target),
-			})
-			continue
 		}
 
 		out = append(out, line)
@@ -526,12 +609,199 @@ func notesBetween(from, to semver) []releaseUpgradeNotes {
 	return out
 }
 
-func processUpgradeSourceFiles(rootAbs string, dryRun bool) ([]upgradeChange, []upgradeWarning, bool, error) {
+type parsedUpgradeFile struct {
+	absPath string
+	relPath string
+	dir     string
+	pkgName string
+	file    *ast.File
+}
+
+type goListPkg struct {
+	ImportPath string
+	Export     string
+	Dir        string
+}
+
+type upgradeImporter struct {
+	rootAbs    string
+	fset       *token.FileSet
+	exports    map[string]string
+	dirs       map[string]string
+	gcImp      types.Importer
+	stdImp     types.Importer
+	cache      map[string]*types.Package
+	inProgress map[string]bool
+}
+
+func newUpgradeImporter(rootAbs string, modInfo goModInfo, fset *token.FileSet, tjoImports []string) *upgradeImporter {
+	exports, dirs := loadGoListExports(rootAbs, modInfo, tjoImports)
+	imp := &upgradeImporter{
+		rootAbs:    rootAbs,
+		fset:       fset,
+		exports:    exports,
+		dirs:       dirs,
+		stdImp:     importer.Default(),
+		cache:      make(map[string]*types.Package),
+		inProgress: make(map[string]bool),
+	}
+	imp.gcImp = importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		expPath, ok := imp.exports[path]
+		if !ok || expPath == "" {
+			return nil, fmt.Errorf("no export data for %s", path)
+		}
+		return os.Open(expPath)
+	})
+	return imp
+}
+
+func (u *upgradeImporter) Import(path string) (*types.Package, error) {
+	if pkg, ok := u.cache[path]; ok {
+		return pkg, nil
+	}
+	if expPath, ok := u.exports[path]; ok && expPath != "" {
+		pkg, err := u.gcImp.Import(path)
+		if err == nil {
+			u.cache[path] = pkg
+			return pkg, nil
+		}
+	}
+	if dir, ok := u.dirs[path]; ok && isPathWithin(u.rootAbs, dir) && !u.inProgress[path] {
+		u.inProgress[path] = true
+		pkg, err := u.checkDirFromSource(path, dir)
+		delete(u.inProgress, path)
+		if err == nil && pkg != nil {
+			u.cache[path] = pkg
+			return pkg, nil
+		}
+	}
+	pkg, err := u.stdImp.Import(path)
+	if err == nil {
+		u.cache[path] = pkg
+	}
+	return pkg, err
+}
+
+func (u *upgradeImporter) checkDirFromSource(pkgPath, dir string) (*types.Package, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []*ast.File
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, parseErr := parser.ParseFile(u.fset, filepath.Join(dir, e.Name()), nil, 0)
+		if parseErr != nil {
+			continue
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no go files in %s", dir)
+	}
+	conf := types.Config{
+		Importer: u,
+		Error:    func(error) {},
+	}
+	pkg, _ := conf.Check(pkgPath, u.fset, files, nil)
+	return pkg, nil
+}
+
+func isPathWithin(rootAbs, target string) bool {
+	rel, err := filepath.Rel(rootAbs, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// loadGoListExports asks `go list` (strictly offline and read-only) for compiled
+// export paths so go/types can verify receiver types against the module's actual
+// dependencies without modifying go.mod or hitting the network.
+func loadGoListExports(rootAbs string, modInfo goModInfo, tjoImports []string) (map[string]string, map[string]string) {
+	exports := make(map[string]string)
+	dirs := make(map[string]string)
+
+	runList := func(dir string, extraEnv []string, patterns ...string) {
+		args := append([]string{"list", "-mod=readonly", "-export", "-e", "-deps", "-json"}, patterns...)
+		cmd := exec.Command("go", args...)
+		cmd.Dir = dir
+		cmd.Env = append(append(os.Environ(), "GOPROXY=off"), extraEnv...)
+		out, _ := cmd.Output()
+		if len(out) == 0 {
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(out))
+		for dec.More() {
+			var pkg goListPkg
+			if err := dec.Decode(&pkg); err != nil {
+				break
+			}
+			if pkg.ImportPath == "" {
+				continue
+			}
+			if pkg.Export != "" {
+				exports[pkg.ImportPath] = pkg.Export
+			}
+			if pkg.Dir != "" {
+				dirs[pkg.ImportPath] = pkg.Dir
+			}
+		}
+	}
+
+	missingTjo := func() []string {
+		var missing []string
+		for _, imp := range tjoImports {
+			if exports[imp] == "" {
+				missing = append(missing, imp)
+			}
+		}
+		return missing
+	}
+
+	runList(rootAbs, nil, "./...")
+
+	if missing := missingTjo(); len(missing) > 0 {
+		runList(rootAbs, nil, missing...)
+	}
+
+	// If the project's go.mod has an older Go floor or missing go.sum entries
+	// (e.g. a legacy Jet require), fall back to listing the replaced local tjo
+	// tree or the cached module version read-only so receiver types still resolve.
+	if missing := missingTjo(); len(missing) > 0 && modInfo.replaceTarget != "" {
+		repDir := modInfo.replaceTarget
+		if !filepath.IsAbs(repDir) {
+			repDir = filepath.Join(rootAbs, repDir)
+		}
+		if st, err := os.Stat(filepath.Join(repDir, "go.mod")); err == nil && !st.IsDir() {
+			runList(repDir, []string{"GOWORK=off"}, missing...)
+		}
+	}
+
+	if missing := missingTjo(); len(missing) > 0 && modInfo.tjoVersion != "" {
+		if out, err := exec.Command("go", "env", "GOMODCACHE").Output(); err == nil {
+			cacheDir := filepath.Join(strings.TrimSpace(string(out)), "github.com", "jimmitjoo", "tjo@"+modInfo.tjoVersion)
+			if st, err := os.Stat(filepath.Join(cacheDir, "go.mod")); err == nil && !st.IsDir() {
+				runList(cacheDir, []string{"GOWORK=off"}, missing...)
+			}
+		}
+	}
+
+	return exports, dirs
+}
+
+func processUpgradeSourceFiles(rootAbs string, modInfo goModInfo, dryRun bool) ([]upgradeChange, []upgradeWarning, bool, error) {
 	var (
 		changes      []upgradeChange
 		warnings     []upgradeWarning
 		jetStillUsed bool
 	)
+
+	fset := token.NewFileSet()
+	var parsedFiles []parsedUpgradeFile
+	tjoImportSet := make(map[string]bool)
 
 	err := filepath.WalkDir(rootAbs, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -570,25 +840,99 @@ func processUpgradeSourceFiles(rootAbs string, dryRun bool) ([]upgradeChange, []
 			return nil
 		}
 
-		fileChanges, fileWarnings, updatedSrc, usesJet, rewriteErr := rewriteGoFile(p, rel)
-		if rewriteErr != nil {
-			return rewriteErr
+		file, parseErr := parser.ParseFile(fset, p, nil, parser.ParseComments)
+		if parseErr != nil {
+			return fmt.Errorf("upgrade: parse %s: %w", rel, parseErr)
 		}
-		if usesJet {
-			jetStillUsed = true
-		}
-		changes = append(changes, fileChanges...)
-		warnings = append(warnings, fileWarnings...)
-
-		if len(fileChanges) > 0 && !dryRun {
-			if err := os.WriteFile(p, updatedSrc, 0o644); err != nil {
-				return fmt.Errorf("upgrade: write %s: %w", rel, err)
+		for _, imp := range file.Imports {
+			if impPath, uErr := strconv.Unquote(imp.Path.Value); uErr == nil {
+				if impPath == tjoModulePath || strings.HasPrefix(impPath, tjoModulePath+"/") {
+					tjoImportSet[impPath] = true
+				}
 			}
 		}
+		parsedFiles = append(parsedFiles, parsedUpgradeFile{
+			absPath: p,
+			relPath: rel,
+			dir:     filepath.Dir(p),
+			pkgName: file.Name.Name,
+			file:    file,
+		})
 		return nil
 	})
 	if err != nil {
 		return nil, nil, false, err
+	}
+
+	if len(parsedFiles) > 0 {
+		tjoImports := make([]string, 0, len(tjoImportSet))
+		for imp := range tjoImportSet {
+			tjoImports = append(tjoImports, imp)
+		}
+		sort.Strings(tjoImports)
+
+		imp := newUpgradeImporter(rootAbs, modInfo, fset, tjoImports)
+
+		// Group files by (dir, pkgName) and type-check each package before rewriting
+		// so every rewrite rule can verify the receiver's actual type.
+		type pkgKey struct {
+			dir     string
+			pkgName string
+		}
+		groups := make(map[pkgKey][]parsedUpgradeFile)
+		var keys []pkgKey
+		for _, pf := range parsedFiles {
+			k := pkgKey{dir: pf.dir, pkgName: pf.pkgName}
+			if _, exists := groups[k]; !exists {
+				keys = append(keys, k)
+			}
+			groups[k] = append(groups[k], pf)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].dir != keys[j].dir {
+				return keys[i].dir < keys[j].dir
+			}
+			return keys[i].pkgName < keys[j].pkgName
+		})
+
+		for _, k := range keys {
+			group := groups[k]
+			sort.Slice(group, func(i, j int) bool {
+				return group[i].relPath < group[j].relPath
+			})
+			astFiles := make([]*ast.File, len(group))
+			for i, pf := range group {
+				astFiles[i] = pf.file
+			}
+			info := &types.Info{
+				Types: make(map[ast.Expr]types.TypeAndValue),
+				Uses:  make(map[*ast.Ident]types.Object),
+				Defs:  make(map[*ast.Ident]types.Object),
+			}
+			conf := types.Config{
+				Importer: imp,
+				Error:    func(error) {},
+			}
+			_, _ = conf.Check(k.pkgName, fset, astFiles, info)
+
+			for _, pf := range group {
+				fileChanges, fileWarnings, updatedSrc, usesJet, rewriteErr := rewriteGoFile(fset, pf.file, pf.relPath, info)
+				if rewriteErr != nil {
+					return nil, nil, false, rewriteErr
+				}
+				if usesJet {
+					jetStillUsed = true
+				}
+				changes = append(changes, fileChanges...)
+				warnings = append(warnings, fileWarnings...)
+
+				if len(fileChanges) > 0 && !dryRun {
+					if err := os.WriteFile(pf.absPath, updatedSrc, 0o644); err != nil {
+						return nil, nil, false, fmt.Errorf("upgrade: write %s: %w", pf.relPath, err)
+					}
+				}
+			}
+		}
 	}
 
 	sort.Slice(warnings, func(i, j int) bool {
@@ -603,6 +947,95 @@ func processUpgradeSourceFiles(rootAbs string, dryRun bool) ([]upgradeChange, []
 	return changes, warnings, jetStillUsed, nil
 }
 
+func isNamedOrEmbeddedType(t types.Type, matchPkg func(string) bool, wantName string, visited map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	if basic, ok := t.(*types.Basic); ok && basic.Kind() == types.Invalid {
+		return false
+	}
+	if visited == nil {
+		visited = make(map[types.Type]bool)
+	}
+	if visited[t] {
+		return false
+	}
+	visited[t] = true
+
+	if named, ok := t.(*types.Named); ok {
+		if obj := named.Obj(); obj != nil && obj.Pkg() != nil {
+			if matchPkg(obj.Pkg().Path()) && (wantName == "" || obj.Name() == wantName) {
+				return true
+			}
+		}
+		t = named.Underlying()
+	}
+
+	switch u := t.(type) {
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			f := u.Field(i)
+			if f.Embedded() && isNamedOrEmbeddedType(f.Type(), matchPkg, wantName, visited) {
+				return true
+			}
+		}
+	case *types.Interface:
+		for i := 0; i < u.NumEmbeddeds(); i++ {
+			if isNamedOrEmbeddedType(u.EmbeddedType(i), matchPkg, wantName, visited) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTjoAppType(t types.Type) bool {
+	return isNamedOrEmbeddedType(t, func(p string) bool { return p == tjoModulePath }, "Tjo", nil)
+}
+
+func isTjoRenderType(t types.Type) bool {
+	return isNamedOrEmbeddedType(t, func(p string) bool { return p == tjoModulePath+"/render" }, "Render", nil)
+}
+
+func isTjoFSType(t types.Type) bool {
+	return isNamedOrEmbeddedType(t, func(p string) bool {
+		return p == tjoModulePath+"/filesystems" || strings.HasPrefix(p, tjoModulePath+"/filesystems/")
+	}, "", nil)
+}
+
+func isUnresolvedType(t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		return isUnresolvedType(ptr.Elem())
+	}
+	basic, ok := t.(*types.Basic)
+	return ok && basic.Kind() == types.Invalid
+}
+
+func isPkgSelector(info *types.Info, importIdentByPath map[string]string, expr ast.Expr, wantPkgPath string) bool {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if info != nil {
+		if obj, exists := info.Uses[id]; exists {
+			if pkgName, ok := obj.(*types.PkgName); ok {
+				return pkgName.Imported().Path() == wantPkgPath
+			}
+			return false
+		}
+	}
+	alias, imported := importIdentByPath[wantPkgPath]
+	return imported && alias == id.Name
+}
+
 var majorVersionSegmentRe = regexp.MustCompile(`^v[2-9]\d*$`)
 
 func defaultImportName(impPath string) string {
@@ -615,13 +1048,8 @@ func defaultImportName(impPath string) string {
 	}
 	return base
 }
-func rewriteGoFile(path, rel string) ([]upgradeChange, []upgradeWarning, []byte, bool, error) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
-	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("upgrade: parse %s: %w", rel, err)
-	}
 
+func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.Info) ([]upgradeChange, []upgradeWarning, []byte, bool, error) {
 	// Track existing import aliases by import path.
 	importIdentByPath := make(map[string]string)
 	for _, imp := range file.Imports {
@@ -643,6 +1071,23 @@ func rewriteGoFile(path, rel string) ([]upgradeChange, []upgradeWarning, []byte,
 		return defaultName
 	}
 
+	recvTypeOf := func(expr ast.Expr) types.Type {
+		if info == nil {
+			return nil
+		}
+		return info.TypeOf(expr)
+	}
+
+	_, importsTjo := importIdentByPath[tjoModulePath]
+	_, importsRender := importIdentByPath[tjoModulePath+"/render"]
+	importsFS := false
+	for impPath := range importIdentByPath {
+		if impPath == tjoModulePath+"/filesystems" || strings.HasPrefix(impPath, tjoModulePath+"/filesystems/") {
+			importsFS = true
+			break
+		}
+	}
+
 	neededImports := make(map[string]bool)
 	var changes []upgradeChange
 	var warnings []upgradeWarning
@@ -662,8 +1107,12 @@ func rewriteGoFile(path, rel string) ([]upgradeChange, []upgradeWarning, []byte,
 			Message: msg,
 		})
 	}
+	warnUnresolved := func(pos token.Pos, symbol string) {
+		warn(pos, fmt.Sprintf("could not verify receiver type for %s; run `go mod download` first or inspect manually", symbol))
+	}
 
-	// Walk the AST and apply safe mechanical rewrites in place.
+	// Walk the AST and apply mechanical rewrites only when the receiver's type is
+	// positively verified to belong to github.com/jimmitjoo/tjo.
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CallExpr:
@@ -671,106 +1120,144 @@ func rewriteGoFile(path, rel string) ([]upgradeChange, []upgradeWarning, []byte,
 			if !ok {
 				return true
 			}
-			recvIdent, recvIsIdent := sel.X.(*ast.Ident)
+			callPos := node.Pos()
+			recvType := recvTypeOf(sel.X)
 			method := sel.Sel.Name
 
 			switch method {
 			case "BuildDSN":
 				if len(node.Args) == 0 && isPureSelectorChain(sel.X) {
-					// recv.BuildDSN() -> recv.Config.Database.DSN(recv.RootPath)
-					base := cloneSelectorChain(sel.X)
-					rootArg := &ast.SelectorExpr{X: cloneSelectorChain(sel.X), Sel: ast.NewIdent("RootPath")}
-					sel.X = &ast.SelectorExpr{
-						X:   &ast.SelectorExpr{X: base, Sel: ast.NewIdent("Config")},
-						Sel: ast.NewIdent("Database"),
+					if isTjoAppType(recvType) {
+						// recv.BuildDSN() -> recv.Config.Database.DSN(recv.RootPath)
+						base := cloneSelectorChain(sel.X)
+						rootArg := &ast.SelectorExpr{X: cloneSelectorChain(sel.X), Sel: ast.NewIdent("RootPath")}
+						sel.X = &ast.SelectorExpr{
+							X:   &ast.SelectorExpr{X: base, Sel: ast.NewIdent("Config")},
+							Sel: ast.NewIdent("Database"),
+						}
+						sel.Sel = ast.NewIdent("DSN")
+						node.Args = []ast.Expr{rootArg}
+						record(callPos, "shim-dsn", "rewrite BuildDSN() -> Config.Database.DSN(RootPath)")
+					} else if importsTjo && isUnresolvedType(recvType) {
+						warnUnresolved(callPos, method)
 					}
-					sel.Sel = ast.NewIdent("DSN")
-					node.Args = []ast.Expr{rootArg}
-					record(sel.Pos(), "shim-dsn", "rewrite BuildDSN() -> Config.Database.DSN(RootPath)")
 				}
 
 			case "RandomString", "CreateDirIfNotExists", "CreateFileIfNotExists":
-				coreName := pkgAlias(tjoModulePath+"/core", "core")
-				if recvIsIdent && recvIdent.Name == coreName {
-					return true
-				}
 				if len(node.Args) == 1 {
-					sel.X = ast.NewIdent(coreName)
-					neededImports[tjoModulePath+"/core"] = true
-					record(sel.Pos(), "shim-core", fmt.Sprintf("rewrite %s(...) -> %s.%s(...)", method, coreName, method))
+					if isTjoAppType(recvType) {
+						coreName := pkgAlias(tjoModulePath+"/core", "core")
+						sel.X = ast.NewIdent(coreName)
+						neededImports[tjoModulePath+"/core"] = true
+						record(callPos, "shim-core", fmt.Sprintf("rewrite %s(...) -> %s.%s(...)", method, coreName, method))
+					} else if importsTjo && isUnresolvedType(recvType) {
+						warnUnresolved(callPos, method)
+					}
 				}
 
 			case "ReadJson":
-				apiName := pkgAlias(tjoModulePath+"/api", "api")
-				if !(recvIsIdent && recvIdent.Name == apiName) {
+				if isTjoAppType(recvType) {
+					apiName := pkgAlias(tjoModulePath+"/api", "api")
 					sel.X = ast.NewIdent(apiName)
 					sel.Sel = ast.NewIdent("ReadJSON")
 					neededImports[tjoModulePath+"/api"] = true
-					record(sel.Pos(), "helper-api", fmt.Sprintf("rewrite ReadJson(...) -> %s.ReadJSON(...)", apiName))
+					record(callPos, "helper-api", fmt.Sprintf("rewrite ReadJson(...) -> %s.ReadJSON(...)", apiName))
+				} else if importsTjo && isUnresolvedType(recvType) {
+					warnUnresolved(callPos, method)
 				}
 
 			case "WriteJson":
-				apiName := pkgAlias(tjoModulePath+"/api", "api")
-				if !(recvIsIdent && recvIdent.Name == apiName) {
+				if isTjoAppType(recvType) {
+					apiName := pkgAlias(tjoModulePath+"/api", "api")
 					sel.X = ast.NewIdent(apiName)
 					sel.Sel = ast.NewIdent("JSON")
 					neededImports[tjoModulePath+"/api"] = true
-					record(sel.Pos(), "helper-api", fmt.Sprintf("rewrite WriteJson(...) -> %s.JSON(...)", apiName))
+					record(callPos, "helper-api", fmt.Sprintf("rewrite WriteJson(...) -> %s.JSON(...)", apiName))
+				} else if importsTjo && isUnresolvedType(recvType) {
+					warnUnresolved(callPos, method)
 				}
 
 			case "WriteXML":
-				apiName := pkgAlias(tjoModulePath+"/api", "api")
-				if !(recvIsIdent && recvIdent.Name == apiName) {
+				if isTjoAppType(recvType) {
+					apiName := pkgAlias(tjoModulePath+"/api", "api")
 					sel.X = ast.NewIdent(apiName)
 					sel.Sel = ast.NewIdent("XML")
 					neededImports[tjoModulePath+"/api"] = true
-					record(sel.Pos(), "helper-api", fmt.Sprintf("rewrite WriteXML(...) -> %s.XML(...)", apiName))
+					record(callPos, "helper-api", fmt.Sprintf("rewrite WriteXML(...) -> %s.XML(...)", apiName))
+				} else if importsTjo && isUnresolvedType(recvType) {
+					warnUnresolved(callPos, method)
 				}
 
 			case "SanitizeHTML", "SanitizeRichText":
-				sanName := pkgAlias(tjoModulePath+"/sanitize", "sanitize")
-				targetMethod := strings.TrimPrefix(method, "Sanitize")
-				if !(recvIsIdent && recvIdent.Name == sanName) && len(node.Args) == 1 {
-					sel.X = ast.NewIdent(sanName)
-					sel.Sel = ast.NewIdent(targetMethod)
-					neededImports[tjoModulePath+"/sanitize"] = true
-					record(sel.Pos(), "helper-sanitize", fmt.Sprintf("rewrite %s(...) -> %s.%s(...)", method, sanName, targetMethod))
+				if len(node.Args) == 1 {
+					if isTjoAppType(recvType) {
+						sanName := pkgAlias(tjoModulePath+"/sanitize", "sanitize")
+						targetMethod := strings.TrimPrefix(method, "Sanitize")
+						sel.X = ast.NewIdent(sanName)
+						sel.Sel = ast.NewIdent(targetMethod)
+						neededImports[tjoModulePath+"/sanitize"] = true
+						record(callPos, "helper-sanitize", fmt.Sprintf("rewrite %s(...) -> %s.%s(...)", method, sanName, targetMethod))
+					} else if importsTjo && isUnresolvedType(recvType) {
+						warnUnresolved(callPos, method)
+					}
 				}
 
 			case "PutContext", "GetContext", "ListContext", "DeleteContext":
 				if len(node.Args) >= 1 {
-					newName := strings.TrimSuffix(method, "Context")
-					sel.Sel = ast.NewIdent(newName)
-					record(sel.Pos(), "fs-context", fmt.Sprintf("rewrite %s(...) -> %s(...)", method, newName))
+					if isTjoFSType(recvType) {
+						newName := strings.TrimSuffix(method, "Context")
+						sel.Sel = ast.NewIdent(newName)
+						record(callPos, "fs-context", fmt.Sprintf("rewrite %s(...) -> %s(...)", method, newName))
+					} else if importsFS && isUnresolvedType(recvType) {
+						warnUnresolved(callPos, method)
+					}
 				}
 
 			case "GoPage":
-				if len(node.Args) == 4 && isRenderReceiver(sel.X) {
-					sel.Sel = ast.NewIdent("Page")
-					record(sel.Pos(), "render-page", "rewrite Render.GoPage(...) -> Render.Page(...)")
+				if len(node.Args) == 4 {
+					if isTjoRenderType(recvType) {
+						sel.Sel = ast.NewIdent("Page")
+						record(callPos, "render-page", "rewrite Render.GoPage(...) -> Render.Page(...)")
+					} else if (importsTjo || importsRender) && isUnresolvedType(recvType) && isRenderReceiver(sel.X) {
+						warnUnresolved(callPos, method)
+					}
 				}
 
 			case "Page", "JetPage":
-				if len(node.Args) == 5 && isRenderReceiver(sel.X) {
+				if len(node.Args) == 5 {
 					if ident, ok := node.Args[3].(*ast.Ident); ok && ident.Name == "nil" {
-						sel.Sel = ast.NewIdent("Page")
-						node.Args = []ast.Expr{node.Args[0], node.Args[1], node.Args[2], node.Args[4]}
-						record(sel.Pos(), "render-page", fmt.Sprintf("rewrite 5-arg Render.%s(..., nil, data) -> Render.Page(..., data)", method))
-					} else {
-						warn(sel.Pos(), fmt.Sprintf("5-argument Render.%s has non-nil Jet vars; convert to typed struct data (see docs/migrating-from-jet.md)", method))
+						if isTjoRenderType(recvType) {
+							sel.Sel = ast.NewIdent("Page")
+							node.Args = []ast.Expr{node.Args[0], node.Args[1], node.Args[2], node.Args[4]}
+							record(callPos, "render-page", fmt.Sprintf("rewrite 5-arg Render.%s(..., nil, data) -> Render.Page(..., data)", method))
+						} else if (importsTjo || importsRender) && isUnresolvedType(recvType) && isRenderReceiver(sel.X) {
+							warnUnresolved(callPos, method)
+						}
+					} else if isTjoRenderType(recvType) || (isUnresolvedType(recvType) && (importsTjo || importsRender) && isRenderReceiver(sel.X)) {
+						warn(callPos, fmt.Sprintf("5-argument Render.%s has non-nil Jet vars; convert to typed struct data (see docs/migrating-from-jet.md)", method))
 					}
 				}
 			}
 
 		case *ast.SelectorExpr:
+			selPos := node.Pos()
 			switch node.Sel.Name {
 			case "NoSurf":
-				node.Sel = ast.NewIdent("CSRF")
-				record(node.Pos(), "shim-csrf", "rewrite NoSurf -> CSRF")
+				recvType := recvTypeOf(node.X)
+				if isTjoAppType(recvType) {
+					node.Sel = ast.NewIdent("CSRF")
+					record(selPos, "shim-csrf", "rewrite NoSurf -> CSRF")
+				} else if importsTjo && isUnresolvedType(recvType) {
+					warnUnresolved(selPos, "NoSurf")
+				}
 			case "SecureMiddleware":
-				warn(node.Pos(), "security.SecureMiddleware is mounted automatically by the framework since v0.15.0; remove manual mounting from routes.go")
+				if isPkgSelector(info, importIdentByPath, node.X, tjoModulePath+"/security") {
+					warn(selPos, "security.SecureMiddleware is mounted automatically by the framework since v0.15.0; remove manual mounting from routes.go")
+				}
 			case "ExporterZipkin", "WithZipkinExporter":
-				warn(node.Pos(), "otel Zipkin exporter was removed in v0.24.0 (#475); migrate to OTLP")
+				if isPkgSelector(info, importIdentByPath, node.X, tjoModulePath+"/otel") {
+					warn(selPos, "otel Zipkin exporter was removed in v0.24.0 (#475); migrate to OTLP")
+				}
 			}
 		}
 		return true
@@ -794,8 +1281,8 @@ func rewriteGoFile(path, rel string) ([]upgradeChange, []upgradeWarning, []byte,
 		if jetIdent == "_" || jetIdent == "." || identUsedAsSelector(file, jetIdent) {
 			jetUsed = true
 		} else {
-			if removeImport(file, jetImportPath) {
-				record(file.Package, "drop-jet", "remove unused import "+jetImportPath)
+			if removedPos, ok := removeImport(file, jetImportPath); ok {
+				record(removedPos, "drop-jet", "remove unused import "+jetImportPath)
 			}
 		}
 	}
@@ -883,8 +1370,9 @@ func addImport(file *ast.File, impPath string) {
 	file.Decls = append([]ast.Decl{newDecl}, file.Decls...)
 }
 
-func removeImport(file *ast.File, impPath string) bool {
+func removeImport(file *ast.File, impPath string) (token.Pos, bool) {
 	quoted := strconv.Quote(impPath)
+	var removedPos token.Pos
 	removed := false
 	var keptDecls []ast.Decl
 	for _, decl := range file.Decls {
@@ -897,6 +1385,9 @@ func removeImport(file *ast.File, impPath string) bool {
 		for _, spec := range gd.Specs {
 			is, ok := spec.(*ast.ImportSpec)
 			if ok && is.Path.Value == quoted {
+				if !removed {
+					removedPos = is.Pos()
+				}
 				removed = true
 				continue
 			}
@@ -908,5 +1399,5 @@ func removeImport(file *ast.File, impPath string) bool {
 		}
 	}
 	file.Decls = keptDecls
-	return removed
+	return removedPos, removed
 }

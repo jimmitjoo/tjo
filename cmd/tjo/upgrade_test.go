@@ -328,6 +328,16 @@ require (
 		}
 	}
 
+	// Second run on an already-upgraded module must be a no-op with 0 go commands.
+	calls = nil
+	stdout.Reset()
+	if err := doUpgrade(dir, []string{"--to", "v0.24.0"}, &stdout, &stderr); err != nil {
+		t.Fatalf("second doUpgrade: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 exec calls on already-upgraded module, got %q", calls)
+	}
+
 	calls = nil
 	if err := doUpgrade(dir, []string{"--to", "v0.24.0", "--no-get", "--no-cli"}, &stdout, &stderr); err != nil {
 		t.Fatalf("doUpgrade --no-get --no-cli: %v", err)
@@ -440,5 +450,253 @@ func TestUpgradeNotesCoverEveryChangelogUpgradingSection(t *testing.T) {
 				t.Errorf("CHANGELOG.md has an Upgrading section for %s, but upgradeReleaseNotes does not include it", current)
 			}
 		}
+	}
+}
+
+func TestUpgradeSkipsNonTjoReceiversAndPreservesLineNumbers(t *testing.T) {
+	dir := t.TempDir()
+	framework, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := os.ReadFile(filepath.Join(framework, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(rel, content string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("go.mod", "module usertypes\n\ngo 1.26.0\n\nrequire github.com/jimmitjoo/tjo v0.16.0\n\nreplace github.com/jimmitjoo/tjo => "+framework+"\n")
+	write("go.sum", string(sum))
+
+	// User-owned types whose method names intentionally collide with tjo legacy names
+	// (including an sqlx-shaped GetContext) alongside real tjo receivers in the same package.
+	userOnlyGo := `package main
+
+import (
+	"context"
+	"net/http"
+)
+
+type store struct{}
+
+func (store) GetContext(ctx context.Context, key string) string          { return key }
+func (store) PutContext(ctx context.Context, key, val string) error      { return nil }
+func (store) ListContext(ctx context.Context, prefix string) []string    { return nil }
+func (store) DeleteContext(ctx context.Context, key string) error        { return nil }
+
+type sqlxDB struct{}
+
+func (*sqlxDB) GetContext(ctx context.Context, dest any, q string, args ...any) error { return nil }
+
+type enc struct{}
+
+func (enc) ReadJson(v any) error  { return nil }
+func (enc) WriteJson(v any) error { return nil }
+func (enc) WriteXML(v any) error  { return nil }
+
+type myApp struct{}
+
+func (myApp) NoSurf(next http.Handler) http.Handler         { return next }
+func (myApp) BuildDSN() string                              { return "dsn" }
+func (myApp) RandomString(n int) string                     { return "abc" }
+func (myApp) CreateDirIfNotExists(p string) error           { return nil }
+func (myApp) CreateFileIfNotExists(p string) error          { return nil }
+func (myApp) SanitizeHTML(s string) string                  { return s }
+func (myApp) SanitizeRichText(s string) string              { return s }
+
+type myRender struct{}
+
+func (myRender) GoPage(w http.ResponseWriter, r *http.Request, v string, d any) error { return nil }
+func (myRender) Page(w http.ResponseWriter, r *http.Request, v string, vars, d any) error {
+	return nil
+}
+
+func useOwnTypes(w http.ResponseWriter, r *http.Request) {
+	ctx := context.Background()
+	var s store
+	_ = s.GetContext(ctx, "k")
+	_ = s.PutContext(ctx, "k", "v")
+	_ = s.ListContext(ctx, "p")
+	_ = s.DeleteContext(ctx, "k")
+
+	var db sqlxDB
+	var out string
+	_ = db.GetContext(ctx, &out, "SELECT 1", 42)
+
+	var e enc
+	_ = e.ReadJson(&out)
+	_ = e.WriteJson(1)
+	_ = e.WriteXML(1)
+
+	var a myApp
+	_ = a.NoSurf(http.NotFoundHandler())
+	_ = a.BuildDSN()
+	_ = a.RandomString(8)
+	_ = a.CreateDirIfNotExists("/tmp/x")
+	_ = a.CreateFileIfNotExists("/tmp/y")
+	_ = a.SanitizeHTML("<b>x</b>")
+	_ = a.SanitizeRichText("<b>x</b>")
+
+	var render myRender
+	_ = render.GoPage(w, r, "home", nil)
+	_ = render.Page(w, r, "home", nil, nil)
+}
+
+func main() {}
+`
+	tjoMixedGo := `package main
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/filesystems"
+)
+
+type embeddedApp struct {
+	*tjo.Tjo
+}
+
+func useRealTjo(ctx context.Context, app *tjo.Tjo, emb *embeddedApp, fs filesystems.FS, w http.ResponseWriter, r *http.Request) error {
+	_ = app.NoSurf(http.NotFoundHandler())
+	_ = app.BuildDSN()
+	_ = app.RandomString(8)
+	_ = app.SanitizeHTML("<b>ok</b>")
+	_ = app.WriteJson(w, http.StatusOK, map[string]string{"ok": "1"})
+	_ = app.HTTP.Render.GoPage(w, r, "home", nil)
+	_ = app.HTTP.Render.Page(w, r, "home", nil, nil)
+	_ = emb.BuildDSN()
+	return fs.GetContext(ctx, "k", "dst")
+}
+`
+	write("user_only.go", userOnlyGo)
+	write("tjo_mixed.go", tjoMixedGo)
+
+	var stdout, stderr bytes.Buffer
+	if err := doUpgrade(dir, []string{"--to", "v0.24.0"}, &stdout, &stderr); err != nil {
+		t.Fatalf("doUpgrade: %v", err)
+	}
+
+	gotUser, err := os.ReadFile(filepath.Join(dir, "user_only.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotUser) != userOnlyGo {
+		t.Fatalf("user_only.go was modified for non-tjo receivers!\n--- got ---\n%s", gotUser)
+	}
+
+	// Verify every reported change for tjo_mixed.go includes a line number (>0),
+	// and user_only.go produced zero changes and zero warnings.
+	out := stdout.String()
+	if strings.Contains(out, "user_only.go") {
+		t.Fatalf("expected user_only.go to have zero changes or warnings, got:\n%s", out)
+	}
+	noLineRe := regexp.MustCompile(`(?m)^\s*-\s+tjo_mixed\.go\s+\[`)
+	if noLineRe.MatchString(out) {
+		t.Fatalf("expected every tjo_mixed.go change to include a line number, got:\n%s", out)
+	}
+	for _, want := range []string{
+		"tjo_mixed.go:16 [shim-csrf]",
+		"tjo_mixed.go:17 [shim-dsn]",
+		"tjo_mixed.go:18 [shim-core]",
+		"tjo_mixed.go:19 [helper-sanitize]",
+		"tjo_mixed.go:20 [helper-api]",
+		"tjo_mixed.go:21 [render-page]",
+		"tjo_mixed.go:22 [render-page]",
+		"tjo_mixed.go:23 [shim-dsn]",
+		"tjo_mixed.go:24 [fs-context]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("upgrade output missing %q:\n%s", want, out)
+		}
+	}
+
+	// The combined package must compile and vet cleanly.
+	for _, args := range [][]string{{"build", "./..."}, {"vet", "./..."}} {
+		cmd := exec.Command("go", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+		if cmdOut, err := cmd.CombinedOutput(); err != nil {
+			gotMixed, _ := os.ReadFile(filepath.Join(dir, "tjo_mixed.go"))
+			t.Fatalf("go %v failed: %v\n%s\n--- tjo_mixed.go ---\n%s", args, err, cmdOut, gotMixed)
+		}
+	}
+}
+
+func TestUpgradePreservesMultiLineReplaceAndExcludeBlocks(t *testing.T) {
+	dir := t.TempDir()
+	origMod := `module replaceapp
+
+// keep module comment
+go 1.24.0
+
+require (
+	// keep require comment
+	github.com/jimmitjoo/tjo v0.16.0
+	github.com/jimmitjoo/tjo/email v0.14.0
+)
+
+replace (
+	// keep replace comment
+	github.com/jimmitjoo/tjo v0.16.0 => ../tjo
+	github.com/jimmitjoo/tjo/email v0.14.0 => ../tjo/email
+	example.com/other => ../other
+)
+
+exclude (
+	github.com/jimmitjoo/tjo v0.13.0
+)
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(origMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := doUpgrade(dir, []string{"--to", "v0.24.0"}, &stdout, &stderr); err != nil {
+		t.Fatalf("doUpgrade: %v", err)
+	}
+
+	gotBytes, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+
+	for _, mustKeep := range []string{
+		"// keep module comment",
+		"go 1.26.0",
+		"// keep require comment",
+		"\tgithub.com/jimmitjoo/tjo v0.24.0",
+		"// keep replace comment",
+		"\tgithub.com/jimmitjoo/tjo v0.16.0 => ../tjo",
+		"\tgithub.com/jimmitjoo/tjo/email v0.14.0 => ../tjo/email",
+		"\texample.com/other => ../other",
+		"exclude (\n\tgithub.com/jimmitjoo/tjo v0.13.0\n)",
+	} {
+		if !strings.Contains(got, mustKeep) {
+			t.Errorf("go.mod lost expected content %q:\n%s", mustKeep, got)
+		}
+	}
+	if strings.Contains(got, "\tgithub.com/jimmitjoo/tjo/email v0.14.0\n") {
+		t.Errorf("go.mod did not drop folded submodule require:\n%s", got)
+	}
+
+	// Summary must report removing tjo/email only once (the require line, not the replace line).
+	out := stdout.String()
+	if gotCount := strings.Count(out, "remove folded submodule require github.com/jimmitjoo/tjo/email"); gotCount != 1 {
+		t.Errorf("expected folded submodule removal once, got %d:\n%s", gotCount, out)
+	}
+	if gotCount := strings.Count(out, "bump github.com/jimmitjoo/tjo v0.16.0 -> v0.24.0"); gotCount != 1 {
+		t.Errorf("expected tjo version bump once, got %d:\n%s", gotCount, out)
 	}
 }
