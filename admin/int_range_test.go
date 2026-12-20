@@ -39,9 +39,10 @@ func TestAWholeNumberPastTheColumnsRangeIsCompared(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
 		a, _ := fxFour(t, db, driver)
 		h := fxPanel(db, driver, AllowAll, nil).Handler("/admin")
+		both := "f_author_id=" + strconv.Itoa(a) + "&f_author_id=3000000000"
 		for q, want := range map[string]string{
 			"f_author_id=3000000000": "",
-			"f_author_id=" + strconv.Itoa(a) + "&f_author_id=3000000000": "1,2",
+			both:                     "1,2",
 		} {
 			out := get(t, h, "/r/fx_orders?"+q)
 			if out.Code != http.StatusOK {
