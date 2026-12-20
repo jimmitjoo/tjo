@@ -38,6 +38,22 @@ type Render struct {
 	// functions ("t" and "n") are always available per request.
 	Funcs template.FuncMap
 
+	// RequestFuncs registers template functions bound to the request being
+	// rendered, as the built-in t, n and can are. Each factory is called once
+	// per render with the request and returns the function the views call,
+	// so it can read the request's context:
+	//
+	//	app.HTTP.Render.RequestFuncs = map[string]func(*http.Request) any{
+	//		"flag": func(r *http.Request) any {
+	//			return func(name string) bool { return flags.Enabled(r.Context(), name) }
+	//		},
+	//	}
+	//
+	// A name here replaces the same name in Funcs, and never t, n or can. A
+	// factory that returns something html/template cannot call is an error
+	// of the render. Set it before serving, as Funcs (#174).
+	RequestFuncs map[string]func(*http.Request) any
+
 	Session *scs.SessionManager
 
 	// Gate, when set, is used by the built-in "can" template function when no
@@ -246,6 +262,14 @@ func (g *Render) page(w http.ResponseWriter, r *http.Request, view, block string
 	if _, ok := authz.GateFrom(reqCtx); !ok && g.Gate != nil {
 		reqCtx = authz.WithGate(reqCtx, g.Gate)
 	}
+	for name, factory := range g.RequestFuncs {
+		if factory == nil || builtinFuncs[name] {
+			continue
+		}
+		if err := addFunc(execTmpl, name, factory(r)); err != nil {
+			return err
+		}
+	}
 	execTmpl.Funcs(template.FuncMap{
 		"t": func(key string, args ...any) string { return printer.T(key, args...) },
 		"n": func(key string, count int, args ...any) string { return printer.N(key, count, args...) },
@@ -286,6 +310,22 @@ func addVary(h http.Header, name string) {
 		}
 	}
 	h.Add("Vary", name)
+}
+
+// builtinFuncs are the functions every render binds to its request, which
+// RequestFuncs cannot replace.
+var builtinFuncs = map[string]bool{"t": true, "n": true, "can": true}
+
+// addFunc adds fn to t as name. html/template panics on a value it cannot
+// call; that is an error of the render, naming the function, instead.
+func addFunc(t *template.Template, name string, fn any) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("render: RequestFuncs[%q] returned %T, which a template cannot call: %v", name, fn, p)
+		}
+	}()
+	t.Funcs(template.FuncMap{name: fn})
+	return nil
 }
 
 func (g *Render) loadTemplate(views fs.FS, name string) (*cachedTemplate, error) {
@@ -331,6 +371,13 @@ func (g *Render) parseView(views fs.FS, name string) (*cachedTemplate, error) {
 	}
 	for k, v := range g.Funcs {
 		funcs[k] = v
+	}
+	// RequestFuncs are bound per render; at parse time a view only needs
+	// their names.
+	for name, factory := range g.RequestFuncs {
+		if factory != nil && !builtinFuncs[name] {
+			funcs[name] = func(...any) any { return nil }
+		}
 	}
 
 	pageBase := path.Base(pagePath)
