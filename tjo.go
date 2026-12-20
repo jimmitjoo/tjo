@@ -242,7 +242,6 @@ func (g *Tjo) New(rootPath string, modules ...Module) error {
 			return err
 		}
 	}
-	//lint:ignore SA1019 warns about the ignored setting until v0.25.0 removes the field.
 	if g.Config.Jobs.EnablePersistence {
 		g.Logging.Logger.Warn("JOB_ENABLE_PERSISTENCE is deprecated and ignored: with a database configured, jobs are stored in it")
 	}
