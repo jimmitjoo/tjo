@@ -9,6 +9,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -59,9 +60,12 @@ func (c *Consents) Migrate(ctx context.Context) error {
 		id = "BIGSERIAL PRIMARY KEY"
 	case jobs.DialectMySQL:
 		id = "BIGINT AUTO_INCREMENT PRIMARY KEY"
-		// Binary, so names compare as on the other databases.
-		text = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
-		name = "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+		// Exact, so ids and names compare as on the other databases (#444).
+		collation, err := sqlkeys.Collation(ctx, c.db)
+		if err != nil {
+			return fmt.Errorf("gdpr: migrate consents: %w", err)
+		}
+		text, name = sqlkeys.Type(collation, 191), sqlkeys.Type(collation, 64)
 	}
 	objects := []struct{ name, ddl string }{
 		{"tjo_consents", `CREATE TABLE tjo_consents (
