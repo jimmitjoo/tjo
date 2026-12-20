@@ -344,3 +344,90 @@ func TestListSpecAcrossEnginesWithTenancyAndOrWhere(t *testing.T) {
 		})
 	})
 }
+
+func TestListSpecLikeEscaping(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db := e.Open(t)
+		dialect := database.DialectQuestion
+		if e.Driver == "pgx" {
+			dialect = database.DialectDollar
+		}
+		ctx := context.Background()
+
+		ddl := `CREATE TABLE listspec_like (
+			id INTEGER PRIMARY KEY,
+			label VARCHAR(64) NOT NULL,
+			note VARCHAR(64) NOT NULL
+		)`
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("create table: %v", err)
+		}
+
+		rows := []struct {
+			id    int
+			label string
+			note  string
+		}{
+			{1, "50%", "save 50% now"},
+			{2, "500", "save 500 now"},
+			{3, "5_", "code 5_ ok"},
+			{4, "5a", "code 5a ok"},
+			{5, "!", "bang ! here"},
+			{6, "a", "bang a here"},
+		}
+		for _, r := range rows {
+			qb := database.NewQueryBuilder(db).WithDialect(dialect).Table("listspec_like")
+			if _, err := qb.Insert(ctx, map[string]any{
+				"id":    r.id,
+				"label": r.label,
+				"note":  r.note,
+			}); err != nil {
+				t.Fatalf("seed row %d: %v", r.id, err)
+			}
+		}
+
+		spec := database.ListSpec{
+			Sort: []string{"id"},
+			Filters: map[string]database.Filter{
+				"label": database.Prefix,
+				"note":  database.Contains,
+			},
+			Default: "id",
+		}
+
+		type likeRow struct {
+			ID    int    `db:"id"`
+			Label string `db:"label"`
+		}
+
+		cases := []struct {
+			name   string
+			query  url.Values
+			wantID int
+		}{
+			{"prefix literal percent", url.Values{"label": {"50%"}}, 1},
+			{"prefix literal underscore", url.Values{"label": {"5_"}}, 3},
+			{"prefix literal escape char", url.Values{"label": {"!"}}, 5},
+			{"contains literal percent", url.Values{"note": {"50%"}}, 1},
+			{"contains literal underscore", url.Values{"note": {"5_"}}, 3},
+			{"contains literal escape char", url.Values{"note": {"!"}}, 5},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				base := database.NewQueryBuilder(db).WithDialect(dialect).Table("listspec_like")
+				qb, err := spec.Apply(base, tc.query)
+				if err != nil {
+					t.Fatalf("Apply(%v): %v", tc.query, err)
+				}
+				got, err := database.All[likeRow](ctx, qb)
+				if err != nil {
+					t.Fatalf("All(%v): %v", tc.query, err)
+				}
+				if len(got) != 1 || got[0].ID != tc.wantID {
+					t.Fatalf("query %v returned %+v, want only id=%d", tc.query, got, tc.wantID)
+				}
+			})
+		}
+	})
+}
