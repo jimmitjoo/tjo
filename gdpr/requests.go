@@ -11,6 +11,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -78,9 +79,12 @@ func (q *Requests) SetClock(now func() time.Time) {
 func (q *Requests) Migrate(ctx context.Context) error {
 	key, text := "VARCHAR(191)", "VARCHAR(191)"
 	if q.dialect == jobs.DialectMySQL {
-		// Binary, so keys compare as on the other databases.
-		key = "VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
-		text = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+		// Exact, so keys compare as on the other databases (#444).
+		collation, err := sqlkeys.Collation(ctx, q.db)
+		if err != nil {
+			return fmt.Errorf("gdpr: migrate: %w", err)
+		}
+		key, text = sqlkeys.Type(collation, 32), sqlkeys.Type(collation, 191)
 	}
 	ddl := `CREATE TABLE tjo_gdpr_requests (
 		id ` + key + ` NOT NULL PRIMARY KEY,
