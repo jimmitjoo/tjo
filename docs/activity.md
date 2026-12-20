@@ -55,9 +55,13 @@ return tx.Commit()
   transaction.
 - **Actor and request ID.** `Actor` comes from `WithActor` and `RequestID`
   from `WithRequestID` when the entry leaves them empty. `tjo`'s main router
-  and `api.New` populate `WithRequestID` automatically from chi's
-  `middleware.RequestID`; applications with a custom chi router call
-  `activity.WithRequestID(ctx, middleware.GetReqID(ctx))` in their middleware.
+  and `api.New` give every request an ID and set it themselves. They keep an
+  incoming `X-Request-Id` of 1 to 128 printable ASCII characters without
+  spaces, and make one otherwise. `api.New` mounted in the main router keeps
+  the main router's ID. An application with a router of its own calls
+  `activity.WithRequestID(ctx, id)` in its middleware, for example with chi's
+  `middleware.GetReqID(ctx)` as the ID. `tjo`'s logging middleware reads the
+  same ID, so that one call covers the request's log lines too.
 - **Redacted changes.** The change set is redacted before it is stored: a
   `password` field is stored as `[REDACTED]`, a card number in a note as
   `[CARD ****4242]`. `WithRedactor` changes the rules, and `redact.Off()`

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jimmitjoo/tjo/internal/httpwrap"
 	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/jimmitjoo/tjo/logging"
 )
@@ -69,8 +69,7 @@ func New(config *APIConfig) *API {
 // setupMiddleware configures default middleware
 func (api *API) setupMiddleware() {
 	// Request ID
-	api.Router.Use(middleware.RequestID)
-	api.Router.Use(reqid.Bridge(middleware.GetReqID))
+	api.Router.Use(reqid.Middleware)
 
 	// chi's middleware.RealIP is deliberately NOT installed here. It rewrites
 	// r.RemoteAddr from X-Forwarded-For without checking that the peer is a
@@ -126,7 +125,7 @@ func (api *API) setupMiddleware() {
 func debugRequestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		ww := httpwrap.Wrap(w)
 		next.ServeHTTP(ww, r)
 		slog.InfoContext(r.Context(), "api: request",
 			"method", r.Method,
@@ -134,7 +133,7 @@ func debugRequestLogger(next http.Handler) http.Handler {
 			"status", ww.Status(),
 			"bytes", ww.BytesWritten(),
 			"duration", time.Since(start),
-			"request_id", middleware.GetReqID(r.Context()),
+			"request_id", reqid.From(r.Context()),
 		)
 	})
 }

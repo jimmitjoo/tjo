@@ -171,6 +171,7 @@ var upgradeReleaseNotes = []releaseUpgradeNotes{
 			"Pass a context.Context first to (*tjo.Tjo).OpenDB, Migrate, MigrateUp, MigrateDownAll and MigrateForce, and to core.MigrateUp, MigrateDownAll, MigrateSteps and MigrateForce; (*tjo.Tjo).Steps is now MigrateSteps(ctx, steps, dsn). tjo upgrade inserts context.TODO(): replace it with the context the caller has (signal.NotifyContext in main's migrate step).",
 			"Logging.Info and Logging.Error were removed: log through Logging.Logger (Infof/Errorf for Printf-style calls), and take Logging.ErrorLog() where a *log.Logger is needed.",
 			"jobs.ManagerConfig.EnablePersistence and JobManager.SetPersistence were removed: with a database, tjo.New already uses jobs.SQLQueue; drop the calls.",
+			"tjo's routers give request IDs themselves, so chi's middleware.GetReqID returns \"\" on them: read tjo.RequestID(ctx) (the request-id rule rewrites calls in files that import tjo). A router of your own that mounts middleware.RequestID sets the ID for tjo's logging and activity log with activity.WithRequestID(ctx, middleware.GetReqID(ctx)).",
 		},
 	},
 }
@@ -1101,6 +1102,7 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 	}
 
 	neededImports := make(map[string]bool)
+	rewroteReqID := false
 	var changes []upgradeChange
 	var warnings []upgradeWarning
 
@@ -1154,6 +1156,23 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 						warnUnresolved(callPos, method)
 					}
 				}
+
+			case "GetReqID":
+				// chi's middleware.GetReqID returns "" on tjo's routers from
+				// v0.24.0, which give request IDs without chi's middleware
+				// package and so without net/http/pprof (#596).
+				if len(node.Args) != 1 || !isChiMiddlewarePkg(sel.X, info, importIdentByPath) {
+					break
+				}
+				if tjoIdent := importIdentByPath[tjoModulePath]; !importsTjo || tjoIdent == "_" || tjoIdent == "." {
+					warn(callPos, "middleware.GetReqID returns \"\" on tjo's routers since v0.24.0; use tjo.RequestID(ctx) for a request tjo serves, and keep this only for a router of your own that mounts middleware.RequestID")
+					break
+				}
+				tjoName := pkgAlias(tjoModulePath, "tjo")
+				sel.X = ast.NewIdent(tjoName)
+				sel.Sel = ast.NewIdent("RequestID")
+				rewroteReqID = true
+				record(callPos, "request-id", fmt.Sprintf("rewrite middleware.GetReqID(...) -> %s.RequestID(...)", tjoName))
 
 			case "RandomString", "CreateDirIfNotExists", "CreateFileIfNotExists":
 				if len(node.Args) == 1 {
@@ -1346,6 +1365,13 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 		addImport(file, impPath)
 	}
 
+	// Drop chi's middleware import when the request-id rule took its last use.
+	if mwIdent, ok := importIdentByPath[chiMiddlewarePath]; rewroteReqID && ok && mwIdent != "_" && mwIdent != "." && !identUsedAsSelector(file, mwIdent) {
+		if removedPos, ok := removeImport(file, chiMiddlewarePath); ok {
+			record(removedPos, "request-id", "remove unused import "+chiMiddlewarePath)
+		}
+	}
+
 	// Prune unused github.com/CloudyKit/jet/v6 import if no reference remains.
 	jetUsed := false
 	if jetIdent, hasJetImport := importIdentByPath[jetImportPath]; hasJetImport {
@@ -1367,6 +1393,26 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 		return nil, nil, nil, jetUsed, fmt.Errorf("upgrade: format %s: %w", rel, err)
 	}
 	return changes, warnings, buf.Bytes(), jetUsed, nil
+}
+
+const chiMiddlewarePath = "github.com/go-chi/chi/v5/middleware"
+
+// isChiMiddlewarePkg reports whether expr names chi's middleware package:
+// by the type checker when it resolved the name, and otherwise by the name
+// the file imports the package as.
+func isChiMiddlewarePkg(expr ast.Expr, info *types.Info, importIdentByPath map[string]string) bool {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if info != nil {
+		if obj, ok := info.Uses[id]; ok {
+			pkg, isPkg := obj.(*types.PkgName)
+			return isPkg && pkg.Imported().Path() == chiMiddlewarePath
+		}
+	}
+	name, imported := importIdentByPath[chiMiddlewarePath]
+	return imported && id.Name == name
 }
 
 func isPureSelectorChain(expr ast.Expr) bool {

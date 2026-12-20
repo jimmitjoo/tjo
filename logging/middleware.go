@@ -6,7 +6,8 @@ import (
 	"runtime/debug"
 	"time"
 
-	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jimmitjoo/tjo/internal/httpwrap"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 )
 
 // MetricsMiddleware creates middleware that automatically tracks HTTP metrics
@@ -20,7 +21,7 @@ func MetricsMiddleware(metrics *ApplicationMetrics, logger *Logger) func(next ht
 			defer metrics.ActiveConnections.Dec()
 
 			// Create response writer wrapper to capture status code
-			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+			ww := httpwrap.Wrap(w)
 
 			// Process request
 			next.ServeHTTP(ww, r)
@@ -54,7 +55,7 @@ func MetricsMiddleware(metrics *ApplicationMetrics, logger *Logger) func(next ht
 			}
 
 			// Add request ID if available
-			if reqID := middleware.GetReqID(r.Context()); reqID != "" {
+			if reqID := reqid.From(r.Context()); reqID != "" {
 				requestFields["request_id"] = reqID
 			}
 
@@ -74,8 +75,8 @@ func MetricsMiddleware(metrics *ApplicationMetrics, logger *Logger) func(next ht
 func StructuredLoggingMiddleware(logger *Logger) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Get request ID from chi middleware
-			requestID := middleware.GetReqID(r.Context())
+			// The request ID the router's reqid.Middleware gave the request.
+			requestID := reqid.From(r.Context())
 
 			// Create logger with request context
 			contextLogger := logger.WithRequestID(requestID)

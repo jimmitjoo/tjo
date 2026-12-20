@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -134,7 +134,7 @@ func TestMetricsMiddlewareWithRequestID(t *testing.T) {
 
 	// Create router with request ID middleware
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(reqid.Middleware)
 	r.Use(MetricsMiddleware(metrics, logger))
 	r.Get("/test", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -168,7 +168,7 @@ func TestStructuredLoggingMiddleware(t *testing.T) {
 
 	// Create router with request ID middleware to test integration
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(reqid.Middleware)
 	r.Use(middlewareFunc)
 	r.Get("/test", handler.ServeHTTP)
 
@@ -235,7 +235,7 @@ func TestRecoveryMiddlewareWithContext(t *testing.T) {
 
 	// Create router with both middlewares
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(reqid.Middleware)
 	r.Use(StructuredLoggingMiddleware(logger))
 	r.Use(RecoveryMiddleware(logger))
 	r.Get("/test", func(w http.ResponseWriter, r *http.Request) {
@@ -270,7 +270,7 @@ func TestMiddlewareIntegration(t *testing.T) {
 
 	// Create router with all middlewares
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(reqid.Middleware)
 	r.Use(StructuredLoggingMiddleware(logger))
 	r.Use(RecoveryMiddleware(logger))
 	r.Use(MetricsMiddleware(metrics, logger))
@@ -349,7 +349,7 @@ func TestMiddlewareConcurrency(t *testing.T) {
 	metrics := NewApplicationMetrics()
 
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(reqid.Middleware)
 	r.Use(StructuredLoggingMiddleware(logger))
 	r.Use(MetricsMiddleware(metrics, logger))
 	r.Get("/test", func(w http.ResponseWriter, r *http.Request) {

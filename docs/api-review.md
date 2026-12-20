@@ -217,6 +217,17 @@ method") or keep zero-arg `Migrate()` for starter `main.go` brevity alongside a
 `internal/migratectx` applies one migration at a time and checks `ctx` between
 them. `tjo upgrade` inserts `context.TODO()` in calls on a `*tjo.Tjo`.
 
+### Decision D: Request IDs Without chi's `middleware` Package
+
+**Resolved (#596, v0.24.0): tjo gives request IDs itself.** chi's `middleware`
+package imports `net/http/pprof`, so tjo no longer uses it. The public surface
+gains `tjo.RequestID(ctx)`, which replaces chi's `middleware.GetReqID` on tjo's
+routers (it returns `""` there now; `tjo upgrade` has the `request-id` rule).
+`activity.WithRequestID` stays the one way for a router of an application's own
+to hand its ID to tjo's logging and activity log, so `logging` gets no second
+bridge. `TestNoAlwaysLinkedPackageLinksPprof` keeps chi's `middleware` out of
+`.`, `api`, `logging`, `ops`, `admin` and `activity`.
+
 ---
 
 ## 6. Phase 2 Execution Plan and v1.0 Compatibility Gate

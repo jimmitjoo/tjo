@@ -23,9 +23,12 @@ import (
 // the default mux starts serving heap dumps. Nothing in a test suite notices
 // that; a scanner does.
 //
-// This test is what stands between an application and that, and it fails the
-// moment anything in this module -- or in anything it imports -- takes the
-// convenient route.
+// This test sees only what this test binary links: ops, its imports and its
+// tests' imports. It fails the moment any of them takes the convenient route,
+// but an application links more. TestNoAlwaysLinkedPackageLinksPprof in the
+// root package is the guard for that: it fails if net/http/pprof, or chi's
+// middleware package that imports it, is in what every application links
+// (#596).
 func TestTheDefaultServeMuxIsNotTouched(t *testing.T) {
 	for _, path := range []string{
 		"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/profile",

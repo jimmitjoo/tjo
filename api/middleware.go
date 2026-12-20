@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jimmitjoo/tjo/internal/jsonstrict"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/jimmitjoo/tjo/logging"
 )
 
@@ -73,7 +73,7 @@ func ErrorHandler(debug bool) func(next http.Handler) http.Handler {
 				}
 				ErrorFor(w, r, http.StatusInternalServerError, "INTERNAL_ERROR",
 					"An unexpected error occurred", nil,
-					WithRequestID(middleware.GetReqID(r.Context())))
+					WithRequestID(reqid.From(r.Context())))
 			}()
 
 			next.ServeHTTP(tracked, r)
@@ -117,9 +117,7 @@ func RequestTimer(next http.Handler) http.Handler {
 		start := time.Now()
 		ctx := context.WithValue(r.Context(), ContextKeyStartTime, start)
 
-		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
-
-		next.ServeHTTP(ww, r.WithContext(ctx))
+		next.ServeHTTP(w, r.WithContext(ctx))
 
 		duration := time.Since(start)
 		w.Header().Set("X-Response-Time", fmt.Sprintf("%dms", duration.Milliseconds()))

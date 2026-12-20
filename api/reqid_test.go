@@ -7,15 +7,14 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jimmitjoo/tjo/activity"
 	"github.com/jimmitjoo/tjo/api"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	_ "modernc.org/sqlite"
 )
 
-// Regression (#592): api.New bridges its own chi middleware.RequestID into
-// internal/reqid so activity.Log.Record inside an API handler captures the
-// request ID automatically.
+// Regression (#592): activity.Log.Record inside an API handler captures the
+// request ID by itself. Since #596 api.New's own reqid.Middleware gives it.
 func TestAPIBridgesRequestIDToActivityLog(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -31,7 +30,7 @@ func TestAPIBridgesRequestIDToActivityLog(t *testing.T) {
 	a := api.New(nil)
 	var wantID string
 	a.Router.Get("/orders/42", func(w http.ResponseWriter, r *http.Request) {
-		wantID = middleware.GetReqID(r.Context())
+		wantID = reqid.From(r.Context())
 		if err := log.Record(r.Context(), db, activity.Entry{
 			Actor:     "user:2",
 			Action:    "order.viewed",
@@ -50,7 +49,7 @@ func TestAPIBridgesRequestIDToActivityLog(t *testing.T) {
 		t.Fatalf("GET /orders/42 = %d %s, want 204", rec.Code, rec.Body.String())
 	}
 	if wantID == "" {
-		t.Fatal("chi middleware.GetReqID returned empty ID")
+		t.Fatal("reqid.From returned an empty ID")
 	}
 
 	entries, err := log.For(context.Background(), "orders", "42", 5)

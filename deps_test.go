@@ -40,6 +40,7 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/i18n":                true,
 	modulePath + "/internal/clientip":   true,
 	modulePath + "/internal/httpheader": true,
+	modulePath + "/internal/httpwrap":   true, // stdlib only; logging records a response's status with it (#596)
 	modulePath + "/internal/jsonstrict": true,
 	// Migrate under a context (#178 C). It imports golang-migrate only,
 	// which the core already links for Migrate.
@@ -207,6 +208,32 @@ func TestAPIDoesNotImportDatabase(t *testing.T) {
 	for _, dep := range strings.Fields(string(out)) {
 		if dep == modulePath+"/database" {
 			t.Fatalf("package api must not import %s", dep)
+		}
+	}
+}
+
+// TestNoAlwaysLinkedPackageLinksPprof guards #596. net/http/pprof registers
+// /debug/pprof/ on http.DefaultServeMux in its init, so an application that
+// serves the default mux (a health or metrics port, say) publishes heap
+// dumps, command lines and traces. ops/pprof_test.go checks the default mux
+// of its own test binary; this checks what an application links, through
+// the packages it always or nearly always imports. chi's middleware package
+// is the usual way in (its Profiler imports pprof), so it is refused too.
+func TestNoAlwaysLinkedPackageLinksPprof(t *testing.T) {
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go toolchain")
+	}
+	forbidden := map[string]bool{"net/http/pprof": true, "github.com/go-chi/chi/v5/middleware": true}
+	for _, pkg := range []string{".", "./api", "./logging", "./ops", "./admin", "./activity"} {
+		out, err := exec.Command(gobin, "list", "-deps", pkg).Output()
+		if err != nil {
+			t.Fatalf("go list -deps %s: %v", pkg, err)
+		}
+		for _, dep := range strings.Fields(string(out)) {
+			if forbidden[dep] {
+				t.Errorf("%s links %s", pkg, dep)
+			}
 		}
 	}
 }
