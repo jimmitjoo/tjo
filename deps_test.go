@@ -57,6 +57,7 @@ var forbiddenCoreVendors = []string{
 	"github.com/minio/",
 	"github.com/dgraph-io/",
 	"go.opentelemetry.io/",
+	"github.com/ainsleyclark/go-mail",
 	"github.com/sendgrid/",
 	"github.com/mailgun/",
 	"github.com/SparkPost/",
