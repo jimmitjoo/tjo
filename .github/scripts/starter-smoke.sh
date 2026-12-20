@@ -83,16 +83,16 @@ if [ "$template" = "api" ]; then
   res_meta=$(curl -s -o "$work/res.json" -w '%{http_code} %{content_type}' "$base/api/v1/resources")
   echo "GET /api/v1/resources -> $res_meta"
   case "$res_meta" in
-    "401 application/json"*) ;;
-    *) fail "expected 401 application/json from /api/v1/resources, got: $res_meta" ;;
+    "401 application/problem+json"*) ;;
+    *) fail "expected 401 application/problem+json from /api/v1/resources, got: $res_meta" ;;
   esac
 
   login_meta=$(curl -s -o "$work/login.json" -w '%{http_code} %{content_type}' \
     -X POST -H 'Content-Type: application/json' -d '{' "$base/api/v1/auth/login")
   echo "POST /api/v1/auth/login (bad JSON) -> $login_meta"
   case "$login_meta" in
-    "400 application/json"*) ;;
-    *) fail "expected 400 application/json from /api/v1/auth/login, got: $login_meta" ;;
+    "400 application/problem+json"*) ;;
+    *) fail "expected 400 application/problem+json from /api/v1/auth/login, got: $login_meta" ;;
   esac
 
   stop_and_check_json_log
