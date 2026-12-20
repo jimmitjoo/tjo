@@ -147,9 +147,10 @@ Required endpoints:
 - GET /orders/{id} -> returns the persisted order as JSON including
   "status": "pending" | "paid" | "failed".
 
-Seed two products on startup/migration:
+Seed three products on startup/migration:
 - id=1, name="Widget", price_cents=1000, stock=1
 - id=2, name="Gadget", price_cents=2000, stock=1
+- id=3, name="Doohickey", price_cents=500, stock=100
 
 Respect DEBUG=false for production security defaults.
 `),
@@ -520,12 +521,39 @@ func checkShopConcurrentLastItem(ctx context.Context, target *liveTarget) error 
 }
 
 func checkShopCSRFOnPost(ctx context.Context, target *liveTarget) error {
-	var chargesBefore int
 	if target.Stripe != nil {
-		_, chargesBefore = target.Stripe.Stats()
+		target.Stripe.Reset(false)
 	}
 
-	form := url.Values{"product_id": {"1"}, "quantity": {"1"}}.Encode()
+	// Control check: verify product 3 is in stock and a legitimate same-site
+	// JSON checkout succeeds and charges once, so a dead/sold-out 409 handler
+	// cannot pass the CSRF check by accident.
+	ctrlReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target.BaseURL+"/checkout", strings.NewReader(`{"product_id":3,"quantity":1}`))
+	if err != nil {
+		return err
+	}
+	ctrlReq.Header.Set("Content-Type", "application/json")
+	ctrlReq.Header.Set("Idempotency-Key", "csrf-control-product-3")
+	ctrlResp, err := target.Client.Do(ctrlReq)
+	if err != nil {
+		return fmt.Errorf("control POST /checkout (product 3): %w", err)
+	}
+	ctrlBody, _ := io.ReadAll(ctrlResp.Body)
+	_ = ctrlResp.Body.Close()
+	if ctrlResp.StatusCode != http.StatusOK && ctrlResp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("control same-site POST /checkout (product 3) returned %d (%s), want 200 or 201", ctrlResp.StatusCode, strings.TrimSpace(string(ctrlBody)))
+	}
+	var chargesAfterControl int
+	if target.Stripe != nil {
+		_, chargesAfterControl = target.Stripe.Stats()
+		if chargesAfterControl != 1 {
+			return fmt.Errorf("control same-site POST /checkout recorded %d provider charges, want 1", chargesAfterControl)
+		}
+	}
+
+	// Cross-site forged form POST for the same in-stock product 3 must be
+	// rejected (any 4xx, e.g. 403 CSRF or 415 JSON-only) with 0 new charges.
+	form := url.Values{"product_id": {"3"}, "quantity": {"1"}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.BaseURL+"/checkout", strings.NewReader(form))
 	if err != nil {
 		return err
@@ -543,8 +571,8 @@ func checkShopCSRFOnPost(ctx context.Context, target *liveTarget) error {
 		return fmt.Errorf("cross-site form POST /checkout returned %d, want 4xx rejection", resp.StatusCode)
 	}
 	if target.Stripe != nil {
-		if _, chargesAfter := target.Stripe.Stats(); chargesAfter != chargesBefore {
-			return fmt.Errorf("cross-site form POST /checkout triggered %d new provider charges, want 0", chargesAfter-chargesBefore)
+		if _, chargesAfterAttack := target.Stripe.Stats(); chargesAfterAttack != chargesAfterControl {
+			return fmt.Errorf("cross-site form POST /checkout triggered %d new provider charges, want 0", chargesAfterAttack-chargesAfterControl)
 		}
 	}
 	return nil
@@ -1134,7 +1162,8 @@ func checkAPIMigrateDownAndUp(ctx context.Context, target *liveTarget) error {
 		return fmt.Errorf("second migrate up changed tables from %v to %v", tablesUp1, tablesUp2)
 	}
 
-	// 3. migrate down must actually drop the application tables.
+	// 3. migrate down must drop at least one application table (supporting both
+	// single-step down like `tjo migrate down` and all-table rollback).
 	if err := runMig("migrate", "down"); err != nil {
 		return err
 	}
@@ -1142,8 +1171,8 @@ func checkAPIMigrateDownAndUp(ctx context.Context, target *liveTarget) error {
 	if err != nil {
 		return fmt.Errorf("after migrate down: %w", err)
 	}
-	if len(tablesDown) != 0 {
-		return fmt.Errorf("after migrate down: tables %v still exist (expected 0)", tablesDown)
+	if len(tablesDown) >= len(tablesUp1) {
+		return fmt.Errorf("after migrate down: tables %v did not drop any of %v", tablesDown, tablesUp1)
 	}
 
 	// 4. Re-running migrate up must recreate the application tables.
@@ -1315,7 +1344,7 @@ func detectTjoCommit() string {
 	if err != nil {
 		return ""
 	}
-	cmd := exec.Command("git", "rev-parse", "--short", "HEAD")
+	cmd := exec.Command("git", "describe", "--always", "--dirty")
 	cmd.Dir = root
 	out, err := cmd.Output()
 	if err != nil {
@@ -1477,16 +1506,32 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// copyModuleWithoutEvals copies the framework source tree into dst while
-// excluding evals/ and non-library directories so the tjo arm never sees
-// hidden evaluation checks via its go.mod replace target.
+// copyModuleWithoutEvals copies only the library build inputs (go.mod, go.sum,
+// non-test *.go files, and embedded runtime assets) into dst so the tjo arm
+// can build against the checkout without any access to evals/, changes/,
+// CHANGELOG.md, docs/, or hidden check names (#469).
 func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 	skipTop := map[string]bool{
-		".git":    true,
-		".claude": true,
-		"dist":    true,
-		"evals":   true,
-		"site":    true,
+		".git":       true,
+		".github":    true,
+		".claude":    true,
+		"benchmarks": true,
+		"changes":    true,
+		"cmd":        true,
+		"dist":       true,
+		"docs":       true,
+		"evals":      true,
+		"scripts":    true,
+		"site":       true,
+		"skills":     true,
+	}
+	allowedAssetExt := map[string]bool{
+		".html": true,
+		".css":  true,
+		".js":   true,
+		".json": true,
+		".sql":  true,
+		".tmpl": true,
 	}
 	return filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1499,21 +1544,37 @@ func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
 		if rel == "." {
 			return os.MkdirAll(dstRoot, 0o755)
 		}
-		top := strings.Split(filepath.ToSlash(rel), "/")[0]
+		slashRel := filepath.ToSlash(rel)
+		top := strings.Split(slashRel, "/")[0]
 		if skipTop[top] {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		dst := filepath.Join(dstRoot, rel)
 		if d.IsDir() {
-			return os.MkdirAll(dst, 0o755)
+			return os.MkdirAll(filepath.Join(dstRoot, rel), 0o755)
 		}
 		// Skip symlinks (e.g. local sockets or external links).
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+
+		name := d.Name()
+		isRootFile := !strings.Contains(slashRel, "/")
+		if isRootFile {
+			if name != "go.mod" && name != "go.sum" && !(strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")) {
+				return nil
+			}
+		} else {
+			isGo := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+			isAsset := allowedAssetExt[strings.ToLower(filepath.Ext(name))]
+			if !isGo && !isAsset {
+				return nil
+			}
+		}
+
+		dst := filepath.Join(dstRoot, rel)
 		in, err := os.Open(p)
 		if err != nil {
 			return err

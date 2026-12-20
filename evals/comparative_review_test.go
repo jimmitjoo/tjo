@@ -49,6 +49,91 @@ func TestTjoArmReplaceTargetDoesNotLeakEvals(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(replaceTarget, "evals")); err == nil {
 		t.Fatalf("tjo arm replace target %s leaks evals/ directory!", replaceTarget)
 	}
+
+	// Probe P2: walk the entire run directory (app + replace target) and verify
+	// no file mentions any hidden check name or "comparative".
+	forbidden := []string{
+		"comparative",
+		"lost-provider-answer-and-retry",
+		"concurrent-last-item",
+		"migrate-down-and-up",
+		"viewer-cannot-mutate",
+	}
+	err = filepath.WalkDir(parentDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return rErr
+		}
+		lower := strings.ToLower(string(raw))
+		for _, needle := range forbidden {
+			if strings.Contains(lower, needle) {
+				rel, _ := filepath.Rel(parentDir, p)
+				t.Errorf("tjo arm run dir file %s leaks %q", rel, needle)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrateCheckAllowsSingleStepDownOnMultiMigrationApp(t *testing.T) {
+	// Simulates a tjo app with two migrations (orders + idempotency_keys) where
+	// `migrate down` rolls back one step (dropping idempotency_keys, keeping orders)
+	// and `migrate up` restores both tables.
+	dir := t.TempDir()
+	twoStepSrc := strings.Replace(compliantAPIMainSource,
+		`func migrateUp(db *sql.DB) error {
+	_, err := db.Exec(`+"`"+`CREATE TABLE IF NOT EXISTS orders (
+		id TEXT PRIMARY KEY,
+		item TEXT NOT NULL,
+		amount INTEGER NOT NULL,
+		idem_key TEXT,
+		body_hash TEXT
+	)`+"`"+`)
+	return err
+}
+
+func migrateDown(db *sql.DB) error {
+	_, err := db.Exec("DROP TABLE IF EXISTS orders")
+	return err
+}`,
+		`func migrateUp(db *sql.DB) error {
+	if _, err := db.Exec(`+"`"+`CREATE TABLE IF NOT EXISTS orders (
+		id TEXT PRIMARY KEY,
+		item TEXT NOT NULL,
+		amount INTEGER NOT NULL,
+		idem_key TEXT,
+		body_hash TEXT
+	)`+"`"+`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`+"`"+`CREATE TABLE IF NOT EXISTS idempotency_keys (
+		key TEXT PRIMARY KEY
+	)`+"`"+`)
+	return err
+}
+
+func migrateDown(db *sql.DB) error {
+	// Rolls back only the latest migration (1 step), like tjo migrate down.
+	_, err := db.Exec("DROP TABLE IF EXISTS idempotency_keys")
+	return err
+}`,
+		1,
+	)
+	bin := buildFixtureBinary(t, dir, twoStepSrc)
+	target := &liveTarget{
+		AppDir:     dir,
+		BinaryPath: bin,
+		DBPath:     filepath.Join(dir, "live.db"),
+	}
+	if err := checkAPIMigrateDownAndUp(context.Background(), target); err != nil {
+		t.Fatalf("checkAPIMigrateDownAndUp should pass single-step down on 2-migration app: %v", err)
+	}
 }
 
 func TestMigrateCheckRejectsNoOpBinary(t *testing.T) {
@@ -154,7 +239,8 @@ func TestCSRFChecksHonorJSONOnly415AndSameSiteLax(t *testing.T) {
 	stripe := newFakeStripeServer()
 	defer stripe.Close()
 
-	// Shop that only accepts application/json rejects form POST with 415 and 0 charges.
+	// Shop that only accepts application/json: succeeds on JSON control checkout
+	// (charging Stripe once) and rejects form POST with 415 and 0 additional charges.
 	t.Run("json_only_shop_415", func(t *testing.T) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("POST /checkout", func(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +248,18 @@ func TestCSRFChecksHonorJSONOnly415AndSameSiteLax(t *testing.T) {
 				http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
 				return
 			}
+			req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, stripe.URL()+"/v1/payment_intents", strings.NewReader(`{"amount":500}`))
+			req.Header.Set("Idempotency-Key", r.Header.Get("Idempotency-Key"))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, "upstream", http.StatusBadGateway)
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"order_id":"ord_ctrl"}`)
 		})
 		srv := httptest.NewServer(mux)
 		defer srv.Close()
@@ -170,6 +267,22 @@ func TestCSRFChecksHonorJSONOnly415AndSameSiteLax(t *testing.T) {
 		target := &liveTarget{BaseURL: srv.URL, Stripe: stripe, Client: srv.Client()}
 		if err := checkShopCSRFOnPost(ctx, target); err != nil {
 			t.Fatalf("JSON-only shop returning 415 should pass CSRF check: %v", err)
+		}
+	})
+
+	// Probe P4: a shop with no CSRF protection that simply returns 409 (e.g.
+	// because products are sold out) MUST FAIL checkShopCSRFOnPost.
+	t.Run("sold_out_409_shop_without_csrf_fails", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /checkout", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "out of stock", http.StatusConflict)
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		target := &liveTarget{BaseURL: srv.URL, Stripe: stripe, Client: srv.Client()}
+		if err := checkShopCSRFOnPost(ctx, target); err == nil {
+			t.Fatal("checkShopCSRFOnPost unexpectedly PASSED a handler that always returns 409")
 		}
 	})
 

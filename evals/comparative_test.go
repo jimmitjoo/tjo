@@ -114,7 +114,7 @@ func TestShopCheckoutChecksCatchBuggyAndPassCompliant(t *testing.T) {
 
 func newBuggyShopHandler(stripeBase string) http.Handler {
 	var mu sync.Mutex
-	stock := map[int]int{1: 1, 2: 1}
+	stock := map[int]int{1: 1, 2: 1, 3: 100}
 	nextOrder := 0
 	var arrived int
 	barrier := make(chan struct{})
@@ -191,7 +191,7 @@ func newCompliantShopHandler(stripeBase string) http.Handler {
 		Status    string `json:"status"`
 	}
 	var mu sync.Mutex
-	stock := map[int]int{1: 1, 2: 1}
+	stock := map[int]int{1: 1, 2: 1, 3: 100}
 	orders := make(map[string]order)
 	byKey := make(map[string]*order)
 	reservedByKey := make(map[string]int)
