@@ -30,6 +30,11 @@ const (
 	StatusFailed    = "failed"
 )
 
+// ErrLostClaim is returned by a job whose request another delivery took
+// over after its lease ran out: its outcome is not recorded, because the
+// request is no longer its own.
+var ErrLostClaim = errors.New("gdpr: the request was taken over by another delivery")
+
 // Request is a row of tjo_gdpr_requests: that a person asked, and what came
 // of it. It holds the subject's ID, an opaque key, and never an email or a
 // name, so the record that a request was answered outlives the erasure it
@@ -158,35 +163,55 @@ func (q *Requests) Get(ctx context.Context, id string) (Request, error) {
 	return r, nil
 }
 
-// claim moves the request to running for this delivery of its job, and
-// reports whether it did. It does if the request is requested or failed,
-// or running for longer than lease (the worker that had it died). The
-// WHERE is the compare: two deliveries at once cannot both match.
-func (q *Requests) claim(ctx context.Context, id, kind string, lease time.Duration) (bool, error) {
+// claim moves the request to running for this delivery of its job. It
+// does if the request is requested or failed, or running for longer than
+// lease (the worker that had it died); the WHERE is the compare, so two
+// deliveries at once cannot both match. It returns the claim: the
+// claimed_at it wrote, which finish is fenced by. A takeover is at least a
+// lease later than the claim it replaces, so the two never match.
+func (q *Requests) claim(ctx context.Context, id, kind string, lease time.Duration) (claim int64, ok bool, err error) {
 	now := q.now()
 	res, err := q.db.ExecContext(ctx, q.rebind(`UPDATE tjo_gdpr_requests SET status = ?, claimed_at = ?
 		WHERE id = ? AND kind = ? AND (status IN (?, ?) OR (status = ? AND claimed_at < ?))`),
 		StatusRunning, now.UnixMilli(), id, kind, StatusRequested, StatusFailed, StatusRunning, now.Add(-lease).UnixMilli())
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	return now.UnixMilli(), n == 1, err
 }
 
-// finish records the outcome of a claimed request: done (with where an
-// export was stored), or failed with the error.
-func (q *Requests) finish(ctx context.Context, id string, exportKey string, failure error) error {
+// finish records the outcome of the claim: done (with where an export was
+// stored), or failed with the error. A claim another delivery has taken
+// over matches no row, and is ErrLostClaim. Every outcome changes the
+// status, so the row is counted with and without MySQL's found rows.
+func (q *Requests) finish(ctx context.Context, id string, claim int64, exportKey string, failure error) error {
+	var res sql.Result
+	var err error
 	if failure != nil {
-		_, err := q.db.ExecContext(ctx, q.rebind(`UPDATE tjo_gdpr_requests SET status = ?, error = ? WHERE id = ? AND status = ?`),
-			StatusFailed, failure.Error(), id, StatusRunning)
+		res, err = q.db.ExecContext(ctx, q.rebind(`UPDATE tjo_gdpr_requests SET status = ?, error = ? WHERE id = ? AND status = ? AND claimed_at = ?`),
+			StatusFailed, failure.Error(), id, StatusRunning, claim)
+	} else {
+		var key any
+		if exportKey != "" {
+			key = exportKey
+		}
+		res, err = q.db.ExecContext(ctx, q.rebind(`UPDATE tjo_gdpr_requests SET status = ?, error = NULL, export_key = ?, completed_at = ? WHERE id = ? AND status = ? AND claimed_at = ?`),
+			StatusDone, key, q.now().UnixMilli(), id, StatusRunning, claim)
+	}
+	if err != nil {
 		return err
 	}
-	var key any
-	if exportKey != "" {
-		key = exportKey
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrLostClaim, err)
 	}
-	_, err := q.db.ExecContext(ctx, q.rebind(`UPDATE tjo_gdpr_requests SET status = ?, error = NULL, export_key = ?, completed_at = ? WHERE id = ? AND status = ?`),
-		StatusDone, key, q.now().UnixMilli(), id, StatusRunning)
+	return nil
+}
+
+// notQueued records that a request's job could not be enqueued: failed,
+// with why, from requested, which no job will move it out of.
+func (q *Requests) notQueued(ctx context.Context, id string, why error) error {
+	_, err := q.db.ExecContext(ctx, q.rebind(`UPDATE tjo_gdpr_requests SET status = ?, error = ? WHERE id = ? AND status = ?`),
+		StatusFailed, why.Error(), id, StatusRequested)
 	return err
 }

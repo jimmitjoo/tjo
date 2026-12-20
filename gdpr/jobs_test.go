@@ -52,11 +52,14 @@ func (q *queue) run(t *testing.T) error {
 }
 
 // counting is a source that counts its calls and can be made to fail.
+// Export call n announces itself on started and, if hold[n] is set, waits
+// for it to be closed.
 type counting struct {
 	exports, erasures atomic.Int32
 	fail              atomic.Bool
 	seen              atomic.Value // the last Subject
-	hold              chan struct{}
+	hold              map[int32]chan struct{}
+	started           chan int32
 }
 
 func (c *counting) Name() string { return "notes" }
@@ -64,8 +67,11 @@ func (c *counting) Name() string { return "notes" }
 func (c *counting) Export(_ context.Context, s gdpr.Subject) (any, error) {
 	n := c.exports.Add(1)
 	c.seen.Store(s)
-	if c.hold != nil && n == 1 { // only the first: a second claim must not hang the test
-		<-c.hold
+	if c.started != nil {
+		c.started <- n
+	}
+	if h := c.hold[n]; h != nil {
+		<-h
 	}
 	if c.fail.Load() {
 		return nil, errors.New("source down")
@@ -226,19 +232,19 @@ func TestOneDeliveryRunsARequestAtATime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.src.hold = make(chan struct{})
+		release := make(chan struct{})
+		s.src.hold = map[int32]chan struct{}{1: release}
+		s.src.started = make(chan int32, 4)
 		first := make(chan error, 1)
 		go func() { first <- s.q.run(t) }()
-		for s.src.exports.Load() == 0 {
-			time.Sleep(time.Millisecond)
-		}
+		<-s.src.started
 		if err := s.q.run(t); err != nil {
 			t.Errorf("the second delivery: %v", err)
 		}
 		if n := s.src.exports.Load(); n != 1 {
 			t.Errorf("exported %d times at once", n)
 		}
-		close(s.src.hold)
+		close(release)
 		if err := <-first; err != nil {
 			t.Fatal(err)
 		}
@@ -297,6 +303,70 @@ func TestARequestNeedsAKindAndASubject(t *testing.T) {
 		}
 		if len(s.q.enqueued) != 0 {
 			t.Errorf("enqueued %d jobs", len(s.q.enqueued))
+		}
+	})
+}
+
+type failingQueue struct{ err error }
+
+func (q failingQueue) Enqueue(*jobs.Job) error { return q.err }
+
+// A request whose job cannot be enqueued is recorded as failed, with why,
+// not left requested for a job that never comes.
+func TestARequestThatCannotBeEnqueuedIsFailed(t *testing.T) {
+	eachJobs(t, func(t *testing.T, s setup) {
+		ctx := context.Background()
+		if _, err := s.jobs.Request(ctx, failingQueue{errors.New("queue down")}, gdpr.KindExport, "99"); err == nil {
+			t.Fatal("Request succeeded with the queue down")
+		}
+		var status, why string
+		if err := s.db.QueryRow(rebind(s, `SELECT status, error FROM tjo_gdpr_requests WHERE subject_id = ?`), "99").Scan(&status, &why); err != nil {
+			t.Fatal(err)
+		}
+		if status != gdpr.StatusFailed || !strings.Contains(why, "queue down") {
+			t.Errorf("request = %s %q, want failed with the queue's error", status, why)
+		}
+	})
+}
+
+// A worker that stalled past its lease, and whose request another delivery
+// took over, cannot write its outcome over the new owner's: its finish
+// matches nothing and says so, and the new owner's export is recorded.
+func TestAStaleWorkerCannotOverwriteTheNewOwner(t *testing.T) {
+	eachJobs(t, func(t *testing.T, s setup) {
+		ctx := context.Background()
+		id, err := s.jobs.Request(ctx, s.q, gdpr.KindExport, "42")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale, fresh := make(chan struct{}), make(chan struct{})
+		s.src.hold = map[int32]chan struct{}{1: stale, 2: fresh}
+		s.src.started = make(chan int32, 4)
+
+		first := make(chan error, 1)
+		go func() { first <- s.q.run(t) }() // worker 1 claims and stalls
+		<-s.src.started
+		s.now.Add((16 * time.Minute).Milliseconds())
+		second := make(chan error, 1)
+		go func() { second <- s.q.run(t) }() // worker 2 takes the lease over
+		<-s.src.started
+
+		s.src.fail.Store(true) // worker 1 wakes up and fails
+		close(stale)
+		if err := <-first; !errors.Is(err, gdpr.ErrLostClaim) {
+			t.Errorf("the stale worker: %v, want ErrLostClaim", err)
+		}
+		if r, _ := s.req.Get(ctx, id); r.Status != gdpr.StatusRunning {
+			t.Fatalf("the stale worker overwrote the new owner: %+v", r)
+		}
+
+		s.src.fail.Store(false) // worker 2 completes
+		close(fresh)
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		if r, _ := s.req.Get(ctx, id); r.Status != gdpr.StatusDone || r.ExportKey == "" || r.Error != "" {
+			t.Errorf("after the new owner finished: %+v", r)
 		}
 	})
 }

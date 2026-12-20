@@ -76,7 +76,11 @@ func (j *Jobs) Request(ctx context.Context, q Enqueuer, kind, subjectID string) 
 	}
 	if err := q.Enqueue(jobs.NewJob(jobType, "default", map[string]any{"request_id": id})); err != nil {
 		// The row says so, rather than waiting for a job that never comes.
-		_ = j.Requests.finish(context.WithoutCancel(ctx), id, "", fmt.Errorf("enqueue: %w", err))
+		record, cancel := outcomeContext(ctx)
+		defer cancel()
+		if recErr := j.Requests.notQueued(record, id, fmt.Errorf("enqueue: %w", err)); recErr != nil {
+			err = errors.Join(err, recErr)
+		}
 		return "", fmt.Errorf("gdpr: request: %w", err)
 	}
 	return id, nil
@@ -94,19 +98,25 @@ func (j *Jobs) Handle(ctx context.Context, job *jobs.Job) error {
 	if lease <= 0 {
 		lease = DefaultLease
 	}
-	claimed, err := j.Requests.claim(ctx, id, kind, lease)
+	claim, claimed, err := j.Requests.claim(ctx, id, kind, lease)
 	if err != nil || !claimed {
 		return err
 	}
 	key, runErr := j.run(ctx, id, kind)
 	// The outcome is recorded even if the worker is being stopped: an
 	// export already stored with no row saying so would be stored twice.
-	done, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	record, cancel := outcomeContext(ctx)
 	defer cancel()
-	if err := j.Requests.finish(done, id, key, runErr); err != nil {
+	if err := j.Requests.finish(record, id, claim, key, runErr); err != nil {
 		return errors.Join(runErr, fmt.Errorf("gdpr: record request %s: %w", id, err))
 	}
 	return runErr
+}
+
+// outcomeContext is for recording an outcome: not cancelled with the
+// worker's context, and bounded.
+func outcomeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 }
 
 func (j *Jobs) run(ctx context.Context, id, kind string) (string, error) {

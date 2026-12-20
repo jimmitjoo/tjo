@@ -117,7 +117,10 @@ requestID, err := g.Request(ctx, app.Jobs, gdpr.KindExport, userID)
   delivered again.
 - **A request whose worker died is taken over.** It stays `running` until
   `Lease` has passed (15 minutes by default), and then another delivery may
-  claim it.
+  claim it. If the old worker comes back, its outcome is not recorded over
+  the new owner's: it gets `gdpr.ErrLostClaim`.
+- **A request whose job cannot be enqueued is recorded as `failed`,** with the
+  queue's error, and `Request` returns that error.
 - **The outcome is recorded even if the worker is stopping.** `done` with the
   export's key, or `failed` with the error, so the job's retry runs it again.
 
