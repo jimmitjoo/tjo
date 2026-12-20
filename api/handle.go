@@ -124,11 +124,15 @@ func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Conte
 		out, err := fn(ctx, in)
 		if err != nil {
 			var problem *ProblemError
+			var hp httpProblem
 			switch {
 			case errors.As(err, &invalid):
 				Invalid(w, invalid)
 			case errors.As(err, &problem):
 				Error(w, problem.Status, problem.Code, problem.Message, nil)
+			case errors.As(err, &hp):
+				st, code, msg := hp.HTTPProblem()
+				Error(w, st, code, msg, nil)
 			default:
 				internalError(w, r, err)
 			}
@@ -140,6 +144,12 @@ func Handle[In, Out any](v *validate.Validator, op Op, fn func(ctx context.Conte
 		}
 		JSON(w, status, out)
 	})
+}
+
+// httpProblem lets domain packages (such as database.ListSpecError) surface a
+// structured HTTP error through api.Handle without api importing them (#395).
+type httpProblem interface {
+	HTTPProblem() (status int, code, message string)
 }
 
 func internalError(w http.ResponseWriter, r *http.Request, err error) {
