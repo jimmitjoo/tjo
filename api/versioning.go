@@ -179,11 +179,20 @@ func (vr *VersionRouter) isVersionSupported(version string) bool {
 	return false
 }
 
+var (
+	// pathVersionRe matches path-embedded API versions such as /v1/, /api/v2/, or /v3.
+	pathVersionRe = regexp.MustCompile(`/(v\d+)(/|$)`)
+	// numericVersionRe matches bare numeric version headers/query params such as "2".
+	numericVersionRe = regexp.MustCompile(`^\d+$`)
+)
+
 // extractVersionFromPath extracts version from URL path
 func extractVersionFromPath(path string) string {
 	// Match patterns like /v1/, /v2/, /api/v1/, etc.
-	re := regexp.MustCompile(`/(v\d+)(/|$)`)
-	matches := re.FindStringSubmatch(path)
+	if !pathVersionRe.MatchString(path) {
+		return ""
+	}
+	matches := pathVersionRe.FindStringSubmatch(path)
 	if len(matches) > 1 {
 		return matches[1]
 	}
@@ -193,8 +202,10 @@ func extractVersionFromPath(path string) string {
 // stripVersionFromPath removes version from URL path
 func stripVersionFromPath(path string) string {
 	// Remove patterns like /v1/, /v2/, etc.
-	re := regexp.MustCompile(`/(v\d+)(/|$)`)
-	return re.ReplaceAllString(path, "$2")
+	if !pathVersionRe.MatchString(path) {
+		return path
+	}
+	return pathVersionRe.ReplaceAllString(path, "$2")
 }
 
 // normalizeVersion normalizes version string
@@ -202,7 +213,7 @@ func normalizeVersion(version string) string {
 	version = strings.ToLower(strings.TrimSpace(version))
 
 	// Add 'v' prefix if it's just a number
-	if matched, _ := regexp.MatchString(`^\d+$`, version); matched {
+	if numericVersionRe.MatchString(version) {
 		version = "v" + version
 	}
 

@@ -418,3 +418,73 @@ func TestMount(t *testing.T) {
 		})
 	}
 }
+
+func TestVersionHelpersDoNotCompileRegexpPerCall(t *testing.T) {
+	// Warm up any one-time initialization before measuring.
+	_ = extractVersionFromPath("/users")
+	_ = extractVersionFromPath("/api/v2/products")
+	_ = stripVersionFromPath("/users")
+	_ = stripVersionFromPath("/api/v2/products")
+	_ = normalizeVersion("v1")
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := extractVersionFromPath("/users"); got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+	}); allocs != 0 {
+		t.Errorf("extractVersionFromPath(/users) allocated %.0f times/op, want 0 (regexp compiled per call?)", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := stripVersionFromPath("/users"); got != "/users" {
+			t.Fatalf("got %q, want /users", got)
+		}
+	}); allocs != 0 {
+		t.Errorf("stripVersionFromPath(/users) allocated %.0f times/op, want 0 (regexp compiled per call?)", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := normalizeVersion("v1"); got != "v1" {
+			t.Fatalf("got %q, want v1", got)
+		}
+	}); allocs != 0 {
+		t.Errorf("normalizeVersion(v1) allocated %.0f times/op, want 0 (regexp compiled per call?)", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := extractVersionFromPath("/api/v2/products"); got != "v2" {
+			t.Fatalf("got %q, want v2", got)
+		}
+	}); allocs > 4 {
+		t.Errorf("extractVersionFromPath(/api/v2/products) allocated %.0f times/op, want <= 4", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := stripVersionFromPath("/api/v2/products"); got != "/api/products" {
+			t.Fatalf("got %q, want /api/products", got)
+		}
+	}); allocs > 10 {
+		t.Errorf("stripVersionFromPath(/api/v2/products) allocated %.0f times/op, want <= 10", allocs)
+	}
+}
+
+func BenchmarkExtractVersionFromPath(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = extractVersionFromPath("/api/v2/products")
+	}
+}
+
+func BenchmarkStripVersionFromPath(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = stripVersionFromPath("/api/v2/products")
+	}
+}
+
+func BenchmarkNormalizeVersion(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = normalizeVersion("v2")
+	}
+}
