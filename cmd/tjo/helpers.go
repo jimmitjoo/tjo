@@ -12,7 +12,7 @@ import (
 )
 
 func setup(arg1, arg2 string) {
-	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" && !(arg1 == "make" && arg2 == "ts") {
+	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" && arg1 != "tailwind" && !(arg1 == "make" && arg2 == "ts") {
 		err := godotenv.Load()
 		if err != nil {
 			exitGracefully(err)
@@ -111,6 +111,8 @@ func helpText() string {
 	  -d, --db <type>            - configure database (postgres, mysql, mariadb, sqlite)
 	run                          - run the application
 	run --watch (-w)             - run with built-in hot-reload watcher
+	tailwind install [--force]   - download the pinned Tailwind binary to ./bin, checksum verified
+	tailwind build [--watch]     - build public/css/styles.css (./bin, PATH, then npm)
 	mcp                          - start MCP server for AI assistants
 	doctor                       - check the application for common mistakes
 	migrate, migrate up [n|all]  - runs all migrations up (or n steps)

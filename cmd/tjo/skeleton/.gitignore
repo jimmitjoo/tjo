@@ -1,5 +1,6 @@
 /vendor
 /node_modules
+/bin/tailwindcss*
 /logs
 /tmp
 /db-data

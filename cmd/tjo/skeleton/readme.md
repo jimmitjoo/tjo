@@ -83,9 +83,21 @@ docker-compose up -d    # PostgreSQL, Redis, MinIO
 
 ### Tailwind CSS
 
+The CSS is built with Tailwind's standalone binary, so no Node is needed.
+Install the version tjo pins once; it is checked against its SHA-256 and kept
+in `./bin`, which git ignores:
+
 ```bash
-npm run watch
+tjo tailwind install
 ```
+
+`tjo run` then builds `public/css/styles.css` before it starts the app, and
+`tjo run -w` keeps Tailwind watching beside it. `tjo tailwind build [--watch]`
+builds it on its own.
+
+To use npm plugins instead, run `npm install`: with `./node_modules` present
+and no `./bin/tailwindcss` or `tailwindcss` on your `PATH`, tjo builds through
+`npm run build` and `npm run watch`.
 
 ### Working against a local framework checkout
 

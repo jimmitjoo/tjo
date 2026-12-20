@@ -433,14 +433,24 @@ jobs:
           go build -o "$RUNNER_TEMP/demo-app" .
           "$GITHUB_WORKSPACE/.github/scripts/shop-smoke.sh" "$RUNNER_TEMP/demo-app"
 
-      # The committed CSS has no other alarm on it: its only regeneration step
-      # lives in the skeleton Makefiles, which nothing else in CI runs.
-      - name: Committed skeleton CSS is in sync
+      # The skeleton's CSS builds with no Node (#398): tjo tailwind install
+      # fetches the pinned standalone Tailwind and checks its SHA-256, and the
+      # build runs with every directory holding node or npm off PATH. Its
+      # output is the committed CSS, which has no other alarm on it: nothing
+      # else in CI regenerates it.
+      - name: Committed skeleton CSS builds without Node
         if: matrix.template == 'default'
         working-directory: ${{ runner.temp }}/demo
         run: |
-          npm ci --no-audit --no-fund
-          npm run build
+          "$RUNNER_TEMP/tjo" tailwind install
+          nonode=""
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            [ -e "$d/node" ] || [ -e "$d/npm" ] || nonode="${nonode:+$nonode:}$d"
+          done
+          if PATH="$nonode" command -v node npm; then echo "node or npm still on PATH"; exit 1; fi
+          rm -f public/css/styles.css
+          PATH="$nonode" "$RUNNER_TEMP/tjo" tailwind build
           diff -u "$GITHUB_WORKSPACE/cmd/tjo/skeleton/public/css/styles.css" public/css/styles.css
 
       # auth, a resource controller and a plain handler all land in package

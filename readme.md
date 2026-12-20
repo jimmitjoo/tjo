@@ -140,6 +140,12 @@ tjo run --watch      # Hot-reload during development (requires air)
 tjo run -w           # Short form
 ```
 
+The CSS needs no Node. `tjo tailwind install` downloads the Tailwind release
+tjo pins to `./bin` and checks its SHA-256. `tjo run` then builds
+`public/css/styles.css` before it starts the app, and `tjo run -w` keeps
+Tailwind watching beside it. An app with `node_modules` can build through npm
+instead.
+
 ### Project Structure
 
 ```
