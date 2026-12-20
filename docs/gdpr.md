@@ -138,6 +138,42 @@ keeps a record about them:
   so only the request row can tell whom it stood for;
 - outside a request, it is `erased`.
 
+## Consent records
+
+`gdpr.NewConsents` is the record of what each person agreed to, in
+`tjo_consents`:
+
+```go
+consents, err := gdpr.NewConsents(db, jobs.DialectPostgres)
+if err != nil {
+	return err
+}
+if err := consents.Migrate(ctx); err != nil { // on every start
+	return err
+}
+
+// Version 2 of the analytics terms, accepted in the cookie banner.
+err = consents.Record(ctx, userID, "analytics", 2, true, "banner")
+
+ok, err := consents.Given(ctx, userID, "analytics", 2)
+```
+
+- **It is history, and only appended to.** Every answer is a row, and the
+  latest row for a purpose is the person's answer. `Current` returns it,
+  `History` returns every answer oldest first, and `Given` reports whether the
+  latest one grants the purpose.
+- **A new version of the terms asks again.** `Given(ctx, id, purpose, 3)` is
+  false for someone who agreed to version 2.
+- **A purpose and a source are plain names,** as a source's `Name` is:
+  `a-z`, `0-9`, `_` and `-`, at most 64 characters. A version is 1 or more.
+- **`Consents` is also a `Source`:** register it, and an export includes the
+  history.
+  - **An erasure keeps the history under `gdpr.Pseudonym`.** The proof that
+    consent was given (article 7(1)) is the reason to keep it, which is a
+    legitimate interest, so only who gave it goes.
+  - **If you must delete the history instead,** register a `gdpr.NewTable` on
+    `tjo_consents` keyed by `subject_id`, with `gdpr.Delete`.
+
 ## Export and erase
 
 ```go
@@ -223,4 +259,5 @@ data goes. If a table must be deleted outright, register it with
 The rest of #175 adds:
 
 - **A source for the activity log.**
-- **Consent records,** with a cookie consent banner in the skeleton.
+- **A cookie consent banner** in the skeleton, recording into `Consents` for a
+  visitor who is signed in.
