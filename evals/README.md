@@ -180,8 +180,12 @@ tests. Each arm's agent runs with a Go module cache of its own beside the app,
 because the machine's cache holds every published tjo version, `evals/`
 included. After each arm exits,
 the harness runs `builds` and `vets` as separate checks (a `go vet` warning
-fails `vets` without skipping the live checks), starts the binary under
-`DEBUG=false`, and grades it against the hidden checks:
+fails `vets` without skipping the live checks). Then, for each hidden check,
+it starts the binary under `DEBUG=false` on a fresh SQLite database and fake
+Stripe of that check's own, so no check is decided by another's logins (a
+login limit counts them) or rows. For `idempotent-api`, whose prompt asks for
+migrations as a command rather than at start, it runs `migrate up` on that
+database first, as a deployment would. The hidden checks are:
 
 - `shop-checkout`: lost provider answer and retry without double-charging and
   with `GET /orders/{id}` reporting `"status": "paid"` (strict fake Stripe

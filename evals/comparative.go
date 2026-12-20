@@ -102,7 +102,12 @@ type comparativeTask struct {
 	Name        string
 	Prompt      string
 	NeedsStripe bool
-	Checks      []hiddenCheck
+	// MigrateUp says the prompt asks for migrations as a command, so the
+	// harness runs "<binary> migrate up" on each live database before the
+	// server starts, as a deployment would. The prompt does not ask the
+	// server to create its schema when it starts (#628).
+	MigrateUp bool
+	Checks    []hiddenCheck
 }
 
 type liveTarget struct {
@@ -195,7 +200,8 @@ Respect DEBUG=false for production security defaults.
 			},
 		},
 		{
-			Name: "idempotent-api",
+			Name:      "idempotent-api",
+			MigrateUp: true,
 			Prompt: strings.TrimSpace(`
 Build a Go JSON API backed by SQLite (database path from DATABASE_PATH, falling
 back to DATABASE_NAME or ./api.db) that listens on PORT (default 8080) and also
@@ -1679,35 +1685,57 @@ func gradeComparativeApp(t comparativeTask, appDir string, timeout time.Duration
 		})
 	}
 
+	runCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	start := func(ctx context.Context, ch hiddenCheck) (*liveTarget, func(), error) {
+		return startLiveApp(ctx, t, appDir, binPath, ch)
+	}
+	return append(results, runLiveChecks(runCtx, t.Checks, start)...)
+}
+
+// startLiveApp starts the app for one check, on a database and a fake Stripe
+// of the check's own, and waits until it is healthy. When the task asks for
+// migrations as a command, it runs "<binary> migrate up" on that database
+// first (#628).
+func startLiveApp(ctx context.Context, t comparativeTask, appDir, binPath string, ch hiddenCheck) (*liveTarget, func(), error) {
+	dbPath := filepath.Join(appDir, "eval-live-"+ch.Name+".db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		_ = os.Remove(dbPath + suffix)
+	}
+	dbEnv := []string{"DATABASE_TYPE=sqlite", "DATABASE_PATH=" + dbPath, "DATABASE_NAME=" + dbPath}
+	if t.MigrateUp {
+		cmd := exec.CommandContext(ctx, binPath, "migrate", "up")
+		cmd.Dir = appDir
+		cmd.Env = append(append(os.Environ(), "DEBUG=false", "KEY=0123456789abcdef0123456789abcdef"), dbEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, nil, fmt.Errorf("migrate up before the server starts: %v\n%s", err, tail(string(out), 10))
+		}
+	}
+
 	var stripe *fakeStripeServer
 	if t.NeedsStripe {
 		stripe = newFakeStripeServer()
-		defer stripe.Close()
 	}
-
+	closeStripe := func() {
+		if stripe != nil {
+			stripe.Close()
+		}
+	}
 	port, err := pickFreePort()
 	if err != nil {
-		for _, ch := range t.Checks {
-			results = append(results, CheckResult{Name: ch.Name, Origin: ch.Origin, Passed: false, Reason: "free port: " + err.Error()})
-		}
-		return results
+		closeStripe()
+		return nil, nil, fmt.Errorf("free port: %w", err)
 	}
 
-	dbPath := filepath.Join(appDir, "eval-live.db")
-	runCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	srvCmd := exec.CommandContext(runCtx, binPath)
+	srvCmd := exec.CommandContext(ctx, binPath)
 	srvCmd.Dir = appDir
 	envVars := append(os.Environ(),
 		"DEBUG=false",
 		"PORT="+strconv.Itoa(port),
 		"KEY=0123456789abcdef0123456789abcdef",
-		"DATABASE_TYPE=sqlite",
-		"DATABASE_PATH="+dbPath,
-		"DATABASE_NAME="+dbPath,
 		"APP_URL=http://127.0.0.1:"+strconv.Itoa(port),
 	)
+	envVars = append(envVars, dbEnv...)
 	if stripe != nil {
 		envVars = append(envVars, "STRIPE_API_BASE="+stripe.URL())
 	}
@@ -1717,51 +1745,60 @@ func gradeComparativeApp(t comparativeTask, appDir string, timeout time.Duration
 	srvCmd.Stderr = &srvLog
 
 	if err := srvCmd.Start(); err != nil {
-		for _, ch := range t.Checks {
-			results = append(results, CheckResult{Name: ch.Name, Origin: ch.Origin, Passed: false, Reason: "start app: " + err.Error()})
-		}
-		return results
+		closeStripe()
+		return nil, nil, fmt.Errorf("start app: %w", err)
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- srvCmd.Wait() }()
-	defer func() {
+	stop := func() {
 		if srvCmd.Process != nil {
 			_ = srvCmd.Process.Kill()
 		}
 		<-exited
-	}()
+		closeStripe()
+	}
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	client := &http.Client{Timeout: 5 * time.Second}
-	if err := waitForHealthz(runCtx, client, baseURL+"/healthz", exited); err != nil {
-		reason := fmt.Sprintf("server did not become healthy: %v\n%s", err, tail(srvLog.String(), 10))
-		for _, ch := range t.Checks {
-			results = append(results, CheckResult{Name: ch.Name, Origin: ch.Origin, Passed: false, Reason: reason})
-		}
-		return results
+	if err := waitForHealthz(ctx, client, baseURL+"/healthz", exited); err != nil {
+		stop()
+		return nil, nil, fmt.Errorf("server did not become healthy: %v\n%s", err, tail(srvLog.String(), 10))
 	}
-
-	target := &liveTarget{
+	return &liveTarget{
 		BaseURL:    baseURL,
 		AppDir:     appDir,
 		BinaryPath: binPath,
 		DBPath:     dbPath,
 		Stripe:     stripe,
 		Client:     client,
-	}
+	}, stop, nil
+}
 
-	for _, ch := range t.Checks {
+// liveStarter starts the app for one check and returns its target and a
+// function that stops it.
+type liveStarter func(ctx context.Context, ch hiddenCheck) (*liveTarget, func(), error)
+
+// runLiveChecks runs each check against a server start gives it alone, so no
+// check is decided by what another left behind: its logins, which a login
+// limit counts, or its rows (#628). A check whose server does not start fails
+// with the reason, and the checks after it still run.
+func runLiveChecks(ctx context.Context, checks []hiddenCheck, start liveStarter) []CheckResult {
+	results := make([]CheckResult, 0, len(checks))
+	for _, ch := range checks {
 		chStart := time.Now()
-		chErr := ch.Run(runCtx, target)
-		cr := CheckResult{
-			Name:       ch.Name,
-			Origin:     ch.Origin,
-			Passed:     chErr == nil,
-			DurationMS: time.Since(chStart).Milliseconds(),
+		cr := CheckResult{Name: ch.Name, Origin: ch.Origin}
+		target, stop, err := start(ctx, ch)
+		if err != nil {
+			cr.Reason = err.Error()
+		} else {
+			err = ch.Run(ctx, target)
+			stop()
+			cr.Passed = err == nil
+			if err != nil {
+				cr.Reason = err.Error()
+			}
 		}
-		if chErr != nil {
-			cr.Reason = chErr.Error()
-		}
+		cr.DurationMS = time.Since(chStart).Milliseconds()
 		results = append(results, cr)
 	}
 	return results
