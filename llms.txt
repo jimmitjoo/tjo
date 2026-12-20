@@ -53,6 +53,7 @@ appear in generated code because the training data predates them.
 - [Activity log and redaction](https://github.com/jimmitjoo/tjo/blob/main/docs/activity.md): who changed what, in the change's transaction, and masking secrets and personal data in logs
 - [Admin and ops](https://github.com/jimmitjoo/tjo/blob/main/docs/admin.md): model-driven CRUD panel and self-hosted ops dashboard
 - [Authorization](https://github.com/jimmitjoo/tjo/blob/main/docs/authorization.md): policy helpers and role checks
+- [Benchmarks](https://github.com/jimmitjoo/tjo/blob/main/docs/benchmarks.md): published benchmarks, allocation ceilings and PR regression budget
 - [Events](https://github.com/jimmitjoo/tjo/blob/main/docs/events.md): typed in-process event bus
 - [Extending](https://github.com/jimmitjoo/tjo/blob/main/docs/extending.md): writing your own modules and drivers
 - [Feature flags](https://github.com/jimmitjoo/tjo/blob/main/docs/feature-flags.md): flags in code with stored rules, sticky percentage rollouts per user or tenant, middleware

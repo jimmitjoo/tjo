@@ -1,0 +1,71 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths-ignore:
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Benchmark budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Run benchmarks on HEAD
+        run: |
+          go test -run='^$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 \
+            . ./render ./validate ./database ./jobs | tee "$RUNNER_TEMP/bench-head.txt"
+
+      - name: Run benchmarks on base branch (PR comparison)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base_dir="$RUNNER_TEMP/base"
+          git worktree add --detach "$base_dir" "$BASE_SHA"
+          # Only compare against base if the base commit already has BenchmarkTjo targets.
+          if (cd "$base_dir" && go test -run='^$' -bench='^BenchmarkTjo' -benchmem -benchtime=200ms -count=5 \
+            . ./render ./validate ./database ./jobs > "$RUNNER_TEMP/bench-base.txt" 2>&1) \
+            && grep -q '^BenchmarkTjo' "$RUNNER_TEMP/bench-base.txt"; then
+            echo "HAS_BASE=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_BASE=false" >> "$GITHUB_ENV"
+          fi
+          git worktree remove --force "$base_dir"
+
+      - name: Check budget and compare against base
+        env:
+          ALLOW_REGRESSION: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'benchmark-regression-ok') }}
+        run: |
+          args=(
+            -input "$RUNNER_TEMP/bench-head.txt"
+            -budget benchmarks/budget.json
+            -summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${HAS_BASE:-false}" = "true" ]; then
+            args+=(-base "$RUNNER_TEMP/bench-base.txt")
+          fi
+          if [ "${ALLOW_REGRESSION:-false}" = "true" ]; then
+            args+=(-allow-regression)
+          fi
+          go run ./scripts/benchcheck "${args[@]}"

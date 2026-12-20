@@ -1,0 +1,47 @@
+{
+  "max_regression": 0.25,
+  "min_ns_for_delta": 500,
+  "benchmarks": {
+    "BenchmarkTjoRoutingDefaultStack": {
+      "max_ns_per_op": 60000,
+      "max_bytes_per_op": 8000,
+      "max_allocs_per_op": 105
+    },
+    "BenchmarkTjoRoutingParam": {
+      "max_ns_per_op": 60000,
+      "max_bytes_per_op": 8500,
+      "max_allocs_per_op": 110
+    },
+    "BenchmarkTjoRenderPage": {
+      "max_ns_per_op": 150000,
+      "max_bytes_per_op": 28000,
+      "max_allocs_per_op": 290
+    },
+    "BenchmarkTjoRenderBlock": {
+      "max_ns_per_op": 100000,
+      "max_bytes_per_op": 22000,
+      "max_allocs_per_op": 240
+    },
+    "BenchmarkTjoValidateStruct": {
+      "max_ns_per_op": 15000,
+      "max_bytes_per_op": 1200,
+      "max_allocs_per_op": 35
+    },
+    "BenchmarkTjoValidateBindJSON": {
+      "max_ns_per_op": 60000,
+      "max_bytes_per_op": 14000,
+      "max_allocs_per_op": 160
+    },
+    "BenchmarkTjoQueryBuilderSelect": {
+      "max_ns_per_op": 150000,
+      "max_bytes_per_op": 36000,
+      "max_allocs_per_op": 430
+    },
+    "BenchmarkTjoJobsClaimSQLite": {
+      "max_ns_per_op": 600000,
+      "max_bytes_per_op": 7500,
+      "max_allocs_per_op": 145,
+      "skip_relative": true
+    }
+  }
+}
