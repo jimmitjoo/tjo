@@ -339,19 +339,20 @@ Tjo follows OpenTelemetry semantic conventions for attributes:
 | Attribute | Example |
 |-----------|---------|
 | `http.method` | `GET` |
-| `http.url` | `/api/users` |
-| `http.target` | `/api/users` |
+| `http.route` | `/api/users/{id}` |
 | `http.status_code` | `200` |
 | `http.duration_ms` | `45.2` |
 | `net.host.name` | `api.example.com` |
+| `net.sock.peer.addr` | `10.0.0.5` |
 
-The span name is the method and the path, `GET /api/users`. No part of the
-query string is recorded, neither in `http.url` and `http.target` nor in an
-attribute of its own, and neither is the fragment or any userinfo in the URL.
-Query strings carry secrets (password reset tokens, OAuth codes, signatures,
-Klarna's notification token), and spans usually go to a collector outside the
-application. Before v0.23.0 the raw query was exported as `http.query`. Keep
-secrets out of paths for the same reason: the path is recorded as it is.
+The span name is the method and chi's matched route pattern (`GET /api/users/{id}`),
+falling back to the HTTP method alone (`GET`) when no route matched. Raw request
+paths (`http.target`, `http.url`) and query strings are not exported on server
+spans, so path parameters, tokens, and 404 probes neither leak secrets nor blow
+up span cardinality. `net.sock.peer.addr` records the direct socket peer from
+`r.RemoteAddr` without trusting spoofable `X-Forwarded-For` or `X-Real-IP`
+headers, and `otel.RecordError` strips URL credentials, query strings, and
+fragments (for example from `*url.Error`) before writing to the span.
 
 ### Database Spans
 
