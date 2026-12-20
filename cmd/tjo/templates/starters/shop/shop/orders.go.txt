@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/mail"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jimmitjoo/tjo/database"
@@ -594,6 +595,9 @@ func (s *Shop) cancelLocally(ctx context.Context, o *Order) error {
 	if errors.Is(err, statemachine.ErrStale) {
 		return nil // cancelled or paid meanwhile; the caller looks again
 	}
+	if err == nil {
+		cancelMade(ctx, o.PublicID)
+	}
 	return err
 }
 
@@ -631,6 +635,9 @@ func (s *Shop) cancelUnsent(ctx context.Context, o *Order) error {
 	})
 	if errors.Is(err, statemachine.ErrStale) {
 		return nil // a payment was attached, or the order moved: look again
+	}
+	if err == nil {
+		cancelMade(ctx, o.PublicID)
 	}
 	return err
 }
@@ -770,7 +777,50 @@ func (s *Shop) aRefundFailed(ctx context.Context, in *payments.Intent) (bool, er
 // An order with no payment attached is cancelled without asking the
 // provider: a payment it made after an unclear answer was never shown to the
 // customer and cannot be paid (see cancelUnsent).
+//
+// A cancelled order is not an error: see IssueCancel for whether this call
+// cancelled it.
 func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
+	_, err := s.IssueCancel(ctx, pid)
+	return err
+}
+
+// IssueCancel is CancelOrder, and says whether this call cancelled the
+// order: made is true for the call whose compare and set moved it from
+// pending to cancelled, and false when it was cancelled already, by another
+// click at the same time, an earlier one, the customer, the sweep or the
+// provider. Of clicks at once, one made it; the admin panel tells the
+// others so (#302).
+//
+// The move is not always made by this function's own code: the payment
+// event that Payments.Cancel emits reaches onPaymentEvent synchronously,
+// with this call's context, and ApplyIntent cancels the order there. So the
+// call is told through its context, by the compare and set that made the
+// move (cancelMade), wherever in its call that ran.
+func (s *Shop) IssueCancel(ctx context.Context, pid string) (made bool, err error) {
+	mark := &cancelMark{pid: pid}
+	err = s.cancelOrder(context.WithValue(ctx, cancelMarkKey{}, mark), pid)
+	return mark.made.Load(), err
+}
+
+// cancelMark is where a call to IssueCancel learns that its own call moved
+// order pid to cancelled.
+type cancelMark struct {
+	pid  string
+	made atomic.Bool
+}
+
+type cancelMarkKey struct{}
+
+// cancelMade tells the IssueCancel that ctx belongs to, if any, that its call
+// cancelled order pid. Call it only after the compare and set that moved it.
+func cancelMade(ctx context.Context, pid string) {
+	if mark, ok := ctx.Value(cancelMarkKey{}).(*cancelMark); ok && mark.pid == pid {
+		mark.made.Store(true)
+	}
+}
+
+func (s *Shop) cancelOrder(ctx context.Context, pid string) error {
 	o, err := s.OrderByPublicID(ctx, pid)
 	if err != nil {
 		return err
@@ -811,6 +861,8 @@ func (s *Shop) CancelOrder(ctx context.Context, pid string) error {
 	}
 	switch o.Status {
 	case OrderPending:
+	case OrderCancelled:
+		return nil // by another click meanwhile, as at the start
 	case OrderPaid:
 		return ErrAlreadyPaid // its kept token placed it
 	default:
