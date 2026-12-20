@@ -25,6 +25,9 @@ Standard 5-field cron expressions (`0 2 * * *`, `*/15 * * * *`) and descriptors
 in different server timezones compute identical tick slots. `@every` intervals
 are aligned to UTC epoch multiples (for example `@every 5m` fires at `:00`,
 `:05`, `:10`), so instances booted at different times agree on the same slot.
+An expression with a `CRON_TZ=` or `TZ=` prefix for another zone is refused:
+in a zone with summer time, a tick in the hour the clocks go back would fire
+twice. Write the time in UTC instead (`CRON_TZ=UTC` is accepted).
 Pass `scheduler.WithSeconds()` when constructing a standalone `scheduler.New(...)`
 to enable 6-field second-precision expressions.
 
