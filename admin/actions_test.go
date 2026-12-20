@@ -1355,3 +1355,27 @@ func TestATruncatedMultipartIsABadRequest(t *testing.T) {
 		}
 	})
 }
+
+// ?ran= is a link anybody can send. It reports an action as done only to
+// someone who may run that action on that record, and a bulk action only to
+// someone the list offers it to: anyone else sees nothing (#302).
+func TestRanSaysNothingToSomeoneWhoMayNotRunTheAction(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
+		seed(t, db, driver)
+		rules := AuthorizerFunc(func(_ Context, q Query) error {
+			if q.Action == RunAction("feature") {
+				return ErrForbidden
+			}
+			return nil
+		})
+		panel, _, _ := actionPanel(t, db, driver, rules, false, nil)
+		h := panel.Handler("/admin")
+
+		if body := get(t, h, "/r/articles/2?ran=feature").Body.String(); strings.Contains(body, "Feature: done.") || strings.Contains(body, `role="status"`) {
+			t.Error("the record's screen says Feature ran to someone who may not run it")
+		}
+		if body := get(t, h, "/r/articles?ran=feature&ok=2&failed=0&skipped=0").Body.String(); strings.Contains(body, " done,") || strings.Contains(body, `role="status"`) {
+			t.Error("the list reports a bulk Feature to someone it does not offer it to")
+		}
+	})
+}

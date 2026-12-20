@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -158,7 +159,9 @@ func (p *Panel) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		page.Bulk = append(page.Bulk, choice)
 	}
-	page.Notice, page.NoticeFailed = bulkNotice(page.localised, resource, r.URL.Query())
+	page.Notice, page.NoticeFailed = bulkNotice(page.localised, resource, r.URL.Query(), func(name string) bool {
+		return slices.ContainsFunc(page.Bulk, func(choice actionButton) bool { return choice.Name == name })
+	})
 
 	p.render(w, r, page)
 }
@@ -216,7 +219,9 @@ func (p *Panel) handleForm(w http.ResponseWriter, r *http.Request) {
 	}
 	page.withReturn(p.returnTo(r))
 	if !creating {
-		page.Notice = ranNotice(page.localised, resource, r.URL.Query())
+		page.Notice = ranNotice(page.localised, resource, r.URL.Query(), func(name string) bool {
+			return p.allow(ctx, Query{Action: RunAction(name), Resource: resource.slug(), Record: record}) == nil
+		})
 	}
 
 	p.render(w, r, page)
