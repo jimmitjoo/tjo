@@ -131,10 +131,9 @@ func TestPackagesLogThroughTheStructuredLogger(t *testing.T) {
 	}
 }
 
-// TestDeprecatedStdLoggersRouteThroughStructuredLogger guards issue #110:
 // LoggingService.Error and LoggingService.Info were deprecated in v0.16.0
-// for Logger and are removed in v0.24.0 (#178): the logging service has
-// Logger as its one way to log.
+// for Logger (#110) and are removed in v0.24.0 (#178): the logging service
+// has Logger as its one way to log.
 func TestLoggingServiceHasNoStdLoggers(t *testing.T) {
 	ls := reflect.TypeOf(LoggingService{})
 	for _, name := range []string{"Error", "Info"} {
