@@ -7,6 +7,110 @@ major version is 0, breaking changes may land in a minor release.
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-20
+
+A patch release on the v0.23 line with fixes only. `Where` and `OrWhere` take
+`IN`, `NOT IN` and `BETWEEN` values as bound parameters. Money no longer
+misreads grouped amounts in three-decimal currencies. On MySQL and MariaDB,
+job values and names are stored whole and SQL cache keys compare as bytes.
+`tjo help` lists every `make` and `migrate` subcommand, and `jsonstrict`
+folds object member names the way `encoding/json` does. Two calls that
+were wrong now return an error: a `Where` that passed `IN` or `BETWEEN`
+values as text, and a `money.Parse` of an ambiguous grouped amount such as
+`"1,000"` in a three-decimal currency. The entries below say what to do
+instead.
+
+### Fixed
+
+- **CLI: `tjo help` now lists every `make` and `migrate` subcommand (#328)**:
+  `doMake` and `showHelp` now share a single `makeCommands` table covering all
+  18 `make` subcommands (adding the 11 previously omitted ones: `key`,
+  `factory`, `event`, `listener`, `locale`, `api-controller`, `controller`,
+  `middleware`, `test`, `docker`, and `deploy`), and `tjo help` also documents
+  `migrate up [n|all]`, `migrate down [n]`, and `migrate down all`.
+- **Money: `Parse` no longer misreads grouped amounts in three-decimal
+  currencies (#342)**: for a currency with three or more minor-unit digits
+  (such as `KWD`), `money.Parse` previously turned both `,` and `.` into a
+  decimal point, silently reading `"1,000"` or `"1.000"` as 1.000 KWD instead
+  of 1,000 KWD. `Parse` now rejects inputs that look like a grouped thousand
+  (1 to 3 non-zero-leading digits before the single separator followed by 3
+  digits, such as `"1,000"`, `"1.000"`, `"12,500"`, or `"1.255"`) with
+  `money.ErrAmbiguous`; note that `Parse` now returns an error for those
+  genuinely ambiguous inputs it previously accepted, while unambiguous amounts
+  like `"0.500"` and `"1000.000"` continue to parse. Added `money.ParseLocale`
+  to parse locale-formatted numeric amounts using only that locale's decimal
+  and grouping separators.
+- **Jobs: on MySQL and MariaDB, large values and long names are stored whole, never cut off (#352)**: the payload and result columns were `TEXT`, which holds 65,535 bytes, and the name columns hold 191 characters.
+  - A larger job payload, step result or batch callback job was refused in strict `sql_mode`. Where it is not strict, it was cut off, and every replay then failed to decode it. A step whose checkpoint was refused ran again on every retry.
+  - `Notify` used `INSERT IGNORE`, which turns "data too long" into a warning even in strict mode. It returned nil for an event it had cut off, and a cut-off event name was never seen by the workflow waiting on the whole name.
+
+  New tables now declare `tjo_jobs.payload`, `tjo_workflow_steps.result`, `tjo_workflow_events.payload` and `tjo_job_batches.then_job`, `catch_job` and `finally_job` as `LONGTEXT`. `Notify` uses `ON DUPLICATE KEY UPDATE`. On MySQL, a step or event name longer than 191 bytes is stored as its SHA-256, as unique keys already are.
+
+  A unique key, step name or event name that itself starts with `sha256:` is now hashed as well, on every dialect for unique keys. Before, it could be taken for the long key whose hash it spells.
+
+  **Upgrading:**
+  - Existing MySQL tables are not converted at start. The warning from #351 now covers both changes and reads `jobs: this table has column types from an older version ...`, with one `ALTER TABLE ... MODIFY` per table for the keys and the values together. It blocks writes while the table is copied, so run it at a quiet moment.
+  - On MySQL, `Workflows.Steps` lists a name longer than 191 bytes as its hash.
+  - During a rolling deploy, a still-active job pushed by the previous version with a unique key that starts with `sha256:` is not deduplicated against the same key pushed by this version.
+- **SQL cache: on MySQL and MariaDB, keys that differ only in case or accents
+  are no longer one key, and keys over 191 characters work (#354)**:
+  `tjo_cache.cache_key`, `tjo_cache_locks.lock_key` and `owner` were
+  `VARCHAR(191)` in the server's default collation, which ignores case and
+  accents. `Set("user:alice")` overwrote `"user:Alice"`, and
+  `Get("user:alice")` after only `Set("user:Alice")` returned `(nil, nil)`.
+  `Lock("report")` failed while `"Report"` was held, so two
+  `scheduler.OnOneInstance` tasks named `Report` and `report` shared a slot
+  lock and only one of them ran each tick. A key over 191 characters failed
+  `Set` and `Lock` with error 1406, so an `OnOneInstance` task with a long
+  name never ran. New tables declare the key columns `CHARACTER SET utf8mb4
+  COLLATE utf8mb4_bin`, as in `jobs`, `auth`, `payments` and `inventory`. On
+  MySQL, a key longer than the column, or one that begins with `sha256:`, is
+  stored under `Prefix + "sha256:"` and its SHA-256 in hex, and
+  `EmptyByMatch` matches such a row by the key it was set for. `Get` and
+  `Has` take a row that holds no value under the key for a miss.
+  **Upgrading:**
+  - Existing tables are not converted at start. Until they are, `Migrate`
+    logs a warning on every start, `cache: the key columns of this table
+    ignore case and accents ...`, with the `table` and the `ddl` to run:
+
+    ```sql
+    ALTER TABLE tjo_cache MODIFY cache_key VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+    ALTER TABLE tjo_cache_locks MODIFY lock_key VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, MODIFY owner VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+    ```
+
+  - Run each statement once, at a quiet moment. Changing a collation
+    rebuilds the table with `ALGORITHM=COPY`, which blocks writes to it until
+    the copy is done, and `tjo_cache` can be large. Until then the cache
+    starts and works, as a role that may not change the schema too.
+  - Before the statements are run, `Get` and `Has` of a key that differs from
+    a stored one only in case or accents are a miss, never the other key's
+    value. Locks on such keys are still one lock: scheduler tasks whose names
+    differ only in case (`Report` and `report`) and use `OnOneInstance` or
+    `WithoutOverlapping` still share a lock, and only one of them runs each
+    tick, until `tjo_cache_locks` is converted. Long keys work without the
+    statements.
+  - `utf8mb4_bin` still ignores trailing spaces. On MySQL 8, whose default
+    collation does not, two stored keys that differ only in trailing spaces
+    (`"k"` and `"k "`) cannot both be kept. The statement then fails with the
+    duplicate and changes nothing, so remove one of the two rows first (#444).
+  - A key that begins with `sha256:` and was stored before this release is
+    now looked up under its hash: its old row is a miss and stays until it
+    expires or the cache is flushed.
+  - A `Prefix` longer than 120 characters leaves no room for the hash, so a
+    long key under it is still refused with error 1406, never truncated.
+- **Case-insensitive duplicate JSON key check**: `internal/jsonstrict`
+  (`api.ReadJSON`, `api.JSONRequest`, `api.Handle`, and `validate.Bind` /
+  `validate.Decode`) now rejects duplicate JSON object member names under
+  Unicode simple case folding (matching `encoding/json` field resolution,
+  including ASCII and special folds such as `U+212A` and `U+017F`), not only
+  exact-string duplicates. Because the check runs before decoding without
+  knowing the destination type, free `map[string]any` objects containing keys
+  that differ only in case (such as `{"a":1,"A":2}`) now return HTTP 400 as
+  well.
+- **`Where` and `OrWhere` take `IN`, `NOT IN` and `BETWEEN` values as bound parameters**: the value is a list, a slice or an array (two values for `BETWEEN`), and each element is a parameter, as with `WhereIn` and `WhereBetween`. `NOT IN` and a lower-case operator such as `"in"` now render correctly, and an empty list matches no rows (`IN`) or every row (`NOT IN`). Any other value with these operators is an error before any SQL runs.
+
+  **Upgrading:** a call that passed the right-hand side as text, `Where("id", "IN", "(1, 2)")` or `Where("age", "BETWEEN", "18 AND 65")`, now returns an error. Pass the values instead: `Where("id", "IN", []int{1, 2})` or `WhereIn`, and `Where("age", "BETWEEN", []int{18, 65})` or `WhereBetween`.
+
 ## [0.23.0] - 2026-12-19
 
 The shop starter and an admin panel built for it: relations, row and bulk
