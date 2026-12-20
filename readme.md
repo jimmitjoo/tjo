@@ -8,7 +8,26 @@
   <img alt="Tjo" src="docs/assets/tjo-logo.svg" width="220">
 </picture>
 
-Tjo is a modern, full-featured web application framework for Go that provides everything you need to build scalable web applications quickly and securely.
+A batteries-included Go web framework for applications that handle users, money,
+and stored state.
+
+## Why use a framework when an agent can write the app?
+
+An agent can write a working checkout, login flow, or job queue in an afternoon.
+What it usually misses are the failure cases that only show up in production: a
+lost payment or SMS answer, two webhooks racing on the same order, a strict
+production CSP broken by inline handlers, money rounding and VAT rules, or the
+differences between SQLite, PostgreSQL, MySQL 8.4, and MariaDB 11.
+
+Tjo solves that plumbing once, tests its SQL on all four databases and every
+starter in a real browser, and ships fixes in its packages (auth, sessions,
+payments, jobs, and more) to every application through `go get -u`. Code that
+`tjo new` and `tjo make` generate into your repository stays yours to own, with
+upgrade notes in `CHANGELOG.md` whenever a release calls for a change there.
+
+**When Tjo is not worth it:** if you are building a small prototype, an internal
+script, or a stateless service with no auth, payments, or background jobs,
+`net/http` and the standard library are simpler and faster to own.
 
 ## Installation
 
