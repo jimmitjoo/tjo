@@ -156,7 +156,7 @@ A payment webhook then does all of it in one transaction:
 tx, _ := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 defer tx.Rollback()
 if err := orders.Transition(ctx, tx, orderID, Pending, Paid); err != nil {
-	return err // statemachine.ErrIllegal, statemachine.ErrStale, statemachine.ErrConflict, or a guard's error
+	return err // statemachine.ErrIllegal, ErrStale, ErrConflict, ErrNotUnique, or a guard's error
 }
 if err := store.CommitTx(ctx, tx, orderID); err != nil {
 	return err
@@ -181,6 +181,15 @@ return tx.Commit()
   SQLite.
 - **History:** each transition is recorded in `tjo_state_history`
   (entity, ID, from, to, Unix milliseconds) in the same transaction.
+  - The ID is recorded as the row stores it, and the hooks get it the same
+    way. That can differ from the ID you passed: a case variant on MySQL's
+    and MariaDB's case-insensitive collations, a trailing space under
+    MariaDB's `PAD SPACE`, or `"05"` for the integer key `5`.
+  - Guards run before anything is read, so they see the ID as passed.
+- **One row:** an ID that matches more than one row (a `Config.ID` that is
+  not a unique column) is refused with `statemachine.ErrNotUnique`. Roll the
+  transaction back: on PostgreSQL and SQLite the rows have already moved
+  inside it.
 - **Self-transitions** (`Paid: {Paid}`) are refused when the machine is
   built: such an update changes nothing, and MySQL reports it as no row
   matched.
