@@ -257,14 +257,14 @@ func Health() http.HandlerFunc {
 // NotFoundHandler returns a 404 handler
 func NotFoundHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		NotFound(w, "Endpoint not found")
+		ErrorFor(w, r, http.StatusNotFound, "NOT_FOUND", "Endpoint not found", nil)
 	}
 }
 
 // MethodNotAllowedHandler returns a 405 handler
 func MethodNotAllowedHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		Error(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED",
+		ErrorFor(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED",
 			"Method not allowed for this endpoint", nil)
 	}
 }

@@ -60,7 +60,8 @@ func ErrorHandler(debug bool) func(next http.Handler) http.Handler {
 					}
 
 					// Send error response
-					InternalServerError(w, "An unexpected error occurred",
+					ErrorFor(w, r, http.StatusInternalServerError, "INTERNAL_ERROR",
+						"An unexpected error occurred", nil,
 						WithRequestID(middleware.GetReqID(r.Context())))
 				}
 			}()
@@ -78,7 +79,7 @@ func ContentTypeJSON(next http.Handler) http.Handler {
 			if !strings.HasPrefix(contentType, "application/json") &&
 				!strings.HasPrefix(contentType, "application/xml") &&
 				!strings.HasPrefix(contentType, "multipart/form-data") {
-				Error(w, http.StatusUnsupportedMediaType,
+				ErrorFor(w, r, http.StatusUnsupportedMediaType,
 					"UNSUPPORTED_MEDIA_TYPE",
 					"Content-Type must be application/json, application/xml, or multipart/form-data",
 					nil)
