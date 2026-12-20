@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jimmitjoo/tjo/internal/pglock"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -257,16 +258,12 @@ func ensureSchema(ctx context.Context, db *sql.DB, dialect jobs.Dialect, objects
 	in := &Inbound{db: db, dialect: dialect}
 	create := func(q pglock.Querier) error {
 		for _, o := range objects {
-			exists, err := in.schemaHas(ctx, q, o)
-			if err != nil {
-				return fmt.Errorf("webhook: migrate: looking for %s: %w", o.name, err)
-			}
-			if exists {
-				continue
-			}
-			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
-				if again, checkErr := in.schemaHas(ctx, q, o); checkErr == nil && again {
-					continue
+			// Looking and creating are tried again when they lose to another
+			// instance's DDL: MySQL's 1213 (#508).
+			if err := sqlerr.Ensure(ctx, q, o.name, o.ddl, func() (bool, error) { return in.schemaHas(ctx, q, o) }); err != nil {
+				var look *sqlerr.LookError
+				if errors.As(err, &look) {
+					return fmt.Errorf("webhook: migrate: looking for %s: %w", o.name, look.Err)
 				}
 				return fmt.Errorf("webhook: migrate: %w", err)
 			}

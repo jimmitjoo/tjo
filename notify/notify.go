@@ -39,6 +39,7 @@ import (
 	"github.com/jimmitjoo/tjo/i18n"
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/safehttp"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/sms"
 	"golang.org/x/text/language"
@@ -385,16 +386,12 @@ func (n *Notifier) Migrate(ctx context.Context) error {
 	}
 	create := func(q pglock.Querier) error {
 		for _, o := range objects {
-			exists, err := n.exists(ctx, q, o.name)
-			if err != nil {
-				return fmt.Errorf("notify: migrate: looking for %s: %w", o.name, err)
-			}
-			if exists {
-				continue
-			}
-			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
-				if again, checkErr := n.exists(ctx, q, o.name); checkErr == nil && again {
-					continue
+			// Looking and creating are tried again when they lose to another
+			// instance's DDL: MySQL's 1213 (#508).
+			if err := sqlerr.Ensure(ctx, q, o.name, o.ddl, func() (bool, error) { return n.exists(ctx, q, o.name) }); err != nil {
+				var look *sqlerr.LookError
+				if errors.As(err, &look) {
+					return fmt.Errorf("notify: migrate: looking for %s: %w", o.name, look.Err)
 				}
 				return fmt.Errorf("notify: migrate: %w", err)
 			}

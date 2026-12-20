@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jimmitjoo/tjo/internal/pglock"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/money"
 )
@@ -408,16 +409,12 @@ func (m *Manager) Migrate(ctx context.Context) error {
 	}
 	create := func(q pglock.Querier) error {
 		for _, obj := range objects {
-			exists, err := m.objectExists(ctx, q, obj)
-			if err != nil {
-				return fmt.Errorf("payments: check %s: %w", obj.name, err)
-			}
-			if exists {
-				continue
-			}
-			if _, err := q.ExecContext(ctx, obj.ddl); err != nil {
-				if ok, _ := m.objectExists(ctx, q, obj); ok {
-					continue
+			// Looking and creating are tried again when they lose to another
+			// instance's DDL: MySQL's 1213 (#508).
+			if err := sqlerr.Ensure(ctx, q, obj.name, obj.ddl, func() (bool, error) { return m.objectExists(ctx, q, obj) }); err != nil {
+				var look *sqlerr.LookError
+				if errors.As(err, &look) {
+					return fmt.Errorf("payments: check %s: %w", obj.name, look.Err)
 				}
 				return fmt.Errorf("payments: create %s: %w", obj.name, err)
 			}
@@ -452,12 +449,10 @@ func (m *Manager) Migrate(ctx context.Context) error {
 }
 
 func (m *Manager) ensureColumn(ctx context.Context, q pglock.Querier, table, col, colDef string) error {
-	exists, err := m.hasColumn(ctx, q, table, col)
-	if err != nil || exists {
-		return err
-	}
-	_, err = q.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef))
-	return err
+	// An upgrade on several instances at once races on the ALTER as on a
+	// CREATE (#508).
+	return sqlerr.Ensure(ctx, q, table+"."+col, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef),
+		func() (bool, error) { return m.hasColumn(ctx, q, table, col) })
 }
 
 func (m *Manager) hasColumn(ctx context.Context, q pglock.Querier, table, col string) (bool, error) {

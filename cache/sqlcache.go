@@ -215,22 +215,24 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 
 func (c *SQLCache) ensureObjects(ctx context.Context, q pglock.Querier, objects []cacheSchemaObject) error {
 	for _, o := range objects {
-		exists, err := c.schemaHas(ctx, q, o)
-		if err != nil {
-			return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, err)
-		}
-		if exists {
-			continue
-		}
 		if o.keysOn != "" {
 			// Said, never run: see binaryKeys.
-			slog.Warn("cache: the key columns of this table ignore case and accents, so different keys can be taken for one; run the ddl once, at a quiet moment",
-				"table", o.keysOn, "ddl", o.ddl)
+			exists, err := c.schemaHas(ctx, q, o)
+			if err != nil {
+				return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, err)
+			}
+			if !exists {
+				slog.Warn("cache: the key columns of this table ignore case and accents, so different keys can be taken for one; run the ddl once, at a quiet moment",
+					"table", o.keysOn, "ddl", o.ddl)
+			}
 			continue
 		}
-		if _, failed := q.ExecContext(ctx, o.ddl); failed != nil {
-			if exists, err := c.schemaHas(ctx, q, o); err == nil && exists {
-				continue
+		// Looking and creating are tried again when they lose to another
+		// instance's DDL: MySQL's 1213 (#508).
+		if failed := sqlerr.Ensure(ctx, q, o.name, o.ddl, func() (bool, error) { return c.schemaHas(ctx, q, o) }); failed != nil {
+			var look *sqlerr.LookError
+			if errors.As(failed, &look) {
+				return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, look.Err)
 			}
 			if o.indexOn != "" {
 				slog.Warn("cache: could not create index; expiry sweeps will scan the table",
