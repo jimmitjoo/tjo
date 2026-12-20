@@ -20,3 +20,7 @@ func SetRefundClaiming(s *Shop, fn func()) { s.refundClaiming = fn }
 // SetRefundClaimed has fn run in claimRefundAttempt between claiming an
 // attempt and reading the order again.
 func SetRefundClaimed(s *Shop, fn func()) { s.refundClaimed = fn }
+
+// SetCancelling has fn run in CancelOrder between reading an order without
+// a payment and cancelling it.
+func SetCancelling(s *Shop, fn func()) { s.cancelling = fn }

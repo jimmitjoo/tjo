@@ -259,6 +259,10 @@ type Shop struct {
 	// run in claimRefundAttempt before its compare and set and between it
 	// and reading the order again: the windows other clicks claim in.
 	refundClaiming, refundClaimed func()
+	// cancelling, set only by tests (export_test.go), runs in CancelOrder
+	// between reading an order without a payment and cancelling it: the
+	// window a payment is attached and paid in.
+	cancelling func()
 }
 
 // New builds a Shop on db, whose DATABASE_TYPE is dbType. jm runs the image

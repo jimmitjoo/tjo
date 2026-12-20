@@ -782,6 +782,32 @@ func TestCancelOfAnOrderPaidMeanwhileMakesItPaid(t *testing.T) {
 	}
 }
 
+// A cancel of an order without a payment that is paid before the cancel
+// takes it cancels nothing, and says so: the order stays paid, and the
+// caller is not told it was cancelled.
+func TestACancelOvertakenByAPaymentSaysItCancelledNothing(t *testing.T) {
+	f := newCheckout(t)
+	ctx := context.Background()
+	o := f.place(t)
+	t.Cleanup(func() { shop.SetCancelling(f.s, nil) })
+	shop.SetCancelling(f.s, func() {
+		shop.SetCancelling(f.s, nil) // once: the cancel's own read sees the payment
+		paid, err := f.s.StartPayment(ctx, o.PublicID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.webhook(t, paid, payments.StatusSucceeded, paid.TotalMinor); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := f.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Fatalf("cancel: %v, want ErrOrderState", err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderPaid {
+		t.Errorf("status = %s, want paid", got.Status)
+	}
+}
+
 func (f *checkoutFixture) providerID(t *testing.T, o *shop.Order) string {
 	t.Helper()
 	in, err := f.s.Payments.GetIntent(context.Background(), f.order(t, o.PublicID).PaymentIntentID)
@@ -979,6 +1005,18 @@ func TestPaymentsFromEnvFailsClosed(t *testing.T) {
 		wantProd := debugOK && strings.HasPrefix(strings.ToLower(strings.TrimSpace(appURL)), "https://")
 		if (prodErr == nil) != wantProd || (debugErr == nil) != debugOK {
 			t.Errorf("APP_URL %q: without DEBUG %v, with DEBUG %v", appURL, prodErr, debugErr)
+		}
+	}
+	// return_url is built on the base, so it is kept without surrounding
+	// space or a trailing slash: no "//" in the order page's address.
+	for appURL, base := range map[string]string{
+		"https://shop.example/":      "https://shop.example",
+		"https://shop.example/shop/": "https://shop.example/shop",
+		"  HTTPS://shop.example//  ": "https://shop.example",
+	} {
+		stripe["APP_URL"] = appURL
+		if _, cfg, err := shop.PaymentsFromEnv(env(stripe), false); err != nil || cfg.AppURL != base {
+			t.Errorf("APP_URL %q: base %q, %v; want %q", appURL, cfg.AppURL, err, base)
 		}
 	}
 	if _, _, err := shop.PaymentsFromEnv(env(map[string]string{"PAYMENTS_DRIVER": "paypal"}), true); err == nil {
