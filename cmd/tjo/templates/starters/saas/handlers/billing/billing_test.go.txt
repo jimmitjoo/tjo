@@ -2652,3 +2652,103 @@ func TestOffSessionRenewalInvariantCoversI1I3I5I6I7(t *testing.T) {
 		}
 	})
 }
+
+// Regression (#266): a renewal that staging rolled back (an open checkout,
+// J8) is referenced by no subscription. When the create was ambiguous (Stripe
+// charged, the client saw a 500) and Stripe's webhook is lost, a later sweep
+// must still reconcile it read-only and refund it exactly once, not leave the
+// customer charged for a renewal that was never applied.
+func TestOrphanRenewalWithLostWebhookIsRefundedBySweep(t *testing.T) {
+	stripeSrv := newFakeStripeServer(t)
+	app, h, models, team := setupBillingApp(t, stripeSrv)
+	ctx := context.Background()
+	app.Freeze(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	loginAs(t, app, 1)
+	_, out := subscribeJSON(t, app, "pro", "orphan-init")
+	in1, _ := h.Payments.GetIntent(ctx, out["intent_id"].(string))
+	_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+		`{"id":"evt_orphan_init","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_orphan"}}}`,
+		in1.ProviderID,
+	)))
+	waitWebhookProcessed(t, app.Data.DB.Pool, "evt_orphan_init")
+
+	// While the renewal is in flight, an admin opens a Starter checkout and
+	// leaves it unpaid, so staging the renewal rolls back.
+	var checkoutID string
+	stripeSrv.mu.Lock()
+	stripeSrv.offSessionMode = "500_charged"
+	stripeSrv.onOffSession = func() {
+		stripeSrv.mu.Lock()
+		stripeSrv.onOffSession = nil
+		stripeSrv.mu.Unlock()
+		_, starterOut := subscribeJSON(t, app, "starter", "orphan-open-starter")
+		checkoutID, _ = starterOut["intent_id"].(string)
+	}
+	stripeSrv.mu.Unlock()
+
+	app.Travel(32 * 24 * time.Hour)
+	_, _ = h.ExpireOverdue(ctx)
+	if checkoutID == "" {
+		t.Fatal("the Starter checkout was not opened during the renewal")
+	}
+
+	renewal := func() payments.Intent {
+		t.Helper()
+		all, err := h.Payments.ListIntentsByReference(ctx, fmt.Sprintf("team:%d:plan:pro", team.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range all {
+			if in.Metadata["renewal"] == "true" {
+				return in
+			}
+		}
+		t.Fatal("no renewal intent")
+		return payments.Intent{}
+	}
+	refunds := func() int {
+		stripeSrv.mu.Lock()
+		defer stripeSrv.mu.Unlock()
+		return stripeSrv.refundCalls
+	}
+
+	r := renewal()
+	sub, _ := models.Subscriptions.GetByTeam(ctx, team.ID)
+	if r.Status != payments.StatusPending || sub.PendingIntentID == r.ID {
+		t.Fatalf("premise: want an unstaged pending renewal, got renewal %s/%s and sub pending %q", r.ProviderID, r.Status, sub.PendingIntentID)
+	}
+
+	// No webhook ever comes. A sweep soon after leaves the renewal alone: an
+	// ordinary webhook may still be on its way.
+	app.Travel(10 * time.Minute)
+	_, _ = h.ExpireOverdue(ctx)
+	if got := refunds(); got != 0 {
+		t.Fatalf("a renewal 10 minutes old was refunded (%d refunds)", got)
+	}
+
+	// A later sweep reconciles it, finds it charged at Stripe and refunds it.
+	app.Travel(10 * time.Minute)
+	_, _ = h.ExpireOverdue(ctx)
+	if got := refunds(); got != 1 {
+		t.Fatalf("after the backstop sweep: %d refunds, want 1 (renewal %s/%s)", got, renewal().ProviderID, renewal().Status)
+	}
+
+	// Another sweep, and the webhook arriving late after all, refund nothing
+	// more.
+	app.Travel(time.Hour)
+	_, _ = h.ExpireOverdue(ctx)
+	r = renewal()
+	_ = sendStripeWebhook(t, app.Router(), app.Now(), testStripeWebhookSecret, []byte(fmt.Sprintf(
+		`{"id":"evt_orphan_late","type":"payment_intent.succeeded","data":{"object":{"id":%q,"status":"succeeded","amount":4900,"amount_received":4900,"currency":"usd","payment_method":"pm_orphan"}}}`,
+		r.ProviderID,
+	)))
+	waitWebhookProcessed(t, app.Data.DB.Pool, "evt_orphan_late")
+	if got := refunds(); got != 1 {
+		t.Fatalf("after a later sweep and the late webhook: %d refunds, want 1", got)
+	}
+	sub, _ = models.Subscriptions.GetByTeam(ctx, team.ID)
+	if sub.ActiveIntentID == r.ID {
+		t.Fatalf("the refunded renewal %s is the active intent: sub=%+v", r.ID, sub)
+	}
+}

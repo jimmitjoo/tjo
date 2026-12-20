@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"${APP_NAME}/data"
@@ -111,6 +112,11 @@ type Handlers struct {
 	driverName     string
 	webhookHandler http.Handler
 	now            func() time.Time
+
+	// orphanMu guards orphanCursor, where the last orphan-renewal sweep
+	// stopped, so the next one goes on from there (#266).
+	orphanMu     sync.Mutex
+	orphanCursor payments.IntentCursor
 }
 
 // NewHandlers initializes Stripe payments, inbound webhooks, and the
@@ -1024,6 +1030,7 @@ func (h *Handlers) ExpireOverdue(ctx context.Context) (int, error) {
 		h.logError("billing: sync pending activations during expire sweep", err)
 	}
 	h.retryPendingRenewalRefunds(ctx)
+	h.reconcileOrphanRenewals(ctx)
 
 	now := h.now()
 	overdue, err := h.Models.Subscriptions.ListOverdue(ctx, now)
@@ -1092,6 +1099,88 @@ func (h *Handlers) retryPendingRenewalRefunds(ctx context.Context) {
 			h.logError("billing: retry pending renewal refund", refErr)
 		}
 	}
+}
+
+// A renewal that staging rolled back (an open checkout, or a changed
+// active_intent_id) is referenced by no subscription, so SyncPendingActivations
+// never sees it, and only its settlement webhook would apply or refund it.
+// reconcileOrphanRenewals is the backstop for a webhook that is lost (#266).
+const (
+	// orphanRenewalMinAge leaves a renewal to its webhook for a while, and is
+	// past payments' wait before a placeholder Stripe never saw may fail.
+	orphanRenewalMinAge = 15 * time.Minute
+	// orphanRenewalWindow covers Stripe's days of webhook retries.
+	orphanRenewalWindow = 7 * 24 * time.Hour
+	// orphanRenewalReconciles bounds the Stripe reads of one sweep.
+	orphanRenewalReconciles = 50
+)
+
+// reconcileOrphanRenewals runs Reconcile on renewals still unsettled locally
+// that no subscription holds as pending_intent_id. Reconcile only reads from
+// Stripe, so it never charges. When it finds one settled, it emits
+// intent.updated, and handlePaymentEvent applies or refunds the renewal as for
+// its webhook (activatePendingIntent, the #243 invariant, one refund key).
+// Nothing here acts on the listing itself: a renewal already succeeded
+// locally may have been applied and replaced since, and refunding it would be
+// wrong. Each sweep goes on where the last one stopped, so stuck renewals do
+// not starve the rest.
+func (h *Handlers) reconcileOrphanRenewals(ctx context.Context) {
+	h.orphanMu.Lock()
+	defer h.orphanMu.Unlock()
+
+	now := h.now()
+	from, to := now.Add(-orphanRenewalWindow), now.Add(-orphanRenewalMinAge)
+	start := h.orphanCursor
+	wrapped := false
+	reconciled := 0
+	for {
+		page, err := h.Payments.ListUnsettledIntents(ctx, from, to, h.orphanCursor, 100)
+		if err != nil {
+			h.logError("billing: list unsettled intents", err)
+			return
+		}
+		if len(page) == 0 {
+			// The end of the window: start again from its beginning, once, and
+			// only when this sweep did not start there.
+			h.orphanCursor = payments.IntentCursor{}
+			if wrapped || start.ID == "" {
+				return
+			}
+			wrapped = true
+			continue
+		}
+		for _, intent := range page {
+			if wrapped && !cursorBefore(intent, start) {
+				return // back where this sweep began
+			}
+			h.orphanCursor = payments.IntentCursor{CreatedAt: intent.CreatedAt, ID: intent.ID}
+			if intent.Metadata["renewal"] != "true" {
+				continue
+			}
+			if _, err := h.Models.Subscriptions.GetByPendingIntent(ctx, intent.ID); err == nil {
+				continue // staged: SyncPendingActivations owns it
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				h.logError("billing: look up orphan renewal", err)
+				continue
+			}
+			if _, err := h.Payments.Reconcile(ctx, intent.ID); err != nil {
+				h.logError("billing: reconcile orphan renewal", err)
+			}
+			reconciled++
+			if reconciled >= orphanRenewalReconciles {
+				return
+			}
+		}
+	}
+}
+
+// cursorBefore reports whether intent comes before cursor in the order
+// ListUnsettledIntents reads: by creation, then by ID.
+func cursorBefore(intent payments.Intent, cursor payments.IntentCursor) bool {
+	if !intent.CreatedAt.Equal(cursor.CreatedAt) {
+		return intent.CreatedAt.Before(cursor.CreatedAt)
+	}
+	return intent.ID < cursor.ID
 }
 
 // tryAutoRenew attempts one idempotent off-session renewal charge for an
