@@ -211,7 +211,9 @@ func (n *Notifier) Queue(ctx context.Context, to Recipient, note Notification) e
 		return err
 	}
 	for _, ch := range note.Channels(to) {
-		job := jobs.NewJob(jobType, "default", map[string]interface{}{
+		// Empty queue lets JobManager.Enqueue route to its configured
+		// DefaultQueue instead of hardcoding "default" (#494).
+		job := jobs.NewJob(jobType, "", map[string]interface{}{
 			"channel":      ch,
 			"type":         name,
 			"notification": string(body),
