@@ -100,6 +100,18 @@ func WithRule(name string, fn RuleFunc) Option {
 	return func(v *Validator) { v.rules[name] = fn }
 }
 
+// Builtin returns the sorted names of all built-in validation rules.
+// Static tools such as `tjo doctor` read this list so they cannot drift from
+// what Validator accepts at run time (#403).
+func Builtin() []string {
+	names := make([]string, 0, len(builtin))
+	for name := range builtin {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 // New returns a Validator with the built-in rules and the given options.
 func New(opts ...Option) *Validator {
 	v := &Validator{rules: map[string]RuleFunc{}}

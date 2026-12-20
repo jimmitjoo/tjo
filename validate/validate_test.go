@@ -311,3 +311,18 @@ func TestMinRefusesZeroOnAPlainNumber(t *testing.T) {
 		t.Fatalf("errors = %v", errs)
 	}
 }
+
+func TestBuiltinReturnsSortedKnownRules(t *testing.T) {
+	got := Builtin()
+	if len(got) != len(builtin) {
+		t.Fatalf("Builtin() returned %d rules, want %d", len(got), len(builtin))
+	}
+	for i, name := range got {
+		if _, ok := builtin[name]; !ok {
+			t.Errorf("Builtin() returned unknown rule %q", name)
+		}
+		if i > 0 && got[i-1] >= name {
+			t.Errorf("Builtin() not strictly sorted at %d: %q >= %q", i, got[i-1], name)
+		}
+	}
+}
