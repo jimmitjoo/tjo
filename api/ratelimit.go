@@ -290,12 +290,36 @@ func RateLimitMiddleware(limiter RateLimiter, keyFunc func(*http.Request) string
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := keyFunc(r)
-			allowed, info := limiter.Allow(key)
+			var (
+				allowed bool
+				info    *RateLimitInfo
+				err     error
+			)
+			if cl, ok := limiter.(ContextRateLimiter); ok {
+				allowed, info, err = cl.AllowContext(r.Context(), key)
+			} else {
+				allowed, info = limiter.Allow(key)
+			}
 
-			// Set rate limit headers
-			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(info.Limit))
-			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(info.Remaining))
-			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(info.Reset.Unix(), 10))
+			// The backend failed: there is no count to report, and refusing
+			// is not the client's fault, so it is not a 429 (#400).
+			if err != nil {
+				if !allowed {
+					w.Header().Set("Retry-After", "1")
+					Error(w, http.StatusServiceUnavailable, "RATE_LIMIT_UNAVAILABLE",
+						"Rate limiting is unavailable. Please try again shortly.", nil)
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			if info == nil {
+				info = &RateLimitInfo{}
+			} else {
+				w.Header().Set("X-RateLimit-Limit", strconv.Itoa(info.Limit))
+				w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(info.Remaining))
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(info.Reset.Unix(), 10))
+			}
 
 			if !allowed {
 				w.Header().Set("Retry-After", strconv.Itoa(info.RetryAfter))

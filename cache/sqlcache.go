@@ -93,7 +93,9 @@ type cacheSchemaObject struct {
 	indexOn string   // the table, when this is an index
 	keysOn  string   // the table, when this is the binary collation of keys
 	keys    []string // those key columns
-	ddl     string
+	// optional is a table Migrate may fail to create and still succeed.
+	optional bool
+	ddl      string
 }
 
 // mysqlKey is the MySQL type of a key column. Binary, so a key is the bytes
@@ -147,9 +149,9 @@ func binaryKeys(table string, columns ...string) cacheSchemaObject {
 	}
 }
 
-// Migrate creates tjo_cache, tjo_cache_locks and their expiry indexes if they
-// do not already exist. Safe for concurrent startups and rows-only roles when
-// the schema already exists.
+// Migrate creates tjo_cache, tjo_cache_locks, tjo_cache_counters and their
+// expiry indexes if they do not already exist. Safe for concurrent startups
+// and rows-only roles when the schema already exists.
 func (c *SQLCache) Migrate(ctx context.Context) error {
 	var cacheTable, lockTable string
 	switch c.dialect {
@@ -195,6 +197,11 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 		{name: "tjo_cache_locks", ddl: lockTable},
 		binaryKeys("tjo_cache_locks", "lock_key", "owner"),
 		{name: "tjo_cache_locks_expires", indexOn: "tjo_cache_locks", ddl: `CREATE INDEX tjo_cache_locks_expires ON tjo_cache_locks (expires_at)`},
+		// Counters (#400) came after the other two tables, so a role that
+		// may only read and write rows, on a schema made before them, still
+		// starts: Migrate says the DDL and goes on, and only Incr fails.
+		{name: "tjo_cache_counters", optional: true, ddl: counterTable(c.dialect)},
+		{name: "tjo_cache_counters_expires", indexOn: "tjo_cache_counters", ddl: `CREATE INDEX tjo_cache_counters_expires ON tjo_cache_counters (expires_at)`},
 	}
 
 	if c.dialect != DialectPostgres {
@@ -233,6 +240,11 @@ func (c *SQLCache) ensureObjects(ctx context.Context, q pglock.Querier, objects 
 			var look *sqlerr.LookError
 			if errors.As(failed, &look) {
 				return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, look.Err)
+			}
+			if o.optional {
+				slog.Warn("cache: could not create table; counters (Incr) fail until it exists. Run the ddl once as a role that may create tables",
+					"table", o.name, "error", failed, "ddl", o.ddl)
+				continue
 			}
 			if o.indexOn != "" {
 				slog.Warn("cache: could not create index; expiry sweeps will scan the table",
@@ -649,7 +661,8 @@ func (c *SQLCache) deleteOwnLock(ctx context.Context, stored, token string) {
 		`DELETE FROM tjo_cache_locks WHERE lock_key = ? AND owner = ?`), stored, token)
 }
 
-// Sweep deletes expired rows from tjo_cache and tjo_cache_locks.
+// Sweep deletes expired rows from tjo_cache, tjo_cache_locks and
+// tjo_cache_counters.
 func (c *SQLCache) Sweep(ctx context.Context) error {
 	now := c.clock()
 	if _, err := c.db.ExecContext(ctx, c.rebind(
@@ -658,6 +671,10 @@ func (c *SQLCache) Sweep(ctx context.Context) error {
 	}
 	if _, err := c.db.ExecContext(ctx, c.rebind(
 		`DELETE FROM tjo_cache_locks WHERE expires_at <= ?`), now); err != nil {
+		return err
+	}
+	if _, err := c.db.ExecContext(ctx, c.rebind(
+		`DELETE FROM tjo_cache_counters WHERE expires_at <= ?`), now.UnixMilli()); err != nil && !c.isMissingTable(err) {
 		return err
 	}
 	return nil

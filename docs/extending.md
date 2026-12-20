@@ -320,6 +320,56 @@ apiHandler := api.New(&api.APIConfig{
 reads it on every request. Assign it before the server starts, and set it to
 nil to turn limiting off. Before v0.23.0 an assigned limiter was never used.
 
+### A limit shared by every instance
+
+`TokenBucket` and `SlidingWindow` count in the process. Behind a load
+balancer with N instances, a client gets N times the limit, and the count
+starts again at every deploy. `api.CacheLimiter` counts on a backend that
+every instance shares instead: a `cache.RedisCache`, or a `cache.SQLCache`
+(SQLite, PostgreSQL, MySQL or MariaDB).
+
+```go
+counter := cache.NewSQLCache(db, cache.DialectPostgres, "app:")
+if err := counter.Migrate(ctx); err != nil { // creates tjo_cache_counters
+    return err
+}
+limiter, err := api.NewCacheLimiter(counter, api.CacheLimiterConfig{
+    Limit:  100,
+    Window: time.Minute,
+    Clock:  app.Clock,
+    // OnError: api.FailOpen, // the default is FailClosed
+})
+if err != nil {
+    return err
+}
+apiHandler := api.New(&api.APIConfig{Version: "v1", RateLimiter: limiter})
+```
+
+**The window.** The window is fixed and aligned to the clock: 100 a minute
+is 100 from :00 to :59. Up to twice the limit can get through around the
+boundary of two windows. The counter's key is a hash of the client's key,
+never the address or API key itself.
+
+**When the backend fails.** `OnError` decides what happens:
+- **`FailClosed`, the zero value,** answers 503 `RATE_LIMIT_UNAVAILABLE`
+  with `Retry-After: 1`. It is not a 429, because the client did nothing
+  wrong. This is the right choice for login, password reset and anything else
+  the limit protects.
+- **`FailOpen`** lets the request through without a limit.
+
+Either way the error goes to `Log`, which is `slog.Warn` unless you set it.
+
+**The interfaces.**
+- `RateLimitMiddleware` asks a limiter that has
+  `AllowContext(ctx, key) (bool, *RateLimitInfo, error)` with the request's
+  context. A plain `RateLimiter` still works unchanged.
+- `Counter` (`Incr` and `ResetCounter`) is the whole backend contract. Any
+  atomic counter of your own works as well.
+
+**Migrating the SQL backend.** A database role that may not create tables
+still starts. `Migrate` logs the `CREATE TABLE` for `tjo_cache_counters` and
+goes on, and only `Incr` fails until someone runs it once.
+
 ---
 
 ## Built-in Implementations
@@ -331,7 +381,7 @@ Tjo includes these implementations out of the box:
 | Cache | `RedisCache`, `SQLCache` (`CACHE=database`), `badgercache.Cache` (with `badgercache.NewModule()`) |
 | FS | `S3`, `MinIO` (with `s3filesystem.NewModule()`, `miniofilesystem.NewModule()`) |
 | SMSProvider | `Vonage`, `Twilio` |
-| RateLimiter | `TokenBucket` |
+| RateLimiter | `TokenBucket`, `SlidingWindow`, `CacheLimiter` (on a `cache.RedisCache` or `cache.SQLCache`) |
 
 ---
 
