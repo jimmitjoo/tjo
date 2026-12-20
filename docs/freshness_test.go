@@ -39,7 +39,7 @@ func TestAgentDocsStayFresh(t *testing.T) {
 
 	llmsTxt := readRepo("llms.txt")
 	llmsFull := readRepo("llms-full.txt")
-	securityMD := readRepo("SECURITY.md")
+	securityMD := readRepo(".github/SECURITY.md")
 	if !strings.Contains(llmsTxt, "Version: "+pinnedVersion) {
 		t.Errorf("llms.txt does not declare Version: %s", pinnedVersion)
 	}
@@ -47,7 +47,7 @@ func TestAgentDocsStayFresh(t *testing.T) {
 		t.Errorf("llms-full.txt does not declare Version %s", pinnedVersion)
 	}
 	if !strings.Contains(securityMD, minorLine) {
-		t.Errorf("SECURITY.md does not mention supported minor line %s", minorLine)
+		t.Errorf(".github/SECURITY.md does not mention supported minor line %s", minorLine)
 	}
 
 	// 2. Every docs/*.md file is linked in llms.txt.
@@ -152,7 +152,7 @@ func TestAgentDocsStayFresh(t *testing.T) {
 			},
 		},
 		{
-			file: "SECURITY.md",
+			file: ".github/SECURITY.md",
 			bad: []string{
 				"v0.9.x",
 				"All five modules",
@@ -187,7 +187,7 @@ func TestAgentDocsStayFresh(t *testing.T) {
 }
 
 // TestRelativeMarkdownLinksResolve guards issue #336: every relative Markdown
-// link in readme.md, AGENTS.md, SECURITY.md, llms*.txt, skills/tjo/** and
+// link in readme.md, AGENTS.md, .github/SECURITY.md, llms*.txt, skills/tjo/** and
 // docs/*.md must resolve to an existing file or directory in the repository.
 func TestRelativeMarkdownLinksResolve(t *testing.T) {
 	repoRoot, err := filepath.Abs("..")
@@ -196,7 +196,7 @@ func TestRelativeMarkdownLinksResolve(t *testing.T) {
 	}
 
 	var files []string
-	for _, rel := range []string{"readme.md", "AGENTS.md", "SECURITY.md", "llms.txt", "llms-full.txt"} {
+	for _, rel := range []string{"readme.md", "AGENTS.md", ".github/SECURITY.md", "llms.txt", "llms-full.txt"} {
 		files = append(files, filepath.Join(repoRoot, rel))
 	}
 	for _, dir := range []string{"docs", "skills/tjo"} {

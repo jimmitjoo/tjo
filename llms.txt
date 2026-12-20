@@ -76,11 +76,12 @@ appear in generated code because the training data predates them.
 - [Social login](https://github.com/jimmitjoo/tjo/blob/main/docs/social-login.md): OAuth2/OIDC sign-in and account linking
 - [Tax](https://github.com/jimmitjoo/tjo/blob/main/docs/tax.md): VAT calculation, reverse charge and per-order largest-remainder allocation
 - [Testing](https://github.com/jimmitjoo/tjo/blob/main/docs/testing.md): `tjotest`, fake clocks, fake mailers and router testing
+- [Testing the framework](https://github.com/jimmitjoo/tjo/blob/main/docs/testing-the-framework.md): running tjo's own test suite, `scripts/run-tests` and the database integration tests
 - [TLS](https://github.com/jimmitjoo/tjo/blob/main/docs/tls.md): automatic HTTPS (ACME) and custom certificates
 - [Validation](https://github.com/jimmitjoo/tjo/blob/main/docs/validation.md): declarative request and struct validation
 - [Webhooks](https://github.com/jimmitjoo/tjo/blob/main/docs/webhooks.md): inbound verification and durable outbound webhook delivery
 - [CHANGELOG](https://github.com/jimmitjoo/tjo/blob/main/CHANGELOG.md): what changed in each release, and why
-- [SECURITY](https://github.com/jimmitjoo/tjo/blob/main/SECURITY.md): the advisory policy, including that generated code is in scope
+- [SECURITY](https://github.com/jimmitjoo/tjo/blob/main/.github/SECURITY.md): the advisory policy, including that generated code is in scope
 
 ## Packages
 

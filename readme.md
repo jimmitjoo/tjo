@@ -314,7 +314,7 @@ OTEL_ENDPOINT=localhost:4317
 - Secure password hashing (bcrypt)
 - Two-Factor Authentication (TOTP)
 
-To report a vulnerability, see [SECURITY.md](SECURITY.md). Reports go through
+To report a vulnerability, see [SECURITY.md](.github/SECURITY.md). Reports go through
 GitHub private vulnerability reporting, not public issues.
 
 Four advisories have been published and fixed, all explained in the
@@ -437,9 +437,9 @@ func TestHome(t *testing.T) {
 ```bash
 make test              # Run all tests
 make vuln              # Known vulnerabilities reachable from our code
-./run-tests -p ./pkg   # Test specific package
-./run-tests -c         # With coverage
-./run-tests -s         # Skip Docker tests
+scripts/run-tests -p ./pkg   # Test specific package
+scripts/run-tests -c         # With coverage
+scripts/run-tests -s         # Skip Docker tests
 make cover             # Coverage report
 ```
 
@@ -461,7 +461,7 @@ TJO_TEST_POSTGRES_DSN='postgres://tjo:secret@localhost:5432/tjotest?sslmode=disa
 - [docs/openapi.md](docs/openapi.md) - Describing an API, and generating OpenAPI 3.1
 - [docs/tls.md](docs/tls.md) - Serving HTTPS from the binary, and when not to
 - [docs/configuration.md](docs/configuration.md) - Configuration reference
-- [TESTING.md](TESTING.md) - Testing guide
+- [Testing the framework](docs/testing-the-framework.md) - running tjo's own tests
 - [CLAUDE.md](CLAUDE.md) - AI assistant guide
 
 ## Contributing

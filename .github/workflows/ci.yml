@@ -5,15 +5,14 @@ on:
     branches: [main]
   # A pull request that changes only these files runs no CI (#427). They are
   # read by people alone: Markdown that a test reads (docs/**, changes/**,
-  # readme.md, AGENTS.md, SECURITY.md, skills/**, CHANGELOG.md) is not here,
+  # readme.md, AGENTS.md, .github/SECURITY.md, skills/**, CHANGELOG.md) is not here,
   # and scripts/release/ci_paths_test.go fails if code names a file that is.
   # Files, never patterns, so a new file runs CI until it is added. push and
   # schedule are not filtered. main has no required checks; if it gets them,
   # this has to become a job-level if, or a skipped check stays pending.
   pull_request:
     paths-ignore:
-      - CONTRIBUTING.md
-      - TESTING.md
+      - .github/CONTRIBUTING.md
       - CLAUDE.md
       - .github/PULL_REQUEST_TEMPLATE.md
       - .github/ISSUE_TEMPLATE/bug_report.md

@@ -11,10 +11,10 @@ Tjo includes a beautiful, colorful test runner that makes it easy to see test re
 make test
 
 # Run tests for a specific package
-./run-tests -p ./cache/...
+scripts/run-tests -p ./cache/...
 
 # Run tests with coverage
-./run-tests -c
+scripts/run-tests -c
 ```
 
 ## Test Commands
@@ -30,10 +30,10 @@ make coverage     # Display test coverage in terminal
 
 ### Using the Test Runner Script
 
-The `run-tests` script provides more control over test execution:
+The `scripts/run-tests` script provides more control over test execution:
 
 ```bash
-./run-tests [options] [package]
+scripts/run-tests [options] [package]
 ```
 
 #### Options
@@ -48,12 +48,12 @@ The `run-tests` script provides more control over test execution:
 #### Examples
 
 ```bash
-./run-tests                    # Run all tests with colors
-./run-tests -v                 # Verbose output
-./run-tests -c                 # With coverage
-./run-tests -p ./cache/...     # Test specific package
-./run-tests -s                 # Skip Docker tests
-./run-tests -c -v -p ./email   # Combine options
+scripts/run-tests                    # Run all tests with colors
+scripts/run-tests -v                 # Verbose output
+scripts/run-tests -c                 # With coverage
+scripts/run-tests -p ./cache/...     # Test specific package
+scripts/run-tests -s                 # Skip Docker tests
+scripts/run-tests -c -v -p ./email   # Combine options
 ```
 
 ### Using Go Test Directly
@@ -158,7 +158,7 @@ Some tests require Docker (e.g., email tests with MailHog). These tests will aut
 To run tests without Docker:
 
 ```bash
-./run-tests -s  # Short mode skips Docker tests
+scripts/run-tests -s  # Short mode skips Docker tests
 ```
 
 ## Continuous Integration
@@ -210,7 +210,7 @@ docker version
 Or skip Docker tests:
 
 ```bash
-./run-tests -s
+scripts/run-tests -s
 ```
 
 ## Best Practices

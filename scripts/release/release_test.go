@@ -131,7 +131,7 @@ func readyForRelease(t *testing.T, dir, v string) {
 	if len(parts) < 2 {
 		t.Fatalf("version %q has no major.minor", v)
 	}
-	edit("SECURITY.md", regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`"), "`v"+parts[0]+"."+parts[1]+".x`")
+	edit(".github/SECURITY.md", regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`"), "`v"+parts[0]+"."+parts[1]+".x`")
 	mustRun(t, dir, "git", "add", "-A")
 	mustRun(t, dir, "git", "commit", "-q", "-m", "test: release PR for v"+v)
 }
@@ -192,7 +192,7 @@ func TestReleaseRefusesAStagedChange(t *testing.T) {
 }
 
 func TestReleaseRefusesAVersionTheDocsDoNotName(t *testing.T) {
-	for _, file := range []string{"CHANGELOG.md", "llms.txt", "llms-full.txt", "SECURITY.md"} {
+	for _, file := range []string{"CHANGELOG.md", "llms.txt", "llms-full.txt", ".github/SECURITY.md"} {
 		t.Run(file, func(t *testing.T) {
 			dir := clone(t)
 			readyForRelease(t, dir, "9.9.9")
