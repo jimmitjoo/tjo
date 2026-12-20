@@ -163,7 +163,7 @@ func (g *Tjo) CSRF(next http.Handler) http.Handler {
 			req:            r,
 		}
 
-		if csrfSafeMethods[r.Method] || g.csrfExempt(r.URL.Path) {
+		if csrfSafeMethods[r.Method] || g.csrfExempt(r) {
 			next.ServeHTTP(cw, r)
 			cw.writeCSRFHeader()
 			return
@@ -245,13 +245,27 @@ func (g *Tjo) ExemptCSRF(paths ...string) {
 	g.csrfExemptMu.Unlock()
 }
 
-// csrfExempt reports whether path is outside CSRF checking.
+// csrfExempt reports whether r is outside CSRF checking.
 //
 // /api/ is exempt because token CSRF is meaningless for clients that
 // authenticate with a bearer token rather than a cookie. Individual webhook
 // receiver routes opt in via ExemptCSRF(path) so sibling routes (such as
 // session-authenticated webhook management pages) keep full CSRF protection.
-func (g *Tjo) csrfExempt(path string) bool {
+//
+// The path is checked both decoded and as chi routes on it (the path as the
+// request wrote it, when that differs), so that a path cannot be exempt as
+// one and routed as another.
+func (g *Tjo) csrfExempt(r *http.Request) bool {
+	if raw := r.URL.RawPath; raw != "" && !g.csrfExemptPath(raw) {
+		return false
+	}
+	return g.csrfExemptPath(r.URL.Path)
+}
+
+func (g *Tjo) csrfExemptPath(path string) bool {
+	if hasDotSegment(path) {
+		return false
+	}
 	if strings.HasPrefix(path, "/api/") {
 		return true
 	}
@@ -259,6 +273,19 @@ func (g *Tjo) csrfExempt(path string) bool {
 	ok := g.csrfExemptPaths[path]
 	g.csrfExemptMu.RUnlock()
 	return ok
+}
+
+// hasDotSegment reports whether path has a "." or ".." segment. A router
+// that cleans paths routes such a path somewhere other than its prefix says,
+// so an exemption by prefix must not cover it. Only whole segments count, so
+// a name such as "v1..v2" is left alone.
+func hasDotSegment(path string) bool {
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Tjo) csrfFailed(w http.ResponseWriter, r *http.Request) {

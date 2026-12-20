@@ -295,6 +295,7 @@ jobs:
           - { pkg: ./internal/clientip, target: FuzzResolve }
           - { pkg: ./internal/jsonstrict, target: FuzzDecodeRequest }
           - { pkg: ./money, target: FuzzParse }
+          - { pkg: ./security, target: FuzzDoubleSubmitCSRFExemptions }
           - { pkg: ./urlsigner, target: FuzzSigner }
           - { pkg: ./validate, target: FuzzDecodeBody }
           - { pkg: ./validate, target: FuzzDecodeValues }
