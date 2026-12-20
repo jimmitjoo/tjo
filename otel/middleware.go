@@ -146,9 +146,20 @@ func routePattern(r *http.Request) string {
 // emitting legacy v1.24 HTTP attributes alongside the stable semconv names so
 // existing dashboards and alerts can migrate without a flag day (#475).
 func semconvHTTPDupEnabled() bool {
+	return semconvOptInEnabled("http/dup")
+}
+
+// semconvDatabaseDupEnabled reports whether OTEL_SEMCONV_STABILITY_OPT_IN
+// requests emitting legacy v1.24 database attributes alongside the stable
+// v1.43 names during migration (#597).
+func semconvDatabaseDupEnabled() bool {
+	return semconvOptInEnabled("database/dup")
+}
+
+func semconvOptInEnabled(target string) bool {
 	raw := os.Getenv("OTEL_SEMCONV_STABILITY_OPT_IN")
 	for _, token := range strings.Split(raw, ",") {
-		if strings.TrimSpace(token) == "http/dup" {
+		if strings.TrimSpace(token) == target {
 			return true
 		}
 	}

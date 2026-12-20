@@ -3,11 +3,11 @@ package otel
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -44,26 +44,68 @@ func (t *TracedDB) DB() *sql.DB {
 	return t.db
 }
 
-// baseAttributes returns common database attributes.
-func (t *TracedDB) baseAttributes() []attribute.KeyValue {
-	attrs := []attribute.KeyValue{
-		semconv.DBSystemKey.String(t.dbType),
+// normalizeDBSystemName maps common tjo database driver names to OpenTelemetry
+// stable db.system.name values (v1.43.0). Unknown values pass through unchanged.
+func normalizeDBSystemName(dbType string) string {
+	switch strings.ToLower(strings.TrimSpace(dbType)) {
+	case "postgres", "postgresql", "pgx":
+		return semconv.DBSystemNamePostgreSQL.Value.AsString()
+	case "mysql":
+		return semconv.DBSystemNameMySQL.Value.AsString()
+	case "mariadb":
+		return semconv.DBSystemNameMariaDB.Value.AsString()
+	case "sqlite", "sqlite3":
+		return semconv.DBSystemNameSQLite.Value.AsString()
+	default:
+		return dbType
 	}
-	if t.dbName != "" {
-		attrs = append(attrs, semconv.DBName(t.dbName))
+}
+
+// dbBaseAttributes returns common database span attributes following OTel
+// semconv v1.43, plus legacy v1.24 attributes when emitLegacy is true.
+func dbBaseAttributes(dbType, dbName string, emitLegacy bool) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		semconv.DBSystemNameKey.String(normalizeDBSystemName(dbType)),
+	}
+	if dbName != "" {
+		attrs = append(attrs, semconv.DBNamespace(dbName))
+	}
+	if emitLegacy {
+		attrs = append(attrs, attribute.String("db.system", dbType))
+		if dbName != "" {
+			attrs = append(attrs, attribute.String("db.name", dbName))
+		}
+	}
+	return attrs
+}
+
+// dbQueryAttributes returns query text and operation attributes following OTel
+// semconv v1.43, plus legacy v1.24 attributes when emitLegacy is true.
+func dbQueryAttributes(query, operation string, emitLegacy bool) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+	if query != "" {
+		truncated := truncateQuery(query)
+		attrs = append(attrs, semconv.DBQueryText(truncated))
+		if emitLegacy {
+			attrs = append(attrs, attribute.String("db.statement", truncated))
+		}
+	}
+	if operation != "" {
+		attrs = append(attrs, semconv.DBOperationName(operation))
+		if emitLegacy {
+			attrs = append(attrs, attribute.String("db.operation", operation))
+		}
 	}
 	return attrs
 }
 
 // Query executes a query and traces it.
 func (t *TracedDB) Query(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error) {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := t.tracer.Start(ctx, "db.query",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.baseAttributes()...),
-		trace.WithAttributes(
-			semconv.DBStatement(truncateQuery(query)),
-			attribute.String("db.operation", "query"),
-		),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(query, "query", emitLegacy)...),
 	)
 	defer span.End()
 
@@ -76,13 +118,11 @@ func (t *TracedDB) Query(ctx context.Context, query string, args ...interface{})
 
 // QueryRow executes a query that returns a single row and traces it.
 func (t *TracedDB) QueryRow(ctx context.Context, query string, args ...interface{}) *sql.Row {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := t.tracer.Start(ctx, "db.query_row",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.baseAttributes()...),
-		trace.WithAttributes(
-			semconv.DBStatement(truncateQuery(query)),
-			attribute.String("db.operation", "query_row"),
-		),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(query, "query_row", emitLegacy)...),
 	)
 	defer span.End()
 
@@ -92,14 +132,12 @@ func (t *TracedDB) QueryRow(ctx context.Context, query string, args ...interface
 // Exec executes a statement and traces it.
 func (t *TracedDB) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	operation := detectOperation(query)
+	emitLegacy := semconvDatabaseDupEnabled()
 
 	ctx, span := t.tracer.Start(ctx, "db."+operation,
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.baseAttributes()...),
-		trace.WithAttributes(
-			semconv.DBStatement(truncateQuery(query)),
-			attribute.String("db.operation", operation),
-		),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(query, operation, emitLegacy)...),
 	)
 	defer span.End()
 
@@ -116,20 +154,17 @@ func (t *TracedDB) Exec(ctx context.Context, query string, args ...interface{}) 
 
 // Prepare creates a prepared statement and traces it.
 func (t *TracedDB) Prepare(ctx context.Context, query string) (*TracedStmt, error) {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := t.tracer.Start(ctx, "db.prepare",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.baseAttributes()...),
-		trace.WithAttributes(
-			semconv.DBStatement(truncateQuery(query)),
-			attribute.String("db.operation", "prepare"),
-		),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(query, "prepare", emitLegacy)...),
 	)
 	defer span.End()
 
 	stmt, err := t.db.PrepareContext(ctx, query)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 		return nil, err
 	}
 
@@ -137,22 +172,23 @@ func (t *TracedDB) Prepare(ctx context.Context, query string) (*TracedStmt, erro
 		stmt:   stmt,
 		tracer: t.tracer,
 		query:  query,
-		attrs:  t.baseAttributes(),
+		dbType: t.dbType,
+		dbName: t.dbName,
 	}, nil
 }
 
 // Begin starts a transaction and traces it.
 func (t *TracedDB) Begin(ctx context.Context) (*TracedTx, error) {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := t.tracer.Start(ctx, "db.transaction",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.baseAttributes()...),
-		trace.WithAttributes(attribute.String("db.operation", "begin")),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes("", "begin", emitLegacy)...),
 	)
 
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		recordSanitizedError(span, err)
 		span.End()
 		return nil, err
 	}
@@ -161,15 +197,17 @@ func (t *TracedDB) Begin(ctx context.Context) (*TracedTx, error) {
 		tx:     tx,
 		tracer: t.tracer,
 		span:   span,
-		attrs:  t.baseAttributes(),
+		dbType: t.dbType,
+		dbName: t.dbName,
 	}, nil
 }
 
 // Ping verifies the database connection.
 func (t *TracedDB) Ping(ctx context.Context) error {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := t.tracer.Start(ctx, "db.ping",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.baseAttributes()...),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
 	)
 	defer span.End()
 
@@ -190,15 +228,17 @@ type TracedStmt struct {
 	stmt   *sql.Stmt
 	tracer trace.Tracer
 	query  string
-	attrs  []attribute.KeyValue
+	dbType string
+	dbName string
 }
 
 // Query executes the prepared statement with tracing.
 func (s *TracedStmt) Query(ctx context.Context, args ...interface{}) (*sql.Rows, error) {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := s.tracer.Start(ctx, "db.stmt.query",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(s.attrs...),
-		trace.WithAttributes(semconv.DBStatement(truncateQuery(s.query))),
+		trace.WithAttributes(dbBaseAttributes(s.dbType, s.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(s.query, "", emitLegacy)...),
 	)
 	defer span.End()
 
@@ -211,10 +251,11 @@ func (s *TracedStmt) Query(ctx context.Context, args ...interface{}) (*sql.Rows,
 
 // Exec executes the prepared statement with tracing.
 func (s *TracedStmt) Exec(ctx context.Context, args ...interface{}) (sql.Result, error) {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := s.tracer.Start(ctx, "db.stmt.exec",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(s.attrs...),
-		trace.WithAttributes(semconv.DBStatement(truncateQuery(s.query))),
+		trace.WithAttributes(dbBaseAttributes(s.dbType, s.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(s.query, "", emitLegacy)...),
 	)
 	defer span.End()
 
@@ -235,15 +276,17 @@ type TracedTx struct {
 	tx     *sql.Tx
 	tracer trace.Tracer
 	span   trace.Span
-	attrs  []attribute.KeyValue
+	dbType string
+	dbName string
 }
 
 // Query executes a query within the transaction.
 func (t *TracedTx) Query(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error) {
+	emitLegacy := semconvDatabaseDupEnabled()
 	ctx, span := t.tracer.Start(ctx, "db.tx.query",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.attrs...),
-		trace.WithAttributes(semconv.DBStatement(truncateQuery(query))),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(query, "", emitLegacy)...),
 	)
 	defer span.End()
 
@@ -257,14 +300,12 @@ func (t *TracedTx) Query(ctx context.Context, query string, args ...interface{})
 // Exec executes a statement within the transaction.
 func (t *TracedTx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	operation := detectOperation(query)
+	emitLegacy := semconvDatabaseDupEnabled()
 
 	ctx, span := t.tracer.Start(ctx, "db.tx."+operation,
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(t.attrs...),
-		trace.WithAttributes(
-			semconv.DBStatement(truncateQuery(query)),
-			attribute.String("db.operation", operation),
-		),
+		trace.WithAttributes(dbBaseAttributes(t.dbType, t.dbName, emitLegacy)...),
+		trace.WithAttributes(dbQueryAttributes(query, operation, emitLegacy)...),
 	)
 	defer span.End()
 
