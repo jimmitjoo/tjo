@@ -98,8 +98,8 @@ appear in generated code because the training data predates them.
 - `database`: query builder, vector search, migrations, seeding, health checks
 - `email`: opt-in SMTP and API (SendGrid, Mailgun, SparkPost) mailer module
 - `events`: typed in-process event bus
-- `flags`: opt-in feature flags, defined in code, with rules in `tjo_flags` and sticky percentage rollouts
 - `filesystems`: local (`localfs`), in-memory (`memfs`), S3 (`s3filesystem`) and MinIO (`miniofilesystem`) storage
+- `flags`: opt-in feature flags, defined in code, with rules in `tjo_flags` and sticky percentage rollouts
 - `htmx`: htmx request and response headers, for `render.Block`
 - `httpclient`: resilient outbound HTTP client with SSRF defenses and test fake
 - `i18n`: locale catalogues, pluralization and direction helpers

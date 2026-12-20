@@ -41,7 +41,12 @@ type requestKey struct{}
 // flags.Enabled. The rules are read once per request, on its first
 // flags.Enabled, and never kept between requests: a rule changed in the
 // admin panel is seen by every instance on its next request.
+//
+// A nil subject makes every request anonymous.
 func (s *Set) Middleware(subject func(*http.Request) Subject) func(http.Handler) http.Handler {
+	if subject == nil {
+		subject = func(*http.Request) Subject { return Subject{} }
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := &request{set: s, who: subject(r), ctx: r.Context()}

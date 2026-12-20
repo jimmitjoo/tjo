@@ -109,3 +109,28 @@ func TestActorSubjectReadsTheAuthzActor(t *testing.T) {
 		t.Errorf("ActorSubject = %+v", got)
 	}
 }
+
+// Middleware(nil) asks for no subject: every request is anonymous, so it
+// gets rules for nobody in particular (a rollout at 100 percent, or the
+// default), and not a panic.
+func TestMiddlewareWithoutASubjectIsAnonymous(t *testing.T) {
+	eachSet(t, func(t *testing.T, db *sql.DB, dialect jobs.Dialect, s *flags.Set) {
+		h := s.Middleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, flags.Enabled(r.Context(), "new-checkout"))
+		}))
+		get := func() string {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+			return rec.Body.String()
+		}
+		if got := get(); got != "false" {
+			t.Errorf("without a rule: %s, want false", got)
+		}
+		if err := s.SetRule(context.Background(), "new-checkout", flags.Rule{Percent: 100}); err != nil {
+			t.Fatal(err)
+		}
+		if got := get(); got != "true" {
+			t.Errorf("at 100 percent: %s, want true", got)
+		}
+	})
+}
