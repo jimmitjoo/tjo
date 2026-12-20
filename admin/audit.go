@@ -288,6 +288,92 @@ func (a *Audit) For(ctx context.Context, resource, recordID string, limit int) (
 	return out, rows.Err()
 }
 
+// ByActor returns every entry actor made, newest first: what the trail
+// holds about a person as the one who acted, for a data-access request
+// (GDPR article 15).
+func (a *Audit) ByActor(ctx context.Context, actor string) ([]Entry, error) {
+	return a.entries(ctx, `actor = ?`, actor)
+}
+
+// About returns every entry about one record, newest first. Unlike For it
+// has no limit, because a data-access request is answered in full.
+func (a *Audit) About(ctx context.Context, resource, recordID string) ([]Entry, error) {
+	return a.entries(ctx, `resource = ? AND record_id = ?`, resource, recordID)
+}
+
+// ReplaceActor puts with in place of actor in every entry actor made. For
+// an erasure (GDPR article 17): the record of what was done, and when, is
+// kept, and only who did it is replaced, by a pseudonym.
+func (a *Audit) ReplaceActor(ctx context.Context, actor, with string) error {
+	if a == nil || a.db == nil {
+		return nil
+	}
+	_, err := a.db.ExecContext(ctx, a.rebind(`UPDATE `+a.table+` SET actor = ? WHERE actor = ?`), with, actor)
+	return err
+}
+
+// Redact removes the changed values from every entry about one record: for
+// the erasure of the person the record is, whose old and new values (an
+// email, a name) the changes hold. What was done to the record, by whom and
+// when is kept.
+func (a *Audit) Redact(ctx context.Context, resource, recordID string) error {
+	if a == nil || a.db == nil {
+		return nil
+	}
+	_, err := a.db.ExecContext(ctx, a.rebind(`UPDATE `+a.table+` SET changes = NULL WHERE resource = ? AND record_id = ?`), resource, recordID)
+	return err
+}
+
+// entries returns the entries matching where, newest first.
+func (a *Audit) entries(ctx context.Context, where string, args ...any) ([]Entry, error) {
+	if a == nil || a.db == nil {
+		return nil, nil
+	}
+	rows, err := a.db.QueryContext(ctx, a.rebind(`SELECT at, actor, action, resource, record_id, changes FROM `+a.table+
+		` WHERE `+where+` ORDER BY at DESC, id DESC`), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		var (
+			e                        Entry
+			actor, recordID, changes sql.NullString
+			action                   string
+		)
+		if err := rows.Scan(&e.At, &actor, &action, &e.Resource, &recordID, &changes); err != nil {
+			return nil, err
+		}
+		e.Actor, e.Action, e.RecordID = actor.String, Action(action), recordID.String
+		if changes.Valid && changes.String != "" {
+			if err := json.Unmarshal([]byte(changes.String), &e.Changes); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// rebind numbers the ? placeholders for PostgreSQL.
+func (a *Audit) rebind(q string) string {
+	if a.dialect != database.DialectDollar {
+		return q
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range q {
+		if r == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // Prune deletes entries older than Retain. Run it from the scheduler.
 func (a *Audit) Prune(ctx context.Context) (int64, error) {
 	if a == nil || a.db == nil || a.Retain <= 0 {

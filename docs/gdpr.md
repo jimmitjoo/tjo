@@ -61,6 +61,58 @@ if err := registry.Register(users, tokens /*, the rest */); err != nil {
 as a type with `Name`, `Export` and `Erase`. `Erase` must be idempotent: a job
 that failed runs it again.
 
+## The framework's own data
+
+The framework ships sources for what it stores itself:
+
+```go
+sessions, err := gdpr.Sessions(app.Session, "userID")
+if err != nil {
+	return err
+}
+if err := registry.Register(
+	sessions,
+	gdpr.Notifications(notifier),            // a *notify.Notifier
+	gdpr.AdminAudit(panel.Audit(), "users"), // the panel's audit trail
+); err != nil {
+	return err
+}
+```
+
+- **`gdpr.Sessions(manager, key)`** finds the person's sessions by the user ID
+  stored under `key` (`"userID"` for `tjo make auth`).
+  - **Erasure signs the person out on every device.**
+  - **The export lists each session by the SHA-256 of its token, and when it
+    expires.** It never includes the token, which would sign anyone in, or the
+    session's values, which hold the CSRF token.
+  - **The store must be able to list its sessions.** The SQL and memory stores
+    can. `Sessions` refuses one that cannot, because scs would otherwise panic
+    in the job.
+- **`gdpr.Notifications(notifier)`** covers the database channel. The export
+  includes every notification, read or not, and erasure deletes them. They are
+  `(*notify.Notifier).All` and `Forget`, which you can also call directly.
+- **`gdpr.AdminAudit(audit, resources...)`** covers the admin panel's audit
+  trail.
+  - **An entry is the person's if its actor is their ID, or their email** when
+    `Jobs.Resolve` gives one. The actor is whatever the panel's `Actor`
+    returns, and the admin guide's example returns the email.
+  - **The export includes the entries the person made,** and the entries about
+    their own record in each of `resources`: the admin resources whose record
+    ID is the person's ID, such as `"users"`.
+  - **Erasure keeps the entries, and removes the person.** The entries the
+    person made keep what was done, with `gdpr.Pseudonym` in place of the
+    actor. The entries about their record keep what was done and when, without
+    the changed values, which held their old email or name.
+  - **The trail is kept for accountability,** which is a legitimate interest.
+    If you must delete it instead, register a `gdpr.NewTable` on
+    `tjo_admin_audit` with `gdpr.Delete`.
+
+`gdpr.Pseudonym(ctx)` is what a source puts in place of the person when it
+keeps a record about them:
+- in an erasure job, it is `erased:<request id>`, and the same on every retry,
+  so only the request row can tell whom it stood for;
+- outside a request, it is `erased`.
+
 ## Export and erase
 
 ```go
@@ -146,10 +198,7 @@ data goes. If a table must be deleted outright, register it with
 The rest of #175 adds:
 
 - **Sources the framework ships:**
-  - sessions, which logs the person out everywhere;
-  - notifications;
-  - the `auth` tables: reset and remember tokens, social identities, passkeys,
-    memberships and invitations;
-  - the admin audit trail;
+  - the `auth` tables: reset tokens, social identities, passkeys, memberships
+    and invitations;
   - the activity log.
 - **Consent records,** with a cookie consent banner in the skeleton.
