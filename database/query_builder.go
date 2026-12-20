@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -172,6 +173,11 @@ type whereCondition struct {
 	value    interface{}
 	logic    string        // AND or OR
 	params   []interface{} // For complex conditions like BETWEEN and IN
+
+	// placeholders is the right-hand side of IN, NOT IN and BETWEEN, "(?, ?)"
+	// or "? AND ?", whose values are in params. Only this package writes it,
+	// from a count of values, so what a caller passes is never SQL text.
+	placeholders string
 
 	// raw is a complete expression carrying its own placeholders, for
 	// conditions that are not "column operator value" -- vector distance, for
@@ -417,42 +423,82 @@ func isValidSelectExpression(s string) bool {
 	return validAliasPattern.MatchString(s)
 }
 
-// Where adds a WHERE condition
+// Where adds a WHERE condition.
+//
+// The value is a bound parameter. With IN and NOT IN it is a list of them, a
+// slice or an array, and with BETWEEN a list of two: Where("id", "IN",
+// []int{1, 2}) is "id IN (?, ?)". Any other value with those operators is an
+// error, before any SQL is run. WhereIn and WhereBetween say the same.
 func (qb *QueryBuilder) Where(column, operator string, value interface{}) *QueryBuilder {
+	return qb.addWhere("WHERE", column, operator, value, "AND")
+}
+
+// OrWhere adds an OR WHERE condition. Its value is taken as Where takes it.
+func (qb *QueryBuilder) OrWhere(column, operator string, value interface{}) *QueryBuilder {
+	return qb.addWhere("OrWhere", column, operator, value, "OR")
+}
+
+// addWhere validates and adds one condition of Where or OrWhere.
+func (qb *QueryBuilder) addWhere(method, column, operator string, value interface{}, logic string) *QueryBuilder {
 	if !qb.validIdent(column) {
-		qb.err = fmt.Errorf("invalid column name in WHERE: %q", column)
+		qb.err = fmt.Errorf("invalid column name in %s: %q", method, column)
 		return qb
 	}
 	if !isValidOperator(operator) {
-		qb.err = fmt.Errorf("invalid operator in WHERE: %q", operator)
+		qb.err = fmt.Errorf("invalid operator in %s: %q", method, operator)
 		return qb
 	}
-	qb.whereConds = append(qb.whereConds, whereCondition{
-		column:   column,
-		operator: operator,
-		value:    value,
-		logic:    "AND",
-	})
+	op := strings.ToUpper(operator)
+	cond := whereCondition{column: column, operator: op, value: value, logic: logic}
+
+	switch op {
+	case "IN", "NOT IN", "BETWEEN":
+		values, ok := listValues(value)
+		if !ok {
+			qb.err = fmt.Errorf("%s with %s takes a list of values, a slice or an array, not %T (WhereIn and WhereBetween take them too)", method, op, value)
+			return qb
+		}
+		switch {
+		case op == "BETWEEN" && len(values) != 2:
+			qb.err = fmt.Errorf("%s with BETWEEN takes a list of two values, not %d", method, len(values))
+			return qb
+		case op == "BETWEEN":
+			cond.placeholders = "? AND ?"
+		case len(values) == 0:
+			// "IN ()" is a syntax error on PostgreSQL, MySQL and MariaDB
+			// (#375): no value is in an empty list, and every value is not.
+			cond = whereCondition{logic: logic, raw: map[string]string{"IN": "1 = 0", "NOT IN": "1 = 1"}[op]}
+			qb.whereConds = append(qb.whereConds, cond)
+			return qb
+		default:
+			cond.placeholders = "(" + strings.TrimSuffix(strings.Repeat("?, ", len(values)), ", ") + ")"
+		}
+		cond.value = nil
+		cond.params = values
+	}
+
+	qb.whereConds = append(qb.whereConds, cond)
 	return qb
 }
 
-// OrWhere adds an OR WHERE condition
-func (qb *QueryBuilder) OrWhere(column, operator string, value interface{}) *QueryBuilder {
-	if !qb.validIdent(column) {
-		qb.err = fmt.Errorf("invalid column name in OrWhere: %q", column)
-		return qb
+// listValues returns the elements of a slice or an array. []byte is one
+// value to a database driver, not a list of bytes, so it is not a list here.
+func listValues(value interface{}) ([]interface{}, bool) {
+	if value == nil {
+		return nil, false
 	}
-	if !isValidOperator(operator) {
-		qb.err = fmt.Errorf("invalid operator in OrWhere: %q", operator)
-		return qb
+	if _, isBytes := value.([]byte); isBytes {
+		return nil, false
 	}
-	qb.whereConds = append(qb.whereConds, whereCondition{
-		column:   column,
-		operator: operator,
-		value:    value,
-		logic:    "OR",
-	})
-	return qb
+	v := reflect.ValueOf(value)
+	if v.Kind() != reflect.Slice && v.Kind() != reflect.Array {
+		return nil, false
+	}
+	values := make([]interface{}, v.Len())
+	for i := range values {
+		values[i] = v.Index(i).Interface()
+	}
+	return values, true
 }
 
 // Require adds a condition that every row the statement touches must meet,
@@ -475,9 +521,9 @@ func (qb *QueryBuilder) OrWhere(column, operator string, value interface{}) *Que
 // does not matter, and several are all ANDed. Without any, the WHERE is
 // rendered exactly as before.
 //
-// The value is always a bound parameter, so IN, NOT IN and BETWEEN, whose
-// right-hand side Where takes as SQL text, are refused here, as are IS NULL
-// and IS NOT NULL, which take none.
+// It takes a comparison against one bound value, so IN, NOT IN and BETWEEN,
+// which take a list, are refused here, as are IS NULL and IS NOT NULL, which
+// take none.
 func (qb *QueryBuilder) Require(column, operator string, value interface{}) *QueryBuilder {
 	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in Require: %q", column)
@@ -517,14 +563,12 @@ func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuild
 	for i := range values {
 		placeholders[i] = "?"
 	}
-	inClause := fmt.Sprintf("(%s)", strings.Join(placeholders, ", "))
-
 	qb.whereConds = append(qb.whereConds, whereCondition{
-		column:   column,
-		operator: "IN",
-		value:    inClause,
-		params:   values,
-		logic:    "AND",
+		column:       column,
+		operator:     "IN",
+		placeholders: "(" + strings.Join(placeholders, ", ") + ")",
+		params:       values,
+		logic:        "AND",
 	})
 	return qb
 }
@@ -590,11 +634,11 @@ func (qb *QueryBuilder) WhereBetween(column string, start, end interface{}) *Que
 		return qb
 	}
 	qb.whereConds = append(qb.whereConds, whereCondition{
-		column:   column,
-		operator: "BETWEEN",
-		value:    "? AND ?",
-		params:   []interface{}{start, end},
-		logic:    "AND",
+		column:       column,
+		operator:     "BETWEEN",
+		placeholders: "? AND ?",
+		params:       []interface{}{start, end},
+		logic:        "AND",
 	})
 	return qb
 }
@@ -935,8 +979,8 @@ func writeCondition(b *strings.Builder, cond whereCondition, params []interface{
 	switch cond.operator {
 	case "IS NULL", "IS NOT NULL":
 		fmt.Fprintf(b, "%s %s", cond.column, cond.operator)
-	case "IN", "BETWEEN":
-		fmt.Fprintf(b, "%s %s %s", cond.column, cond.operator, castPlaceholders(fmt.Sprint(cond.value), cond.params, d))
+	case "IN", "NOT IN", "BETWEEN":
+		fmt.Fprintf(b, "%s %s %s", cond.column, cond.operator, castPlaceholders(cond.placeholders, cond.params, d))
 		for _, p := range cond.params {
 			params = append(params, argOf(p))
 		}
