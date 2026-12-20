@@ -123,6 +123,18 @@ func (c *klarnaCheckout) notify(t *testing.T, orderID, event string) error {
 		&webhook.InboundEvent{Provider: "klarna", EventType: event, Payload: body})
 }
 
+// underWay makes o's kept token one whose first send may still be under
+// way, on another server that has not answered yet: kept just now, and
+// not known to have ended.
+func (c *klarnaCheckout) underWay(t *testing.T, o *shop.Order) {
+	t.Helper()
+	if _, err := c.s.DB.ExecContext(context.Background(), rebindFor(c.s.DBType,
+		`UPDATE orders SET payment_token_at = ? WHERE public_id = ? AND payment_token <> ''`),
+		c.clock.Now().UnixMilli(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (c *klarnaCheckout) wantStatus(t *testing.T, o *shop.Order, want shop.OrderStatus) {
 	t.Helper()
 	if got := c.get(t, o.PublicID); got.Status != want {
@@ -649,10 +661,12 @@ func TestKlarnaALostPlacementIsFoundBeforeAnotherToken(t *testing.T) {
 		if _, err := c.s.ConfirmPayment(ctx, x.o.PublicID, x.tok); !errors.Is(err, shop.ErrPaymentUncertain) {
 			t.Fatalf("lost answer: %v, want ErrPaymentUncertain", err)
 		}
+		// As if the answer is still to come, on another server.
+		c.underWay(t, x.o)
 	}
 	places := c.k.Calls()["place"]
-	// The sweep leaves a token kept less than a minute alone: its first
-	// send may still be under way.
+	// The sweep leaves a token alone while its first send may still be
+	// under way.
 	if _, err := c.s.SweepOrders(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -696,16 +710,11 @@ func TestKlarnaAPlacementThatCannotBeConfirmedGoesToReview(t *testing.T) {
 	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentUncertain) {
 		t.Fatalf("lost answer: %v", err)
 	}
-	// A refusal of the kept token at once may be the first send still
-	// under way: it is not judged yet.
+	// The first send has ended, its answer lost: a refusal of the kept
+	// token is about the token, and is judged at once.
 	c.k.set(func(f *klarnaFake) { f.keys = map[string]savedAnswer{} })
-	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentUncertain) {
-		t.Fatalf("a refusal right after the lost answer: %v, want ErrPaymentUncertain", err)
-	}
-	c.wantStatus(t, o, shop.OrderPending)
-	c.clock.Travel(shop.KlarnaReplayAfter)
-	if _, err := c.s.SweepOrders(ctx); err != nil {
-		t.Fatal(err)
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); err != nil {
+		t.Fatalf("a refusal after the lost answer: %v", err)
 	}
 	got := c.get(t, o.PublicID)
 	if got.Status != shop.OrderNeedsReview || !strings.Contains(got.ReviewReason, sess) || !strings.Contains(got.ReviewReason, "Klarna") {
@@ -732,8 +741,8 @@ func TestKlarnaAPlacementThatCannotBeConfirmedGoesToReview(t *testing.T) {
 // Klarna's notification for an order the shop has not recorded (its
 // placement's answer was lost) sends the kept token again, which records
 // it: here Klarna's review accepted it, so it is captured and paid. A
-// token kept less than a minute is left alone (its first send may still be
-// under way): the notification fails, and the webhook tries it again.
+// token whose first send may still be under way is left alone: the
+// notification fails, and the webhook tries it again.
 func TestKlarnaANotificationFindsALostPlacement(t *testing.T) {
 	c := newKlarnaCheckout(t)
 	ctx := context.Background()
@@ -742,6 +751,7 @@ func TestKlarnaANotificationFindsALostPlacement(t *testing.T) {
 	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); !errors.Is(err, shop.ErrPaymentUncertain) {
 		t.Fatalf("lost answer: %v", err)
 	}
+	c.underWay(t, o) // as if the answer is still to come, on another server
 	ko := c.k.onlyOrder()
 	c.k.decide(ko.ID, "ACCEPTED")
 	places := c.k.Calls()["place"]
@@ -759,6 +769,25 @@ func TestKlarnaANotificationFindsALostPlacement(t *testing.T) {
 	if ko := c.k.order(ko.ID); ko.Captured != 36200 {
 		t.Errorf("Klarna order %+v, want captured", ko)
 	}
+}
+
+// Once the token's first send has returned, its answer lost, Klarna's
+// notification for the order it placed sends the token again at once: it
+// does not wait out KlarnaReplayAfter.
+func TestKlarnaANotificationAfterTheFirstSendEndedFindsThePlacementAtOnce(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	c.k.set(func(f *klarnaFake) { f.fraud, f.placeLose = "PENDING", 1 })
+	o := c.started(t)
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v", err)
+	}
+	ko := c.k.onlyOrder()
+	c.k.decide(ko.ID, "ACCEPTED")
+	if err := c.notify(t, ko.ID, "FRAUD_RISK_ACCEPTED"); err != nil {
+		t.Fatalf("the notification right after the first send ended: %v", err)
+	}
+	c.wantStatus(t, o, shop.OrderPaid)
 }
 
 // Two tokens for one order at once (two tabs, a double submit, two
@@ -960,11 +989,11 @@ func TestKlarnaAStopBeforeTheCaptureCancelsTheOrder(t *testing.T) {
 }
 
 // A second send of a token while its first is still under way (a double
-// submit on another server) that Klarna refuses does not forget the token:
-// only the token's own first send knows a refusal placed nothing. The
-// first send then places the order with its answer lost, and the kept
-// token, sent again later, finds it.
-func TestKlarnaARefusedSecondSendWhileTheFirstIsUnderWayKeepsTheToken(t *testing.T) {
+// submit on another server) waits instead of going out: Klarna might
+// refuse one of the two while it processes the other (#275). The first
+// send then places the order with its answer lost, and the customer's
+// retry, sent at once because the first send has ended, finds it.
+func TestKlarnaASecondSendWhileTheFirstIsUnderWayWaits(t *testing.T) {
 	c := newKlarnaCheckout(t)
 	ctx := context.Background()
 	o := c.started(t)
@@ -980,14 +1009,10 @@ func TestKlarnaARefusedSecondSendWhileTheFirstIsUnderWayKeepsTheToken(t *testing
 			sends++
 			n := sends
 			mu.Unlock()
-			switch n {
-			case 1: // the first send: placed, its answer lost
+			if n == 1 { // the first send: placed, its answer lost
 				c.k.set(func(f *klarnaFake) { f.placeLose = 1 })
 				close(arrived)
 				waitFor(t, release, "the double submit")
-			case 2: // the double submit, refused while the first is under way
-				writeJSON(w, http.StatusBadRequest, klarnaErr("BAD_VALUE", "the authorization is being processed"))
-				return
 			}
 		}
 		inner.ServeHTTP(w, r)
@@ -995,23 +1020,54 @@ func TestKlarnaARefusedSecondSendWhileTheFirstIsUnderWayKeepsTheToken(t *testing
 	first := make(chan error, 1)
 	go func() { _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); first <- err }()
 	waitFor(t, arrived, "the first send")
-	if _, err := s2.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentUncertain) {
-		t.Errorf("the refused double submit: %v, want ErrPaymentUncertain", err)
+	if _, err := s2.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Errorf("the double submit: %v, want ErrPaymentInFlight", err)
 	}
 	if got := c.get(t, o.PublicID); got.PaymentToken != tok {
-		t.Fatalf("the refused double submit forgot the token (%q)", got.PaymentToken)
+		t.Fatalf("the double submit changed the kept token (%q)", got.PaymentToken)
 	}
 	close(release)
 	if err := receive(t, first, "the first send"); !errors.Is(err, shop.ErrPaymentUncertain) {
 		t.Fatalf("the first send, its answer lost: %v", err)
 	}
-	c.clock.Travel(shop.KlarnaReplayAfter)
-	if _, err := c.s.SweepOrders(ctx); err != nil {
-		t.Fatal(err)
+	// The first send has ended: the customer's retry goes out at once and
+	// finds the order it placed.
+	if got, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); err != nil || got.Status != shop.OrderPaid {
+		t.Fatalf("the retry after the lost answer: %v, %v, want paid", got, err)
 	}
-	c.wantStatus(t, o, shop.OrderPaid)
+	mu.Lock()
+	n := sends
+	mu.Unlock()
+	if n != 2 {
+		t.Errorf("the token was sent %d times, want twice (the first send and the retry)", n)
+	}
 	if n := c.k.orderCount(); n != 1 {
 		t.Errorf("%d Klarna orders, want 1", n)
+	}
+}
+
+// A cancel that sends the kept token again and finds an order the shop
+// cannot confirm stops there: the order is in review, with its stock back,
+// and the cancel says it cannot cancel it. It does not go on to cancel the
+// payment.
+func TestKlarnaACancelThatFindsAnUnconfirmableOrderLeavesItInReview(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	c.k.set(func(f *klarnaFake) { f.placeLose = 1 })
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, c.authorize(t, o)); !errors.Is(err, shop.ErrPaymentUncertain) {
+		t.Fatalf("lost answer: %v", err)
+	}
+	c.k.set(func(f *klarnaFake) { f.keys = map[string]savedAnswer{} })
+	if err := c.s.CancelOrder(ctx, o.PublicID); !errors.Is(err, shop.ErrOrderState) {
+		t.Errorf("cancel: %v, want ErrOrderState", err)
+	}
+	c.wantStatus(t, o, shop.OrderNeedsReview)
+	if n := c.available(t); n != 10 {
+		t.Errorf("available %d, want the stock back (10)", n)
+	}
+	if calls := c.k.Calls(); calls["cancel"] != 0 {
+		t.Errorf("calls %v, want no cancel at Klarna", calls)
 	}
 }
 
@@ -1099,5 +1155,55 @@ func TestKlarnaANotificationIsTriedForADay(t *testing.T) {
 	}
 	if span < 24*time.Hour {
 		t.Errorf("a notification is tried %d times, over %s: a Klarna outage longer than that loses a stop", attempts, span)
+	}
+}
+
+// A replay of a kept token waits while the token's first send may still
+// be under way, here on a server that has not answered yet: Klarna may
+// refuse that send while the replay is processed, and the replay's own
+// answer may be lost (#275). Neither the customer's click with the same
+// token nor a cancel sends it; once KlarnaReplayAfter has passed, the
+// same click places the order.
+func TestKlarnaSameTokenReplayAndCancelWaitReplayAfter(t *testing.T) {
+	c := newKlarnaCheckout(t)
+	ctx := context.Background()
+	o := c.started(t)
+	tok := c.authorize(t, o)
+
+	// Keep the token directly, as a first ConfirmPayment on another
+	// server does before it sends it.
+	if _, err := c.s.DB.ExecContext(ctx, rebindFor(c.s.DBType,
+		`UPDATE orders SET payment_token = ?, payment_token_at = ? WHERE public_id = ?`),
+		tok, c.clock.Now().UnixMilli(), o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	places := c.k.Calls()["place"]
+
+	if _, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Fatalf("the same token while its first send may be under way: %v, want ErrPaymentInFlight", err)
+	}
+	if n := c.k.Calls()["place"]; n != places {
+		t.Fatalf("the same token was sent %d times while its first send may be under way", n-places)
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+
+	err := c.s.CancelOrder(ctx, o.PublicID)
+	if !errors.Is(err, shop.ErrPaymentInFlight) {
+		t.Fatalf("a cancel while the first send may be under way: %v, want ErrPaymentInFlight", err)
+	}
+	if n := strings.Count(err.Error(), shop.ErrPaymentInFlight.Error()); n != 1 {
+		t.Errorf("the cancel's error says it %d times: %q", n, err)
+	}
+	if n := c.k.Calls()["place"]; n != places {
+		t.Fatalf("the cancel sent the token %d times while its first send may be under way", n-places)
+	}
+	c.wantStatus(t, o, shop.OrderPending)
+
+	c.clock.Travel(shop.KlarnaReplayAfter)
+	if got, err := c.s.ConfirmPayment(ctx, o.PublicID, tok); err != nil || got.Status != shop.OrderPaid {
+		t.Fatalf("the same token, later: %v, %v, want paid", got, err)
+	}
+	if n := c.k.Calls()["place"]; n != places+1 {
+		t.Errorf("the token was sent %d times, later; want once", n-places)
 	}
 }

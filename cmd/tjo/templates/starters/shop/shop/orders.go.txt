@@ -862,7 +862,9 @@ func (s *Shop) cancelOrder(ctx context.Context, pid string) error {
 	if s.Payments == nil {
 		return ErrPaymentInFlight
 	}
-	if err := s.resumePlacement(ctx, o); err != nil {
+	if err := s.resumePlacement(ctx, o); errors.Is(err, ErrPaymentInFlight) {
+		return err
+	} else if err != nil {
 		return fmt.Errorf("%w: %v", ErrPaymentInFlight, err)
 	}
 	if o, err = s.OrderByPublicID(ctx, pid); err != nil {
