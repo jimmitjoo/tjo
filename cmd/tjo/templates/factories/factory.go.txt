@@ -11,7 +11,7 @@ import (
 // $PLURAL$ builds valid data.$NAME$ rows for tests. n counts up, so columns
 // that must be unique can stay unique:
 //
-//	app := tjotest.New(t, func(g *tjo.Tjo) { g.Migrations = migrations })
+//	app := tjotest.New(t, tjotest.WithMigrations(migrations))
 //	one := factories.$PLURAL$.Create(app)
 //	vip := factories.$PLURAL$.Create(app, func(m *data.$NAME$) { m.Name = "Ada" })
 //

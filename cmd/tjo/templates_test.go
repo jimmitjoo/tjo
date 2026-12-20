@@ -487,6 +487,41 @@ func TestTemplatesUseSingleStructuredLogger(t *testing.T) {
 	checkFS(skeletonFS, "skeleton")
 }
 
+// Generated code builds its application the v0.24 way (#178): options to
+// tjo.New, tjotest.WithMigrations and the like, app.Getenv and app.Now. A
+// generated project runs staticcheck, which fails on the deprecated method
+// and fields, so a starter that still sets them breaks its own CI job, as
+// the inertia starter's test did.
+func TestTemplatesUseNoDeprecatedSetup(t *testing.T) {
+	deprecated := regexp.MustCompile(`\b\w+\.(Views|Migrations|Env|Clock)\s*=[^=]|\bapp\.(Env|Clock)\b|\bapp\.New\(|&tjo\.Tjo\{[^}]*(Views|Migrations|Env|Clock):`)
+	checkFS := func(fsys fs.FS, root string) {
+		t.Helper()
+		err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go.txt") {
+				return err
+			}
+			data, err := fs.ReadFile(fsys, p)
+			if err != nil {
+				return err
+			}
+			for _, m := range deprecated.FindAll(data, -1) {
+				// The Render's own Views is not the application's.
+				if strings.Contains(string(m), "Render.Views") {
+					continue
+				}
+				t.Errorf("%s uses the deprecated setup %q; pass options to tjo.New or tjotest", p, m)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkFS(templateFS, "templates")
+	checkFS(skeletonFS, "skeleton")
+}
+
 // TestNoJetTemplatesOrImportsRemain guards issue #111: all embedded skeleton
 // and generated templates must use html/template (.html) without Jet.
 func TestNoJetTemplatesOrImportsRemain(t *testing.T) {

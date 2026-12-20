@@ -300,9 +300,9 @@ func TestShopStarterRegistersTheEmailModule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := regexp.MustCompile(`app\.New\(path[^)]*email\.NewModule\(\)`)
+	call := regexp.MustCompile(`tjo\.New\(path[\s\S]*tjo\.WithModules\(email\.NewModule\(\)\)`)
 	if !call.Match(raw) || !strings.Contains(string(raw), `"github.com/jimmitjoo/tjo/email"`) {
-		t.Fatalf("bootstrap.go does not pass email.NewModule() to app.New:\n%s", raw)
+		t.Fatalf("bootstrap.go does not pass tjo.WithModules(email.NewModule()) to tjo.New:\n%s", raw)
 	}
 	again, err := registerEmailModule(raw)
 	if err != nil || string(again) != string(raw) {

@@ -42,8 +42,8 @@ func newFromDotEnv(t *testing.T, module tjo.Module, dotenv map[string]string) *t
 		}
 	})
 
-	app := &tjo.Tjo{}
-	if err := app.New(dir, module); err != nil {
+	app, err := tjo.New(dir, tjo.WithModules(module))
+	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })

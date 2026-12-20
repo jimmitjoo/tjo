@@ -91,7 +91,7 @@ func getModuleInfo(module string) string {
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/sms"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   sms.NewModule()
 
 Environment variables:
@@ -110,7 +110,7 @@ Usage (the module is app.Background.SMS):
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/email"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   email.NewModule()
 
 Environment variables:
@@ -139,7 +139,7 @@ Usage (renders views/mail/ and sends through app.Background.Mail):
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/websocket"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   websocket.NewModule()
 
 Mount the handler in routes.go:
@@ -160,7 +160,7 @@ Usage:
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/otel"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   otel.NewModule(
       otel.WithServiceName("my-app"),
       otel.WithOTLPExporter("localhost:4317", true),
@@ -187,7 +187,7 @@ Local dev with Jaeger:
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/cache/badgercache"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   badgercache.NewModule()
 
 Environment variables:
@@ -202,7 +202,7 @@ Usage (sets app.Data.Cache):
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/filesystems/s3filesystem"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   s3filesystem.NewModule()
 
 Environment variables:
@@ -225,7 +225,7 @@ Usage (registered as "s3" in app.Data.Files):
 Add to bootstrap.go imports:
   "github.com/jimmitjoo/tjo/filesystems/miniofilesystem"
 
-Pass to app.New() in bootstrap.go:
+Pass to tjo.WithModules(...) in bootstrap.go's tjo.New:
   miniofilesystem.NewModule()
 
 Environment variables:

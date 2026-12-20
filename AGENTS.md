@@ -167,7 +167,7 @@ and report every finding in the first round, not only the blockers.
    `./app migrate` twice, `migrate up/down/up`, and starting without optional
    API keys (the feature answers 503). No inline `<script>`, `on*=` or
    `javascript:` in views: production CSP blocks them. Wire clocks and
-   options through a real `tjo.New`, where `app.Clock` is nil, not only
+   options through a real `tjo.New`, without `tjo.WithClock`, not only
    `tjotest.New`.
 7. **Authorize every scoped route.** A route under `/team/{team}/` or a
    tenant scope has router tests for signed out, non-member, and member

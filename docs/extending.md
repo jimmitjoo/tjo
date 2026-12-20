@@ -59,8 +59,8 @@ func (c *MyCache) Flush(ctx context.Context) error {
 
 **Usage:**
 ```go
-app := &tjo.Tjo{}
-if err := app.New(rootPath); err != nil {
+app, err := tjo.New(rootPath)
+if err != nil {
     return err
 }
 app.Data.Cache = &mycache.MyCache{}
@@ -104,8 +104,8 @@ func (s *MyStorage) Delete(ctx context.Context, items []string) error {
 
 **Usage:**
 ```go
-app := &tjo.Tjo{}
-if err := app.New(rootPath); err != nil {
+app, err := tjo.New(rootPath)
+if err != nil {
     return err
 }
 app.Data.Files.Register("mystorage", &mystorage.MyStorage{})
@@ -134,8 +134,8 @@ func (p *MyProvider) Send(to string, message string, unicode bool) error {
 
 **Usage:**
 ```go
-app := &tjo.Tjo{}
-if err := app.New(rootPath); err != nil {
+app, err := tjo.New(rootPath)
+if err != nil {
     return err
 }
 app.Background.SMS = &mysms.MyProvider{
@@ -173,8 +173,8 @@ func (h *EmailHandler) Handle(ctx context.Context, job *jobs.Job) error {
 
 **Usage:**
 ```go
-app := &tjo.Tjo{}
-if err := app.New(rootPath); err != nil {
+app, err := tjo.New(rootPath)
+if err != nil {
     return err
 }
 app.Background.Jobs.RegisterHandler("send_email", &myjobs.EmailHandler{})
@@ -336,7 +336,7 @@ if err := counter.Migrate(ctx); err != nil { // creates tjo_cache_counters
 limiter, err := api.NewCacheLimiter(counter, api.CacheLimiterConfig{
     Limit:  100,
     Window: time.Minute,
-    Clock:  app.Clock,
+    Clock:  app.Now,
     // OnError: api.FailOpen, // the default is FailClosed
 })
 if err != nil {

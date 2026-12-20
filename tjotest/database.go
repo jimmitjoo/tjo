@@ -53,8 +53,9 @@ const (
 // database on demand.
 func WithDatabase(dsn string) Option {
 	return func(g *tjo.Tjo) {
+		//lint:ignore SA1019 chains the lookup an earlier Option set; Getenv would call this one back.
 		prev := g.Env
-		g.Env = func(key string) (string, bool) {
+		tjo.WithEnv(func(key string) (string, bool) {
 			if key == databaseURLEnv {
 				return dsn, true
 			}
@@ -62,7 +63,7 @@ func WithDatabase(dsn string) Option {
 				return prev(key)
 			}
 			return "", false
-		}
+		})(g)
 	}
 }
 

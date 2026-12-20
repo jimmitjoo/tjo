@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/auth"
 	"github.com/jimmitjoo/tjo/cache"
 	"github.com/jimmitjoo/tjo/clock"
@@ -68,15 +67,7 @@ func TestClockFromContext(t *testing.T) {
 // A cache entry with a minute to live is gone after the application's clock
 // moves two minutes on.
 func TestTravellingExpiresACacheEntry(t *testing.T) {
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		base := g.Env
-		g.Env = func(key string) (string, bool) {
-			if key == "CACHE" {
-				return "database", true
-			}
-			return base(key)
-		}
-	})
+	app := tjotest.New(t, tjotest.WithEnv("CACHE", "database"))
 	ctx := context.Background()
 	if err := app.Data.Cache.Set(ctx, "greeting", "hej", 60); err != nil {
 		t.Fatal(err)

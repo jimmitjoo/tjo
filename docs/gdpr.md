@@ -274,7 +274,7 @@ err = registry.Erase(ctx, gdpr.Subject{ID: "42"})
 
 ```go
 requests, err := gdpr.NewRequests(db, jobs.DialectPostgres)
-requests.SetClock(app.Clock) // nil is time.Now
+requests.SetClock(app.Now) // the application's clock
 if err := requests.Migrate(ctx); err != nil { // creates tjo_gdpr_requests
 	return err
 }

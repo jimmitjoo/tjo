@@ -8,7 +8,6 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/tjotest"
 )
 
@@ -67,7 +66,7 @@ func TestWithDatabase20ParallelTestsIsolated(t *testing.T) {
 						t.Parallel()
 						app := tjotest.New(t,
 							tjotest.WithDatabase(dsn),
-							func(g *tjo.Tjo) { g.Migrations = migs },
+							tjotest.WithMigrations(migs),
 						)
 
 						// Must be running on the requested engine, not SQLite.
@@ -156,7 +155,7 @@ func TestWithDatabaseChangedMigrationBuildsNewTemplate(t *testing.T) {
 			}
 			app1 := tjotest.New(t,
 				tjotest.WithDatabase(dsn),
-				func(g *tjo.Tjo) { g.Migrations = migsV1 },
+				tjotest.WithMigrations(migsV1),
 			)
 			if _, err := app1.Data.DB.Pool.Exec("INSERT INTO widgets (title) VALUES ('first')"); err != nil {
 				t.Fatalf("v1 insert: %v", err)
@@ -168,7 +167,7 @@ func TestWithDatabaseChangedMigrationBuildsNewTemplate(t *testing.T) {
 			}
 			app2 := tjotest.New(t,
 				tjotest.WithDatabase(dsn),
-				func(g *tjo.Tjo) { g.Migrations = migsV2 },
+				tjotest.WithMigrations(migsV2),
 			)
 			if _, err := app2.Data.DB.Pool.Exec("INSERT INTO widgets (title, summary) VALUES ('second', 'with summary')"); err != nil {
 				t.Fatalf("v2 insert (new migration column missing?): %v", err)
@@ -240,7 +239,7 @@ INSERT INTO children (id, parent_id, first_name, last_name) VALUES (1, 1, 'Ada',
 
 			app := tjotest.New(t,
 				tjotest.WithDatabase(dsn),
-				func(g *tjo.Tjo) { g.Migrations = migs },
+				tjotest.WithMigrations(migs),
 			)
 			db := app.Data.DB.Pool
 
@@ -294,7 +293,7 @@ INSERT INTO children (id, parent_id, first_name, last_name) VALUES (1, 1, 'Ada',
 			// see Grace Hopper.
 			sibling := tjotest.New(t,
 				tjotest.WithDatabase(dsn),
-				func(g *tjo.Tjo) { g.Migrations = migs },
+				tjotest.WithMigrations(migs),
 			)
 			var siblingCount int
 			if err := sibling.Data.DB.Pool.QueryRow("SELECT COUNT(*) FROM active_children").Scan(&siblingCount); err != nil {

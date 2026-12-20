@@ -18,7 +18,6 @@ import (
 	"${APP_NAME}/handlers/tasks"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/inertia"
 	"github.com/jimmitjoo/tjo/tjotest"
 	"github.com/joho/godotenv"
@@ -45,9 +44,7 @@ func setupTasksApp(t *testing.T) (*tjotest.App, *tasks.Handlers) {
 		t.Skip("tasks test runs on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
 	}
 
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("../../migrations")
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("../../migrations")))
 	app.HTTP.Render.Views = os.DirFS("../../views")
 
 	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))

@@ -522,20 +522,20 @@ OTEL_SAMPLE_RATIO=0.1
 
 ## Environment-Specific Configuration
 
-`Tjo.New(rootPath)` loads only `<rootPath>/.env` when it exists (and skips
-reading `.env` altogether if `Tjo.Env` is set). It does **not** automatically
+`tjo.New(rootPath)` loads only `<rootPath>/.env` when it exists (and skips
+reading `.env` altogether when `tjo.WithEnv` is given). It does **not** automatically
 load `.env.local`, `.env.test`, or `.env.production`.
 
 `.env` is optional. When it is missing, the process environment is the whole
 configuration, which is what systemd units, containers, and CI provide. `New`
 reads `.env` if it is there and creates nothing. To switch configuration by
-environment, set variables in the process environment, populate `Tjo.Env`, or
+environment, set variables in the process environment, pass `tjo.WithEnv`, or
 load your own file before calling `New`.
 
 ## Running From the Binary
 
-Views and migrations can be compiled into the binary. Set them on the
-application before `New`; each file system is rooted at the directory itself:
+Views and migrations can be compiled into the binary. Pass them to `New` as
+options; each file system is rooted at the directory itself:
 
 ```go
 //go:embed views all:migrations
@@ -543,11 +543,10 @@ var files embed.FS
 
 views, _ := fs.Sub(files, "views")
 migrations, _ := fs.Sub(files, "migrations")
-app := &tjo.Tjo{Views: views, Migrations: migrations}
-err := app.New(rootPath)
+app, err := tjo.New(rootPath, tjo.WithViews(views), tjo.WithMigrations(migrations))
 ```
 
-Left unset, `New` reads `RootPath/views` and `RootPath/migrations` from disk.
+Without them, `New` reads `RootPath/views` and `RootPath/migrations` from disk.
 The skeleton embeds both, so a deploy is the binary, its environment and
 `public/`; `tjo deploy` stops copying a directory once a `//go:embed` directive
 in the project names it. `all:` keeps a `.gitkeep`, without which an empty

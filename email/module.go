@@ -18,8 +18,7 @@ import (
 //
 // Example:
 //
-//	app := tjo.Tjo{}
-//	app.New(rootPath, email.NewModule())
+//	app, err := tjo.New(rootPath, tjo.WithModules(email.NewModule()))
 //
 //	// Later, send email. The module is app.Background.Mail:
 //	err := app.Background.Mail.Send(ctx, email.Message{To: "user@example.com", Subject: "Hello"})

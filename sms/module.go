@@ -12,8 +12,7 @@ import (
 //
 // Example:
 //
-//	app := tjo.Tjo{}
-//	app.New(rootPath, sms.NewModule())
+//	app, err := tjo.New(rootPath, tjo.WithModules(sms.NewModule()))
 //
 //	// Later, send SMS:
 //	if smsModule := app.Modules.Get("sms"); smsModule != nil {
@@ -127,7 +126,7 @@ func (m *Module) Name() string {
 // the application's SMS_PROVIDER.
 //
 // NewModule reads the environment when it is called, which is as an argument
-// to app.New, before New has loaded .env. Anything still blank is read again
+// to tjo.WithModules, before New has loaded .env. Anything still blank is read again
 // here, after it has.
 func (m *Module) Initialize(app *tjo.Tjo) error {
 	c := m.config

@@ -22,7 +22,7 @@ Register the module in `bootstrap.go`. Without it, `OTEL_ENABLED=true` stops
 ```go
 import "github.com/jimmitjoo/tjo/otel"
 
-err = app.New(path, otel.NewModule())
+app, err = tjo.New(path, tjo.WithModules(otel.NewModule()))
 ```
 
 ### 2. Start a Collector (Jaeger)

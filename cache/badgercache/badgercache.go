@@ -1,7 +1,7 @@
 // Package badgercache is a cache backend on an embedded Badger database, and
 // the module that plugs it into an application:
 //
-//	app.New(rootPath, badgercache.NewModule())
+//	app, err := tjo.New(rootPath, tjo.WithModules(badgercache.NewModule()))
 //
 // It lives outside the cache package so that an application which does not
 // use Badger does not link it (issue #97).

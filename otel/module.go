@@ -14,11 +14,10 @@ import (
 //
 // Example:
 //
-//	app := tjo.Tjo{}
-//	app.New(rootPath, otel.NewModule(
+//	app, err := tjo.New(rootPath, tjo.WithModules(otel.NewModule(
 //	    otel.WithServiceName("my-app"),
 //	    otel.WithOTLPExporter("localhost:4317"),
-//	))
+//	)))
 //
 //	// Later, use the provider:
 //	if otelModule := app.Modules.Get("otel"); otelModule != nil {
@@ -142,7 +141,7 @@ func (m *Module) Name() string {
 // every request in. With metrics it exports app.Logging.Metrics, unless the
 // configuration names another registry.
 //
-// NewModule reads OTEL_* when it is called, which is as an argument to app.New,
+// NewModule reads OTEL_* when it is called, which is as an argument to tjo.WithModules,
 // before New has loaded .env. Settings it did not find come from the
 // application's configuration, loaded after .env.
 func (m *Module) Initialize(app *tjo.Tjo) error {

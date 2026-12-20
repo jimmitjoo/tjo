@@ -25,7 +25,6 @@ import (
 	"${APP_NAME}/handlers/billing"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/money"
 	"github.com/jimmitjoo/tjo/payments"
@@ -444,9 +443,7 @@ func setupBillingAppWithDriver(t *testing.T, stripeSrv *fakeStripeServer, wrap f
 	t.Helper()
 	requireSQLiteStarter(t)
 
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("../../migrations")
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("../../migrations")))
 	if app.Server.URL == "" {
 		app.Server.URL = "https://app.example.test"
 	}
@@ -553,9 +550,7 @@ func TestFailClosedWithoutStripeCredentials(t *testing.T) {
 	t.Setenv("STRIPE_SECRET_KEY", "")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
 
-	app := tjotest.New(t, func(g *tjo.Tjo) {
-		g.Migrations = os.DirFS("../../migrations")
-	})
+	app := tjotest.New(t, tjotest.WithMigrations(os.DirFS("../../migrations")))
 	if app.Server.URL == "" {
 		app.Server.URL = "https://app.example.test"
 	}

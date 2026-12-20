@@ -1080,7 +1080,8 @@ so the questions are in place before anything on the page can be clicked.
 import "github.com/jimmitjoo/tjo/ops"
 
 tracing := otel.NewModule()
-if err := app.New(rootPath, tracing); err != nil {
+app, err := tjo.New(rootPath, tjo.WithModules(tracing))
+if err != nil {
     return err
 }
 

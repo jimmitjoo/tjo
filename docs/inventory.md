@@ -14,7 +14,7 @@ is yours. The packages only ask for an ID and a state column.
 
 ```go
 store := inventory.New(app.Data.DB.Pool, jobs.DialectPostgres)
-store.SetClock(app.Clock) // optional: tjotest.Travel then moves expiry
+store.SetClock(app.Now) // optional: tjotest.Travel then moves expiry
 if err := store.Migrate(ctx); err != nil {  // tjo_inventory, tjo_inventory_reservations
 	return err
 }

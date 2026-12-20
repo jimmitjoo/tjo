@@ -9,7 +9,7 @@ import (
 // Module registers an S3 filesystem as app.Data.Files "s3", from the S3_*
 // settings:
 //
-//	app.New(rootPath, s3filesystem.NewModule())
+//	app, err := tjo.New(rootPath, tjo.WithModules(s3filesystem.NewModule()))
 //
 // tjo.New used to do this itself whenever S3_BUCKET was set, which made every
 // application link the AWS SDK (issue #97).
