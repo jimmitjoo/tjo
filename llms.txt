@@ -70,6 +70,7 @@ appear in generated code because the training data predates them.
 - [i18n](https://github.com/jimmitjoo/tjo/blob/main/docs/i18n.md): translations, plural rules and RTL support
 - [Idempotency](https://github.com/jimmitjoo/tjo/blob/main/docs/idempotency.md): idempotency keys for HTTP mutations
 - [Images](https://github.com/jimmitjoo/tjo/blob/main/docs/images.md): resizing, WebP variants and safe media serving
+- [Inertia](https://github.com/jimmitjoo/tjo/blob/main/docs/inertia.md): opt-in Inertia.js server adapter over `render.Render` and Vite
 - [Inventory](https://github.com/jimmitjoo/tjo/blob/main/docs/inventory.md): stock reservations with expiry and checkout settle
 - [Mail](https://github.com/jimmitjoo/tjo/blob/main/docs/mail.md): views-based mailables, previews and SMTP/API delivery
 - [Migrating from Jet](https://github.com/jimmitjoo/tjo/blob/main/docs/migrating-from-jet.md): moving templates to stdlib `html/template`
@@ -117,6 +118,7 @@ appear in generated code because the training data predates them.
 - `httpclient`: resilient outbound HTTP client with SSRF defenses and test fake
 - `i18n`: locale catalogues, pluralization and direction helpers
 - `images`: image processing and WebP variant pipeline
+- `inertia`: opt-in Inertia.js protocol adapter (`Adapter`, `Middleware`, `Share`, `Lazy`/`Optional`/`Always` props, `Location`)
 - `inventory`: stock tracking and expiring checkout reservations
 - `jobs`: database-backed queue, workers, batches and durable checkpointed workflows
 - `llm`: opt-in OpenAI and Anthropic chat, streaming, tools, structured output and embeddings
