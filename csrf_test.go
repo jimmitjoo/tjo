@@ -15,6 +15,7 @@ import (
 
 	"github.com/alexedwards/scs/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jimmitjoo/tjo/config"
 )
 
@@ -741,6 +742,48 @@ func TestCSRFExemptionFollowsTheRoute(t *testing.T) {
 		}
 	}
 	for _, target := range []string{"/%61pi/x", "/webhooks/%73tripe", "/%77ebhooks/stripe", "/other/x"} {
+		if code := post(target); code != http.StatusForbidden || reached != "" {
+			t.Errorf("POST %s with no token: %d, reached %q; want 403", target, code, reached)
+		}
+	}
+}
+
+// A router that cleans paths routes /api/../settings to /settings, so the
+// /api/ exemption must not cover a path with a dot segment.
+func TestCSRFExemptionRefusesDotSegments(t *testing.T) {
+	g := &Tjo{
+		HTTP:   &HTTPService{Router: chi.NewRouter(), Session: scs.New()},
+		Config: &config.Config{},
+	}
+	mux, err := g.routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux.Use(middleware.CleanPath)
+	var reached string
+	mux.Post("/api/*", func(w http.ResponseWriter, _ *http.Request) { reached = "exempt" })
+	mux.Post("/{page}", func(w http.ResponseWriter, _ *http.Request) { reached = "protected" })
+	mux.Post("/{page}/*", func(w http.ResponseWriter, _ *http.Request) { reached = "protected" })
+
+	post := func(target string) int {
+		u, err := url.ParseRequestURI(target)
+		if err != nil {
+			t.Fatalf("%q: %v", target, err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.URL, req.RequestURI, req.Host = u, target, "example.test"
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		reached = ""
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for _, target := range []string{"/api/x", "/api/v1..v2"} {
+		if code := post(target); code != http.StatusOK || reached != "exempt" {
+			t.Errorf("POST %s with no token: %d, reached %q; want the exempt route", target, code, reached)
+		}
+	}
+	for _, target := range []string{"/api/../settings", "/api/%2e%2e/settings", "/api/./../settings", "/api/.."} {
 		if code := post(target); code != http.StatusForbidden || reached != "" {
 			t.Errorf("POST %s with no token: %d, reached %q; want 403", target, code, reached)
 		}

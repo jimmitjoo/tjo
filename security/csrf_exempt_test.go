@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 )
 
 // exemptRouter is a chi router behind DoubleSubmitCSRFMiddleware with one
@@ -91,5 +92,47 @@ func TestInputValidationExemptionFollowsTheRoute(t *testing.T) {
 	}
 	if code := post("/%68ealth"); code != http.StatusBadRequest {
 		t.Errorf("POST /%%68ealth, which chi routes to /{page}: %d, want 400", code)
+	}
+}
+
+// A router that cleans paths routes /health/../submit to /submit, so the
+// /health exemption must not cover a path with a dot segment, whichever
+// side of the validation CleanPath runs on.
+func TestInputValidationExemptionRefusesDotSegments(t *testing.T) {
+	for _, cleanFirst := range []bool{true, false} {
+		r := chi.NewRouter()
+		if cleanFirst {
+			r.Use(middleware.CleanPath)
+		}
+		r.Use(InputValidationMiddleware(DefaultInputValidationConfig()))
+		if !cleanFirst {
+			r.Use(middleware.CleanPath)
+		}
+		r.Post("/health", func(w http.ResponseWriter, _ *http.Request) {})
+		r.Post("/health/*", func(w http.ResponseWriter, _ *http.Request) {})
+		r.Post("/{page}", func(w http.ResponseWriter, _ *http.Request) {})
+
+		post := func(target string) int {
+			u, err := url.ParseRequestURI(target)
+			if err != nil {
+				t.Fatalf("%q: %v", target, err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("q=<script>alert(1)</script>"))
+			req.URL, req.RequestURI = u, target
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			return rec.Code
+		}
+		for _, target := range []string{"/health", "/health/live", "/health/v1..v2"} {
+			if code := post(target); code != http.StatusOK {
+				t.Errorf("CleanPath first=%v: the exempt route %s was validated: %d", cleanFirst, target, code)
+			}
+		}
+		for _, target := range []string{"/health/../submit", "/health/%2e%2e/submit", "/health/./../submit"} {
+			if code := post(target); code != http.StatusBadRequest {
+				t.Errorf("CleanPath first=%v: POST %s, which reaches /submit: %d, want 400", cleanFirst, target, code)
+			}
+		}
 	}
 }

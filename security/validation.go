@@ -291,8 +291,24 @@ func (iv *InputValidator) identifyThreatType(pattern *regexp.Regexp) string {
 
 // isExemptPath checks if a path is exempt from validation
 func (iv *InputValidator) isExemptPath(path string) bool {
+	if hasDotSegment(path) {
+		return false
+	}
 	for _, exemptPath := range iv.config.ExemptPaths {
 		if path == exemptPath || strings.HasPrefix(path, exemptPath+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDotSegment reports whether path has a "." or ".." segment. A router
+// that cleans paths routes such a path somewhere other than its prefix says,
+// so an exemption by prefix must not cover it. Only whole segments count, so
+// a name such as "v1..v2" is left alone.
+func hasDotSegment(path string) bool {
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
 			return true
 		}
 	}

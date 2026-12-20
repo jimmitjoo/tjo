@@ -263,6 +263,9 @@ func (g *Tjo) csrfExempt(r *http.Request) bool {
 }
 
 func (g *Tjo) csrfExemptPath(path string) bool {
+	if hasDotSegment(path) {
+		return false
+	}
 	if strings.HasPrefix(path, "/api/") {
 		return true
 	}
@@ -270,6 +273,19 @@ func (g *Tjo) csrfExemptPath(path string) bool {
 	ok := g.csrfExemptPaths[path]
 	g.csrfExemptMu.RUnlock()
 	return ok
+}
+
+// hasDotSegment reports whether path has a "." or ".." segment. A router
+// that cleans paths routes such a path somewhere other than its prefix says,
+// so an exemption by prefix must not cover it. Only whole segments count, so
+// a name such as "v1..v2" is left alone.
+func hasDotSegment(path string) bool {
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Tjo) csrfFailed(w http.ResponseWriter, r *http.Request) {
