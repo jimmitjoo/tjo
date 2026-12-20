@@ -96,13 +96,13 @@ legacy `BackgroundService` cron helpers that only exist for `ScheduleCron`.
 
 | Package | Symbol | Location | Replacement | Proposed Action |
 |---|---|---|---|---|
-| `.` (`tjo`) | `LoggingService.Error` (`*log.Logger`) | `services.go:30` | `LoggingService.Logger` / `LoggingService.ErrorLog()` | **Remove** |
-| `.` (`tjo`) | `LoggingService.Info` (`*log.Logger`) | `services.go:33` | `LoggingService.Logger` | **Remove** |
+| `.` (`tjo`) | `LoggingService.Error` (`*log.Logger`) | (gone) | `LoggingService.Logger` / `LoggingService.ErrorLog()` | **Removed in v0.24.0** (#178) |
+| `.` (`tjo`) | `LoggingService.Info` (`*log.Logger`) | (gone) | `LoggingService.Logger` | **Removed in v0.24.0** (#178) |
 | `.` (`tjo`) | `(*BackgroundService).ScheduleCron` | `services.go:161` | `app.Schedule.Add` | **Remove** |
 | `.` (`tjo`) | `(*BackgroundService).UnscheduleCron` | `services.go:257` | `app.Schedule.Remove` | **Remove** |
 | `.` (`tjo`) | `(*BackgroundService).GetCronEntry`, `ListCronJobs`, `CronStatus`, `CronRun` (companion legacy cron helpers) | `services.go:271` | `app.Schedule` (`scheduler.Scheduler`) | **Remove** (verify `ops` dashboard uses `app.Schedule` only) |
-| `jobs` | `ManagerConfig.EnablePersistence` (`bool`) | `jobs/manager.go:42` | `jobs.NewSQLQueue` | **Remove** |
-| `jobs` | `(*JobManager).SetPersistence` | `jobs/manager.go:199` | `jobs.NewSQLQueue` | **Remove** |
+| `jobs` | `ManagerConfig.EnablePersistence` (`bool`) | (gone) | `jobs.NewSQLQueue` | **Removed in v0.24.0** (#178) |
+| `jobs` | `(*JobManager).SetPersistence` | (gone) | `jobs.NewSQLQueue` | **Removed in v0.24.0** (#178) |
 | `jobs` | `(*JobManager).ScheduleCron` | `jobs/manager.go:335` | `app.Schedule.Dispatch` with `scheduler.OnOneInstance()` | **Remove** |
 | `jobs` | `(*JobManager).UnscheduleCron` | `jobs/manager.go:348` | `app.Schedule.Remove` | **Remove** |
 

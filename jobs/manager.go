@@ -18,7 +18,6 @@ type JobManager struct {
 	processor    *JobProcessor
 	workerPool   *WorkerPool
 	scheduler    *cron.Cron
-	persistence  *JobPersistence
 	config       *ManagerConfig
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -36,26 +35,25 @@ type ManagerConfig struct {
 	// workflows park.
 	NewQueue func(name string) Queue
 
-	// Deprecated: EnablePersistence copies an in-memory queue to a table every
-	// PersistenceInterval and never reads it back. With a database configured,
-	// tjo.New uses SQLQueue, where the table is the queue.
-	EnablePersistence     bool
+	// Deprecated: PersistenceInterval was how often EnablePersistence copied
+	// an in-memory queue to a table. That copy was removed in v0.24.0, so the
+	// field does nothing; with a database, tjo.New uses SQLQueue, where the
+	// table is the queue. The field is removed in v0.25.0.
 	PersistenceInterval   time.Duration
 	SchedulerPollInterval time.Duration
 	RetryConfig           RetryConfig
 	MaxQueueSize          int
 }
 
-type JobPersistence struct {
-	db       *sql.DB
-	interval time.Duration
-}
+// Deprecated: JobPersistence was what SetPersistence kept, and SetPersistence
+// was removed in v0.24.0. Nothing creates one any more; give
+// ManagerConfig.NewQueue an SQLQueue instead. The type is removed in v0.25.0.
+type JobPersistence struct{}
 
 func DefaultManagerConfig() *ManagerConfig {
 	return &ManagerConfig{
 		DefaultQueue:          "default",
 		DefaultWorkers:        5,
-		EnablePersistence:     false,
 		PersistenceInterval:   time.Minute * 5,
 		SchedulerPollInterval: time.Second * 30,
 		RetryConfig:           DefaultRetryConfig(),
@@ -134,10 +132,6 @@ func (jm *JobManager) Start() error {
 
 	jm.scheduler.Start()
 
-	if jm.config.EnablePersistence && jm.persistence != nil {
-		go jm.runPersistence(jm.ctx)
-	}
-
 	go jm.runScheduledJobProcessor(jm.ctx)
 
 	jm.running = true
@@ -185,55 +179,8 @@ func (jm *JobManager) Shutdown(ctx context.Context) error {
 	jm.scheduler.Stop()
 	jm.workerPool.Shutdown(ctx)
 
-	if jm.persistence != nil {
-		jm.savePersistentJobs()
-	}
-
 	slog.Info("jobs: manager stopped")
 	return nil
-}
-
-// Deprecated: SetPersistence periodically copies in-memory jobs to a table and
-// never restores them. Give ManagerConfig.NewQueue an SQLQueue instead, as
-// tjo.New does when a database is configured.
-func (jm *JobManager) SetPersistence(db *sql.DB) error {
-	jm.persistence = &JobPersistence{
-		db:       db,
-		interval: jm.config.PersistenceInterval,
-	}
-
-	return jm.initializePersistenceSchema()
-}
-
-func (jm *JobManager) initializePersistenceSchema() error {
-	schema := `
-	CREATE TABLE IF NOT EXISTS background_jobs (
-		id TEXT PRIMARY KEY,
-		type TEXT NOT NULL,
-		queue TEXT NOT NULL,
-		priority INTEGER NOT NULL,
-		payload TEXT NOT NULL,
-		status TEXT NOT NULL,
-		attempts INTEGER NOT NULL,
-		max_attempts INTEGER NOT NULL,
-		created_at DATETIME NOT NULL,
-		updated_at DATETIME NOT NULL,
-		scheduled_at DATETIME,
-		started_at DATETIME,
-		completed_at DATETIME,
-		failed_at DATETIME,
-		error TEXT,
-		result TEXT,
-		metadata TEXT
-	);
-	
-	CREATE INDEX IF NOT EXISTS idx_jobs_status ON background_jobs(status);
-	CREATE INDEX IF NOT EXISTS idx_jobs_queue ON background_jobs(queue);
-	CREATE INDEX IF NOT EXISTS idx_jobs_scheduled ON background_jobs(scheduled_at);
-	`
-
-	_, err := jm.persistence.db.Exec(schema)
-	return err
 }
 
 func (jm *JobManager) Enqueue(job *Job) error {
@@ -258,10 +205,6 @@ func (jm *JobManager) Enqueue(job *Job) error {
 	}
 
 	jm.processor.emitEvent(EventJobQueued, job, nil, nil)
-
-	if jm.persistence != nil {
-		jm.saveJobToDB(job)
-	}
 
 	return nil
 }
@@ -476,70 +419,6 @@ func (jm *JobManager) processScheduledJobs() {
 		if memQueue, ok := queue.(*MemoryQueue); ok {
 			memQueue.PromoteScheduled()
 		}
-	}
-}
-
-// runPersistence takes ctx for the same reason as runScheduledJobProcessor.
-func (jm *JobManager) runPersistence(ctx context.Context) {
-	ticker := time.NewTicker(jm.persistence.interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			jm.savePersistentJobs()
-		}
-	}
-}
-
-func (jm *JobManager) savePersistentJobs() {
-	if jm.persistence == nil {
-		return
-	}
-
-	for _, queueName := range jm.queueManager.ListQueues() {
-		queue, err := jm.queueManager.GetQueue(queueName)
-		if err != nil {
-			continue
-		}
-
-		if memQueue, ok := queue.(*MemoryQueue); ok {
-			jobs := memQueue.GetJobs()
-			for _, job := range jobs {
-				jm.saveJobToDB(job)
-			}
-		}
-	}
-}
-
-func (jm *JobManager) saveJobToDB(job *Job) {
-	if jm.persistence == nil {
-		return
-	}
-
-	payloadJSON, _ := jsonMarshal(job.Payload)
-	metadataJSON, _ := jsonMarshal(job.Metadata)
-	resultJSON, _ := jsonMarshal(job.Result)
-
-	query := `
-		INSERT OR REPLACE INTO background_jobs (
-			id, type, queue, priority, payload, status, attempts, max_attempts,
-			created_at, updated_at, scheduled_at, started_at, completed_at, failed_at,
-			error, result, metadata
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := jm.persistence.db.Exec(query,
-		job.ID, job.Type, job.Queue, job.Priority, string(payloadJSON), job.Status,
-		job.Attempts, job.MaxAttempts, job.CreatedAt, job.UpdatedAt,
-		job.ScheduledAt, job.StartedAt, job.CompletedAt, job.FailedAt,
-		job.Error, string(resultJSON), string(metadataJSON),
-	)
-
-	if err != nil {
-		slog.Error("jobs: could not save job to the database", "error", err)
 	}
 }
 

@@ -443,6 +443,67 @@ func f(app *tjo.Tjo, w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// What v0.24.0 removed is named where a project still uses it: the
+// standard-library loggers on Logging, and the table copy of an in-memory job
+// queue. An Error method on anything else is left alone (#178).
+func TestUpgradeWarnsAboutWhatV024Removed(t *testing.T) {
+	// v0.23.0 is in the module cache, so its types resolve; v99.0.0 does not
+	// exist, which leaves only the names to go by.
+	for _, version := range []string{"v0.23.0", "v99.0.0"} {
+		t.Run(version, func(t *testing.T) { testUpgradeWarnsAboutWhatV024Removed(t, version) })
+	}
+}
+
+func testUpgradeWarnsAboutWhatV024Removed(t *testing.T, version string) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module warnapp\n\ngo 1.26.0\n\nrequire github.com/jimmitjoo/tjo "+version+"\n")
+	write("main.go", `package main
+
+import (
+	"database/sql"
+	"errors"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/jobs"
+)
+
+func f(app *tjo.Tjo, jm *jobs.JobManager, db *sql.DB) {
+	app.Logging.Error.Println("failed")
+	app.Logging.Info.Printf("started %d", 1)
+	_ = jm.SetPersistence(db)
+	_ = jobs.ManagerConfig{EnablePersistence: true}
+	_ = errors.New("x").Error()
+}
+`)
+
+	var stdout, stderr bytes.Buffer
+	if err := doUpgrade(dir, []string{"--to", "v0.24.0", "--no-get", "--no-cli"}, &stdout, &stderr); err != nil {
+		t.Fatalf("doUpgrade: %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"main.go:12", "main.go:13", "Logging.Logger",
+		"main.go:14", "SetPersistence",
+		"main.go:15", "EnablePersistence",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected the warnings to mention %q, got:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "main.go:16") {
+		t.Errorf("error.Error() is not the removed logger, got:\n%s", out)
+	}
+}
+
 func TestUpgradeRejectsBadFlagsAndNonTjoProjects(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	dir := t.TempDir()

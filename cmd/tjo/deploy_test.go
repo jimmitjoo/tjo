@@ -302,3 +302,17 @@ func TestDockerImageHasTheSQLiteDirectory(t *testing.T) {
 		t.Errorf("docker-compose.yml mounts no volume at /root/data")
 	}
 }
+
+// A new project's compose files set nothing tjo ignores: JOB_ENABLE_PERSISTENCE
+// has done nothing since v0.15.0, and set it made every start log a warning.
+func TestComposeFilesSetNoIgnoredSetting(t *testing.T) {
+	for _, name := range []string{"docker-compose.yml.txt", "docker-compose.dev.yml.txt"} {
+		data, err := templateFS.ReadFile("templates/docker/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "JOB_ENABLE_PERSISTENCE") {
+			t.Errorf("%s sets JOB_ENABLE_PERSISTENCE, which tjo ignores", name)
+		}
+	}
+}

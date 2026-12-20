@@ -19,7 +19,6 @@ services:
       - REDIS_PREFIX=$APPNAME_dev
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - JOB_WORKERS=3
-      - JOB_ENABLE_PERSISTENCE=true
     depends_on:
       - postgres
       - redis

@@ -132,83 +132,15 @@ func TestPackagesLogThroughTheStructuredLogger(t *testing.T) {
 }
 
 // TestDeprecatedStdLoggersRouteThroughStructuredLogger guards issue #110:
-// LoggingService.Error and LoggingService.Info remain for backwards
-// compatibility with handlers generated before v0.16.0, and both must route
-// through LoggingService.Logger as structured entries at ERROR / INFO level.
-func TestDeprecatedStdLoggersRouteThroughStructuredLogger(t *testing.T) {
-	origStdout := os.Stdout
-	rPipe, wPipe, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = wPipe
-	defer func() { os.Stdout = origStdout }()
-
-	var out bytes.Buffer
-	done := make(chan struct{})
-	go func() {
-		_, _ = out.ReadFrom(rPipe)
-		close(done)
-	}()
-
-	for k, v := range map[string]string{
-		"APP_NAME":        "CompatLogApp",
-		"KEY":             "12345678901234567890123456789012",
-		"DEBUG":           "false",
-		"PORT":            "4000",
-		"SESSION_TYPE":    "cookie",
-		"COOKIE_NAME":     "tjo",
-		"COOKIE_LIFETIME": "1440",
-		"DATABASE_TYPE":   "",
-		"CACHE":           "",
-		"LOG_FORMAT":      "json",
-		"LOG_LEVEL":       "info",
-	} {
-		t.Setenv(k, v)
-	}
-
-	g := &Tjo{}
-	if err := g.New(t.TempDir()); err != nil {
-		_ = wPipe.Close()
-		<-done
-		t.Fatalf("New() failed: %v", err)
-	}
-	defer g.Shutdown(context.Background())
-
-	g.Logging.Error.Println("legacy error message")
-	g.Logging.Info.Println("legacy info message")
-
-	_ = wPipe.Close()
-	<-done
-
-	var sawError, sawInfo bool
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		if line == "" {
-			continue
+// LoggingService.Error and LoggingService.Info were deprecated in v0.16.0
+// for Logger and are removed in v0.24.0 (#178): the logging service has
+// Logger as its one way to log.
+func TestLoggingServiceHasNoStdLoggers(t *testing.T) {
+	ls := reflect.TypeOf(LoggingService{})
+	for _, name := range []string{"Error", "Info"} {
+		if _, ok := ls.FieldByName(name); ok {
+			t.Errorf("LoggingService.%s still exists; it was removed in v0.24.0", name)
 		}
-		var entry logging.LogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("non-JSON log line emitted on stdout: %v\nline: %q", err, line)
-		}
-		if entry.Message == "legacy error message" {
-			if entry.Level != "ERROR" || entry.Service != "CompatLogApp" {
-				t.Errorf("legacy error entry = %+v, want level=ERROR service=CompatLogApp", entry)
-			}
-			sawError = true
-		}
-		if entry.Message == "legacy info message" {
-			if entry.Level != "INFO" || entry.Service != "CompatLogApp" {
-				t.Errorf("legacy info entry = %+v, want level=INFO service=CompatLogApp", entry)
-			}
-			sawInfo = true
-		}
-	}
-
-	if !sawError {
-		t.Errorf("did not find structured ERROR entry from Logging.Error.Println; raw output:\n%s", out.String())
-	}
-	if !sawInfo {
-		t.Errorf("did not find structured INFO entry from Logging.Info.Println; raw output:\n%s", out.String())
 	}
 }
 

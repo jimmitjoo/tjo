@@ -25,7 +25,6 @@ services:
       - FROM_ADDRESS=${FROM_ADDRESS}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - JOB_WORKERS=${JOB_WORKERS:-5}
-      - JOB_ENABLE_PERSISTENCE=${JOB_ENABLE_PERSISTENCE:-true}
     depends_on:
       - postgres
       - redis
