@@ -881,16 +881,38 @@ func (qb *QueryBuilder) Get(ctx context.Context) (*sql.Rows, error) {
 	return qb.query(ctx, query, params...)
 }
 
-// Count returns the count of rows
+// Count returns the count of rows matching the query, ignoring ORDER BY,
+// LIMIT and OFFSET so callers can count a paginated or ordered builder
+// without mutating it.
 func (qb *QueryBuilder) Count(ctx context.Context) (int64, error) {
-	// On a copy, so the builder's own select is never changed, even when
-	// building fails.
+	// On a copy, so the builder's own clauses are never changed, even when
+	// building fails (#374).
 	c := qb.clone()
-	c.selectCols = []string{"COUNT(*)"}
+	c.orderBy = nil
+	c.orderByParams = nil
+	c.limitCount = 0
+	c.offsetCount = 0
 
-	query, params, err := c.ToSQLContext(ctx)
-	if err != nil {
-		return 0, err
+	var (
+		query  string
+		params []interface{}
+		err    error
+	)
+	if len(c.groupBy) > 0 || len(c.having) > 0 || c.unionQuery != nil {
+		if len(c.selectCols) == 0 && c.unionQuery == nil {
+			c.selectCols = []string{"1"}
+		}
+		query, params, err = c.ToSQLContext(ctx)
+		if err != nil {
+			return 0, err
+		}
+		query = "SELECT COUNT(*) FROM (" + query + ") AS t"
+	} else {
+		c.selectCols = []string{"COUNT(*)"}
+		query, params, err = c.ToSQLContext(ctx)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	var count int64
