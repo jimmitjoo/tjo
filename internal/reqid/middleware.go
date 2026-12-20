@@ -14,7 +14,7 @@ import (
 const Header = "X-Request-Id"
 
 // maxIncoming is the longest incoming request ID kept. A longer one, or one
-// with anything but printable ASCII, is replaced: the ID goes into logs and
+// with anything but printable ASCII without spaces, is replaced: the ID goes into logs and
 // activity rows as it is (#596).
 const maxIncoming = 128
 
@@ -41,10 +41,15 @@ func newPrefix() string {
 
 // Middleware gives each request an ID, readable with From: the incoming
 // X-Request-Id when it is one that can be logged as it is, otherwise
-// host/random-000001 with a counter for this process. It replaces chi's
-// middleware.RequestID, whose package links net/http/pprof.
+// host/random-000001 with a counter for this process. A request that has
+// one already, from an outer router that runs Middleware too, keeps it. It
+// replaces chi's middleware.RequestID, whose package links net/http/pprof.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if From(r.Context()) != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		id := r.Header.Get(Header)
 		if !loggable(id) {
 			id = fmt.Sprintf("%s-%06d", prefix, counter.Add(1))

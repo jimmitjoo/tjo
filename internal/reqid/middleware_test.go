@@ -68,3 +68,20 @@ func TestMiddlewareKeepsAnIncomingIDItCanLog(t *testing.T) {
 		})
 	}
 }
+
+// An application's api router mounted in its main router runs the
+// middleware twice: the request keeps the outer router's ID, so its log
+// lines and activity rows share one (#596).
+func TestMiddlewareKeepsTheIDOfAnOuterRouter(t *testing.T) {
+	var outer, inner string
+	h := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outer = From(r.Context())
+		Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inner = From(r.Context())
+		})).ServeHTTP(w, r)
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	if outer == "" || inner != outer {
+		t.Errorf("the inner router saw %q, the outer one %q: want the same id", inner, outer)
+	}
+}

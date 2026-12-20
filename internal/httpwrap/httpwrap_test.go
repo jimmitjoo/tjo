@@ -134,3 +134,53 @@ func TestUnwrapGivesTheInnerWriter(t *testing.T) {
 		t.Errorf("Unwrap = %v, want the recorder", got)
 	}
 }
+
+// unwrapOnly is a ResponseWriter that has only Unwrap, as many middleware's
+// are: http.ResponseController finds Flush and Hijack beneath it.
+type unwrapOnly struct{ http.ResponseWriter }
+
+func (w unwrapOnly) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Flush and Hijack reach an inner writer that has them only beneath a
+// writer with Unwrap, both called directly and through
+// http.ResponseController (#596).
+func TestFlushAndHijackReachThroughUnwrap(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ww := Wrap(unwrapOnly{rec})
+	ww.Flush()
+	if !rec.Flushed {
+		t.Error("Flush did not reach the writer beneath Unwrap")
+	}
+	rec.Flushed = false
+	if err := http.NewResponseController(ww).Flush(); err != nil || !rec.Flushed {
+		t.Errorf("ResponseController.Flush = %v, flushed %v", err, rec.Flushed)
+	}
+
+	for name, hijack := range map[string]func(http.ResponseWriter) error{
+		"directly": func(w http.ResponseWriter) error { _, _, err := w.(http.Hijacker).Hijack(); return err },
+		"through ResponseController": func(w http.ResponseWriter) error {
+			_, _, err := http.NewResponseController(w).Hijack()
+			return err
+		},
+	} {
+		inner := &hijackWriter{plainWriter: plainWriter{h: http.Header{}}}
+		if err := hijack(Wrap(unwrapOnly{inner})); err != nil || !inner.hijacked {
+			t.Errorf("Hijack %s = %v, hijacked %v", name, err, inner.hijacked)
+		}
+	}
+}
+
+// A writer that cannot flush says so: http.ResponseController's Flush is
+// http.ErrNotSupported, not a nil that a stream would take for a flush.
+func TestFlushIsNotSupportedWhenTheInnerWriterCannot(t *testing.T) {
+	ww := Wrap(&plainWriter{h: http.Header{}})
+	if err := http.NewResponseController(ww).Flush(); !errors.Is(err, http.ErrNotSupported) {
+		t.Errorf("ResponseController.Flush = %v, want http.ErrNotSupported", err)
+	}
+	// A flush that did not happen did not begin the response either.
+	ww.Flush()
+	ww.WriteHeader(http.StatusInternalServerError)
+	if got := ww.Status(); got != http.StatusInternalServerError {
+		t.Errorf("Status after a flush that failed and a 500 = %d, want 500", got)
+	}
+}

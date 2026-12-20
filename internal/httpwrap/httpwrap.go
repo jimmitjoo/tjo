@@ -13,12 +13,14 @@ import (
 )
 
 // Writer is a wrapped ResponseWriter. Flush, Hijack and ReadFrom reach the
-// inner writer when it has them, so a stream, a websocket upgrade and
-// sendfile work through it; without them Flush does nothing and Hijack
-// returns http.ErrNotSupported. Unwrap serves http.ResponseController.
+// inner writer when it has them, also beneath writers that have only
+// Unwrap, so a stream, a websocket upgrade and sendfile work through it.
+// Without them FlushError and Hijack return http.ErrNotSupported, and Flush
+// does nothing. Unwrap serves http.ResponseController.
 type Writer interface {
 	http.ResponseWriter
 	http.Flusher
+	FlushError() error
 	http.Hijacker
 	io.ReaderFrom
 	// Status is the status the client gets: 200 when the handler wrote
@@ -71,20 +73,21 @@ func (w *writer) ReadFrom(r io.Reader) (int64, error) {
 	return n, err
 }
 
-func (w *writer) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		if w.status == 0 {
-			w.status = http.StatusOK
-		}
-		f.Flush()
+// Flush, FlushError and Hijack go through http.ResponseController, which
+// finds them beneath a writer that has only Unwrap, as many middleware's
+// are. A type assertion on the inner writer would stop there.
+func (w *writer) Flush() { _ = w.FlushError() }
+
+func (w *writer) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if err == nil && w.status == 0 {
+		w.status = http.StatusOK
 	}
+	return err
 }
 
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, http.ErrNotSupported
+	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
 func (w *writer) Status() int {
