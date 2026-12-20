@@ -177,4 +177,28 @@ files := tenantfs.New(s3) // paths under tenants/<id>/
 `ErrNoTenant` before the wrapped store is reached. Work across tenants uses
 the wrapped store itself.
 
-The admin panel and generated code follow in the last part of #171.
+## Generated code
+
+`tjo make model` writes tenant-owned models in plain Go, in the application:
+
+```sh
+tjo make model invoice --tenant   # the first one makes the app multi-tenant
+tjo make model payment            # after that, a tenant's by default
+tjo make model country --shared   # a table that is no tenant's
+```
+
+What it writes, and what it checks:
+- **The first `--tenant`** writes `data/tenancy.go`, a `database.TenantScope` named `Tenancy` with the column `tenant_id` and the new table. It also changes the `data.NewDB(...)` line in `bootstrap.go` to `data.NewDB(...).WithTenancy(data.Tenancy)`, so every query of every model goes through the scope.
+- **After that, every new model is a tenant's** unless it is made `--shared`. A forgotten flag then gives a table that refuses unscoped queries, never one that leaks. The command says which way each table went: `invoices: tenant-owned (data/tenancy.go)` or `countries: shared`.
+- **The column comes from `data/tenancy.go`.** An app whose tenant column is `organization_id` sets `Column` there, and later models use it.
+- **A tenant's model** has the tenant column with `omitempty`, so on a create the database fills in the tenant in scope. Its `Update` leaves the column out, because a row does not move to another tenant. The migration's commented `CREATE TABLE` has the column and an index that starts with it.
+- **An existing table** (#396) is a tenant's only if it has the column. Without it, `make model` stops and says to add the column or pass `--shared`.
+- **Before writing anything,** `make model` checks that the app can scope:
+  - `data/db.go` has `WithTenancy`. A project made before #171 does not: copy the `tenancy` field, `WithTenancy` and the new `Table` from a project made with this version.
+  - `bootstrap.go` has one `data.NewDB(...)` to hand the scope to.
+
+  Without either, a tenant's table would be queried unscoped, so `make model` refuses and says what to add.
+
+`tjo make handler` writes an empty handler with no query of its own. Its routes need `tenant.Middleware` (see [Resolving the tenant](#resolving-the-tenant)), and the models it calls are scoped by `data.Tenancy`.
+
+The admin panel follows in the last part of #171.

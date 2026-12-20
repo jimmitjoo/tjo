@@ -56,6 +56,8 @@ type modelTemplateData struct {
 	PKField        string
 	PKConst        string
 	PKGoType       string
+	TenantCol      string // the tenant column, for a tenant-owned table (#171)
+	TenantConst    string
 	HasCreatedAt   bool
 	CreatedAtCol   string
 	CreatedAtField string
@@ -377,6 +379,11 @@ func (m {{.ModelName}}Model) Update(ctx context.Context, row {{.ModelName}}) err
 {{- if .HasCreatedAt}}
 	delete(values, {{.CreatedAtConst}})
 {{- end}}
+{{- if .TenantConst}}
+	// A row stays with its tenant: the database refuses an update that sets
+	// {{.TenantCol}} (#171).
+	delete(values, {{.TenantConst}})
+{{- end}}
 	_, err := m.table().Where({{.PKConst}}, "=", row.{{.PKField}}).Update(ctx, values)
 	return err
 }
@@ -424,8 +431,8 @@ func renderGoTemplate(name, raw string, data modelTemplateData) ([]byte, error) 
 	return formatted, nil
 }
 
-func renderModelSource(modelName, tableName string, cols []tableColumn, fromDB bool) ([]byte, error) {
-	if !fromDB {
+func renderModelSource(modelName, tableName string, cols []tableColumn, fromDB bool, tenantCol string) ([]byte, error) {
+	if !fromDB && tenantCol == "" {
 		raw, err := templateFS.ReadFile("templates/data/model.go.txt")
 		if err != nil {
 			return nil, err
@@ -436,7 +443,56 @@ func renderModelSource(modelName, tableName string, cols []tableColumn, fromDB b
 		).Replace(string(raw))
 		return []byte(out), nil
 	}
-	return renderGoTemplate("model.go", modelFromDBTemplate, buildModelTemplateData(modelName, tableName, cols))
+	data := buildModelTemplateData(modelName, tableName, cols)
+	markTenantColumn(&data, tenantCol)
+	return renderGoTemplate("model.go", modelFromDBTemplate, data)
+}
+
+// markTenantColumn makes col the model's tenant column (#171): left out of an
+// insert when empty, so the database fills in the tenant in scope, and never
+// written by an update, which may not move a row to another tenant.
+func markTenantColumn(data *modelTemplateData, col string) {
+	if col == "" {
+		return
+	}
+	for i, f := range data.Fields {
+		if !strings.EqualFold(f.ColumnName, col) {
+			continue
+		}
+		if !strings.Contains(f.DBTag, ",omitempty") {
+			data.Fields[i].DBTag += ",omitempty"
+		}
+		data.TenantConst = f.ConstName
+		data.TenantCol = f.ColumnName
+		return
+	}
+}
+
+// hasColumn reports whether cols has one named name, in any letter case.
+func hasColumn(cols []tableColumn, name string) bool {
+	for _, c := range cols {
+		if strings.EqualFold(c.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// withTenantColumn is cols with the tenant column after the primary key.
+func withTenantColumn(cols []tableColumn, name string) []tableColumn {
+	out := make([]tableColumn, 0, len(cols)+1)
+	added := false
+	for _, c := range cols {
+		out = append(out, c)
+		if c.PrimaryKey && !added {
+			out = append(out, tableColumn{Name: name, DataType: "varchar"})
+			added = true
+		}
+	}
+	if !added {
+		out = append([]tableColumn{{Name: name, DataType: "varchar"}}, out...)
+	}
+	return out
 }
 
 func renderColumnsSource(modelName, tableName string, cols []tableColumn) ([]byte, error) {

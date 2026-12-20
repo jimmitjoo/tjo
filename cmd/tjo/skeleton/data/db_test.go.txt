@@ -1,6 +1,12 @@
 package data
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/jimmitjoo/tjo/database"
+)
 
 // The dialect comes from the framework's resolved DATABASE_TYPE. PostgreSQL
 // rejects ? outright, so a model that built ? there would fail every query.
@@ -18,5 +24,18 @@ func TestNewDBPicksThePlaceholderSyntax(t *testing.T) {
 		if got != want {
 			t.Errorf("%s: got %q, want %q", dbType, got, want)
 		}
+	}
+}
+
+// A DB with a tenancy scopes the tables it names, before any SQL runs, and
+// leaves the others alone (#171).
+func TestWithTenancyScopesTheTablesItNames(t *testing.T) {
+	db := NewDB(nil, "sqlite").WithTenancy(database.TenantScope{Column: "tenant_id", Tables: []string{"invoices"}})
+	if _, err := database.All[map[string]any](context.Background(), db.Table("invoices")); !errors.Is(err, database.ErrNoTenant) {
+		t.Fatalf("an unscoped query on invoices: %v, want ErrNoTenant", err)
+	}
+	got, _, err := db.Table("countries").ToSQL()
+	if err != nil || got != "SELECT * FROM countries" {
+		t.Errorf("countries: %q (%v)", got, err)
 	}
 }
