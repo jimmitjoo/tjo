@@ -77,6 +77,39 @@ func parseRecipient(raw string) (addr, name string, err error) {
 	return parsed.Address, strings.TrimSpace(parsed.Name), nil
 }
 
+// recipientRedactValues returns every wire form of the recipient address and
+// display name that a provider or proxy might echo back in an error body: bare
+// address, display name, JSON-escaped and double-JSON-escaped forms (for & < >),
+// RFC 2047 Q/B-encoded display name (used by Mailgun), and RFC 5322 header form.
+func recipientRedactValues(rawTo, toAddr, toName string) []string {
+	vals := []string{toAddr}
+	addJSONForms := func(s string) {
+		if b, err := json.Marshal(s); err == nil && len(b) >= 2 {
+			esc := string(b[1 : len(b)-1])
+			vals = append(vals, esc)
+			if b2, err := json.Marshal(esc); err == nil && len(b2) >= 2 {
+				vals = append(vals, string(b2[1:len(b2)-1]))
+			}
+		}
+	}
+	addJSONForms(toAddr)
+	if toName != "" {
+		vals = append(vals,
+			toName,
+			mime.QEncoding.Encode("utf-8", toName),
+			mime.BEncoding.Encode("utf-8", toName),
+			(&netmail.Address{Name: toName, Address: toAddr}).String(),
+		)
+		addJSONForms(toName)
+		addJSONForms(mime.QEncoding.Encode("utf-8", toName))
+	}
+	if raw := strings.TrimSpace(rawTo); raw != "" {
+		vals = append(vals, raw)
+		addJSONForms(raw)
+	}
+	return vals
+}
+
 // normalizeAPIURL validates MAILER_URL and returns the full send endpoint URL
 // for provider. Only https URLs (and http URLs pointing at a loopback host for
 // tests) without userinfo, query parameters, or fragments are accepted, and

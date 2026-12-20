@@ -588,6 +588,22 @@ func TestAPIErrorRedactsKeyAndRecipient(t *testing.T) {
 			to:          recipientName + " <" + recipientAddr + ">",
 			mustNotLeak: []string{secretKey, basicToken, recipientAddr, recipientName},
 		},
+		{
+			label: "json-escaped-name",
+			to:    "Ada & Co <" + recipientAddr + ">",
+			mustNotLeak: []string{
+				secretKey, basicToken, recipientAddr,
+				"Ada & Co", `Ada \u0026 Co`, `Ada \\u0026 Co`,
+			},
+		},
+		{
+			label: "non-ascii-q-encoded-name",
+			to:    "Åsa Öberg <" + recipientAddr + ">",
+			mustNotLeak: []string{
+				secretKey, basicToken, recipientAddr,
+				"Åsa Öberg", mime.QEncoding.Encode("utf-8", "Åsa Öberg"),
+			},
+		},
 	}
 
 	for _, provider := range []string{"sendgrid", "sparkpost", "mailgun"} {

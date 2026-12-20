@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -68,21 +69,33 @@ func newAPIError(api string, statusCode int, body []byte, headers http.Header, e
 }
 
 // redactBody replaces every occurrence of exactSecrets (API keys, encoded auth
-// tokens) and caseInsensitiveSecrets (recipient addresses) with "[redacted]".
+// tokens) and caseInsensitiveSecrets (recipient addresses and display-name
+// encodings) with "[redacted]", longest values first so composite forms (like
+// RFC 5322 headers or encoded names) are matched before shorter substrings.
 func redactBody(body string, exactSecrets, caseInsensitiveSecrets []string) string {
 	out := body
-	for _, s := range exactSecrets {
+	sortedExact := sortLongestFirst(exactSecrets)
+	for _, s := range sortedExact {
 		if s == "" {
 			continue
 		}
 		out = strings.ReplaceAll(out, s, "[redacted]")
 	}
-	for _, s := range caseInsensitiveSecrets {
+	sortedFold := sortLongestFirst(caseInsensitiveSecrets)
+	for _, s := range sortedFold {
 		if s == "" {
 			continue
 		}
 		out = replaceAllFold(out, s, "[redacted]")
 	}
+	return out
+}
+
+func sortLongestFirst(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return len(out[i]) > len(out[j])
+	})
 	return out
 }
 

@@ -307,13 +307,7 @@ func (m *Mail) sendUsingAPI(ctx context.Context, msg Message, transport string) 
 		return err
 	}
 
-	redactValues := []string{toAddr}
-	if toName != "" {
-		redactValues = append(redactValues, toName, (&netmail.Address{Name: toName, Address: toAddr}).String())
-	}
-	if rawTo := strings.TrimSpace(msg.To); rawTo != "" && rawTo != toAddr {
-		redactValues = append(redactValues, rawTo)
-	}
+	redactValues := recipientRedactValues(msg.To, toAddr, toName)
 	return doAPIRequest(ctx, m.apiClient(), transport, m.APIKey, redactValues, req)
 }
 
