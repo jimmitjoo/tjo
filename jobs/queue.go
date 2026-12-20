@@ -106,6 +106,9 @@ func NewMemoryQueue(name string) *MemoryQueue {
 // made Job.Status race between the caller's goroutine and Job.MarkRunning on a
 // worker. See issue #24.
 func (mq *MemoryQueue) Push(job *Job) error {
+	if err := stampTenant(context.Background(), job); err != nil {
+		return err
+	}
 	mq.mutex.Lock()
 	defer mq.mutex.Unlock()
 

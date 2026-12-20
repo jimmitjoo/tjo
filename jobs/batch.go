@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/tenant"
 )
 
 // ErrBatchNotFound is returned by Batches.Find when no batch has the given ID.
@@ -87,6 +89,7 @@ type BatchCallback func(ctx context.Context, batch *Batch) error
 type BatchCatchCallback func(ctx context.Context, batch *Batch, err error) error
 
 type batchHooks struct {
+	tenant    string // the dispatch's, for the callbacks' context (#171)
 	thenFn    BatchCallback
 	catchFn   BatchCatchCallback
 	finallyFn BatchCallback
@@ -102,6 +105,7 @@ type durableCallbackJob struct {
 	Payload     map[string]interface{} `json:"payload,omitempty"`
 	MaxAttempts int                    `json:"max_attempts"`
 	UniqueKey   string                 `json:"unique_key,omitempty"`
+	Tenant      string                 `json:"tenant,omitempty"`
 }
 
 func encodeCallbackJob(j *Job) (sql.NullString, error) {
@@ -119,6 +123,7 @@ func encodeCallbackJob(j *Job) (sql.NullString, error) {
 		Payload:     j.Payload,
 		MaxAttempts: maxAtt,
 		UniqueKey:   j.UniqueKey,
+		Tenant:      j.Tenant,
 	})
 	if err != nil {
 		return sql.NullString{}, err
@@ -142,6 +147,7 @@ func decodeCallbackJob(raw sql.NullString, defaultQueue string) (*Job, error) {
 	if dc.UniqueKey != "" {
 		j.WithUniqueKey(dc.UniqueKey)
 	}
+	j.Tenant = dc.Tenant
 	return j, nil
 }
 
@@ -377,6 +383,16 @@ func (bb *BatchBuilder) dispatchTx(ctx context.Context, tx *sql.Tx, allowInProce
 		return nil, ErrInProcessCallbacksWithTx
 	}
 
+	// The callback jobs run for the dispatch's tenant, as its jobs do; their
+	// PushTx at settlement has no request context to take it from (#171).
+	for _, j := range []*Job{bb.thenJob, bb.catchJob, bb.finallyJob} {
+		if j != nil {
+			if err := stampTenant(ctx, j); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	thenRaw, err := encodeCallbackJob(bb.thenJob)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: encode then job: %w", err)
@@ -427,7 +443,9 @@ func (bb *BatchBuilder) dispatchTx(ctx context.Context, tx *sql.Tx, allowInProce
 
 	if hasInProcess {
 		bb.batches.hooksMu.Lock()
+		dispatchTenant, _ := tenant.From(ctx)
 		bb.batches.hooks[batchID] = &batchHooks{
+			tenant:    dispatchTenant,
 			thenFn:    bb.thenFn,
 			catchFn:   bb.catchFn,
 			finallyFn: bb.finallyFn,
@@ -705,7 +723,8 @@ func (b *Batches) runInProcessHooks(plan batchSettlePlan) {
 	if hooks == nil {
 		return
 	}
-	cbCtx := context.Background()
+	// The dispatch's tenant, as the batch's jobs have it (#171).
+	cbCtx := tenant.With(context.Background(), hooks.tenant)
 
 	if plan.catchClaimed {
 		if hooks.catchFn != nil {

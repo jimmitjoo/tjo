@@ -456,6 +456,34 @@ func TestMigrateUpgradesLegacyJobsTableWithUniqueKeyAndBatchID(t *testing.T) {
 			t.Fatalf("Size = %d, want 2 (legacy + unique)", got)
 		}
 
+		// So does a job with a tenant (#171), and the legacy row has none.
+		if err := q.Push(NewJob("reindex", "default", nil).WithTenant("org_1")); err != nil {
+			t.Fatalf("Push with a tenant after upgrade: %v", err)
+		}
+		tenants := map[string]string{}
+		for range 3 {
+			got, err := q.TryPop(ctx, "w")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tenants[got.ID] = got.Tenant
+			if err := q.Complete(ctx, got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tenants["legacy-1"] != "" || len(tenants) != 3 {
+			t.Errorf("tenants after upgrade: %v", tenants)
+		}
+		n := 0
+		for _, v := range tenants {
+			if v == "org_1" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("tenants after upgrade: %v", tenants)
+		}
+
 		// Verify old-binary insert (omitting unique_key & batch_id) still works for
 		// rolling deploys / reverts.
 		if _, err := q.db.Exec(q.rebind(

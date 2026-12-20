@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/jimmitjoo/tjo/tenant"
 )
 
 type JobProcessor struct {
@@ -173,7 +175,9 @@ func (jp *JobProcessor) executeJob(ctx context.Context, job *Job) (err error) {
 		}
 	}
 
-	jobCtx, cancel := context.WithTimeout(ctx, timeout)
+	// The job's tenant, and only it: a job without one runs with none,
+	// whatever the worker's own context says (#171).
+	jobCtx, cancel := context.WithTimeout(tenant.With(ctx, job.Tenant), timeout)
 	defer cancel()
 
 	return handler.Handle(jobCtx, job)

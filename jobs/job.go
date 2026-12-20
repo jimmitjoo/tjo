@@ -56,6 +56,11 @@ type Job struct {
 	// part of a batch.
 	BatchID string `json:"batch_id,omitempty"`
 
+	// Tenant is the tenant the job runs for (#171), set with WithTenant or
+	// from the enqueue's context. Its handler runs under tenant.With(Tenant),
+	// and a job without one runs with no tenant.
+	Tenant string `json:"tenant,omitempty"`
+
 	// Deduplicated is set to true by Push / PushTx / Enqueue / EnqueueTx when
 	// UniqueKey matched an already pending or running job and no second row
 	// was inserted.

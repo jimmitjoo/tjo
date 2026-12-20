@@ -49,7 +49,10 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/scheduler":           true,
 	modulePath + "/security":            true,
 	modulePath + "/session":             true,
-	modulePath + "/validate":            true,
+	// jobs runs a handler under its job's tenant (#171). tenant is stdlib
+	// and chi, which the root package links already.
+	modulePath + "/tenant":   true,
+	modulePath + "/validate": true,
 }
 
 // forbiddenCoreVendors guards third-party SDKs that belong only in opt-in

@@ -168,6 +168,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			unique_key_orig TEXT,
 			batch_id        TEXT,
 			wake_requested  BOOLEAN NOT NULL DEFAULT FALSE,
+			tenant          TEXT,
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
 		)`
@@ -193,6 +194,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			unique_key_orig ` + mysqlKey + ` NULL,
 			batch_id        ` + mysqlKey + ` NULL,
 			wake_requested  BOOLEAN NOT NULL DEFAULT FALSE,
+			tenant          ` + mysqlKey + ` NULL,
 			created_at   DATETIME(6) NOT NULL,
 			updated_at   DATETIME(6) NOT NULL
 		)`
@@ -214,18 +216,20 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			unique_key_orig TEXT,
 			batch_id        TEXT,
 			wake_requested  INTEGER NOT NULL DEFAULT 0,
+			tenant          TEXT,
 			created_at   DATETIME NOT NULL,
 			updated_at   DATETIME NOT NULL
 		)`
 	}
 
-	var addUniqueCol, addUniqueOrigCol, addBatchCol, addWakeCol, uniqueIdx, batchIdx string
+	var addUniqueCol, addUniqueOrigCol, addBatchCol, addWakeCol, addTenantCol, uniqueIdx, batchIdx string
 	switch q.dialect {
 	case DialectMySQL:
 		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key ` + mysqlKey + ` NULL`
 		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig ` + mysqlKey + ` NULL`
 		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id ` + mysqlKey + ` NULL`
 		addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested BOOLEAN NOT NULL DEFAULT FALSE`
+		addTenantCol = `ALTER TABLE tjo_jobs ADD COLUMN tenant ` + mysqlKey + ` NULL`
 		// MySQL and MariaDB have no partial unique indexes; NULLs are distinct,
 		// so clearing unique_key on terminal status (and in sweep for rows left
 		// by older binaries during a rolling deploy) keeps uniqueness active
@@ -236,6 +240,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key TEXT`
 		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig TEXT`
 		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id TEXT`
+		addTenantCol = `ALTER TABLE tjo_jobs ADD COLUMN tenant TEXT`
 		addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested BOOLEAN NOT NULL DEFAULT FALSE`
 		if q.dialect != DialectPostgres {
 			addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0`
@@ -267,12 +272,15 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		schemaObject{name: "batch_id", columnOn: "tjo_jobs", ddl: addBatchCol},
 		// Set by Notify on a running workflow, read by Park (#349).
 		schemaObject{name: "wake_requested", columnOn: "tjo_jobs", ddl: addWakeCol},
+		// The tenant a job runs for (#171).
+		schemaObject{name: "tenant", columnOn: "tjo_jobs", ddl: addTenantCol},
 		mysqlTypes("tjo_jobs",
 			mysqlColumn{name: "id", typ: mysqlKey}, mysqlColumn{name: "queue", typ: mysqlKey},
 			mysqlColumn{name: "type", typ: mysqlKey}, mysqlColumn{name: "locked_by", typ: mysqlKey, null: true},
 			mysqlColumn{name: "unique_key", typ: mysqlKey, null: true},
 			mysqlColumn{name: "unique_key_orig", typ: mysqlKey, null: true},
 			mysqlColumn{name: "batch_id", typ: mysqlKey, null: true},
+			mysqlColumn{name: "tenant", typ: mysqlKey, null: true},
 			mysqlColumn{name: "payload", typ: mysqlLong}),
 		schemaObject{name: claimIndex, indexOn: "tjo_jobs", ddl: index},
 		schemaObject{name: uniqueIndex, indexOn: "tjo_jobs", required: true, ddl: uniqueIdx},
@@ -531,8 +539,8 @@ const (
 	insertPlainJobCols = `(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, created_at, updated_at)
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	insertFullJobCols = `(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, unique_key, unique_key_orig, batch_id, created_at, updated_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	insertFullJobCols = `(id, queue, type, priority, payload, status, attempts, max_attempts, scheduled_at, unique_key, unique_key_orig, batch_id, tenant, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 )
 
 // maxUniqueKeyLen matches the VARCHAR(191) width of mysqlKey.
@@ -552,10 +560,10 @@ func fitKey(key string) string {
 }
 
 func (q *SQLQueue) insertSQL(job *Job) string {
-	if job.UniqueKey == "" && job.BatchID == "" {
-		// Omit unique_key, unique_key_orig and batch_id when unused: they default
-		// to NULL on migrated tables and plain pushes continue working on
-		// pre-v0.19 tables during upgrades.
+	if job.UniqueKey == "" && job.BatchID == "" && job.Tenant == "" {
+		// Omit unique_key, unique_key_orig, batch_id and tenant when unused:
+		// they default to NULL on migrated tables and plain pushes continue
+		// working on pre-v0.19 tables during upgrades.
 		return q.rebind(`INSERT INTO tjo_jobs ` + insertPlainJobCols)
 	}
 	if job.UniqueKey == "" {
@@ -596,7 +604,7 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 		scheduledAt = job.ScheduledAt.UTC()
 	}
 
-	if job.UniqueKey == "" && job.BatchID == "" {
+	if job.UniqueKey == "" && job.BatchID == "" && job.Tenant == "" {
 		return []any{
 			job.ID, q.name, job.Type, int(job.Priority), string(payload),
 			string(status), job.Attempts, job.MaxAttempts,
@@ -612,11 +620,15 @@ func (q *SQLQueue) insertArgs(job *Job) ([]any, error) {
 	if job.BatchID != "" {
 		batchID = job.BatchID
 	}
+	var tenantID any
+	if job.Tenant != "" {
+		tenantID = job.Tenant
+	}
 
 	return []any{
 		job.ID, q.name, job.Type, int(job.Priority), string(payload),
 		string(status), job.Attempts, job.MaxAttempts,
-		scheduledAt, uniqueKey, uniqueKey, batchID, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
+		scheduledAt, uniqueKey, uniqueKey, batchID, tenantID, job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
 	}, nil
 }
 
@@ -627,6 +639,9 @@ type sqlQueryExecer interface {
 
 func (q *SQLQueue) pushExec(ctx context.Context, execer sqlQueryExecer, job *Job) error {
 	job.Deduplicated = false
+	if err := stampTenant(ctx, job); err != nil {
+		return err
+	}
 	args, err := q.insertArgs(job)
 	if err != nil {
 		return err
@@ -1042,7 +1057,7 @@ func (q *SQLQueue) claimSkipLocked(ctx context.Context, token string, now time.T
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx, q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts, batch_id `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
+		`SELECT id, type, payload, attempts, max_attempts, batch_id, tenant `+nextJob+` FOR UPDATE SKIP LOCKED`), q.name, now)
 
 	job, decodeErr, err := q.scanClaimRow(row)
 	if err != nil {
@@ -1125,7 +1140,7 @@ func (q *SQLQueue) claimSQLite(ctx context.Context, token string, now time.Time)
 		`UPDATE tjo_jobs
 		 SET status = 'running', locked_at = ?, locked_by = ?, attempts = attempts + 1, wake_requested = FALSE, updated_at = ?
 		 WHERE id = (SELECT id `+nextJob+`)
-		 RETURNING id, type, payload, attempts, max_attempts, batch_id`, now, token, now, q.name, now)
+		 RETURNING id, type, payload, attempts, max_attempts, batch_id, tenant`, now, token, now, q.name, now)
 
 	job, decodeErr, err := q.scanClaimRow(row)
 	if err != nil {
@@ -1170,9 +1185,9 @@ func (q *SQLQueue) scanClaimRow(row *sql.Row) (*Job, error, error) {
 	var (
 		id, jobType, payload string
 		attempts, maxAtt     int
-		batchID              sql.NullString
+		batchID, tenantID    sql.NullString
 	)
-	switch err := row.Scan(&id, &jobType, &payload, &attempts, &maxAtt, &batchID); {
+	switch err := row.Scan(&id, &jobType, &payload, &attempts, &maxAtt, &batchID, &tenantID); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, nil, ErrNoJob
 	case err != nil:
@@ -1186,6 +1201,7 @@ func (q *SQLQueue) scanClaimRow(row *sql.Row) (*Job, error, error) {
 		Attempts:    attempts,
 		MaxAttempts: maxAtt,
 		BatchID:     batchID.String,
+		Tenant:      tenantID.String,
 	}
 	if err := json.Unmarshal([]byte(payload), &job.Payload); err != nil {
 		return job, fmt.Errorf("jobs: payload of %s: %w", id, err), nil
@@ -1753,6 +1769,6 @@ func (q *SQLQueue) Pop(ctx context.Context) (*Job, error) {
 func (q *SQLQueue) Peek() (*Job, error) {
 	now := q.clock()
 	row := q.db.QueryRow(q.rebind(
-		`SELECT id, type, payload, attempts, max_attempts, batch_id `+nextJob), q.name, now)
+		`SELECT id, type, payload, attempts, max_attempts, batch_id, tenant `+nextJob), q.name, now)
 	return q.scanClaim(row)
 }
