@@ -23,11 +23,14 @@ type Sample struct {
 	AllocsPerOp float64
 }
 
-// BudgetEntry sets the absolute upper bounds for one benchmark.
+// BudgetEntry sets the absolute upper bounds and optional relative-gate rules
+// for one benchmark.
 type BudgetEntry struct {
 	MaxNsPerOp     float64 `json:"max_ns_per_op"`
 	MaxBytesPerOp  float64 `json:"max_bytes_per_op"`
 	MaxAllocsPerOp float64 `json:"max_allocs_per_op"`
+	MaxRegression  float64 `json:"max_regression,omitempty"`
+	SkipRelative   bool    `json:"skip_relative,omitempty"`
 }
 
 // BudgetFile is the schema of benchmarks/budget.json.
@@ -182,7 +185,7 @@ func formatResultsTable(results map[string]Sample, budget *BudgetFile) string {
 	return b.String()
 }
 
-func compareRuns(base, head map[string]Sample, maxRegression, minNs float64) (string, []string) {
+func compareRuns(base, head map[string]Sample, defaultMaxRegression, minNs float64, budget *BudgetFile, allowRegression bool) (string, []string) {
 	names := make([]string, 0, len(head))
 	for name := range head {
 		names = append(names, name)
@@ -209,14 +212,39 @@ func compareRuns(base, head map[string]Sample, maxRegression, minNs float64) (st
 		if old.AllocsPerOp > 0 {
 			allocDelta = (h.AllocsPerOp - old.AllocsPerOp) / old.AllocsPerOp
 		}
-		status := "OK"
-		if maxRegression > 0 && old.NsPerOp >= minNs && nsDelta > maxRegression {
-			status = "REGRESSED"
-			failures = append(failures, fmt.Sprintf("%s: %.1f ns/op -> %.1f ns/op (+%.1f%% exceeds %.0f%% regression limit)", name, old.NsPerOp, h.NsPerOp, nsDelta*100, maxRegression*100))
+
+		maxRegression := defaultMaxRegression
+		skipRelative := false
+		if budget != nil {
+			if entry, exists := budget.Benchmarks[name]; exists {
+				if entry.SkipRelative {
+					skipRelative = true
+				}
+				if entry.MaxRegression > 0 {
+					maxRegression = entry.MaxRegression
+				}
+			}
 		}
-		if maxRegression > 0 && old.AllocsPerOp > 0 && allocDelta > maxRegression {
-			status = "REGRESSED"
-			failures = append(failures, fmt.Sprintf("%s: %.0f allocs/op -> %.0f allocs/op (+%.1f%% exceeds %.0f%% regression limit)", name, old.AllocsPerOp, h.AllocsPerOp, allocDelta*100, maxRegression*100))
+
+		status := "OK"
+		if skipRelative {
+			status = "SKIP"
+		} else {
+			var regressed []string
+			if maxRegression > 0 && old.NsPerOp >= minNs && nsDelta > maxRegression {
+				regressed = append(regressed, fmt.Sprintf("%s: %.1f ns/op -> %.1f ns/op (+%.1f%% exceeds %.0f%% regression limit)", name, old.NsPerOp, h.NsPerOp, nsDelta*100, maxRegression*100))
+			}
+			if maxRegression > 0 && old.AllocsPerOp > 0 && allocDelta > maxRegression {
+				regressed = append(regressed, fmt.Sprintf("%s: %.0f allocs/op -> %.0f allocs/op (+%.1f%% exceeds %.0f%% regression limit)", name, old.AllocsPerOp, h.AllocsPerOp, allocDelta*100, maxRegression*100))
+			}
+			if len(regressed) > 0 {
+				if allowRegression {
+					status = "ALLOWED"
+				} else {
+					status = "REGRESSED"
+					failures = append(failures, regressed...)
+				}
+			}
 		}
 		fmt.Fprintf(&b, "| `%s` | %.1f | %.1f | %+.1f%% | %.0f | %.0f | %s |\n", name, old.NsPerOp, h.NsPerOp, nsDelta*100, old.AllocsPerOp, h.AllocsPerOp, status)
 	}
@@ -248,6 +276,7 @@ func main() {
 	basePath := flag.String("base", "", "optional base benchmark output for relative comparison")
 	maxRegression := flag.Float64("max-regression", -1, "max allowed relative slowdown (defaults to budget.json max_regression or 0.25)")
 	minNs := flag.Float64("min-ns", -1, "noise floor in ns/op below which relative time deltas are ignored (default 500)")
+	allowRegression := flag.Bool("allow-regression", false, "report relative regressions without failing the check (absolute budgets still fail)")
 	summaryPath := flag.String("summary", "", "optional file to append Markdown summary (e.g. GITHUB_STEP_SUMMARY)")
 	flag.Parse()
 
@@ -297,7 +326,7 @@ func main() {
 				floor = 500
 			}
 		}
-		table, cmpFailures := compareRuns(base, head, threshold, floor)
+		table, cmpFailures := compareRuns(base, head, threshold, floor, budget, *allowRegression)
 		report.WriteString("## Benchmark comparison (base vs PR)\n\n")
 		report.WriteString(table)
 		failures = append(failures, cmpFailures...)

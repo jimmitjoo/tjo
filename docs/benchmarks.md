@@ -52,6 +52,23 @@ therefore enforces two complementary checks:
      medians, writes the table to the GitHub job summary, and fails if any
      benchmark slows down or increases allocations by more than `25%`
      (`max_regression: 0.25`, ignoring wall-time jitter below `500 ns/op`).
+   - Individual entries in `benchmarks/budget.json` can set a custom
+     `max_regression` or `"skip_relative": true`. `BenchmarkTjoJobsClaimSQLite`
+     sets `"skip_relative": true` because it writes to disk in WAL mode on
+     shared runners where noisy neighbours can swing disk latency past `25%`
+     between sequential runs; its absolute `ns/op`, `B/op`, and `allocs/op`
+     ceilings remain enforced.
+
+## When the gate fails
+
+- **Suspected runner noise**: re-run the `Benchmarks` workflow job.
+- **Intentional slowdown or extra work** (for example a new default security
+  check): explain the change and measured numbers in the PR description, raise
+  the absolute ceilings in `benchmarks/budget.json` (and update the baseline
+  table above) in the same PR if needed, and add the `benchmark-regression-ok`
+  label to the PR. That label bypasses the relative PR-vs-base gate while still
+  publishing the comparison table to the job summary and enforcing the absolute
+  ceilings in `benchmarks/budget.json`.
 
 ## Running locally
 

@@ -40,7 +40,8 @@
     "BenchmarkTjoJobsClaimSQLite": {
       "max_ns_per_op": 600000,
       "max_bytes_per_op": 7500,
-      "max_allocs_per_op": 145
+      "max_allocs_per_op": 145,
+      "skip_relative": true
     }
   }
 }

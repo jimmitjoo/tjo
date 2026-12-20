@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
     paths-ignore:
       - '**/*.md'
 
@@ -53,16 +54,18 @@ jobs:
           git worktree remove --force "$base_dir"
 
       - name: Check budget and compare against base
+        env:
+          ALLOW_REGRESSION: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'benchmark-regression-ok') }}
         run: |
+          args=(
+            -input "$RUNNER_TEMP/bench-head.txt"
+            -budget benchmarks/budget.json
+            -summary "$GITHUB_STEP_SUMMARY"
+          )
           if [ "${HAS_BASE:-false}" = "true" ]; then
-            go run ./scripts/benchcheck \
-              -base "$RUNNER_TEMP/bench-base.txt" \
-              -input "$RUNNER_TEMP/bench-head.txt" \
-              -budget benchmarks/budget.json \
-              -summary "$GITHUB_STEP_SUMMARY"
-          else
-            go run ./scripts/benchcheck \
-              -input "$RUNNER_TEMP/bench-head.txt" \
-              -budget benchmarks/budget.json \
-              -summary "$GITHUB_STEP_SUMMARY"
+            args+=(-base "$RUNNER_TEMP/bench-base.txt")
           fi
+          if [ "${ALLOW_REGRESSION:-false}" = "true" ]; then
+            args+=(-allow-regression)
+          fi
+          go run ./scripts/benchcheck "${args[@]}"

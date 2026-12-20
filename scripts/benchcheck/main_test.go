@@ -93,7 +93,7 @@ func TestCompareRunsDetectsRegressionAndFormatsTable(t *testing.T) {
 		"BenchmarkTjoValidateStruct":      {NsPerOp: 900, BytesPerOp: 756, AllocsPerOp: 27},
 		"BenchmarkTjoTiny":                {NsPerOp: 180, BytesPerOp: 32, AllocsPerOp: 1},
 	}
-	table, failures := compareRuns(base, okHead, 0.25, 500)
+	table, failures := compareRuns(base, okHead, 0.25, 500, nil, false)
 	if len(failures) != 0 {
 		t.Fatalf("within-threshold comparison failed: %v\n%s", failures, table)
 	}
@@ -107,7 +107,7 @@ func TestCompareRunsDetectsRegressionAndFormatsTable(t *testing.T) {
 		"BenchmarkTjoValidateStruct":      {NsPerOp: 1000, BytesPerOp: 756, AllocsPerOp: 27},
 		"BenchmarkTjoTiny":                {NsPerOp: 100, BytesPerOp: 32, AllocsPerOp: 1},
 	}
-	_, failures = compareRuns(base, slowHead, 0.25, 500)
+	_, failures = compareRuns(base, slowHead, 0.25, 500, nil, false)
 	if len(failures) != 1 || !strings.Contains(failures[0], "BenchmarkTjoRoutingDefaultStack") {
 		t.Fatalf("slowdown failures = %v, want single failure on routing", failures)
 	}
@@ -118,9 +118,54 @@ func TestCompareRunsDetectsRegressionAndFormatsTable(t *testing.T) {
 		"BenchmarkTjoValidateStruct":      {NsPerOp: 1000, BytesPerOp: 756, AllocsPerOp: 27},
 		"BenchmarkTjoTiny":                {NsPerOp: 100, BytesPerOp: 32, AllocsPerOp: 1},
 	}
-	_, failures = compareRuns(base, allocHead, 0.25, 500)
+	_, failures = compareRuns(base, allocHead, 0.25, 500, nil, false)
 	if len(failures) != 1 || !strings.Contains(failures[0], "allocs/op") {
 		t.Fatalf("alloc regression failures = %v, want allocs/op failure", failures)
+	}
+}
+
+func TestCompareRunsPerBenchmarkOverridesAndAllowRegression(t *testing.T) {
+	base := map[string]Sample{
+		"BenchmarkTjoJobsClaimSQLite":     {NsPerOp: 80000, BytesPerOp: 5000, AllocsPerOp: 118},
+		"BenchmarkTjoRoutingDefaultStack": {NsPerOp: 5000, BytesPerOp: 6000, AllocsPerOp: 89},
+	}
+	head := map[string]Sample{
+		"BenchmarkTjoJobsClaimSQLite":     {NsPerOp: 140000, BytesPerOp: 5000, AllocsPerOp: 118}, // +75%
+		"BenchmarkTjoRoutingDefaultStack": {NsPerOp: 7000, BytesPerOp: 6000, AllocsPerOp: 89},    // +40%
+	}
+
+	budget := &BudgetFile{
+		MaxRegression: 0.25,
+		Benchmarks: map[string]BudgetEntry{
+			"BenchmarkTjoJobsClaimSQLite":     {SkipRelative: true},
+			"BenchmarkTjoRoutingDefaultStack": {MaxRegression: 0.50},
+		},
+	}
+	table, failures := compareRuns(base, head, 0.25, 500, budget, false)
+	if len(failures) != 0 {
+		t.Fatalf("expected skip_relative and per-benchmark max_regression to pass, got %v\n%s", failures, table)
+	}
+	if !strings.Contains(table, "| SKIP |") {
+		t.Fatalf("expected SKIP status for skip_relative benchmark:\n%s", table)
+	}
+
+	// Exceeding the per-benchmark max_regression still fails.
+	slowerHead := map[string]Sample{
+		"BenchmarkTjoJobsClaimSQLite":     {NsPerOp: 140000, BytesPerOp: 5000, AllocsPerOp: 118},
+		"BenchmarkTjoRoutingDefaultStack": {NsPerOp: 8000, BytesPerOp: 6000, AllocsPerOp: 89}, // +60% > 50%
+	}
+	_, failures = compareRuns(base, slowerHead, 0.25, 500, budget, false)
+	if len(failures) != 1 || !strings.Contains(failures[0], "BenchmarkTjoRoutingDefaultStack") {
+		t.Fatalf("expected routing to exceed its 50%% override, got %v", failures)
+	}
+
+	// allowRegression keeps the comparison visible while allowing deliberate slowdowns.
+	allowedTable, failures := compareRuns(base, slowerHead, 0.25, 500, budget, true)
+	if len(failures) != 0 {
+		t.Fatalf("allowRegression=true should not return failures, got %v", failures)
+	}
+	if !strings.Contains(allowedTable, "| ALLOWED |") {
+		t.Fatalf("expected ALLOWED status in comparison table:\n%s", allowedTable)
 	}
 }
 
@@ -158,5 +203,8 @@ func TestBudgetJSONIsValid(t *testing.T) {
 		if b.MaxNsPerOp <= 0 || b.MaxBytesPerOp <= 0 || b.MaxAllocsPerOp <= 0 {
 			t.Errorf("budget.json %s has non-positive ceiling: %+v", name, b)
 		}
+	}
+	if !bf.Benchmarks["BenchmarkTjoJobsClaimSQLite"].SkipRelative {
+		t.Errorf("BenchmarkTjoJobsClaimSQLite should set skip_relative: true for shared CI runner disk I/O noise")
 	}
 }
