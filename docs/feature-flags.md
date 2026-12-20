@@ -67,6 +67,49 @@ that flag's rule:
 if set.Enabled(ctx, "new-checkout", flags.Subject{User: userID}) { ... }
 ```
 
+## In templates
+
+`flags.TemplateFunc` is a request function for `render.RequestFuncs`. It is bound
+to the request being rendered, so a view, its layout and its partials ask as
+the handler does, and handlers do not have to put flags in the page data:
+
+```go
+app.HTTP.Render.RequestFuncs = map[string]func(*http.Request) any{"flag": flags.TemplateFunc}
+```
+
+```html
+{{if flag "new-checkout"}}<a href="/checkout/new">Try the new checkout</a>{{end}}
+```
+
+It answers under `set.Middleware` like `flags.Enabled`, and is off without it.
+
+## In the admin panel
+
+`flags` does not import `admin`. It exports the table's row and a `Sync` that
+gives every defined flag a row to edit:
+
+```go
+if err := set.Sync(ctx); err != nil { // after Migrate, at start
+	return err
+}
+panel.Register(admin.Resource{Model: flags.Row{}, Table: "tjo_flags", Name: "flags", PrimaryKey: "name"})
+```
+
+- **Sync writes a row only for a flag without one.** The row answers as the
+  default does: 100 percent for a flag that is on by default, nobody for one
+  that is off. A rule that is there is left alone, so Sync can run on every
+  start of every instance.
+- **The panel edits rules, and does not create them.** The name is the key,
+  and a key is never edited in the panel. A flag that is not defined in code
+  would answer nothing anyway. Deleting a row gives the flag its default
+  back, until the next Sync writes the row again.
+- **The lists are text areas, one ID per line.** What a browser sends (CRLF,
+  a trailing line, an emptied list) is read as the same list.
+- **A change is seen on the next request,** on every instance. The panel's
+  audit trail records who changed what.
+- A flag removed from code keeps its row. It answers nothing, and you can
+  delete the row in the panel.
+
 ## How a rule decides
 
 For a subject `{User, Tenant}`:
@@ -121,7 +164,7 @@ It is pinned by a test, so stored rollouts keep their users when you upgrade.
 | `disabled` | A boolean: true turns the flag off for everyone |
 | `percent` | 0 to 100, checked by a `CHECK` constraint |
 | `bucket_by` | `user` or `tenant` |
-| `users`, `tenants` | One ID per line |
+| `users`, `tenants` | One ID per line; NULL (an emptied admin text area) is no IDs |
 | `updated_at` | When the rule was last set, in Unix milliseconds |
 
 `Migrate` creates the table only when it is missing. On PostgreSQL it does so
