@@ -107,7 +107,7 @@ func helpText() string {
 	help                         - show this help
 	version                      - show Tjo version
 	new <name>                   - create a new Tjo project
-	  -t, --template <name>      - use starter template (default, blog, api, saas, shop)
+	  -t, --template <name>      - use starter template (default, blog, api, saas, shop, inertia)
 	  -d, --db <type>            - configure database (postgres, mysql, mariadb, sqlite)
 	run                          - run the application
 	run --watch (-w)             - run with built-in hot-reload watcher

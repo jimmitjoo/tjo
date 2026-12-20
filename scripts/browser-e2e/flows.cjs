@@ -15,7 +15,7 @@
 //
 //	E2E_BASE_URL   the app, e.g. http://localhost:4111 (required)
 //	E2E_MAIL_DIR   where smtpsink writes messages (required)
-//	E2E_TEMPLATE   default, blog, saas, api or shop (selects the starter's pages)
+//	E2E_TEMPLATE   default, blog, saas, api, shop or inertia (selects the starter's pages)
 //	E2E_CHROMIUM   a Chromium binary to use instead of Playwright's own
 //	E2E_ARTIFACTS  where to write a screenshot when a step fails
 "use strict";
@@ -274,6 +274,40 @@ async function signIn(page, pass) {
         await page.goto(base + "/admin");
         await expectPath(page, "/admin/", "as the admin user");
         await linksResolve(page);
+      });
+    }
+
+    if (template === "inertia") {
+      await step("inertia tasks page, validation error prop, create, partial reload, toggle, and delete", async () => {
+        await page.goto(base + "/tasks");
+        await expectPath(page, "/tasks", "when signed in");
+        await page.locator('input[name="title"]').waitFor({ state: "visible", timeout: 5000 });
+        await linksResolve(page);
+
+        // Submit empty title: validate.Errors flashes back across 303 into props.errors.title.
+        await submit(page, 'form.task-form');
+        const fieldErr = page.locator(".field-error");
+        await fieldErr.waitFor({ state: "visible", timeout: 5000 });
+        if ((await fieldErr.textContent()).trim() === "") {
+          throw new Error(`${stepName}: expected a validation error message for empty title`);
+        }
+
+        // Create a valid task through Inertia XHR + X-CSRF-Token.
+        await page.fill('input[name="title"]', "Ship Inertia starter");
+        await submit(page, 'form.task-form');
+        await page.locator(".task-item", { hasText: "Ship Inertia starter" }).waitFor({ state: "visible", timeout: 5000 });
+
+        // Partial reload button refreshes stats.
+        await page.getByRole("button", { name: "Refresh stats" }).click();
+        await page.locator('[data-testid="task-stats"]', { hasText: "0 of 1 completed" }).waitFor({ state: "visible", timeout: 5000 });
+
+        // PATCH toggle (302 -> 303) marks the task done.
+        await page.locator(".task-item", { hasText: "Ship Inertia starter" }).getByRole("button", { name: "Done" }).click();
+        await page.locator('[data-testid="task-stats"]', { hasText: "1 of 1 completed" }).waitFor({ state: "visible", timeout: 5000 });
+
+        // DELETE (302 -> 303) removes the task.
+        await page.locator(".task-item", { hasText: "Ship Inertia starter" }).getByRole("button", { name: "Delete" }).click();
+        await page.locator('[data-testid="task-stats"]', { hasText: "0 of 0 completed" }).waitFor({ state: "visible", timeout: 5000 });
       });
     }
 

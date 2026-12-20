@@ -1,0 +1,30 @@
+package main
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+func (a *application) routes() *chi.Mux {
+	// Security headers, CORS and a request body cap are applied by the
+	// framework: a strict policy in production, a relaxed CSP and no HSTS when
+	// DEBUG=true, and the origins in CORS_ALLOWED_ORIGINS. Change
+	// a.App.HTTP.Security to adjust them.
+	//
+	// Middleware goes here, above the first route: chi panics on a Use after
+	// one.
+
+	// Inertia pages and task actions (React + Vite).
+	inertiaRoutes(a.App.HTTP.Router, a.Handlers)
+
+	// Static files (including Vite's production output in public/build/).
+	fileServer := http.FileServer(http.Dir("./public"))
+	a.App.HTTP.Router.Handle("/public/*", http.StripPrefix("/public", fileServer))
+
+	// Mail previews at /_mail, in debug only: register samples with
+	// a.App.MailPreview. Outside debug every path under it is a 404.
+	a.App.HTTP.Router.Mount("/_mail", a.App.MailPreviews())
+
+	return a.App.HTTP.Router
+}

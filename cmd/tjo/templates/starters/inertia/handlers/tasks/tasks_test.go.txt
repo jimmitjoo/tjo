@@ -1,0 +1,221 @@
+package tasks_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"${APP_NAME}/data"
+	"${APP_NAME}/handlers/tasks"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/inertia"
+	"github.com/jimmitjoo/tjo/tjotest"
+	"github.com/joho/godotenv"
+)
+
+var dataPageRe = regexp.MustCompile(`data-page="([^"]*)"`)
+
+func extractDataPage(t *testing.T, body string) inertia.Page {
+	t.Helper()
+	m := dataPageRe.FindStringSubmatch(body)
+	if len(m) != 2 {
+		t.Fatalf("data-page attribute not found in body:\n%s", body)
+	}
+	var p inertia.Page
+	if err := json.Unmarshal([]byte(html.UnescapeString(m[1])), &p); err != nil {
+		t.Fatalf("unmarshal data-page: %v", err)
+	}
+	return p
+}
+
+func setupTasksApp(t *testing.T) (*tjotest.App, *tasks.Handlers) {
+	t.Helper()
+	if env, _ := godotenv.Read("../../.env"); env["DATABASE_TYPE"] != "" && env["DATABASE_TYPE"] != "sqlite" && env["DATABASE_TYPE"] != "sqlite3" {
+		t.Skip("tasks test runs on SQLite; this project's migrations are for " + env["DATABASE_TYPE"])
+	}
+
+	app := tjotest.New(t, func(g *tjo.Tjo) {
+		g.Migrations = os.DirFS("../../migrations")
+	})
+	app.HTTP.Render.Views = os.DirFS("../../views")
+
+	models, err := data.New(data.NewDB(app.Data.DB.Pool, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildFS := fstest.MapFS{
+		".vite/manifest.json": &fstest.MapFile{
+			Data: []byte(`{"resources/js/app.tsx":{"file":"assets/app-test123.js","isEntry":true,"css":["assets/app-test123.css"]}}`),
+		},
+	}
+
+	h, err := tasks.NewHandlers(app.Tjo, models, buildFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := app.Router()
+	r.Post("/__test/login/{id}", func(w http.ResponseWriter, req *http.Request) {
+		id, _ := strconv.Atoi(req.PathValue("id"))
+		app.HTTP.Session.Put(req.Context(), "userID", id)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	r.Group(func(ir chi.Router) {
+		ir.Use(h.Inertia.Middleware)
+		ir.Use(h.ShareMiddleware())
+		ir.Get("/", h.Home)
+		ir.Group(func(pr chi.Router) {
+			pr.Use(h.RequireAuth)
+			pr.Get("/tasks", h.Index)
+			pr.Post("/tasks", h.Create)
+			pr.Patch("/tasks/{id}", h.Toggle)
+			pr.Delete("/tasks/{id}", h.Delete)
+		})
+	})
+
+	return app, h
+}
+
+func loginAs(t *testing.T, app *tjotest.App, userID int) {
+	t.Helper()
+	res := app.Post(fmt.Sprintf("/__test/login/%d", userID), url.Values{})
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("loginAs(%d) = %d, want 204", userID, res.Code)
+	}
+}
+
+func TestInertiaStarterProtocolAndTasksFlowThroughRouter(t *testing.T) {
+	app, _ := setupTasksApp(t)
+
+	// 1. First visit GET / returns HTML with escaped data-page, CSRF meta, and Vite tags.
+	res := app.Get("/")
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200", res.Code)
+	}
+	body := res.Body.String()
+	if !strings.Contains(body, `src="/public/build/assets/app-test123.js"`) {
+		t.Fatalf("GET / missing Vite module script:\n%s", body)
+	}
+	homePage := extractDataPage(t, body)
+	if homePage.Component != "Home" || homePage.Version == "" {
+		t.Fatalf("unexpected Home page: %+v", homePage)
+	}
+	version := homePage.Version
+
+	// 2. Stale asset version on GET answers 409 with X-Inertia-Location.
+	staleReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	staleReq.Header.Set("X-Inertia", "true")
+	staleReq.Header.Set("X-Inertia-Version", "outdated")
+	if staleRes := app.Do(staleReq); staleRes.Code != http.StatusConflict || staleRes.Header().Get("X-Inertia-Location") != "/" {
+		t.Fatalf("stale GET / = %d loc=%q, want 409 /", staleRes.Code, staleRes.Header().Get("X-Inertia-Location"))
+	}
+
+	// 3. Anonymous /tasks redirects to /login (303 for browser, 409 X-Inertia-Location for Inertia).
+	if anonRes := app.Get("/tasks"); anonRes.Code != http.StatusSeeOther || anonRes.Header().Get("Location") != "/login" {
+		t.Fatalf("anon GET /tasks = %d %q, want 303 /login", anonRes.Code, anonRes.Header().Get("Location"))
+	}
+	anonInertia := httptest.NewRequest(http.MethodGet, "/tasks", nil)
+	anonInertia.Header.Set("X-Inertia", "true")
+	anonInertia.Header.Set("X-Inertia-Version", version)
+	if anonRes := app.Do(anonInertia); anonRes.Code != http.StatusConflict || anonRes.Header().Get("X-Inertia-Location") != "/login" {
+		t.Fatalf("anon Inertia GET /tasks = %d %q, want 409 /login", anonRes.Code, anonRes.Header().Get("X-Inertia-Location"))
+	}
+
+	// 4. Sign in as user 1 and verify CSRF enforcement on POST /tasks.
+	loginAs(t, app, 1)
+	noCSRF := httptest.NewRequest(http.MethodPost, "/tasks", strings.NewReader(`{"title":"No token"}`))
+	noCSRF.Header.Set("Content-Type", "application/json")
+	noCSRF.Header.Set("X-Inertia", "true")
+	if res := app.Do(noCSRF); res.Code != http.StatusForbidden {
+		t.Fatalf("POST /tasks without CSRF = %d, want 403", res.Code)
+	}
+
+	// 5. Invalid title flashes validate.Errors across 303 redirect into Inertia props.errors.title.
+	badCreate := httptest.NewRequest(http.MethodPost, "/tasks", strings.NewReader(`{"title":""}`))
+	badCreate.Header.Set("Content-Type", "application/json")
+	badCreate.Header.Set("X-Inertia", "true")
+	badCreate.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if res := app.Do(badCreate); res.Code != http.StatusSeeOther {
+		t.Fatalf("invalid POST /tasks = %d, want 303", res.Code)
+	}
+	tasksReq := httptest.NewRequest(http.MethodGet, "/tasks", nil)
+	tasksReq.Header.Set("X-Inertia", "true")
+	tasksReq.Header.Set("X-Inertia-Version", version)
+	tasksRes := app.Do(tasksReq)
+	if tasksRes.Code != http.StatusOK {
+		t.Fatalf("Inertia GET /tasks = %d, want 200", tasksRes.Code)
+	}
+	var tasksPage inertia.Page
+	if err := json.Unmarshal(tasksRes.Body.Bytes(), &tasksPage); err != nil {
+		t.Fatal(err)
+	}
+	errsMap, _ := tasksPage.Props["errors"].(map[string]any)
+	if msg, _ := errsMap["title"].(string); msg == "" {
+		t.Fatalf("expected validate error on props.errors.title, got %#v", tasksPage.Props["errors"])
+	}
+
+	// 6. Valid POST /tasks creates the task and partial reload fetches only stats.
+	goodCreate := httptest.NewRequest(http.MethodPost, "/tasks", strings.NewReader(`{"title":"Ship Inertia starter"}`))
+	goodCreate.Header.Set("Content-Type", "application/json")
+	goodCreate.Header.Set("X-Inertia", "true")
+	goodCreate.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if res := app.Do(goodCreate); res.Code != http.StatusSeeOther {
+		t.Fatalf("valid POST /tasks = %d, want 303", res.Code)
+	}
+
+	partialReq := httptest.NewRequest(http.MethodGet, "/tasks", nil)
+	partialReq.Header.Set("X-Inertia", "true")
+	partialReq.Header.Set("X-Inertia-Version", version)
+	partialReq.Header.Set("X-Inertia-Partial-Component", "Tasks/Index")
+	partialReq.Header.Set("X-Inertia-Partial-Data", "stats")
+	partialRes := app.Do(partialReq)
+	var partialPage inertia.Page
+	if err := json.Unmarshal(partialRes.Body.Bytes(), &partialPage); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasTasks := partialPage.Props["tasks"]; hasTasks {
+		t.Fatalf("partial reload included unselected tasks prop: %#v", partialPage.Props)
+	}
+	statsMap, _ := partialPage.Props["stats"].(map[string]any)
+	if statsMap["total"] != float64(1) || statsMap["done"] != float64(0) {
+		t.Fatalf("partial stats = %#v, want total=1 done=0", statsMap)
+	}
+
+	// 7. PATCH /tasks/1 rewrites 302 to 303 See Other and marks task done.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/tasks/1", nil)
+	patchReq.Header.Set("X-Inertia", "true")
+	patchReq.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if res := app.Do(patchReq); res.Code != http.StatusSeeOther {
+		t.Fatalf("Inertia PATCH /tasks/1 = %d, want 303", res.Code)
+	}
+
+	// 8. User 2 cannot toggle or delete user 1's task (404).
+	loginAs(t, app, 2)
+	otherDel := httptest.NewRequest(http.MethodDelete, "/tasks/1", nil)
+	otherDel.Header.Set("X-Inertia", "true")
+	otherDel.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if res := app.Do(otherDel); res.Code != http.StatusNotFound {
+		t.Fatalf("cross-user DELETE /tasks/1 = %d, want 404", res.Code)
+	}
+
+	// 9. User 1 deletes task 1 -> 303 See Other.
+	loginAs(t, app, 1)
+	delReq := httptest.NewRequest(http.MethodDelete, "/tasks/1", nil)
+	delReq.Header.Set("X-Inertia", "true")
+	delReq.Header.Set("X-CSRF-Token", app.CSRFToken())
+	if res := app.Do(delReq); res.Code != http.StatusSeeOther {
+		t.Fatalf("Inertia DELETE /tasks/1 = %d, want 303", res.Code)
+	}
+}

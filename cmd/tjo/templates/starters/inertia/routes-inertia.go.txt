@@ -1,0 +1,47 @@
+package main
+
+import (
+	"errors"
+	"net/http"
+	"os"
+
+	"${APP_NAME}/handlers"
+	"${APP_NAME}/handlers/tasks"
+
+	"github.com/go-chi/chi/v5"
+)
+
+// inertiaRoutes wires the Inertia adapter, Vite asset tags, and task routes.
+// In production mode, if `npm ci && npm run build` has not produced
+// public/build/.vite/manifest.json yet, Inertia routes fail closed with 503
+// instead of blocking `./app migrate`.
+func inertiaRoutes(mux *chi.Mux, h *handlers.Handlers) {
+	th, err := tasks.NewHandlers(h.App, h.Models, os.DirFS("./public/build"))
+	if err != nil {
+		if errors.Is(err, tasks.ErrAssetsNotBuilt) {
+			h.App.Logging.Logger.Warn("inertia: frontend bundle missing; run `npm ci && npm run build`", map[string]any{"error": err.Error()})
+		} else {
+			h.App.Logging.Logger.Error("inertia: failed to initialize handlers", map[string]any{"error": err.Error()})
+		}
+		unavailable := func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "frontend assets not built; run npm ci && npm run build", http.StatusServiceUnavailable)
+		}
+		mux.Get("/", unavailable)
+		mux.Get("/tasks", unavailable)
+		return
+	}
+
+	mux.Group(func(ir chi.Router) {
+		ir.Use(th.Inertia.Middleware)
+		ir.Use(th.ShareMiddleware())
+
+		ir.Get("/", th.Home)
+		ir.Group(func(pr chi.Router) {
+			pr.Use(th.RequireAuth)
+			pr.Get("/tasks", th.Index)
+			pr.Post("/tasks", th.Create)
+			pr.Patch("/tasks/{id}", th.Toggle)
+			pr.Delete("/tasks/{id}", th.Delete)
+		})
+	})
+}

@@ -1,0 +1,1 @@
+- Added the `tjo new -t inertia` starter template (React, Vite, `@inertiajs/react`, user-scoped `tasks` CRUD with `validate.Errors` props, partial reloads, 303 `PATCH`/`DELETE` redirects, `tjo make auth` compatibility, strict production CSP with `progress: { includeCSS: false }`, and CI scaffold + headless Chromium browser-e2e coverage) (#392).
