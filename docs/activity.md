@@ -62,7 +62,14 @@ return tx.Commit()
 - **Reading.** `log.For(ctx, "order", id, 50)` is the entries about one
   subject, newest first. Subject IDs are case-sensitive on every engine.
 - **Keeping.** Nothing prunes the log unless the application calls
-  `log.Prune(ctx, age)`.
+  `log.Prune(ctx, age)`, or `log.PrunePrefix(ctx, prefix, age)` when one
+  table is shared by several writers (for example, `admin.Audit.Prune`
+  prunes only `"admin."` entries).
+- **Admin panel.** `admin.Audit` is backed by `activity.Log` and writes to
+  `tjo_activity` under an `"admin."` action prefix (`admin.create`,
+  `admin.update`, `admin.delete`, `admin.export`, `admin.run:<name>`). Pass
+  `admin.NewAuditOn(db, log)` in `admin.Config.Audit` to share a custom
+  `activity.Log` (table, clock or redactor) with the admin panel.
 
 ## Redaction
 

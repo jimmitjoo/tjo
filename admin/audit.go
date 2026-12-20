@@ -5,62 +5,61 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/jimmitjoo/tjo/database"
-	"github.com/jimmitjoo/tjo/internal/pglock"
+	"github.com/jimmitjoo/tjo/activity"
 )
 
-// Audit records who changed what.
+// adminActionPrefix namespaces admin panel writes inside the shared
+// activity.Log table so application entries and admin entries can coexist
+// and admin.Audit.Prune only deletes admin entries.
+const adminActionPrefix = "admin."
+
+// Audit records who changed what, backed by activity.Log.
 //
 // The question an admin panel eventually produces is "who deleted that", and it
 // can only be answered if the answer was written down before it was asked. One
-// row per write, with the changed columns and nothing else -- storing whole
+// row per write, with the changed columns and nothing else: storing whole
 // records would turn the trail into a second copy of every table, including the
 // columns this package refuses to display.
 type Audit struct {
-	db      *sql.DB
-	driver  string
-	dialect database.Dialect
-	table   string
+	db  *sql.DB
+	log *activity.Log
 
-	// Retain bounds how long entries are kept. Zero keeps them forever, which
-	// is a decision rather than a default: an audit trail that a cleanup job
-	// truncates is not one.
+	// Retain bounds how long admin entries are kept. Zero keeps them forever,
+	// which is a decision rather than a default: an audit trail that a cleanup
+	// job truncates is not one.
 	Retain time.Duration
 }
 
-// NewAudit returns an audit trail on the default table.
+// NewAudit returns an audit trail backed by activity.New(db, driver) on the
+// default tjo_activity table.
 //
-// driver is the DATABASE_TYPE value, because the DDL below differs between
-// MySQL and SQLite in ways the placeholder dialect does not distinguish -- both
-// use ? and only one of them spells it AUTOINCREMENT.
+// driver is the DATABASE_TYPE value.
 func NewAudit(db *sql.DB, driver string) *Audit {
 	return &Audit{
-		db:      db,
-		driver:  normaliseDriver(driver),
-		dialect: database.DialectFor(driver),
-		table:   "tjo_admin_audit",
+		db:  db,
+		log: activity.New(db, driver),
 	}
 }
 
-// normaliseDriver maps the DATABASE_TYPE values the framework accepts onto the
-// three schema flavours.
-func normaliseDriver(driver string) string {
-	switch strings.ToLower(strings.TrimSpace(driver)) {
-	case "postgres", "postgresql", "pgx":
-		return "postgres"
-	case "mysql", "mariadb":
-		return "mysql"
-	default:
-		return "sqlite"
+// NewAuditOn returns an audit trail backed by an existing, pre-configured
+// activity.Log (such as one with a custom table, clock or redactor). Both db
+// and log must point to the same database.
+func NewAuditOn(db *sql.DB, log *activity.Log) *Audit {
+	return &Audit{
+		db:  db,
+		log: log,
 	}
 }
 
-// WithTable overrides the table name.
+// WithTable overrides the underlying activity table name.
 func (a *Audit) WithTable(name string) *Audit {
-	a.table = name
+	if a != nil && a.log != nil {
+		a.log.WithTable(name)
+	}
 	return a
 }
 
@@ -77,239 +76,79 @@ type Entry struct {
 	Changes map[string]any
 }
 
-// Migrate creates the table if it does not exist.
+// Migrate creates the underlying activity table and its index if missing.
 func (a *Audit) Migrate(ctx context.Context) error {
-	if a == nil || a.db == nil {
+	if a == nil || a.db == nil || a.log == nil {
 		return nil
 	}
-
-	var ddl string
-	switch a.driver {
-	case "postgres":
-		ddl = `CREATE TABLE IF NOT EXISTS ` + a.table + ` (
-			id        BIGSERIAL PRIMARY KEY,
-			at        TIMESTAMPTZ NOT NULL,
-			actor     TEXT,
-			action    TEXT NOT NULL,
-			resource  TEXT NOT NULL,
-			record_id TEXT,
-			changes   TEXT
-		)`
-	case "mysql":
-		ddl = `CREATE TABLE IF NOT EXISTS ` + a.table + ` (
-			id        BIGINT AUTO_INCREMENT PRIMARY KEY,
-			at        DATETIME NOT NULL,
-			actor     VARCHAR(191),
-			action    VARCHAR(32) NOT NULL,
-			resource  VARCHAR(191) NOT NULL,
-			record_id VARCHAR(191),
-			changes   TEXT
-		)`
-	default:
-		ddl = `CREATE TABLE IF NOT EXISTS ` + a.table + ` (
-			id        INTEGER PRIMARY KEY AUTOINCREMENT,
-			at        DATETIME NOT NULL,
-			actor     TEXT,
-			action    TEXT NOT NULL,
-			resource  TEXT NOT NULL,
-			record_id TEXT,
-			changes   TEXT
-		)`
-	}
-
-	// Look first, create when missing, and look again when the create fails:
-	// several instances starting at once all migrate, and on PostgreSQL even
-	// CREATE TABLE IF NOT EXISTS can lose that race (duplicate pg_type), while
-	// MySQL has no CREATE INDEX IF NOT EXISTS at all.
-	index := a.table + "_record"
-	objects := []struct{ name, indexOn, ddl string }{
-		{name: a.table, ddl: ddl},
-		// The trail is read by record ("what happened to this row") far more
-		// often than by anything else.
-		{name: index, indexOn: a.table, ddl: `CREATE INDEX ` + index + ` ON ` + a.table + ` (resource, record_id)`},
-	}
-	create := func(q pglock.Querier) error {
-		for _, o := range objects {
-			if err := a.ensure(ctx, q, o.name, o.indexOn, o.ddl); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if a.driver != "postgres" {
-		return create(a.db)
-	}
-	// Looking again is not enough on PostgreSQL: the loser of the race failed
-	// with 42710 and did not find the winner's table (#486). So what is
-	// missing is created one instance at a time.
-	return pglock.Ensure(ctx, a.db, pglock.AdminSchema, func(q pglock.Querier) bool {
-		for _, o := range objects {
-			if ok, err := a.schemaHas(ctx, q, o.name, o.indexOn); err != nil || !ok {
-				return true
-			}
-		}
-		return false
-	}, create)
+	return a.log.Migrate(ctx)
 }
 
-// migrateAttempts bounds how often Migrate looks and creates again when a
-// look or a create fails for a passing reason: another instance's DDL
-// holding a lock (MySQL's 1213 deadlock or metadata lock wait, SQLite's
-// busy database). The waits add up to well under two seconds.
-const migrateAttempts = 5
-
-// ensure makes one table or index exist: it looks, creates what is missing,
-// and when either fails looks and tries again a few times, because the
-// object another instance is creating at the same moment may not be visible
-// yet when the first look-again runs.
-func (a *Audit) ensure(ctx context.Context, q pglock.Querier, name, indexOn, ddl string) error {
-	var last error
-	wait := 50 * time.Millisecond
-	for attempt := 1; attempt <= migrateAttempts; attempt++ {
-		if attempt > 1 {
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("admin: migrate audit: %w", ctx.Err())
-			case <-time.After(wait):
-			}
-			wait *= 2
-		}
-		exists, err := a.schemaHas(ctx, q, name, indexOn)
-		if err != nil {
-			last = fmt.Errorf("admin: migrate audit: looking for %s: %w", name, err)
-			continue
-		}
-		if exists {
-			return nil
-		}
-		if _, err := q.ExecContext(ctx, ddl); err != nil {
-			last = fmt.Errorf("admin: migrate audit: %w", err)
-			continue
-		}
-		return nil
-	}
-	// The last create may have lost to another instance that committed the
-	// object a moment later: look once more before giving up.
-	if exists, err := a.schemaHas(ctx, q, name, indexOn); err == nil && exists {
-		return nil
-	}
-	return last
-}
-
-// schemaHas reports whether the table, or with indexOn set the index on that
-// table, exists.
-func (a *Audit) schemaHas(ctx context.Context, q pglock.Querier, name, indexOn string) (bool, error) {
-	var (
-		query string
-		args  []any
-	)
-	switch {
-	case a.driver == "postgres":
-		query, args = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, []any{name}
-	case a.driver == "mysql" && indexOn != "":
-		query = `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`
-		args = []any{indexOn, name}
-	case a.driver == "mysql":
-		query, args = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, []any{name}
-	case indexOn != "":
-		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, []any{name}
-	default:
-		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, []any{name}
-	}
-	var n int
-	if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
-		return false, err
-	}
-	return n > 0, nil
-}
-
-// Record writes an entry.
+// Record writes an entry to the activity log under an "admin." action prefix.
 func (a *Audit) Record(ctx context.Context, e Entry) error {
-	if a == nil || a.db == nil {
+	if a == nil || a.db == nil || a.log == nil {
 		return nil
 	}
-
-	changes, err := json.Marshal(e.Changes)
-	if err != nil {
-		return err
-	}
-
-	query := `INSERT INTO ` + a.table + ` (at, actor, action, resource, record_id, changes) VALUES (?, ?, ?, ?, ?, ?)`
-	if a.dialect == database.DialectDollar {
-		query = `INSERT INTO ` + a.table + ` (at, actor, action, resource, record_id, changes) VALUES ($1, $2, $3, $4, $5, $6)`
-	}
-
-	_, err = a.db.ExecContext(ctx, query,
-		time.Now().UTC(), e.Actor, string(e.Action), e.Resource, e.RecordID, string(changes))
-	return err
+	return a.log.Record(ctx, a.db, activity.Entry{
+		At:        e.At,
+		Actor:     e.Actor,
+		Action:    prefixAdminAction(e.Action),
+		Subject:   e.Resource,
+		SubjectID: e.RecordID,
+		Changes:   encodeAuditChanges(e.Changes),
+	})
 }
 
 // For returns the entries about one record, newest first.
 func (a *Audit) For(ctx context.Context, resource, recordID string, limit int) ([]Entry, error) {
-	if a == nil || a.db == nil {
+	if a == nil || a.db == nil || a.log == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 20
 	}
-
-	query := `SELECT at, actor, action, record_id, changes FROM ` + a.table +
-		` WHERE resource = ? AND record_id = ? ORDER BY at DESC LIMIT ?`
-	if a.dialect == database.DialectDollar {
-		query = `SELECT at, actor, action, record_id, changes FROM ` + a.table +
-			` WHERE resource = $1 AND record_id = $2 ORDER BY at DESC LIMIT $3`
-	}
-
-	rows, err := a.db.QueryContext(ctx, query, resource, recordID, limit)
+	entries, err := a.log.For(ctx, resource, recordID, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []Entry
-	for rows.Next() {
-		var (
-			e       Entry
-			actor   sql.NullString
-			changes sql.NullString
-			action  string
-		)
-		if err := rows.Scan(&e.At, &actor, &action, &e.RecordID, &changes); err != nil {
-			return nil, err
-		}
-		e.Actor = actor.String
-		e.Action = Action(action)
-		if changes.String != "" {
-			_ = json.Unmarshal([]byte(changes.String), &e.Changes)
-		}
-		e.Resource = resource
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	return decodeAuditEntries(entries), nil
 }
 
 // ByActor returns every entry actor made, newest first: what the trail
 // holds about a person as the one who acted, for a data-access request
 // (GDPR article 15).
 func (a *Audit) ByActor(ctx context.Context, actor string) ([]Entry, error) {
-	return a.entries(ctx, `actor = ?`, actor)
+	if a == nil || a.db == nil || a.log == nil {
+		return nil, nil
+	}
+	entries, err := a.log.ByActor(ctx, actor)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAuditEntries(entries), nil
 }
 
 // About returns every entry about one record, newest first. Unlike For it
 // has no limit, because a data-access request is answered in full.
 func (a *Audit) About(ctx context.Context, resource, recordID string) ([]Entry, error) {
-	return a.entries(ctx, `resource = ? AND record_id = ?`, resource, recordID)
+	if a == nil || a.db == nil || a.log == nil {
+		return nil, nil
+	}
+	entries, err := a.log.About(ctx, resource, recordID)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAuditEntries(entries), nil
 }
 
 // ReplaceActor puts with in place of actor in every entry actor made. For
 // an erasure (GDPR article 17): the record of what was done, and when, is
 // kept, and only who did it is replaced, by a pseudonym.
 func (a *Audit) ReplaceActor(ctx context.Context, actor, with string) error {
-	if a == nil || a.db == nil {
+	if a == nil || a.db == nil || a.log == nil {
 		return nil
 	}
-	_, err := a.db.ExecContext(ctx, a.rebind(`UPDATE `+a.table+` SET actor = ? WHERE actor = ?`), with, actor)
-	return err
+	return a.log.ReplaceActor(ctx, actor, with)
 }
 
 // Redact removes the changed values from every entry about one record: for
@@ -317,79 +156,276 @@ func (a *Audit) ReplaceActor(ctx context.Context, actor, with string) error {
 // email, a name) the changes hold. What was done to the record, by whom and
 // when is kept.
 func (a *Audit) Redact(ctx context.Context, resource, recordID string) error {
-	if a == nil || a.db == nil {
+	if a == nil || a.db == nil || a.log == nil {
 		return nil
 	}
-	_, err := a.db.ExecContext(ctx, a.rebind(`UPDATE `+a.table+` SET changes = NULL WHERE resource = ? AND record_id = ?`), resource, recordID)
-	return err
+	return a.log.Redact(ctx, resource, recordID)
 }
 
-// entries returns the entries matching where, newest first.
-func (a *Audit) entries(ctx context.Context, where string, args ...any) ([]Entry, error) {
-	if a == nil || a.db == nil {
-		return nil, nil
-	}
-	rows, err := a.db.QueryContext(ctx, a.rebind(`SELECT at, actor, action, resource, record_id, changes FROM `+a.table+
-		` WHERE `+where+` ORDER BY at DESC, id DESC`), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Entry
-	for rows.Next() {
-		var (
-			e                        Entry
-			actor, recordID, changes sql.NullString
-			action                   string
-		)
-		if err := rows.Scan(&e.At, &actor, &action, &e.Resource, &recordID, &changes); err != nil {
-			return nil, err
-		}
-		e.Actor, e.Action, e.RecordID = actor.String, Action(action), recordID.String
-		if changes.Valid && changes.String != "" {
-			if err := json.Unmarshal([]byte(changes.String), &e.Changes); err != nil {
-				return nil, err
-			}
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
-}
-
-// rebind numbers the ? placeholders for PostgreSQL.
-func (a *Audit) rebind(q string) string {
-	if a.dialect != database.DialectDollar {
-		return q
-	}
-	var b strings.Builder
-	n := 0
-	for _, r := range q {
-		if r == '?' {
-			n++
-			fmt.Fprintf(&b, "$%d", n)
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-// Prune deletes entries older than Retain. Run it from the scheduler.
+// Prune deletes admin entries ("admin.*") older than Retain without touching
+// application entries in the shared activity table. Run it from the scheduler.
 func (a *Audit) Prune(ctx context.Context) (int64, error) {
-	if a == nil || a.db == nil || a.Retain <= 0 {
+	if a == nil || a.db == nil || a.log == nil || a.Retain <= 0 {
 		return 0, nil
 	}
+	return a.log.PrunePrefix(ctx, adminActionPrefix, a.Retain)
+}
 
-	query := `DELETE FROM ` + a.table + ` WHERE at < ?`
-	if a.dialect == database.DialectDollar {
-		query = `DELETE FROM ` + a.table + ` WHERE at < $1`
+// CopyFrom copies entries from a legacy tjo_admin_audit table into this
+// Audit's activity log, preserving timestamps, prefixing actions with
+// "admin.", and passing change sets through the activity log's redactor.
+// Calling CopyFrom again skips entries that are already present, so it is
+// safe to re-run after an interrupted upgrade.
+func (a *Audit) CopyFrom(ctx context.Context, oldTable string) (int64, error) {
+	if a == nil || a.db == nil || a.log == nil {
+		return 0, nil
+	}
+	if !validAuditTable(oldTable) {
+		return 0, fmt.Errorf("admin: invalid legacy audit table name %q", oldTable)
 	}
 
-	res, err := a.db.ExecContext(ctx, query, time.Now().UTC().Add(-a.Retain))
-	if err != nil {
-		return 0, err
+	type subjKey struct{ resource, recordID string }
+	type rowKey struct {
+		atMilli int64
+		actor   string
+		action  string
 	}
-	return res.RowsAffected()
+	// Existing counts per (resource, recordID), loaded lazily on first touch
+	// so re-runs skip already-copied entries (including redacted values and
+	// multiple entries that share a timestamp).
+	existing := map[subjKey]map[rowKey]int{}
+	loadExisting := func(resource, recordID string) (map[rowKey]int, error) {
+		sk := subjKey{resource: resource, recordID: recordID}
+		if m, ok := existing[sk]; ok {
+			return m, nil
+		}
+		entries, err := a.log.About(ctx, resource, recordID)
+		if err != nil {
+			return nil, err
+		}
+		m := make(map[rowKey]int, len(entries))
+		for _, e := range entries {
+			m[rowKey{atMilli: e.At.UnixMilli(), actor: e.Actor, action: e.Action}]++
+		}
+		existing[sk] = m
+		return m, nil
+	}
+
+	const batchSize = 500
+	type legacyRow struct {
+		id    int64
+		entry Entry
+	}
+	var (
+		copied  int64
+		lastID  int64
+		hasLast bool
+	)
+	for {
+		q := `SELECT id, at, actor, action, resource, record_id, changes FROM ` + oldTable
+		if hasLast {
+			q += ` WHERE id > ` + strconv.FormatInt(lastID, 10)
+		}
+		q += ` ORDER BY id ASC LIMIT ` + strconv.Itoa(batchSize)
+
+		rows, err := a.db.QueryContext(ctx, q)
+		if err != nil {
+			return copied, fmt.Errorf("admin: copy audit from %s: %w", oldTable, err)
+		}
+		var batch []legacyRow
+		for rows.Next() {
+			var (
+				id                       int64
+				atRaw                    any
+				actor, recordID, changes sql.NullString
+				action, resource         string
+			)
+			if err := rows.Scan(&id, &atRaw, &actor, &action, &resource, &recordID, &changes); err != nil {
+				_ = rows.Close()
+				return copied, fmt.Errorf("admin: copy audit from %s: %w", oldTable, err)
+			}
+			at, err := parseLegacyTime(atRaw)
+			if err != nil {
+				_ = rows.Close()
+				return copied, fmt.Errorf("admin: copy audit row %d: %w", id, err)
+			}
+			var ch map[string]any
+			if changes.Valid && changes.String != "" {
+				if err := json.Unmarshal([]byte(changes.String), &ch); err != nil {
+					_ = rows.Close()
+					return copied, fmt.Errorf("admin: copy audit row %d changes: %w", id, err)
+				}
+			}
+			batch = append(batch, legacyRow{
+				id: id,
+				entry: Entry{
+					At:       at,
+					Actor:    actor.String,
+					Action:   Action(action),
+					Resource: resource,
+					RecordID: recordID.String,
+					Changes:  ch,
+				},
+			})
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return copied, fmt.Errorf("admin: copy audit from %s: %w", oldTable, rowsErr)
+		}
+		if len(batch) == 0 {
+			return copied, nil
+		}
+		for _, row := range batch {
+			lastID = row.id
+			hasLast = true
+			counts, err := loadExisting(row.entry.Resource, row.entry.RecordID)
+			if err != nil {
+				return copied, fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
+			}
+			rk := rowKey{
+				atMilli: row.entry.At.UnixMilli(),
+				actor:   row.entry.Actor,
+				action:  prefixAdminAction(row.entry.Action),
+			}
+			if counts[rk] > 0 {
+				counts[rk]--
+				continue
+			}
+			if err := a.Record(ctx, row.entry); err != nil {
+				return copied, fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
+			}
+			copied++
+		}
+		if len(batch) < batchSize {
+			return copied, nil
+		}
+	}
+}
+
+func prefixAdminAction(a Action) string {
+	if a == "" {
+		return ""
+	}
+	s := string(a)
+	if strings.HasPrefix(s, adminActionPrefix) {
+		return s
+	}
+	return adminActionPrefix + s
+}
+
+func encodeAuditChanges(in map[string]any) map[string]activity.Change {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]activity.Change, len(in))
+	for k, v := range in {
+		if pair, ok := v.([]any); ok && len(pair) == 2 {
+			out[k] = activity.Change{From: pair[0], To: pair[1]}
+			continue
+		}
+		out[k] = activity.Change{To: v}
+	}
+	return out
+}
+
+func decodeAuditEntries(entries []activity.Entry) []Entry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]Entry, len(entries))
+	for i, e := range entries {
+		out[i] = decodeAuditEntry(e)
+	}
+	return out
+}
+
+func decodeAuditEntry(e activity.Entry) Entry {
+	action := Action(strings.TrimPrefix(e.Action, adminActionPrefix))
+	return Entry{
+		At:       e.At,
+		Actor:    e.Actor,
+		Action:   action,
+		Resource: e.Subject,
+		RecordID: e.SubjectID,
+		Changes:  decodeAuditChanges(action, e.Changes),
+	}
+}
+
+func decodeAuditChanges(action Action, in map[string]activity.Change) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	pairAction := action == ActionCreate || action == ActionUpdate || action == ActionDelete
+	for k, c := range in {
+		if pairAction {
+			if c.From == nil && auditMeta(action, k, c.To, len(in)) {
+				out[k] = c.To
+				continue
+			}
+			out[k] = []any{c.From, c.To}
+			continue
+		}
+		if c.From != nil {
+			out[k] = []any{c.From, c.To}
+			continue
+		}
+		out[k] = c.To
+	}
+	return out
+}
+
+func validAuditTable(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+		isDigit := r >= '0' && r <= '9'
+		if !isLetter && !(i > 0 && isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseLegacyTime(v any) (time.Time, error) {
+	switch t := v.(type) {
+	case time.Time:
+		return t.UTC(), nil
+	case int64:
+		return time.UnixMilli(t).UTC(), nil
+	case []byte:
+		return parseLegacyTimeString(string(t))
+	case string:
+		return parseLegacyTimeString(t)
+	default:
+		return time.Time{}, fmt.Errorf("unsupported timestamp %T", v)
+	}
+}
+
+func parseLegacyTimeString(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, " m="); i > 0 {
+		s = s[:i]
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05.999999999 +0000 UTC",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognised timestamp %q", s)
 }
 
 // diff reports what changed between two versions of a record.

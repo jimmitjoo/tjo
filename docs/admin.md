@@ -852,18 +852,31 @@ on your origin, and `.svg` is the same thing with a friendlier extension.
 
 ## The audit trail
 
-On by default when a `DB` is configured. One row per write, with the columns
-that changed — never whole records, which would put copies of the hidden
-columns in a second table. The edit screen's history shows each entry's
-changes only for the columns the person may read on that record. An action
-is one `run:<name>` entry per record with its result, and never an error's
-text (see [In the audit trail](#in-the-audit-trail)).
+On by default when a `DB` is configured, backed by `activity.Log` in
+`tjo_activity`. One row per write, with the columns that changed (never whole
+records, which would put copies of the hidden columns in a second table),
+redacted by `redact` and tagged with chi's request ID. Admin writes are stored
+under an `"admin."` action prefix (`admin.create`, `admin.update`,
+`admin.delete`, `admin.export`, `admin.run:<name>`), stripped back to
+`admin.Action` when read through `admin.Audit`. The edit screen's history
+shows each entry's changes only for the columns the person may read on that
+record. An action is one `run:<name>` entry per record with its result, and
+never an error's text (see [In the audit trail](#in-the-audit-trail)).
 
 ```go
 panel.Audit().Migrate(ctx)     // once
 panel.Audit().Retain = 90 * 24 * time.Hour
 panel.Audit().Prune(ctx)       // from the scheduler
 ```
+
+`Prune` deletes only `"admin."` entries older than `Retain`, leaving
+application entries in the shared `tjo_activity` table untouched. To share a
+pre-configured `*activity.Log` (custom table, clock or redactor), pass
+`admin.NewAuditOn(db, log)` in `admin.Config.Audit`. Applications upgrading
+from a pre-v0.24 `tjo_admin_audit` table can call
+`panel.Audit().CopyFrom(ctx, "tjo_admin_audit")` once after migrating
+`tjo_activity` (re-running skips already-copied rows and preserves timestamps
+while redacting change values).
 
 Give it an actor or the trail records the action and not who took it:
 

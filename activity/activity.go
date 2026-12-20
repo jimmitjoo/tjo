@@ -293,6 +293,40 @@ func (l *Log) Prune(ctx context.Context, olderThan time.Duration) (int64, error)
 	return n, nil
 }
 
+// PrunePrefix deletes the entries whose Action starts with prefix and that
+// are older than olderThan, and says how many. It is for callers that share
+// one activity table with other writers, such as admin.Audit pruning its own
+// "admin." entries without touching the application's.
+func (l *Log) PrunePrefix(ctx context.Context, prefix string, olderThan time.Duration) (int64, error) {
+	if prefix == "" {
+		return 0, errors.New("activity: PrunePrefix needs a non-empty prefix")
+	}
+	if olderThan <= 0 {
+		return 0, errors.New("activity: PrunePrefix needs an age above zero")
+	}
+	pattern := escapeLikePrefix(prefix) + "%"
+	var n int64
+	err := sqlerr.Retry(ctx, func() error {
+		res, err := l.db.ExecContext(ctx, l.bind(`DELETE FROM `+l.table+` WHERE action LIKE ? ESCAPE '!' AND at < ?`),
+			pattern, l.clock().Add(-olderThan).UnixMilli())
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("activity: prune prefix: %w", err)
+	}
+	return n, nil
+}
+
+// escapeLikePrefix escapes SQL LIKE wildcards using '!' as the escape
+// character so MySQL's default backslash string escaping never collides.
+func escapeLikePrefix(s string) string {
+	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s)
+}
+
 // Migrate creates the table and its index when they are missing. Instances
 // starting together may all call it.
 func (l *Log) Migrate(ctx context.Context) error {

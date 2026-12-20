@@ -330,7 +330,7 @@ func TestAuditRecordsANonIDIntegerKeyOnEveryDatabase(t *testing.T) {
 			}
 		}
 		var id string
-		db.QueryRow(`SELECT record_id FROM tjo_admin_audit WHERE resource = 'tags' ORDER BY id DESC LIMIT 1`).Scan(&id)
+		db.QueryRow(`SELECT subject_id FROM tjo_activity WHERE subject = 'tags' ORDER BY id DESC LIMIT 1`).Scan(&id)
 		var want string
 		db.QueryRow(`SELECT tag_id FROM tags WHERE name = 'y'`).Scan(&want)
 		if id == "" || id != want {
@@ -658,7 +658,7 @@ func TestTheAuditNeverRecordsAKeyTheRowDoesNotHave(t *testing.T) {
 			t.Fatalf("%d %s", out.Code, out.Body.String())
 		}
 		var id string
-		db.QueryRow(`SELECT record_id FROM tjo_admin_audit WHERE resource = 'codes'`).Scan(&id)
+		db.QueryRow(`SELECT subject_id FROM tjo_activity WHERE subject = 'codes'`).Scan(&id)
 		want := "7"
 		if driver == "mysql" || driver == "mariadb" {
 			want = "" // no RETURNING, and LastInsertId is 0 without AUTO_INCREMENT
