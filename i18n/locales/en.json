@@ -45,12 +45,14 @@
   "admin.remove_filter": "Remove this filter",
   "admin.required_field": "{field} is required",
   "admin.save": "Save",
+  "admin.save_failed": "The record was not saved. The reason is in the server's log.",
   "admin.search": "Search",
   "admin.searchable_columns": {
     "one": "Search {count} column",
     "other": "Search {count} columns"
   },
   "admin.select_all": "Select all",
+  "admin.select_row": "Select {id}",
   "admin.to": "to",
   "admin.tools": "Tools",
   "admin.view": "View",

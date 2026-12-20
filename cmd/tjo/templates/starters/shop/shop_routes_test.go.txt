@@ -667,6 +667,46 @@ func TestStockPageSavedUnchangedKeepsStock(t *testing.T) {
 	}
 }
 
+// Setting fewer on hand than open checkouts hold is refused by the
+// inventory's CHECK, and the page put the database's refusal in its ?msg=
+// redirect, where it ends up in logs, history and referrers (#300). It says
+// how many are held instead.
+func TestStockBelowWhatCheckoutsHoldSaysHowManyAreHeld(t *testing.T) {
+	app, a := newShopApp(t)
+	f := addFixture(t, a.Shop)
+	ctx := context.Background()
+	key := shop.StockKey(f.mugBlue)
+
+	if err := a.Shop.Inventory.SetStock(ctx, key, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Shop.Inventory.Reserve(ctx, "order:test", []inventory.Item{{SKU: key, Quantity: 4}}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	login(t, app, testAdminID)
+	res := app.Post("/admin/p/stock", url.Values{"variant_id": {strconv.FormatInt(f.mugBlue, 10)}, "on_hand": {"2"}})
+	if res.Code != http.StatusSeeOther {
+		t.Fatalf("save = %d", res.Code)
+	}
+	target, err := url.Parse(res.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := target.Query().Get("msg")
+	for _, leak := range []string{"CHECK", "constraint", "tjo_inventory", "inventory:", "SQL"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("the redirect carries the database's error (%q): %s", leak, msg)
+		}
+	}
+	if !strings.Contains(msg, "4") {
+		t.Errorf("the message does not say how many checkouts hold: %q", msg)
+	}
+	if n, err := a.Shop.Inventory.OnHand(ctx, key); err != nil || n != 10 {
+		t.Errorf("on hand = %d (%v), want 10 unchanged", n, err)
+	}
+}
+
 // /admin without the slash is where people type; it leads to the panel, not
 // to the storefront.
 func TestAdminWithoutSlashReachesThePanel(t *testing.T) {

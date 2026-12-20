@@ -498,12 +498,37 @@ func stockPost(s *shop.Shop) func(ctx admin.Context) (string, error) {
 		if !exists {
 			return back("No such variant."), nil
 		}
-		if err := s.Inventory.SetStock(ctx, shop.StockKey(id), onHand); err != nil {
-			// The inventory refuses fewer on hand than checkouts hold.
-			return back("Could not set the stock: " + err.Error()), nil
+		// The inventory refuses fewer on hand than open checkouts hold.
+		// Say how many that is, rather than the database's refusal: an
+		// error's text in a URL ends up in logs, history and referrers.
+		key := shop.StockKey(id)
+		held, err := heldByCheckouts(ctx, s, key)
+		if err != nil {
+			return "", err
+		}
+		if onHand < held {
+			return back(fmt.Sprintf("On hand cannot be less than the %d that open checkouts hold.", held)), nil
+		}
+		if err := s.Inventory.SetStock(ctx, key, onHand); err != nil {
+			slog.ErrorContext(ctx, "backoffice: the stock was not set", "variant", id, "error", err)
+			return back("Could not set the stock. The reason is in the server's log."), nil
 		}
 		return back("Stock saved."), nil
 	}
+}
+
+// heldByCheckouts is how many of key open checkouts have reserved: on hand
+// minus what is available.
+func heldByCheckouts(ctx context.Context, s *shop.Shop, key string) (int64, error) {
+	onHand, err := s.Inventory.OnHand(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	available, err := s.Inventory.Available(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	return onHand - available, nil
 }
 
 var searchTemplate = template.Must(template.New("search").Parse(`

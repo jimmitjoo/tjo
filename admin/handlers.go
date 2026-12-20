@@ -3,12 +3,14 @@ package admin
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/i18n"
 )
 
 // handleDashboard lists the resources this visitor may see, under the
@@ -230,6 +232,16 @@ func (p *Panel) afterSave(w http.ResponseWriter, r *http.Request, resource *Reso
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
+// saveFailed answers an insert or update the database refused. Its error
+// names tables, columns and constraints, so it is logged, and the form is
+// shown again with what was typed and a sentence that says it was not saved
+// (#300).
+func (p *Panel) saveFailed(w http.ResponseWriter, r *http.Request, ctx Context, resource *Resource, values map[string]any, id string, err error) {
+	slog.ErrorContext(ctx, "admin: a record was not saved", "resource", resource.slug(), "id", id, "error", err)
+	t := localised{p: i18n.From(ctx)}
+	p.renderFormWithProblems(w, r, ctx, resource, values, id, map[string]string{"": t.T("admin.save_failed")})
+}
+
 func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 	ctx := p.context(r)
 
@@ -268,7 +280,7 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	id, err := p.insert(ctx, resource, values)
 	if err != nil {
-		p.renderFormWithProblems(w, r, ctx, resource, values, "", map[string]string{"": err.Error()})
+		p.saveFailed(w, r, ctx, resource, values, "", err)
 		return
 	}
 
@@ -333,7 +345,7 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		_, err = database.NewQueryBuilder(p.db).WithDialect(p.dialect).
 			Table(resource.Table).Where(resource.key(), "=", id).Update(ctx, values)
 		if err != nil {
-			p.renderFormWithProblems(w, r, ctx, resource, values, id, map[string]string{"": err.Error()})
+			p.saveFailed(w, r, ctx, resource, values, id, err)
 			return
 		}
 	}
