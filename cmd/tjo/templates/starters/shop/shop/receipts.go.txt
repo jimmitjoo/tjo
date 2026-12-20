@@ -290,13 +290,15 @@ func (s *Shop) sweepReceipts(ctx context.Context) (int, error) {
 }
 
 // unsentReceipts are the orders paid in the last ReceiptSweepFor whose
-// receipt is neither sent nor claimed.
+// receipt is neither sent nor claimed. paid_at and receipt_sent_at are one
+// index (idx_orders_receipt_paid), so the sweep reads the few unsent orders
+// paid lately, not every order never paid (#274). The window starts at 1 at
+// the earliest: an order never paid has paid_at 0.
 func (s *Shop) unsentReceipts(ctx context.Context) ([]string, error) {
-	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT o.public_id FROM orders o
-		WHERE o.receipt_sent_at = 0 AND o.receipt_claim = ''
-		AND EXISTS (SELECT 1 FROM tjo_state_history h
-			WHERE h.entity = 'order' AND h.entity_id = o.public_id AND h.to_state = ? AND h.created_at >= ?)
-		ORDER BY o.id`), string(OrderPaid), s.now().Add(-ReceiptSweepFor).UnixMilli())
+	since := max(s.now().Add(-ReceiptSweepFor).UnixMilli(), 1)
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT public_id FROM orders
+		WHERE receipt_sent_at = 0 AND paid_at >= ? AND receipt_claim = ''
+		ORDER BY id`), since)
 	if err != nil {
 		return nil, err
 	}

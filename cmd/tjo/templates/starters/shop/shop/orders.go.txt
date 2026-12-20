@@ -116,6 +116,9 @@ type Order struct {
 	ReceiptClaim     string `db:"receipt_claim" admin:"hidden"`
 	ReceiptClaimedAt int64  `db:"receipt_claimed_at"`
 	ReceiptSentAt    int64  `db:"receipt_sent_at"`
+	// When the order became paid (Unix milliseconds, 0 if never). The state
+	// machine lets an order into paid once at most.
+	PaidAt int64 `db:"paid_at"`
 	// Klarna's authorization token, kept while its order may be placed,
 	// and when it was kept (Unix milliseconds). See klarna.go.
 	PaymentToken   string    `db:"payment_token" admin:"hidden"`
@@ -533,6 +536,12 @@ func (s *Shop) toPaid(ctx context.Context, o *Order, from OrderStatus, in *payme
 			return err
 		}
 		if err := s.orders.Transition(ctx, tx, o.PublicID, from, OrderPaid); err != nil {
+			return err
+		}
+		// Only here: a move into review leaves paid_at as it was. The
+		// receipt sweep reads it (unsentReceipts).
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE orders SET paid_at = ? WHERE public_id = ?`),
+			s.now().UnixMilli(), o.PublicID); err != nil {
 			return err
 		}
 		return s.setPayment(ctx, tx, o.PublicID, in.ID, "")

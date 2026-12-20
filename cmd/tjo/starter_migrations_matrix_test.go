@@ -40,7 +40,7 @@ func TestStarterMigrationsUpDownUpAcrossEngines(t *testing.T) {
 		{name: "api", wantMigrations: 0},
 		{name: "blog", wantMigrations: 1, tables: []string{"posts"}},
 		{name: "saas", wantMigrations: 1, tables: []string{"teams", "team_members", "subscriptions"}},
-		{name: "shop", wantMigrations: 3, tables: []string{"products", "product_variants", "orders", "order_lines", "customers"}},
+		{name: "shop", wantMigrations: 4, tables: []string{"products", "product_variants", "orders", "order_lines", "customers"}},
 	}
 
 	engines := []struct {

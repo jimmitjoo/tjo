@@ -1192,3 +1192,82 @@ func TestTheSweepEnqueuesAReceiptWhoseJobEnded(t *testing.T) {
 		t.Errorf("%d mails, want 1", n)
 	}
 }
+
+// paid_at is when the order became paid, written in the transaction
+// that moves it, so the sweep reads one indexed column instead of every
+// unsent order's history (#274). A move into review leaves it as it was.
+func TestPaidAtIsWhenThePaymentMovedTheOrder(t *testing.T) {
+	ctx := context.Background()
+	f := newCheckout(t)
+	f.cart = shop.Cart{f.honey: 1} // ten in stock: enough for the three orders
+	o := f.place(t)
+	if got := f.order(t, o.PublicID); got.PaidAt != 0 {
+		t.Fatalf("a placed order has paid_at %d, want 0", got.PaidAt)
+	}
+	o, err := f.s.StartPayment(ctx, o.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Travel(time.Minute)
+	if err := f.webhook(t, o, payments.StatusSucceeded, o.TotalMinor); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.order(t, o.PublicID); got.Status != shop.OrderPaid || got.PaidAt != f.clock.Now().UnixMilli() {
+		t.Errorf("paid: status %s, paid_at %d; want paid at %d", got.Status, got.PaidAt, f.clock.Now().UnixMilli())
+	}
+
+	// A late success revives a cancelled order: it is paid now.
+	late := f.place(t)
+	late, err = f.s.StartPayment(ctx, late.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.CancelOrder(ctx, late.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Travel(time.Hour)
+	in, _ := f.s.Payments.GetIntent(ctx, late.PaymentIntentID)
+	in.Status, in.CapturedAmount = payments.StatusSucceeded, in.Amount
+	if err := f.s.ApplyIntent(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.order(t, late.PublicID); got.Status != shop.OrderPaid || got.PaidAt != f.clock.Now().UnixMilli() {
+		t.Errorf("revived: status %s, paid_at %d; want paid at %d", got.Status, got.PaidAt, f.clock.Now().UnixMilli())
+	}
+
+	// A payment that does not match goes to review, unpaid.
+	odd := f.place(t)
+	tampered, err := f.s.Payments.CreateIntent(ctx, "fake", payments.CreateIntentRequest{
+		Amount: money.New(100, "SEK"), Reference: shop.OrderReference(odd.PublicID), IdempotencyKey: "tampered-274",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.webhookFor(t, tampered.ProviderID, payments.StatusSucceeded, 100); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.order(t, odd.PublicID); got.Status != shop.OrderNeedsReview || got.PaidAt != 0 {
+		t.Errorf("in review: status %s, paid_at %d; want needs_review and 0", got.Status, got.PaidAt)
+	}
+}
+
+// The sweep's window starts at paid_at 1 at the earliest, so an order never
+// paid (paid_at 0) is never in it, however early the clock.
+func TestTheSweepNeverTakesAnOrderNeverPaid(t *testing.T) {
+	f := newReceipts(t)
+	ctx := context.Background()
+	f.clock.mu.Lock()
+	f.clock.t = time.Unix(24*3600, 0).UTC() // a week back is before 1970
+	f.clock.mu.Unlock()
+	o := f.place(t)
+	if _, err := f.s.StartPayment(ctx, o.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.s.SweepOrders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Receipts != 0 || f.receiptJobs(t, o.PublicID) != 0 {
+		t.Errorf("an order never paid: %d receipts enqueued, %d jobs; want none", res.Receipts, f.receiptJobs(t, o.PublicID))
+	}
+}

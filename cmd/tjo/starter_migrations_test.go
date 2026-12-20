@@ -20,7 +20,8 @@ func TestStarterMigrationsRoundTrip(t *testing.T) {
 		starter        string
 		wantMigrations int
 		tables         []string
-		stepDownTable  string // table dropped by a single `down` step when wantMigrations > 1
+		stepDownTable  string    // table dropped by a single `down` step when wantMigrations > 1
+		stepDownColumn [2]string // or the table and column it drops
 	}{
 		{
 			starter:        "blog",
@@ -34,9 +35,11 @@ func TestStarterMigrationsRoundTrip(t *testing.T) {
 		},
 		{
 			starter:        "shop",
-			wantMigrations: 3,
+			wantMigrations: 4,
 			tables:         []string{"products", "product_variants", "orders", "order_lines", "customers"},
-			stepDownTable:  "customers",
+			// The last migration adds orders.paid_at (#274): one step down
+			// takes the column away and leaves every table.
+			stepDownColumn: [2]string{"orders", "paid_at"},
 		},
 	} {
 		t.Run(tc.starter, func(t *testing.T) {
@@ -82,7 +85,15 @@ func TestStarterMigrationsRoundTrip(t *testing.T) {
 
 			if tc.wantMigrations > 1 {
 				require.NoError(t, doMigrate("down", ""))
-				assert.Equal(t, 0, tableCount(tc.stepDownTable), "single down step should drop %s", tc.stepDownTable)
+				if tc.stepDownColumn[0] != "" {
+					var count int
+					require.NoError(t, db.QueryRow(
+						"SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", tc.stepDownColumn[0], tc.stepDownColumn[1],
+					).Scan(&count))
+					assert.Equal(t, 0, count, "single down step should drop %s.%s", tc.stepDownColumn[0], tc.stepDownColumn[1])
+				} else {
+					assert.Equal(t, 0, tableCount(tc.stepDownTable), "single down step should drop %s", tc.stepDownTable)
+				}
 				for _, table := range tc.tables {
 					if table != tc.stepDownTable {
 						assert.Equal(t, 1, tableCount(table), "earlier table %s should remain after one down step", table)
@@ -107,7 +118,7 @@ func TestStarterMigrationPairingAcrossDialects(t *testing.T) {
 	}{
 		{"blog", 1},
 		{"saas", 1},
-		{"shop", 3},
+		{"shop", 4},
 	}
 	for _, dialect := range []string{"postgres", "mysql", "sqlite"} {
 		for _, s := range starters {

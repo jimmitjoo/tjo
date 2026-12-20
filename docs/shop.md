@@ -466,6 +466,16 @@ customer and what they bought) and attached to the mail (`pdf.Attach`).
   sent, for a week, and every round that ends without it is in the log. A
   receipt that fails for good (lines that do not make the total, say) keeps
   logging until it is fixed and sent from the panel, or the week is over.
+- **The sweep reads one index.** The payment writes the order's `paid_at`
+  (Unix milliseconds) in the transaction that makes it paid, and the sweep
+  reads the unsent orders paid in the last week through
+  `idx_orders_receipt_paid` (`receipt_sent_at, paid_at`). Orders that were
+  never paid are not read at all, however many there are (#274).
+  - **In a shop generated before #274,** copy the
+    `create_shop_zpaid_at` migration from a new project and run it. The
+    orders paid before it keep `paid_at` 0, so the sweep does not retry
+    their receipts. A receipt that had not gone out by then can still be
+    sent from the panel.
 - **At most once.** The send is claimed with a compare and set on
   `receipt_claim` and marked in `receipt_sent_at` once the mailer accepted
   it. A mailer that refuses gives the claim back (its own claim only, even
