@@ -675,9 +675,12 @@ func formatType(t types.Type, qual types.Qualifier, tpNames map[*types.TypeParam
 			return "chan " + formatType(u.Elem(), qual, tpNames)
 		}
 	case *types.Named:
-		return formatNamedOrAlias(u.Obj(), u.TypeArgs(), qual, tpNames)
+		return formatNamed(u.Obj(), u.TypeArgs(), qual, tpNames)
 	case *types.Alias:
-		return formatNamedOrAlias(u.Obj(), u.TypeArgs(), qual, tpNames)
+		// Aliases are identical to their underlying target in Go (e.g. any ==
+		// interface{}, byte == uint8, or type ID = string), so unalias them to
+		// avoid false-positive breaking diffs on modernize/alias refactors.
+		return formatType(types.Unalias(u), qual, tpNames)
 	case *types.Struct:
 		if u.NumFields() == 0 {
 			return "struct{}"
@@ -735,7 +738,7 @@ func formatType(t types.Type, qual types.Qualifier, tpNames map[*types.TypeParam
 	}
 }
 
-func formatNamedOrAlias(obj *types.TypeName, args *types.TypeList, qual types.Qualifier, tpNames map[*types.TypeParam]string) string {
+func formatNamed(obj *types.TypeName, args *types.TypeList, qual types.Qualifier, tpNames map[*types.TypeParam]string) string {
 	var b strings.Builder
 	if obj.Pkg() != nil {
 		if p := qual(obj.Pkg()); p != "" {
@@ -911,10 +914,12 @@ func CompareSnapshots(base, curr APISnapshot) DiffReport {
 			if _, existed := baseSyms[key]; existed || matchedCurr[key] {
 				continue
 			}
-			// Adding a method to an existing exported interface breaks implementers.
+			// Adding a method to an existing unsealed exported interface breaks
+			// external implementers. An interface already sealed with an unexported
+			// method cannot be implemented outside its package.
 			if cs.Kind == "interface_method" {
 				ifaceName, _, _ := strings.Cut(cs.Name, ".")
-				if _, ifaceExisted := baseSyms["type:"+ifaceName]; ifaceExisted {
+				if baseIface, ifaceExisted := baseSyms["type:"+ifaceName]; ifaceExisted && !baseIface.Sealed {
 					diff.Breaking = append(diff.Breaking, DiffItem{
 						ImportPath: cp.ImportPath,
 						Symbol:     cs.Name,

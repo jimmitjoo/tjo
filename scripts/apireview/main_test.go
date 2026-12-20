@@ -296,4 +296,36 @@ func (b *Box[T]) Get() T { return b.Value }
 			t.Fatalf("expected breaking item for Box, got %+v", diff.Breaking)
 		}
 	})
+
+	t.Run("type_alias_unaliased_is_compatible", func(t *testing.T) {
+		base := collectSynthetic(t, `package diffcase
+func Echo(v interface{}, id string) interface{} { return v }
+`)
+		curr := collectSynthetic(t, `package diffcase
+type ID = string
+func Echo(v any, id ID) any { return v }
+`)
+		if diff := CompareSnapshots(base, curr); len(diff.Breaking) != 0 {
+			t.Fatalf("alias equivalence reported as breaking: %+v", diff.Breaking)
+		}
+	})
+
+	t.Run("added_method_on_already_sealed_interface_is_compatible", func(t *testing.T) {
+		base := collectSynthetic(t, `package diffcase
+type Sealed interface {
+	Send() error
+	sealed()
+}
+`)
+		curr := collectSynthetic(t, `package diffcase
+type Sealed interface {
+	Send() error
+	Close() error
+	sealed()
+}
+`)
+		if diff := CompareSnapshots(base, curr); len(diff.Breaking) != 0 {
+			t.Fatalf("method added to already-sealed interface reported as breaking: %+v", diff.Breaking)
+		}
+	})
 }
