@@ -100,17 +100,13 @@ func TestFakerNowStoresATimestampOnEveryDatabase(t *testing.T) {
 			t.Fatalf("QueryBuilder.Insert with Faker.Now on %s: %v", name, err)
 		}
 
-		// Factory.Insert / BaseSeeder.BulkInsert uses ? placeholders (Postgres
-		// placeholder rebind is tracked separately), so run it on ? dialects.
-		if dialect == DialectQuestion {
-			err := NewFactory().Create(2, map[string]any{
-				"id":         func(i int) any { return i + 2 },
-				"name":       faker.Name(),
-				"created_at": faker.Now(),
-			}).Insert(db, "tjo_seed_ts")
-			if err != nil {
-				t.Fatalf("Factory.Insert with Faker.Now on %s: %v", name, err)
-			}
+		err := NewFactory().Create(2, map[string]any{
+			"id":         func(i int) any { return i + 2 },
+			"name":       faker.Name(),
+			"created_at": faker.Now(),
+		}).Insert(db, "tjo_seed_ts")
+		if err != nil {
+			t.Fatalf("Factory.Insert with Faker.Now on %s: %v", name, err)
 		}
 
 		after := time.Now().UTC().Add(time.Minute)
@@ -136,12 +132,8 @@ func TestFakerNowStoresATimestampOnEveryDatabase(t *testing.T) {
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
-		wantRows := 1
-		if dialect == DialectQuestion {
-			wantRows = 3
-		}
-		if count != wantRows {
-			t.Fatalf("got %d rows on %s, want %d", count, name, wantRows)
+		if count != 3 {
+			t.Fatalf("got %d rows on %s, want 3", count, name)
 		}
 	})
 }

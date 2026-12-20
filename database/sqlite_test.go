@@ -124,9 +124,6 @@ func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
 	})
 
 	t.Run("seeder", func(t *testing.T) {
-		if kind == testdb.KindPostgres {
-			t.Skip("BulkInsert writes ? placeholders, which PostgreSQL refuses (#473)")
-		}
 		_, err := db.Exec(`
 			CREATE TABLE test_products (
 				id ` + autoID(kind) + `,

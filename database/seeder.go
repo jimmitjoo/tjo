@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 )
@@ -84,12 +85,46 @@ func (sr *SeederRegistry) ListSeeders() []string {
 	return names
 }
 
-// BaseSeeder provides common functionality for seeders
+// BaseSeeder provides common functionality for seeders.
+//
+// Dialect selects the placeholder syntax emitted by BulkInsert. When left at
+// its zero value, BulkInsert infers DialectDollar automatically for PostgreSQL
+// drivers (pgx, lib/pq) and uses DialectQuestion otherwise; set Dialect
+// explicitly when using a wrapped or custom SQL driver.
 type BaseSeeder struct {
 	TableName string
+	Dialect   Dialect
 }
 
-// BulkInsert performs bulk insertion of data
+func (bs *BaseSeeder) dialectFor(db *sql.DB) Dialect {
+	if bs.Dialect == DialectDollar {
+		return DialectDollar
+	}
+	return dialectFromDB(db)
+}
+
+func dialectFromDB(db *sql.DB) Dialect {
+	if db == nil {
+		return DialectQuestion
+	}
+	drv := db.Driver()
+	if drv == nil {
+		return DialectQuestion
+	}
+	t := reflect.TypeOf(drv)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	pkg := strings.ToLower(t.PkgPath())
+	if strings.Contains(pkg, "jackc/pgx") || strings.Contains(pkg, "lib/pq") || strings.Contains(pkg, "postgres") {
+		return DialectDollar
+	}
+	return DialectQuestion
+}
+
+// BulkInsert performs atomic bulk insertion of data inside one transaction,
+// rebinding placeholders for PostgreSQL (#371, #473). If any row fails to
+// insert, the transaction rolls back so the table is not left half-seeded.
 func (bs *BaseSeeder) BulkInsert(db *sql.DB, data []map[string]interface{}) error {
 	if len(data) == 0 {
 		return nil
@@ -99,46 +134,63 @@ func (bs *BaseSeeder) BulkInsert(db *sql.DB, data []map[string]interface{}) erro
 	if err := validateTableName(bs.TableName); err != nil {
 		return err
 	}
-	
+
 	// Get columns from first row and validate them
-	var columns []string
+	columns := make([]string, 0, len(data[0]))
 	for col := range data[0] {
 		if !isValidIdentifier(col) {
 			return fmt.Errorf("invalid column name: %q", col)
 		}
 		columns = append(columns, col)
 	}
-	
-	// Build INSERT query
+	if len(columns) == 0 {
+		return fmt.Errorf("bulk insert requires at least one column")
+	}
+	sort.Strings(columns)
+
+	// Build INSERT query and rebind placeholders for the target dialect.
 	placeholders := strings.Repeat("?,", len(columns))
 	placeholders = placeholders[:len(placeholders)-1] // Remove trailing comma
-	
-	query := fmt.Sprintf(
+
+	query := bs.dialectFor(db).rebind(fmt.Sprintf(
 		"INSERT INTO %s (%s) VALUES (%s)",
 		bs.TableName,
 		strings.Join(columns, ", "),
 		placeholders,
-	)
-	
-	// Prepare statement for better performance
-	stmt, err := db.Prepare(query)
+	))
+
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin bulk insert transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Prepare statement on the transaction for better performance.
+	stmt, err := tx.Prepare(query)
 	if err != nil {
 		return fmt.Errorf("failed to prepare bulk insert statement: %w", err)
 	}
 	defer stmt.Close()
-	
-	// Insert each row
+
+	// Insert each row inside the transaction.
 	for _, row := range data {
-		var values []interface{}
-		for _, col := range columns {
-			values = append(values, row[col])
+		values := make([]interface{}, len(columns))
+		for i, col := range columns {
+			values[i] = row[col]
 		}
-		
+
 		if _, err := stmt.Exec(values...); err != nil {
 			return fmt.Errorf("failed to insert row: %w", err)
 		}
 	}
-	
+
+	if err := stmt.Close(); err != nil {
+		return fmt.Errorf("failed to close bulk insert statement: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit bulk insert transaction: %w", err)
+	}
+
 	log.Printf("Bulk inserted %d rows into %s", len(data), bs.TableName)
 	return nil
 }
@@ -185,7 +237,14 @@ func (bs *BaseSeeder) DropAndRecreateTable(db *sql.DB, createSQL string) error {
 
 // Factory provides a fluent interface for creating seed data
 type Factory struct {
-	data []map[string]interface{}
+	data    []map[string]interface{}
+	dialect Dialect
+}
+
+// WithDialect sets the placeholder dialect used by Insert.
+func (f *Factory) WithDialect(d Dialect) *Factory {
+	f.dialect = d
+	return f
 }
 
 // NewFactory creates a new factory instance
@@ -245,7 +304,7 @@ func (f *Factory) GetData() []map[string]interface{} {
 
 // Insert inserts the factory data into database using BaseSeeder
 func (f *Factory) Insert(db *sql.DB, tableName string) error {
-	seeder := &BaseSeeder{TableName: tableName}
+	seeder := &BaseSeeder{TableName: tableName, Dialect: f.dialect}
 	return seeder.BulkInsert(db, f.data)
 }
 
