@@ -40,6 +40,20 @@ type ThrottleConfig struct {
 	// Custom headers to check for real IP
 	TrustedProxyHeaders []string
 	TrustedProxies      []string
+
+	// Counter, when set, counts each address's requests on a backend every
+	// instance shares (cache.RedisCache or cache.SQLCache), so the budget
+	// holds behind a load balancer (#400). The budget is RequestsPerMinute
+	// in each minute of WindowSize, in windows aligned to the clock, and
+	// BurstSize is not used. Penalties, suspicious-behaviour detection,
+	// subnet limits and the lists stay in each instance.
+	Counter Counter
+	// CounterFailOpen lets requests through when Counter fails. The default
+	// refuses them with 503.
+	CounterFailOpen bool
+	// Clock replaces time.Now for the shared windows, as the application's
+	// Clock does.
+	Clock func() time.Time
 }
 
 // DefaultThrottleConfig returns sensible defaults
@@ -140,28 +154,38 @@ func NewIPThrottler(config ThrottleConfig) *IPThrottler {
 
 // Allow checks if a request from an IP should be allowed
 func (t *IPThrottler) Allow(r *http.Request) (bool, string) {
+	ok, why, _ := t.allow(r)
+	return ok, why
+}
+
+// allow is Allow, with the error of a shared Counter that failed.
+func (t *IPThrottler) allow(r *http.Request) (bool, string, error) {
 	clientIP := t.getRealIP(r)
 
 	// Check blacklist first
 	if t.isBlacklisted(clientIP) {
-		return false, "IP blacklisted"
+		return false, "IP blacklisted", nil
 	}
 
 	// Check whitelist
 	if t.isWhitelisted(clientIP) {
-		return true, "IP whitelisted"
+		return true, "IP whitelisted", nil
 	}
 
 	stats := t.getIPStats(clientIP)
 	if ok, why := t.refill(stats, time.Now()); !ok {
-		return false, why
+		return false, why, nil
 	}
 
 	// Asked without the address's lock: a new subnet takes t.mu, and the one
 	// order is t.mu before an address's lock, as GetStats and the sweeps take
 	// them. Holding the address's lock here deadlocked against those (#333).
 	if t.config.EnableSubnetLimiting && !t.allowSubnet(clientIP) {
-		return false, "Subnet rate limit exceeded"
+		return false, "Subnet rate limit exceeded", nil
+	}
+
+	if t.config.Counter != nil {
+		return t.allowShared(r.Context(), clientIP, stats)
 	}
 
 	stats.mu.Lock()
@@ -169,9 +193,9 @@ func (t *IPThrottler) Allow(r *http.Request) (bool, string) {
 	if stats.tokens >= 1.0 {
 		stats.tokens -= 1.0
 		stats.totalRequests++
-		return true, "Request allowed"
+		return true, "Request allowed", nil
 	}
-	return false, "Rate limit exceeded"
+	return false, "Rate limit exceeded", nil
 }
 
 // refill refuses an address that is blocked, and otherwise adds the tokens it
@@ -567,8 +591,15 @@ func IPThrottleMiddleware(config ThrottleConfig) func(next http.Handler) http.Ha
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			allowed, reason := throttler.Allow(r)
+			allowed, reason, err := throttler.allow(r)
 
+			// The shared backend failed: refusing is not the client's
+			// fault, so it is not a 429 (#400).
+			if err != nil && !allowed {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Request throttled: "+reason, http.StatusServiceUnavailable)
+				return
+			}
 			if !allowed {
 				// Set rate limit headers
 				w.Header().Set("X-RateLimit-Limit", fmt.Sprintf("%d", config.RequestsPerMinute))
