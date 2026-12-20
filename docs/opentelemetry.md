@@ -180,13 +180,13 @@ tx.Commit() // Transaction span ends here
 
 | Method | Span Name | Attributes |
 |--------|-----------|------------|
-| `Query` | `db.query` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` |
-| `QueryRow` | `db.query_row` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` |
-| `Exec` | `db.insert/update/delete` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name`, `db.rows_affected` |
-| `Begin/Commit/Rollback` | `db.transaction` | `db.system.name`, `db.namespace`, `db.operation.name`, `db.transaction.status` |
-| `tx.Query` | `db.tx.query` | `db.system.name`, `db.namespace`, `db.query.text` |
-| `tx.Exec` | `db.tx.insert/update/delete` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` |
-| `Prepare` | `db.prepare` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` |
+| `Query` | `db.query` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when query starts with `SELECT`/`INSERT`/`UPDATE`/`DELETE`) |
+| `QueryRow` | `db.query_row` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when query starts with `SELECT`/`INSERT`/`UPDATE`/`DELETE`) |
+| `Exec` | `db.insert/update/delete` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized), `db.rows_affected` |
+| `Begin/Commit/Rollback` | `db.transaction` | `db.system.name`, `db.namespace`, `db.transaction.status` |
+| `tx.Query` | `db.tx.query` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized) |
+| `tx.Exec` | `db.tx.insert/update/delete` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized) |
+| `Prepare` | `db.prepare` | `db.system.name`, `db.namespace`, `db.query.text`, `db.operation.name` (when recognized) |
 
 ---
 
@@ -382,7 +382,7 @@ fragments (for example from `*url.Error`) before writing to the span.
 | `db.system.name` | `postgresql` |
 | `db.namespace` | `myapp` |
 | `db.query.text` | `SELECT * FROM users` |
-| `db.operation.name` | `select` |
+| `db.operation.name` | `SELECT` |
 | `db.rows_affected` | `5` |
 
 ---

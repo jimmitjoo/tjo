@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -132,8 +133,8 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 		if v, ok := execAttrs["db.query.text"]; !ok || !strings.HasPrefix(v.AsString(), "INSERT INTO items") {
 			t.Errorf("db.insert: db.query.text = %q (ok=%v)", v.String(), ok)
 		}
-		if v, ok := execAttrs["db.operation.name"]; !ok || v.AsString() != "insert" {
-			t.Errorf("db.insert: db.operation.name = %q (ok=%v), want insert", v.String(), ok)
+		if v, ok := execAttrs["db.operation.name"]; !ok || v.AsString() != "INSERT" {
+			t.Errorf("db.insert: db.operation.name = %q (ok=%v), want INSERT", v.String(), ok)
 		}
 		if v, ok := execAttrs["db.rows_affected"]; !ok || v.AsInt64() != 1 {
 			t.Errorf("db.insert: db.rows_affected = %v (ok=%v), want 1", v.String(), ok)
@@ -145,16 +146,21 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 			}
 		}
 		for spanName, wantOp := range map[string]string{
-			"db.query":       "query",
-			"db.query_row":   "query_row",
-			"db.insert":      "insert",
-			"db.prepare":     "prepare",
-			"db.transaction": "begin",
-			"db.tx.update":   "update",
+			"db.query":      "SELECT",
+			"db.query_row":  "SELECT",
+			"db.insert":     "INSERT",
+			"db.prepare":    "INSERT", // second Prepare in runAllOps overwrites map key
+			"db.stmt.query": "SELECT",
+			"db.stmt.exec":  "INSERT",
+			"db.tx.query":   "SELECT",
+			"db.tx.update":  "UPDATE",
 		} {
 			if v, ok := spans[spanName]["db.operation.name"]; !ok || v.AsString() != wantOp {
 				t.Errorf("%s: db.operation.name = %q (ok=%v), want %q", spanName, v.String(), ok, wantOp)
 			}
+		}
+		if v, ok := spans["db.transaction"]["db.operation.name"]; ok {
+			t.Errorf("db.transaction: unexpected db.operation.name = %q, want omitted", v.AsString())
 		}
 		if v, ok := spans["db.transaction"]["db.transaction.status"]; !ok || v.AsString() != "commit" {
 			t.Errorf("db.transaction: db.transaction.status = %q (ok=%v), want commit", v.String(), ok)
@@ -194,20 +200,27 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 			}
 		}
 
-		for spanName, wantOp := range map[string]string{
-			"db.query":       "query",
-			"db.query_row":   "query_row",
-			"db.insert":      "insert",
-			"db.prepare":     "prepare",
-			"db.transaction": "begin",
-			"db.tx.update":   "update",
+		for spanName, want := range map[string]struct {
+			stable string
+			legacy string
+		}{
+			"db.query":       {stable: "SELECT", legacy: "query"},
+			"db.query_row":   {stable: "SELECT", legacy: "query_row"},
+			"db.insert":      {stable: "INSERT", legacy: "insert"},
+			"db.prepare":     {stable: "INSERT", legacy: "prepare"},
+			"db.transaction": {stable: "", legacy: "begin"},
+			"db.tx.update":   {stable: "UPDATE", legacy: "update"},
 		} {
 			attrs := spans[spanName]
-			if v, ok := attrs["db.operation.name"]; !ok || v.AsString() != wantOp {
-				t.Errorf("%s: db.operation.name = %q (ok=%v), want %q", spanName, v.String(), ok, wantOp)
+			if want.stable == "" {
+				if v, ok := attrs["db.operation.name"]; ok {
+					t.Errorf("%s: unexpected db.operation.name = %q, want omitted", spanName, v.AsString())
+				}
+			} else if v, ok := attrs["db.operation.name"]; !ok || v.AsString() != want.stable {
+				t.Errorf("%s: db.operation.name = %q (ok=%v), want %q", spanName, v.String(), ok, want.stable)
 			}
-			if v, ok := attrs["db.operation"]; !ok || v.AsString() != wantOp {
-				t.Errorf("%s: legacy db.operation = %q (ok=%v), want %q", spanName, v.String(), ok, wantOp)
+			if v, ok := attrs["db.operation"]; !ok || v.AsString() != want.legacy {
+				t.Errorf("%s: legacy db.operation = %q (ok=%v), want %q", spanName, v.String(), ok, want.legacy)
 			}
 		}
 	})
@@ -218,15 +231,16 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 			want string
 		}{
 			{"postgres", "postgresql"},
+			{"Postgres", "postgresql"},
 			{"postgresql", "postgresql"},
-			{"pgx", "postgresql"},
+			{"PGX", "postgresql"},
 			{"mysql", "mysql"},
 			{"mariadb", "mariadb"},
 			{"sqlite", "sqlite"},
-			{"sqlite3", "sqlite"},
-			{"customdb", "customdb"},
+			{"SQLITE3", "sqlite"},
+			{"customdb", "other_sql"},
 		} {
-			t.Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "")
+			t.Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "database/dup")
 			db := openTestSQLite(t)
 			recorder := tracetest.NewSpanRecorder()
 			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -240,9 +254,64 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 			if v, ok := attrs["db.system.name"]; !ok || v.AsString() != tc.want {
 				t.Errorf("dbType=%q: db.system.name = %q (ok=%v), want %q", tc.in, v.String(), ok, tc.want)
 			}
+			if v, ok := attrs["db.system"]; !ok || v.AsString() != tc.in {
+				t.Errorf("dbType=%q: legacy db.system = %q (ok=%v), want %q", tc.in, v.String(), ok, tc.in)
+			}
 			if _, ok := attrs["db.namespace"]; ok {
 				t.Errorf("dbType=%q with empty dbName must not emit db.namespace", tc.in)
 			}
+			if _, ok := attrs["db.name"]; ok {
+				t.Errorf("dbType=%q with empty dbName must not emit legacy db.name", tc.in)
+			}
+		}
+	})
+
+	t.Run("preserves SQL operation keyword casing and omits unrecognized commands", func(t *testing.T) {
+		t.Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "database/dup")
+		db := openTestSQLite(t)
+		recorder := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		defer tp.Shutdown(context.Background())
+
+		tdb := WrapDBWithTracer(db, tp.Tracer("tjo/database"), "sqlite", "app")
+		ctx := context.Background()
+
+		rows, err := tdb.Query(ctx, "select 1")
+		if err != nil {
+			t.Fatalf("lowercase Query: %v", err)
+		}
+		_ = rows.Close()
+
+		if _, err := tdb.Exec(ctx, "PRAGMA user_version = 1"); err != nil {
+			t.Fatalf("PRAGMA Exec: %v", err)
+		}
+		if _, err := tdb.Exec(ctx, "INSERT INTO items (name) VALUES ('m1'); UPDATE items SET name = 'm2'"); err != nil {
+			t.Fatalf("multi-statement Exec: %v", err)
+		}
+
+		byName := make(map[string]map[string]attribute.Value)
+		for _, s := range recorder.Ended() {
+			byName[s.Name()] = attrMap(s.Attributes())
+		}
+		qAttrs := byName["db.query"]
+		if v, ok := qAttrs["db.operation.name"]; !ok || v.AsString() != "select" {
+			t.Errorf("lowercase query: db.operation.name = %q (ok=%v), want select", v.String(), ok)
+		}
+		if v, ok := qAttrs["db.operation"]; !ok || v.AsString() != "query" {
+			t.Errorf("lowercase query: legacy db.operation = %q (ok=%v), want query", v.String(), ok)
+		}
+
+		eAttrs := byName["db.exec"]
+		if v, ok := eAttrs["db.operation.name"]; ok {
+			t.Errorf("PRAGMA exec: unexpected db.operation.name = %q, want omitted", v.AsString())
+		}
+		if v, ok := eAttrs["db.operation"]; !ok || v.AsString() != "exec" {
+			t.Errorf("PRAGMA exec: legacy db.operation = %q (ok=%v), want exec", v.String(), ok)
+		}
+
+		mAttrs := byName["db.insert"]
+		if v, ok := mAttrs["db.operation.name"]; ok {
+			t.Errorf("multi-statement exec: unexpected db.operation.name = %q, want omitted", v.AsString())
 		}
 	})
 
@@ -284,12 +353,30 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 			t.Fatalf("Rollback: %v", err)
 		}
 
+		// Multi-byte UTF-8 rune straddling maxQueryLength must not produce invalid UTF-8.
+		utf8Query := "SELECT /* " + strings.Repeat("a", maxQueryLength-11) + "ö */ 1"
+		if got := truncateQuery(utf8Query); !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
+			t.Errorf("truncateQuery split UTF-8 rune: valid=%v len=%d", utf8.ValidString(got), len(got))
+		}
+
 		if _, err := tdb.Prepare(ctx, "SELECT * FROM nonexistent_table"); err == nil {
 			t.Fatal("Prepare on missing table should fail")
 		}
 
+		// Begin error path records sanitized error and ends span with Error status.
+		closedDB := openTestSQLite(t)
+		_ = closedDB.Close()
+		closedTDB := WrapDBWithTracer(closedDB, tp.Tracer("tjo/database"), "sqlite3", "app")
+		if _, err := closedTDB.Begin(ctx); err == nil {
+			t.Fatal("Begin on closed DB should fail")
+		}
+
 		byName := make(map[string]sdktrace.ReadOnlySpan)
+		var txStatuses []string
 		for _, s := range recorder.Ended() {
+			if s.Name() == "db.transaction" {
+				txStatuses = append(txStatuses, s.Status().Code.String())
+			}
 			byName[s.Name()] = s
 		}
 		qAttrs := attrMap(byName["db.query"].Attributes())
@@ -301,9 +388,8 @@ func TestTracedDB_SemconvAttributesAndDupOptIn(t *testing.T) {
 		if gotStmt != gotText {
 			t.Errorf("db.statement (%d) != db.query.text (%d)", len(gotStmt), len(gotText))
 		}
-		txAttrs := attrMap(byName["db.transaction"].Attributes())
-		if txAttrs["db.transaction.status"].AsString() != "rollback" {
-			t.Errorf("rollback status = %q, want rollback", txAttrs["db.transaction.status"].AsString())
+		if len(txStatuses) != 2 || txStatuses[1] != "Error" {
+			t.Errorf("db.transaction statuses = %v, want second (closed DB Begin) to be Error", txStatuses)
 		}
 		if byName["db.prepare"].Status().Code.String() != "Error" {
 			t.Errorf("failed Prepare span status = %v, want Error", byName["db.prepare"].Status())
