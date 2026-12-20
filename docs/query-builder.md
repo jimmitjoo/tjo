@@ -189,18 +189,22 @@ invoices, err := database.All[Invoice](ctx, qb.Where("status", "=", "draft").OrW
 | `<=`, `>=` | Less than or equal, greater than or equal |
 | `LIKE` | Pattern matching |
 | `NOT LIKE` | Negative pattern matching |
-| `IN` | In a list of values |
-| `NOT IN` | Not in a list of values |
-| `BETWEEN` | Between two values |
+| `IN` | In a list of values: a slice or an array |
+| `NOT IN` | Not in a list of values: a slice or an array |
+| `BETWEEN` | Between two values: a slice or an array of two |
 | `IS NULL` | Is null |
 | `IS NOT NULL` | Is not null |
 | `REGEXP` | Regular expression (MySQL) |
+
+Every value is a bound parameter. With `IN`, `NOT IN` and `BETWEEN` it is a list of them, a slice or an array, so `Where` takes the same values as `WhereIn` and `WhereBetween`. Any other value with those operators is an error, before any SQL runs.
 
 ### Where In
 
 ```go
 qb.Table("users").WhereIn("id", []interface{}{1, 2, 3})
 // SELECT * FROM users WHERE id IN (?, ?, ?)
+qb.Table("users").Where("id", "IN", []int{1, 2, 3})
+// the same
 ```
 
 ### Where Between
@@ -208,6 +212,8 @@ qb.Table("users").WhereIn("id", []interface{}{1, 2, 3})
 ```go
 qb.Table("users").WhereBetween("age", 18, 65)
 // SELECT * FROM users WHERE age BETWEEN ? AND ?
+qb.Table("users").Where("age", "BETWEEN", []int{18, 65})
+// the same
 ```
 
 ### Where Null / Not Null
