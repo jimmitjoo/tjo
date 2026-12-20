@@ -271,7 +271,21 @@ func main() {
 	path := flag.String("changelog", "CHANGELOG.md", "the changelog to fold the fragments into")
 	dir := flag.String("dir", "changes", "the directory of fragments")
 	check := flag.Bool("check", false, "only report whether the fragments fold in; write and delete nothing")
+	release := flag.String("release", "", "check that the changelog's section for this version keeps docs/stability.md, and change nothing")
 	flag.Parse()
+
+	if *release != "" {
+		b, err := os.ReadFile(*path)
+		if err == nil {
+			err = checkRelease(string(b), *release)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "changelog:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("v%s keeps docs/stability.md\n", strings.TrimPrefix(*release, "v"))
+		return
+	}
 
 	n, err := run(*path, *dir, *check)
 	if err != nil {

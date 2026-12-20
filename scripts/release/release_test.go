@@ -211,6 +211,33 @@ func TestReleaseRefusesAVersionTheDocsDoNotName(t *testing.T) {
 	}
 }
 
+// docs/stability.md says a patch release never breaks an application, and
+// make release is where that is enforced: a patch whose section in the
+// changelog has an entry marked breaking is not tagged (#179).
+func TestReleaseRefusesAPatchThatBreaks(t *testing.T) {
+	dir := clone(t)
+	readyForRelease(t, dir, "9.9.1")
+	path := filepath.Join(dir, "CHANGELOG.md")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := "## [9.9.1] - 2099-01-01\n\n### Changed\n\n- **Breaking: `x.Y` takes a context (#1)**: pass one.\n"
+	b = []byte(strings.Replace(string(b), "## [9.9.1] - 2099-01-01\n", entry, 1))
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, dir, "git", "commit", "-q", "-am", "test: a breaking entry in a patch")
+
+	out, err := run(t, dir, "make", "--no-print-directory", "release", "v=9.9.1")
+	if err == nil || hasTag(t, dir, "v9.9.1") {
+		t.Fatalf("make release tagged a patch release with a breaking entry:\n%s", out)
+	}
+	if !strings.Contains(out, "docs/stability.md") {
+		t.Errorf("the refusal does not point to the policy:\n%s", out)
+	}
+}
+
 func TestReleaseCommitsOnlyTheVersionReferences(t *testing.T) {
 	dir := clone(t)
 	readyForRelease(t, dir, "9.9.9")
@@ -271,5 +298,20 @@ func pinnedOnce(t *testing.T, pattern string, files ...string) {
 	}
 	if len(seen) != 1 {
 		t.Errorf("versions differ: %v", versions)
+	}
+}
+
+// #179: the stability policy is read where a release is read. The readme,
+// the notes that release.yml publishes with every release, and SECURITY.md
+// link it.
+func TestTheStabilityPolicyIsLinkedFromTheReleaseNotesAndTheReadme(t *testing.T) {
+	for _, rel := range []string{"readme.md", ".github/workflows/release.yml", ".github/SECURITY.md"} {
+		b, err := os.ReadFile(filepath.Join(repoRoot(t), rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "docs/stability.md") {
+			t.Errorf("%s does not link docs/stability.md", rel)
+		}
 	}
 }

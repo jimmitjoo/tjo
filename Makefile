@@ -114,6 +114,9 @@ release:
 	@grep -qF 'Version: v$(v).' llms.txt || { echo "llms.txt does not say 'Version: v$(v).'; the release PR updates it."; exit 1; }
 	@grep -qF 'Version v$(v).' llms-full.txt || { echo "llms-full.txt does not say 'Version v$(v).'; the release PR updates it."; exit 1; }
 	@minor=$$(printf '%s' '$(v)' | cut -d. -f1-2); grep -qF "v$${minor}.x" .github/SECURITY.md || { echo ".github/SECURITY.md does not say 'v$${minor}.x'; the release PR updates it."; exit 1; }
+	@# A patch release never breaks an application, from v1.0 only a major does,
+	@# and a removal follows a deprecation in an earlier minor (docs/stability.md).
+	@go run ./scripts/changelog -release $(v)
 	@echo "Creating release v$(v)..."
 	@echo ""
 	@echo "Updating version references..."
