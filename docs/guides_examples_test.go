@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -356,6 +357,67 @@ func docFeatureFlags(ctx context.Context, db *sql.DB, app *tjo.Tjo, r chi.Router
 		ffBlock3+"\n"+
 		nthGoBlock("feature-flags.md", 4)+"\n"+
 		nthGoBlock("feature-flags.md", 5)+"\nreturn nil\n}\n")
+
+	// gdpr.md: every block, each in a scope of its own inside one function
+	// whose parameters are the guide's placeholders, with what it declares
+	// used, so a block added to the guide is compiled without a line here.
+	mark("gdpr.md")
+	var gdprBody strings.Builder
+	gdprDecl := regexp.MustCompile(`(?m)^([A-Za-z_]\w*(?:, *[A-Za-z_]\w*)*) *:=`)
+	gdprBlocks := 0
+	for _, b := range extractFencedBlocks(t, "gdpr.md") {
+		if b.lang == "go" {
+			gdprBlocks++
+		}
+	}
+	for i := 1; i <= gdprBlocks; i++ {
+		code := nthGoBlock("gdpr.md", i)
+		gdprBody.WriteString("{\n" + code + "\n")
+		for _, m := range gdprDecl.FindAllStringSubmatch(code, -1) {
+			for _, name := range strings.Split(m[1], ",") {
+				if name = strings.TrimSpace(name); name != "_" {
+					gdprBody.WriteString("_ = " + name + "\n")
+				}
+			}
+		}
+		gdprBody.WriteString("}\n")
+	}
+	writeVirtual("docs/guidecheck/gdprguide/gdpr.go", `package gdprguide
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"net/http"
+	"strconv"
+
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/admin"
+	"github.com/jimmitjoo/tjo/auth"
+	"github.com/jimmitjoo/tjo/gdpr"
+	"github.com/jimmitjoo/tjo/jobs"
+	"github.com/jimmitjoo/tjo/notify"
+)
+
+var (
+	_ = strconv.Itoa
+	_ = jobs.DialectPostgres
+)
+
+type user struct{ Email string }
+
+type users struct{}
+
+func (users) Get(context.Context, string) (user, error) { return user{}, nil }
+
+var models struct{ Users users }
+
+type application struct{ App *tjo.Tjo }
+
+func docGDPR(ctx context.Context, db *sql.DB, app *tjo.Tjo, a *application, w io.Writer, r *http.Request, userID string,
+	registry *gdpr.Registry, notifier *notify.Notifier, panel *admin.Panel,
+	resets *auth.SQLResetStore, identities *auth.SQLIdentityStore, orgs *auth.SQLOrganizationStore, passkeys *auth.SQLPasskeyStore) error {
+`+gdprBody.String()+"return nil\n}\n")
 
 	// multi-tenancy.md (all 5 blocks)
 	mark("multi-tenancy.md")
@@ -1071,6 +1133,7 @@ func docWebhooks(ctx context.Context, app *tjo.Tjo, dialect jobs.Dialect, tx *sq
 		"./docs/guidecheck/querybuilder",
 		"./docs/guidecheck/testingframework",
 		"./docs/guidecheck/guides",
+		"./docs/guidecheck/gdprguide",
 	)
 	cmd.Dir = repoRoot
 	if out, err := cmd.CombinedOutput(); err != nil {

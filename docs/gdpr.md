@@ -83,24 +83,25 @@ err = registry.Erase(ctx, gdpr.Subject{ID: "42"})
 
 ```go
 requests, err := gdpr.NewRequests(db, jobs.DialectPostgres)
-requests.SetClock(app.Clock.Now)
+requests.SetClock(app.Clock) // nil is time.Now
 if err := requests.Migrate(ctx); err != nil { // creates tjo_gdpr_requests
 	return err
 }
 
+storage, _ := app.Data.Files.Get("s3") // where exports are written
 g := &gdpr.Jobs{
 	Registry: registry,
 	Requests: requests,
-	Storage:  app.Filesystems["s3"], // where exports are written
+	Storage:  storage,
 	Resolve: func(ctx context.Context, id string) (gdpr.Subject, error) {
 		u, err := models.Users.Get(ctx, id)
 		return gdpr.Subject{ID: id, Email: u.Email}, err
 	},
 }
-g.Register(app.Jobs)
+g.Register(app.Background.Jobs)
 
 // In the handler for "download my data" or "delete my account":
-requestID, err := g.Request(ctx, app.Jobs, gdpr.KindExport, userID)
+requestID, err := g.Request(ctx, app.Background.Jobs, gdpr.KindExport, userID)
 ```
 
 - **The job's payload is the request's ID and nothing else.** No personal data
