@@ -4,8 +4,3 @@
     never the token or its values.
   - **`gdpr.Notifications(notifier)`:** exports and deletes the person's
     notifications. They are the new `(*notify.Notifier).All` and `Forget`.
-  - **`gdpr.AdminAudit(audit, resources...)`:** exports the audit entries the
-    person made and those about their record. Erasure keeps the entries:
-    `gdpr.Pseudonym` replaces the actor, and the changed values about the
-    person are removed. These use the new `(*admin.Audit).ByActor`, `About`,
-    `ReplaceActor` and `Redact`.

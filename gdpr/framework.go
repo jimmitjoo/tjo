@@ -39,8 +39,8 @@ func (s notifications[N]) Erase(ctx context.Context, sub Subject) error {
 	return s.n.Forget(ctx, sub.ID)
 }
 
-// AuditTrail is what AdminAudit and Activity need: *admin.Audit and
-// *activity.Log.
+// AuditTrail is what Activity needs: *activity.Log, and *admin.Audit,
+// which keeps the panel's entries in the same log.
 type AuditTrail[E any] interface {
 	ByActor(ctx context.Context, actor string) ([]E, error)
 	About(ctx context.Context, resource, recordID string) ([]E, error)
@@ -48,33 +48,25 @@ type AuditTrail[E any] interface {
 	Redact(ctx context.Context, resource, recordID string) error
 }
 
-// AdminAudit is the source for the admin panel's audit trail. It exports
-// the entries the subject made, and the entries about the subject's own
-// record in each of resources: the admin resources whose record ID is the
-// subject's ID, such as "users". The actor is whatever the panel's Actor
-// returned, so an entry is the subject's if its actor is the subject's ID
-// or, when Jobs.Resolve gives one, the subject's email.
+// Activity is the source for the activity log (*activity.Log), which holds
+// the admin panel's audit trail too. It exports the entries the subject
+// made, and the entries about the subject's own record in each of
+// subjects: the activity subjects and admin resources whose ID is the
+// subject's ID, such as "user" and "users". An entry is the subject's if
+// its actor is the subject's ID or, when Jobs.Resolve gives one, the
+// subject's email: the panel's actor is whatever its Actor returned.
 //
-// The erasure keeps the entries, because the record of what was done in
-// the panel is kept for accountability (a legitimate interest): the
-// subject's entries keep what they did under the request's Pseudonym, and
-// the entries about their record keep what was done and when, without the
-// changed values, which described them. An application that must delete
-// the entries instead registers a Table with Delete.
-func AdminAudit[E any](trail AuditTrail[E], resources ...string) Source {
-	return trailSource[E]{name: "admin_audit", trail: trail, resources: resources}
-}
-
-// Activity is the source for the activity log (*activity.Log), and works
-// as AdminAudit does: subjects are the activity subjects whose subject ID
-// is the person's ID, such as "user". The erasure keeps the entries, for
-// the same reason, with the person removed.
+// The erasure keeps the entries, because the record of what was done is
+// kept for accountability (a legitimate interest): the subject's entries
+// keep what they did under the request's Pseudonym, and the entries about
+// their record keep what was done and when, without the changed values,
+// which described them. An application that must delete the entries
+// instead registers a Table with Delete.
 func Activity[E any](log AuditTrail[E], subjects ...string) Source {
 	return trailSource[E]{name: "activity", trail: log, resources: subjects}
 }
 
-// trailSource is a log of who did what, to what: the admin audit trail or
-// the activity log.
+// trailSource is a log of who did what, to what.
 type trailSource[E any] struct {
 	name      string
 	trail     AuditTrail[E]
