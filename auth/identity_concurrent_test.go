@@ -2,10 +2,8 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
 
@@ -40,19 +38,9 @@ func linkConcurrently(t *testing.T, s *SQLIdentityStore, n int, account func(int
 
 func identityStore(t *testing.T, d authDB) *SQLIdentityStore {
 	t.Helper()
-	var db *sql.DB
-	if d.name == "sqlite" {
-		// As OpenDB opens SQLite: a writer waits for the lock, and a pool.
-		var err error
-		db, err = sql.Open("sqlite", filepath.Join(t.TempDir(), "identities.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-	} else {
-		db = d.open(t, 0)
-	}
-	s := NewSQLIdentityStore(db, d.dialect)
+	// A pool on every engine; testdb opens SQLite as OpenDB does, with
+	// busy_timeout and WAL.
+	s := NewSQLIdentityStore(d.open(t, 0), d.dialect)
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -152,10 +140,16 @@ func TestConcurrentRepeatsOfOneLinkLeaveOneRow(t *testing.T) {
 // comes back as it is, and a cancelled context is not waited out.
 func TestLinkIdentityDoesNotRetryOtherErrors(t *testing.T) {
 	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		var retries int
+		onLinkRetry = func(error) { retries++ }
+		t.Cleanup(func() { onLinkRetry = nil })
 		s := identityStore(t, d).WithTable("tjo_identities_missing")
 		err := s.LinkIdentity(context.Background(), "acct-1", &Identity{Provider: "google", Subject: "sub-1"})
 		if err == nil {
 			t.Fatal("linking into a missing table succeeded")
+		}
+		if retries != 0 {
+			t.Errorf("a missing table was tried %d more times, want none", retries)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
