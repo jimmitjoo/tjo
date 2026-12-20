@@ -11,6 +11,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/activity"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/tenant"
 )
 
 // adminActionPrefix namespaces admin panel writes inside the shared
@@ -64,6 +65,21 @@ func (a *Audit) WithTable(name string) *Audit {
 	return a
 }
 
+// TenantOwned marks this audit trail as belonging to a multi-tenant
+// application (#603): reads, writes, redactions and prunes with an unscoped
+// context fail closed with activity.ErrNoTenant unless the caller passes a
+// single-tenant context (tenant.With), tenant.All(ctx, reason), or an explicit
+// Entry.Tenant on Record.
+//
+// admin.New enables TenantOwned automatically on the default Audit it creates
+// when Config.Tenancy is set.
+func (a *Audit) TenantOwned() *Audit {
+	if a != nil && a.log != nil {
+		a.log.TenantOwned()
+	}
+	return a
+}
+
 // Entry is one recorded change.
 type Entry struct {
 	At       time.Time
@@ -71,6 +87,12 @@ type Entry struct {
 	Action   Action
 	Resource string
 	RecordID string
+
+	// Tenant identifies the tenant this entry belongs to (#603). Empty on
+	// non-tenanted panels and on cross-tenant entries that do not act on a
+	// single tenant's record (such as a CrossTenant export). When empty on
+	// Record, the underlying activity.Log stamps tenant.From(ctx) if set.
+	Tenant string
 
 	// Changes holds only what differed, as column -> [before, after]. A create
 	// records the values it set; a delete records the record as it was.
@@ -96,11 +118,46 @@ func (a *Audit) Record(ctx context.Context, e Entry) error {
 		Action:    prefixAdminAction(e.Action),
 		Subject:   e.Resource,
 		SubjectID: e.RecordID,
+		Tenant:    e.Tenant,
 		Changes:   encodeAuditChanges(e.Changes),
 	})
 }
 
-// For returns the entries about one record, newest first.
+// Recent returns the most recent entries visible under ctx, newest first.
+// Under a single-tenant context only that tenant's entries are returned.
+func (a *Audit) Recent(ctx context.Context, limit int) ([]Entry, error) {
+	if a == nil || a.db == nil || a.log == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	entries, err := a.log.Recent(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAuditEntries(entries), nil
+}
+
+// ForTenant returns the most recent entries belonging to tenantID, newest
+// first. Under a single-tenant context for another tenant it returns
+// activity.ErrTenantMismatch.
+func (a *Audit) ForTenant(ctx context.Context, tenantID string, limit int) ([]Entry, error) {
+	if a == nil || a.db == nil || a.log == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	entries, err := a.log.ForTenant(ctx, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAuditEntries(entries), nil
+}
+
+// For returns the entries about one record, newest first. Under a
+// single-tenant context only that tenant's entries are returned.
 func (a *Audit) For(ctx context.Context, resource, recordID string, limit int) ([]Entry, error) {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil, nil
@@ -117,7 +174,9 @@ func (a *Audit) For(ctx context.Context, resource, recordID string, limit int) (
 
 // ByActor returns every entry actor made, newest first: what the trail
 // holds about a person as the one who acted, for a data-access request
-// (GDPR article 15).
+// (GDPR article 15). Under a single-tenant context only that tenant's entries
+// are returned; run unscoped (or under tenant.All when TenantOwned is enabled)
+// for a complete cross-tenant GDPR export.
 func (a *Audit) ByActor(ctx context.Context, actor string) ([]Entry, error) {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil, nil
@@ -130,7 +189,10 @@ func (a *Audit) ByActor(ctx context.Context, actor string) ([]Entry, error) {
 }
 
 // About returns every entry about one record, newest first. Unlike For it
-// has no limit, because a data-access request is answered in full.
+// has no limit, because a data-access request is answered in full. Under a
+// single-tenant context only that tenant's entries are returned; run unscoped
+// (or under tenant.All when TenantOwned is enabled) for a complete
+// cross-tenant GDPR export.
 func (a *Audit) About(ctx context.Context, resource, recordID string) ([]Entry, error) {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil, nil
@@ -144,7 +206,9 @@ func (a *Audit) About(ctx context.Context, resource, recordID string) ([]Entry, 
 
 // ReplaceActor puts with in place of actor in every entry actor made. For
 // an erasure (GDPR article 17): the record of what was done, and when, is
-// kept, and only who did it is replaced, by a pseudonym.
+// kept, and only who did it is replaced, by a pseudonym. Under a single-tenant
+// context only that tenant's entries are updated; run unscoped (or under
+// tenant.All when TenantOwned is enabled) for a complete cross-tenant erasure.
 func (a *Audit) ReplaceActor(ctx context.Context, actor, with string) error {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil
@@ -155,7 +219,9 @@ func (a *Audit) ReplaceActor(ctx context.Context, actor, with string) error {
 // Redact removes the changed values from every entry about one record: for
 // the erasure of the person the record is, whose old and new values (an
 // email, a name) the changes hold. What was done to the record, by whom and
-// when is kept.
+// when is kept. Under a single-tenant context only that tenant's entries are
+// redacted; run unscoped (or under tenant.All when TenantOwned is enabled) for
+// a complete cross-tenant erasure.
 func (a *Audit) Redact(ctx context.Context, resource, recordID string) error {
 	if a == nil || a.db == nil || a.log == nil {
 		return nil
@@ -273,7 +339,10 @@ func (a *Audit) moveBatch(ctx context.Context, oldTable string, batch []legacyAu
 		}
 		defer tx.Rollback()
 
-		recordCtx := copyRecordContext{ctx}
+		var recordCtx context.Context = copyRecordContext{ctx}
+		if _, all, reason := tenant.Scope(ctx); all {
+			recordCtx = tenant.All(recordCtx, reason)
+		}
 		var n int64
 		for _, row := range batch {
 			// Delete first and check RowsAffected so concurrent CopyFrom
@@ -361,6 +430,7 @@ func decodeAuditEntry(e activity.Entry) Entry {
 		Action:   action,
 		Resource: e.Subject,
 		RecordID: e.SubjectID,
+		Tenant:   e.Tenant,
 		Changes:  decodeAuditChanges(action, e.Changes),
 	}
 }

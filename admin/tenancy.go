@@ -94,6 +94,39 @@ func (p *Panel) hideTenantColumn(r *Resource) {
 	}
 }
 
+// recordTenant returns the tenant ID stored on a tenant-owned resource's row
+// so a CrossTenant operator panel stamps the customer's tenant on the audit
+// entry (#603). rows are checked in order (for example updated values before
+// the pre-update row). Returns "" for tables outside Tenancy or when no valid
+// tenant ID is present.
+func recordTenant(tenancy *database.TenantScope, resource *Resource, rows ...map[string]any) string {
+	if tenancy == nil || resource == nil {
+		return ""
+	}
+	col := tenancy.ColumnFor(resource.Table)
+	if col == "" {
+		return ""
+	}
+	for _, row := range rows {
+		if len(row) == 0 {
+			continue
+		}
+		if v, ok := row[col]; ok {
+			if id := display(v); tenant.Valid(id) {
+				return id
+			}
+		}
+		for k, v := range row {
+			if strings.EqualFold(k, col) {
+				if id := display(v); tenant.Valid(id) {
+					return id
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // withTenantMode puts each request in the panel's tenant scope.
 func (p *Panel) withTenantMode(next http.Handler) http.Handler {
 	switch {

@@ -113,7 +113,10 @@ if err := registry.Register(
     panel's entries too. If you must delete the entries instead, register a
     `gdpr.NewTable` on `tjo_activity` with `gdpr.Delete`.
   - **The log uses** `(*activity.Log).ByActor`, `About`, `ReplaceActor` and
-    `Redact`.
+    `Redact`. When `ctx` carries a single tenant (`tenant.With`), those methods
+    scope to that tenant only; run cross-tenant GDPR exports and erasures
+    unscoped (or under `tenant.All` when `log.TenantOwned()` is enabled) so
+    entries in other tenants are included.
 - **`gdpr.Auth(gdpr.AuthStores{...})`** covers the stores of package `auth`.
   Pass only the ones you use (`Resets`, `Identities`, `Orgs` and `Passkeys`);
   a nil store is skipped.

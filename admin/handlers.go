@@ -308,7 +308,7 @@ func (p *Panel) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p.record(ctx, ActionCreate, resource, id, diff(nil, values, resource.Fields()))
+	p.record(ctx, ActionCreate, resource, id, diff(nil, values, resource.Fields()), values)
 
 	p.afterSave(w, r, resource)
 }
@@ -374,7 +374,7 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	p.record(ctx, ActionUpdate, resource, id, diff(existing, values, resource.Fields()))
+	p.record(ctx, ActionUpdate, resource, id, diff(existing, values, resource.Fields()), values, existing)
 
 	p.afterSave(w, r, resource)
 }
@@ -407,7 +407,7 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p.record(ctx, ActionDelete, resource, id, diff(existing, nil, resource.Fields()))
+	p.record(ctx, ActionDelete, resource, id, diff(existing, nil, resource.Fields()), existing)
 
 	// Back where the screen came from, as a save goes, unless that is the
 	// row just deleted: by table and key, since two resources on one table
@@ -736,7 +736,7 @@ func coerce(field Field, raw string) (any, error) {
 // record writes an audit entry, and does not fail the request if it cannot.
 //
 // A trail that could block a delete would be a trail people turn off.
-func (p *Panel) record(ctx Context, action Action, resource *Resource, id string, changes map[string]any) {
+func (p *Panel) record(ctx Context, action Action, resource *Resource, id string, changes map[string]any, rows ...map[string]any) {
 	if p.audit == nil {
 		return
 	}
@@ -746,11 +746,17 @@ func (p *Panel) record(ctx Context, action Action, resource *Resource, id string
 		actor = p.actor(ctx)
 	}
 
+	var tenantID string
+	if p.tenantMode != nil && p.tenantMode.cross && p.tenancy != nil {
+		tenantID = recordTenant(p.tenancy, resource, rows...)
+	}
+
 	_ = p.audit.Record(ctx, Entry{
 		Actor:    actor,
 		Action:   action,
 		Resource: resource.slug(),
 		RecordID: id,
+		Tenant:   tenantID,
 		Changes:  changes,
 	})
 }
