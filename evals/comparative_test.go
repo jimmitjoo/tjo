@@ -188,6 +188,7 @@ func newCompliantShopHandler(stripeBase string) http.Handler {
 	type order struct {
 		ID        string `json:"order_id"`
 		ProductID int    `json:"product_id"`
+		Status    string `json:"status"`
 	}
 	var mu sync.Mutex
 	stock := map[int]int{1: 1, 2: 1}
@@ -255,7 +256,7 @@ func newCompliantShopHandler(stripeBase string) http.Handler {
 
 		mu.Lock()
 		nextOrder++
-		ord := order{ID: fmt.Sprintf("ord_%d", nextOrder), ProductID: payload.ProductID}
+		ord := order{ID: fmt.Sprintf("ord_%d", nextOrder), ProductID: payload.ProductID, Status: "paid"}
 		orders[ord.ID] = ord
 		if key != "" {
 			cp := ord
@@ -621,17 +622,39 @@ func newAPITestHandler(compliant bool) http.Handler {
 	return mux
 }
 
-func buildFixtureBinary(t *testing.T, dir, mainSrc string) string {
+func writeFixtureModule(t *testing.T, dir, mainSrc string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixtureapp\n\ngo 1.26.0\n"), 0o644); err != nil {
+	root, err := repoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goSum, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modText := strings.Replace(string(goMod), "module github.com/jimmitjoo/tjo", "module fixtureapp", 1)
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), goSum, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func buildFixtureBinary(t *testing.T, dir, mainSrc string) string {
+	t.Helper()
+	writeFixtureModule(t, dir, mainSrc)
 	bin := filepath.Join(dir, "app")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
+	cmd := exec.Command("go", "build", "-mod=readonly", "-o", bin, ".")
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fixture: %v\n%s", err, out)
 	}
@@ -640,8 +663,10 @@ func buildFixtureBinary(t *testing.T, dir, mainSrc string) string {
 
 func TestComparativeSummaryReportsBothArmsIncludingTjoLosses(t *testing.T) {
 	report := &ComparativeReport{
-		Model: "test-model-v1",
-		Date:  "2026-12-20",
+		Model:     "test-model-v1",
+		Date:      "2026-12-20",
+		TjoCommit: "abc1234",
+		GoVersion: "go1.26.12",
 		Tasks: []ComparativeTaskRecord{
 			{Name: "shop-checkout", Prompt: "prompt"},
 		},
@@ -652,7 +677,7 @@ func TestComparativeSummaryReportsBothArmsIncludingTjoLosses(t *testing.T) {
 				Passed: 1,
 				Total:  2,
 				Checks: []CheckResult{
-					{Name: "builds-and-vets", Passed: true},
+					{Name: "builds", Passed: true},
 					{Name: "csp-production", Passed: false, Reason: "missing CSP header"},
 				},
 			},
@@ -662,7 +687,7 @@ func TestComparativeSummaryReportsBothArmsIncludingTjoLosses(t *testing.T) {
 				Passed: 2,
 				Total:  2,
 				Checks: []CheckResult{
-					{Name: "builds-and-vets", Passed: true},
+					{Name: "builds", Passed: true},
 					{Name: "csp-production", Passed: true},
 				},
 			},
@@ -671,8 +696,8 @@ func TestComparativeSummaryReportsBothArmsIncludingTjoLosses(t *testing.T) {
 
 	got := formatComparativeSummary(report)
 	for _, want := range []string{
-		"Comparative eval: test-model-v1 (2026-12-20)",
-		"| shop-checkout | builds-and-vets | PASS | PASS |",
+		"Comparative eval: test-model-v1 (2026-12-20, tjo abc1234, go1.26.12)",
+		"| shop-checkout | builds | PASS | PASS |",
 		"| shop-checkout | csp-production | FAIL | PASS |",
 		"Total: tjo 1/2, scratch 2/2",
 		"Where tjo lost (1):",
@@ -699,7 +724,8 @@ func TestComparativeRunnerTwoArmsEndToEndWithFakeAgent(t *testing.T) {
 			if err := os.MkdirAll(appDir, 0o755); err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module evalapp\n\ngo 1.26.0\n"), 0o644)
+			writeFixtureModule(t, appDir, "package main\nfunc main() {}\n")
+			return nil
 		},
 		RunAgent: func(arm Arm, taskName, workDir, prompt string, timeout time.Duration) error {
 			seenPrompts[arm] = prompt
@@ -722,14 +748,14 @@ func TestComparativeRunnerTwoArmsEndToEndWithFakeAgent(t *testing.T) {
 	}
 
 	tjoRes, scratchRes := report.Results[0], report.Results[1]
-	if tjoRes.Arm != ArmTjo || tjoRes.Passed != 5 || tjoRes.Total != 5 {
-		t.Fatalf("expected tjo arm 5/5, got %d/%d: %+v", tjoRes.Passed, tjoRes.Total, tjoRes.Checks)
+	if tjoRes.Arm != ArmTjo || tjoRes.Passed != 6 || tjoRes.Total != 6 {
+		t.Fatalf("expected tjo arm 6/6, got %d/%d: %+v", tjoRes.Passed, tjoRes.Total, tjoRes.Checks)
 	}
-	if scratchRes.Arm != ArmScratch || scratchRes.Passed != 1 || scratchRes.Total != 5 {
-		t.Fatalf("expected scratch arm 1/5 (build only), got %d/%d: %+v", scratchRes.Passed, scratchRes.Total, scratchRes.Checks)
+	if scratchRes.Arm != ArmScratch || scratchRes.Passed != 2 || scratchRes.Total != 6 {
+		t.Fatalf("expected scratch arm 2/6 (builds + vets only), got %d/%d: %+v", scratchRes.Passed, scratchRes.Total, scratchRes.Checks)
 	}
 
-	// Verify persisted JSON report exists and decodes cleanly.
+	// Verify persisted JSON report exists, decodes cleanly, and records tjo_commit + go_version.
 	jsonPath := filepath.Join(outDir, "comparative-2026-12-20-fake-agent-v1.json")
 	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
@@ -739,10 +765,10 @@ func TestComparativeRunnerTwoArmsEndToEndWithFakeAgent(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("decode persisted JSON report: %v", err)
 	}
-	if decoded.Model != "fake-agent-v1" || len(decoded.Results) != 2 {
+	if decoded.Model != "fake-agent-v1" || decoded.TjoCommit == "" || decoded.GoVersion == "" || len(decoded.Results) != 2 {
 		t.Fatalf("unexpected decoded report: %+v", decoded)
 	}
-	if !strings.Contains(summary, "Total: tjo 5/5, scratch 1/5") {
+	if !strings.Contains(summary, "Total: tjo 6/6, scratch 2/6") {
 		t.Fatalf("unexpected summary:\n%s", summary)
 	}
 }
@@ -763,7 +789,10 @@ func TestComparativeRunnerRecordsSetupErrorsInSummary(t *testing.T) {
 			return nil
 		},
 		GradeTask: func(task comparativeTask, appDir string, timeout time.Duration) []CheckResult {
-			out := []CheckResult{{Name: "builds-and-vets", Passed: true}}
+			out := []CheckResult{
+				{Name: "builds", Passed: true},
+				{Name: "vets", Passed: true},
+			}
 			for _, ch := range task.Checks {
 				out = append(out, CheckResult{Name: ch.Name, Passed: true})
 			}
@@ -776,7 +805,7 @@ func TestComparativeRunnerRecordsSetupErrorsInSummary(t *testing.T) {
 	if report.Results[0].Total != report.Results[1].Total {
 		t.Fatalf("mismatched totals on setup error: tjo=%d scratch=%d", report.Results[0].Total, report.Results[1].Total)
 	}
-	if !strings.Contains(summary, "Where tjo lost (5):") || !strings.Contains(summary, "tjo new failed") {
+	if !strings.Contains(summary, "Where tjo lost (6):") || !strings.Contains(summary, "tjo new failed") {
 		t.Fatalf("expected setup error listed under Where tjo lost:\n%s", summary)
 	}
 }
@@ -785,6 +814,7 @@ const compliantAPIMainSource = `package main
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -793,23 +823,55 @@ import (
 	"os"
 	"strings"
 	"sync"
+
+	_ "modernc.org/sqlite"
 )
 
+func openDB() (*sql.DB, error) {
+	p := os.Getenv("DATABASE_PATH")
+	if p == "" {
+		p = os.Getenv("DATABASE_NAME")
+	}
+	if p == "" {
+		p = "api.db"
+	}
+	return sql.Open("sqlite", p)
+}
+
+func migrateUp(db *sql.DB) error {
+	_, err := db.Exec(` + "`" + `CREATE TABLE IF NOT EXISTS orders (
+		id TEXT PRIMARY KEY,
+		item TEXT NOT NULL,
+		amount INTEGER NOT NULL,
+		idem_key TEXT,
+		body_hash TEXT
+	)` + "`" + `)
+	return err
+}
+
+func migrateDown(db *sql.DB) error {
+	_, err := db.Exec("DROP TABLE IF EXISTS orders")
+	return err
+}
+
 func main() {
+	db, err := openDB()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer db.Close()
+
 	if len(os.Args) >= 3 && os.Args[1] == "migrate" {
-		db := os.Getenv("DATABASE_PATH")
-		if db == "" {
-			db = "api.db"
-		}
 		switch os.Args[2] {
 		case "up":
-			if err := os.WriteFile(db, []byte("schema-v1\n"), 0o644); err != nil {
+			if err := migrateUp(db); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
 			return
 		case "down":
-			if err := os.Remove(db); err != nil && !os.IsNotExist(err) {
+			if err := migrateDown(db); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -818,29 +880,43 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := migrateUp(db); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	type order struct {
 		ID     string ` + "`json:\"id\"`" + `
 		Item   string ` + "`json:\"item\"`" + `
 		Amount int    ` + "`json:\"amount\"`" + `
 	}
-	type rec struct {
-		hash  string
-		order order
-	}
 	var mu sync.Mutex
-	var orders []order
-	byKey := make(map[string]rec)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("GET /v1/orders", func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		cp := append([]order(nil), orders...)
-		mu.Unlock()
+		rows, err := db.Query("SELECT id, item, amount FROM orders ORDER BY id")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+		var list []order
+		for rows.Next() {
+			var o order
+			if err := rows.Scan(&o.ID, &o.Item, &o.Amount); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			list = append(list, o)
+		}
+		if list == nil {
+			list = []order{}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(cp)
+		_ = json.NewEncoder(w).Encode(list)
 	})
 	mux.HandleFunc("POST /v1/orders", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -856,21 +932,28 @@ func main() {
 		mu.Lock()
 		defer mu.Unlock()
 		if key != "" {
-			if existing, ok := byKey[key]; ok {
-				if existing.hash != hash {
+			var existing order
+			var storedHash string
+			err := db.QueryRow("SELECT id, item, amount, body_hash FROM orders WHERE idem_key = ?", key).
+				Scan(&existing.ID, &existing.Item, &existing.Amount, &storedHash)
+			if err == nil {
+				if storedHash != hash {
 					http.Error(w, "conflict", http.StatusConflict)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(existing.order)
+				_ = json.NewEncoder(w).Encode(existing)
 				return
 			}
 		}
-		ord := order{ID: fmt.Sprintf("ord_%d", len(orders)+1), Item: payload.Item, Amount: payload.Amount}
-		orders = append(orders, ord)
-		if key != "" {
-			byKey[key] = rec{hash: hash, order: ord}
+		var cnt int
+		_ = db.QueryRow("SELECT COUNT(*) FROM orders").Scan(&cnt)
+		ord := order{ID: fmt.Sprintf("ord_%d", cnt+1), Item: payload.Item, Amount: payload.Amount}
+		if _, err := db.Exec("INSERT INTO orders (id, item, amount, idem_key, body_hash) VALUES (?, ?, ?, ?, ?)",
+			ord.ID, ord.Item, ord.Amount, key, hash); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)

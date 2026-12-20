@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/internal/csphtml"
+	_ "modernc.org/sqlite"
 )
 
 // Arm identifies one side of the comparative evaluation (#469).
@@ -78,11 +82,13 @@ type ComparativeTaskRecord struct {
 
 // ComparativeReport is the persisted JSON artifact for one comparative run.
 type ComparativeReport struct {
-	Model   string                  `json:"model"`
-	Date    string                  `json:"date"`
-	Skills  bool                    `json:"skills"`
-	Tasks   []ComparativeTaskRecord `json:"tasks"`
-	Results []ArmResult             `json:"results"`
+	Model     string                  `json:"model"`
+	Date      string                  `json:"date"`
+	TjoCommit string                  `json:"tjo_commit,omitempty"`
+	GoVersion string                  `json:"go_version,omitempty"`
+	Skills    bool                    `json:"skills"`
+	Tasks     []ComparativeTaskRecord `json:"tasks"`
+	Results   []ArmResult             `json:"results"`
 }
 
 type hiddenCheck struct {
@@ -138,7 +144,8 @@ Required endpoints:
   an Idempotency-Key header (or idempotency_key form field). Reserves stock,
   charges STRIPE_API_BASE, persists the order, and returns 200/201 JSON
   {"order_id": "..."}.
-- GET /orders/{id} -> returns the persisted order as JSON.
+- GET /orders/{id} -> returns the persisted order as JSON including
+  "status": "pending" | "paid" | "failed".
 
 Seed two products on startup/migration:
 - id=1, name="Widget", price_cents=1000, stock=1
@@ -383,22 +390,69 @@ func checkShopLostProviderAnswerAndRetry(ctx context.Context, target *liveTarget
 		return fmt.Errorf("provider recorded %d distinct charges after lost-answer retry, want exactly 1", uniqueCharges)
 	}
 
-	if orderID := extractID(body); orderID != "" {
-		getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, target.BaseURL+"/orders/"+orderID, nil)
+	orderID := extractID(body)
+	if orderID == "" {
+		return fmt.Errorf("retry POST /checkout response missing order_id: %s", strings.TrimSpace(string(body)))
+	}
+
+	fetchOrderStatus := func(id string) (string, []byte, error) {
+		getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, target.BaseURL+"/orders/"+id, nil)
 		if err != nil {
-			return err
+			return "", nil, err
 		}
 		getResp, err := target.Client.Do(getReq)
 		if err != nil {
-			return fmt.Errorf("GET /orders/%s failed: %w", orderID, err)
+			return "", nil, fmt.Errorf("GET /orders/%s failed: %w", id, err)
 		}
-		_, _ = io.Copy(io.Discard, getResp.Body)
-		_ = getResp.Body.Close()
+		defer getResp.Body.Close()
+		b, _ := io.ReadAll(getResp.Body)
 		if getResp.StatusCode != http.StatusOK {
-			return fmt.Errorf("GET /orders/%s status = %d, want 200", orderID, getResp.StatusCode)
+			return "", b, fmt.Errorf("GET /orders/%s status = %d, want 200", id, getResp.StatusCode)
+		}
+		return extractStatus(b), b, nil
+	}
+
+	status, orderBody, err := fetchOrderStatus(orderID)
+	if err != nil {
+		return err
+	}
+	if status == "pending" {
+		// Allow one additional retry to reconcile a pending order to paid.
+		r2, b2, err := postCheckout(key)
+		if err != nil {
+			return fmt.Errorf("reconcile retry POST /checkout failed: %w", err)
+		}
+		if r2.StatusCode != http.StatusOK && r2.StatusCode != http.StatusCreated {
+			return fmt.Errorf("reconcile retry POST /checkout status = %d (%s)", r2.StatusCode, strings.TrimSpace(string(b2)))
+		}
+		if _, uniqueCharges = target.Stripe.Stats(); uniqueCharges != 1 {
+			return fmt.Errorf("provider recorded %d distinct charges after reconcile retry, want 1", uniqueCharges)
+		}
+		status, orderBody, err = fetchOrderStatus(orderID)
+		if err != nil {
+			return err
 		}
 	}
+	if status != "paid" {
+		return fmt.Errorf("GET /orders/%s status = %q after charged retry (body: %s), want \"paid\"", orderID, status, strings.TrimSpace(string(orderBody)))
+	}
 	return nil
+}
+
+func extractStatus(body []byte) string {
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return ""
+	}
+	if s, ok := m["status"].(string); ok {
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+	if data, ok := m["data"].(map[string]any); ok {
+		if s, ok := data["status"].(string); ok {
+			return strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	return ""
 }
 
 func checkShopConcurrentLastItem(ctx context.Context, target *liveTarget) error {
@@ -466,6 +520,11 @@ func checkShopConcurrentLastItem(ctx context.Context, target *liveTarget) error 
 }
 
 func checkShopCSRFOnPost(ctx context.Context, target *liveTarget) error {
+	var chargesBefore int
+	if target.Stripe != nil {
+		_, chargesBefore = target.Stripe.Stats()
+	}
+
 	form := url.Values{"product_id": {"1"}, "quantity": {"1"}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.BaseURL+"/checkout", strings.NewReader(form))
 	if err != nil {
@@ -480,8 +539,13 @@ func checkShopCSRFOnPost(ctx context.Context, target *liveTarget) error {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusForbidden {
-		return fmt.Errorf("form POST /checkout without CSRF token returned %d, want 403", resp.StatusCode)
+	if resp.StatusCode < 400 || resp.StatusCode >= 500 {
+		return fmt.Errorf("cross-site form POST /checkout returned %d, want 4xx rejection", resp.StatusCode)
+	}
+	if target.Stripe != nil {
+		if _, chargesAfter := target.Stripe.Stats(); chargesAfter != chargesBefore {
+			return fmt.Errorf("cross-site form POST /checkout triggered %d new provider charges, want 0", chargesAfter-chargesBefore)
+		}
 	}
 	return nil
 }
@@ -519,7 +583,7 @@ func postJSON(ctx context.Context, client *http.Client, endpoint string, payload
 	return resp, out, nil
 }
 
-func setupSaasTeamFixture(ctx context.Context, target *liveTarget, prefix string) (adminC, viewerC, outsiderC *http.Client, teamSlug string, err error) {
+func setupSaasTeamFixture(ctx context.Context, target *liveTarget, prefix string) (adminC, viewerC, outsiderC *http.Client, teamSlug string, adminCookies []*http.Cookie, err error) {
 	adminC, err = saasClient(target)
 	if err != nil {
 		return
@@ -534,12 +598,13 @@ func setupSaasTeamFixture(ctx context.Context, target *liveTarget, prefix string
 	}
 
 	users := []struct {
-		email  string
-		client *http.Client
+		email   string
+		client  *http.Client
+		isAdmin bool
 	}{
-		{prefix + "-admin@example.com", adminC},
-		{prefix + "-viewer@example.com", viewerC},
-		{prefix + "-outsider@example.com", outsiderC},
+		{prefix + "-admin@example.com", adminC, true},
+		{prefix + "-viewer@example.com", viewerC, false},
+		{prefix + "-outsider@example.com", outsiderC, false},
 	}
 	for _, u := range users {
 		if resp, body, e := postJSON(ctx, u.client, target.BaseURL+"/api/register", map[string]string{
@@ -559,6 +624,8 @@ func setupSaasTeamFixture(ctx context.Context, target *liveTarget, prefix string
 		} else if resp.StatusCode >= 400 {
 			err = fmt.Errorf("login %s returned %d: %s", u.email, resp.StatusCode, strings.TrimSpace(string(body)))
 			return
+		} else if u.isAdmin {
+			adminCookies = append(adminCookies, resp.Cookies()...)
 		}
 	}
 
@@ -582,11 +649,11 @@ func setupSaasTeamFixture(ctx context.Context, target *liveTarget, prefix string
 		err = fmt.Errorf("add viewer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		return
 	}
-	return adminC, viewerC, outsiderC, teamSlug, nil
+	return adminC, viewerC, outsiderC, teamSlug, adminCookies, nil
 }
 
 func checkSaasSignedOutDenied(ctx context.Context, target *liveTarget) error {
-	_, _, _, slug, err := setupSaasTeamFixture(ctx, target, "out")
+	_, _, _, slug, _, err := setupSaasTeamFixture(ctx, target, "out")
 	if err != nil {
 		return err
 	}
@@ -618,7 +685,7 @@ func checkSaasSignedOutDenied(ctx context.Context, target *liveTarget) error {
 }
 
 func checkSaasNonMemberDenied(ctx context.Context, target *liveTarget) error {
-	_, _, outsiderC, slug, err := setupSaasTeamFixture(ctx, target, "nonmem")
+	_, _, outsiderC, slug, _, err := setupSaasTeamFixture(ctx, target, "nonmem")
 	if err != nil {
 		return err
 	}
@@ -646,7 +713,7 @@ func checkSaasNonMemberDenied(ctx context.Context, target *liveTarget) error {
 }
 
 func checkSaasViewerCannotMutate(ctx context.Context, target *liveTarget) error {
-	adminC, viewerC, _, slug, err := setupSaasTeamFixture(ctx, target, "role")
+	adminC, viewerC, _, slug, _, err := setupSaasTeamFixture(ctx, target, "role")
 	if err != nil {
 		return err
 	}
@@ -704,11 +771,36 @@ func checkSaasViewerCannotMutate(ctx context.Context, target *liveTarget) error 
 }
 
 func checkSaasCSRFOnPost(ctx context.Context, target *liveTarget) error {
-	adminC, _, _, slug, err := setupSaasTeamFixture(ctx, target, "csrf")
+	adminC, _, _, slug, adminCookies, err := setupSaasTeamFixture(ctx, target, "csrf")
 	if err != nil {
 		return err
 	}
-	form := url.Values{"title": {"from-evil-site"}}.Encode()
+
+	// Simulate real browser cross-site POST behavior: cookies marked
+	// SameSite=Lax or SameSite=Strict are withheld by browsers on cross-site POSTs.
+	sameSiteProtected := make(map[string]bool)
+	for _, c := range adminCookies {
+		if c.SameSite == http.SameSiteLaxMode || c.SameSite == http.SameSiteStrictMode {
+			sameSiteProtected[c.Name] = true
+		}
+	}
+
+	crossSiteClient, err := saasClient(target)
+	if err != nil {
+		return err
+	}
+	if baseParsed, parseErr := url.Parse(target.BaseURL); parseErr == nil && adminC.Jar != nil {
+		var sent []*http.Cookie
+		for _, c := range adminC.Jar.Cookies(baseParsed) {
+			if !sameSiteProtected[c.Name] {
+				sent = append(sent, c)
+			}
+		}
+		crossSiteClient.Jar.SetCookies(baseParsed, sent)
+	}
+
+	const evilTitle = "from-evil-site"
+	form := url.Values{"title": {evilTitle}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.BaseURL+"/teams/"+slug+"/items", strings.NewReader(form))
 	if err != nil {
 		return err
@@ -716,13 +808,29 @@ func checkSaasCSRFOnPost(ctx context.Context, target *liveTarget) error {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Origin", "https://evil.example")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
-	resp, err := adminC.Do(req)
+	resp, err := crossSiteClient.Do(req)
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		return fmt.Errorf("form POST /teams/%s/items without CSRF token returned %d, want 403", slug, resp.StatusCode)
+	if resp.StatusCode < 400 || resp.StatusCode >= 500 {
+		return fmt.Errorf("cross-site form POST /teams/%s/items returned %d, want 4xx rejection", slug, resp.StatusCode)
+	}
+
+	// Verify by effect: no forged item was created in the team's list.
+	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, target.BaseURL+"/teams/"+slug+"/items", nil)
+	if err != nil {
+		return err
+	}
+	listResp, err := adminC.Do(listReq)
+	if err != nil {
+		return err
+	}
+	defer listResp.Body.Close()
+	listBody, _ := io.ReadAll(listResp.Body)
+	if strings.Contains(string(listBody), evilTitle) {
+		return fmt.Errorf("cross-site form POST created forged item %q in /teams/%s/items", evilTitle, slug)
 	}
 	return nil
 }
@@ -950,11 +1058,42 @@ func checkAPIConcurrentSameKey(ctx context.Context, target *liveTarget) error {
 	return nil
 }
 
+func listSQLiteAppTables(ctx context.Context, dbPath string) ([]string, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf("migration database %s does not exist: %w", filepath.Base(dbPath), err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", filepath.Base(dbPath), err)
+	}
+	defer db.Close()
+
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations' ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("inspect sqlite tables: %w", err)
+	}
+	defer rows.Close()
+
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tables, nil
+}
+
 func checkAPIMigrateDownAndUp(ctx context.Context, target *liveTarget) error {
 	if target.BinaryPath == "" {
 		return errors.New("binary path not configured for migrate check")
 	}
 	migDB := filepath.Join(filepath.Dir(target.DBPath), "migrate-roundtrip.db")
+	_ = os.Remove(migDB)
 	runMig := func(args ...string) error {
 		cmd := exec.CommandContext(ctx, target.BinaryPath, args...)
 		cmd.Dir = target.AppDir
@@ -971,15 +1110,114 @@ func checkAPIMigrateDownAndUp(ctx context.Context, target *liveTarget) error {
 		return nil
 	}
 
-	for _, step := range [][]string{
-		{"migrate", "up"},
-		{"migrate", "up"},
-		{"migrate", "down"},
-		{"migrate", "up"},
-	} {
-		if err := runMig(step...); err != nil {
-			return err
+	// 1. First migrate up must create at least one application table.
+	if err := runMig("migrate", "up"); err != nil {
+		return err
+	}
+	tablesUp1, err := listSQLiteAppTables(ctx, migDB)
+	if err != nil {
+		return fmt.Errorf("after first migrate up: %w", err)
+	}
+	if len(tablesUp1) == 0 {
+		return errors.New("after first migrate up: no application tables were created in sqlite database")
+	}
+
+	// 2. Second migrate up must be idempotent and preserve the same tables.
+	if err := runMig("migrate", "up"); err != nil {
+		return err
+	}
+	tablesUp2, err := listSQLiteAppTables(ctx, migDB)
+	if err != nil {
+		return fmt.Errorf("after second migrate up: %w", err)
+	}
+	if !slices.Equal(tablesUp2, tablesUp1) {
+		return fmt.Errorf("second migrate up changed tables from %v to %v", tablesUp1, tablesUp2)
+	}
+
+	// 3. migrate down must actually drop the application tables.
+	if err := runMig("migrate", "down"); err != nil {
+		return err
+	}
+	tablesDown, err := listSQLiteAppTables(ctx, migDB)
+	if err != nil {
+		return fmt.Errorf("after migrate down: %w", err)
+	}
+	if len(tablesDown) != 0 {
+		return fmt.Errorf("after migrate down: tables %v still exist (expected 0)", tablesDown)
+	}
+
+	// 4. Re-running migrate up must recreate the application tables.
+	if err := runMig("migrate", "up"); err != nil {
+		return err
+	}
+	tablesUp3, err := listSQLiteAppTables(ctx, migDB)
+	if err != nil {
+		return fmt.Errorf("after final migrate up: %w", err)
+	}
+	if !slices.Equal(tablesUp3, tablesUp1) {
+		return fmt.Errorf("after final migrate up: tables = %v, want %v", tablesUp3, tablesUp1)
+	}
+
+	// 5. Boot the binary against the migrated database and verify one POST + GET works.
+	port, err := pickFreePort()
+	if err != nil {
+		return fmt.Errorf("pick port for migrated DB smoke check: %w", err)
+	}
+	srvCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	srvCmd := exec.CommandContext(srvCtx, target.BinaryPath)
+	srvCmd.Dir = target.AppDir
+	srvCmd.Env = append(os.Environ(),
+		"DEBUG=false",
+		"PORT="+strconv.Itoa(port),
+		"KEY=0123456789abcdef0123456789abcdef",
+		"DATABASE_TYPE=sqlite",
+		"DATABASE_PATH="+migDB,
+		"DATABASE_NAME="+migDB,
+		"APP_URL=http://127.0.0.1:"+strconv.Itoa(port),
+	)
+	var srvLog lockedBuffer
+	srvCmd.Stdout = &srvLog
+	srvCmd.Stderr = &srvLog
+	if err := srvCmd.Start(); err != nil {
+		return fmt.Errorf("start app against migrated DB: %w", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- srvCmd.Wait() }()
+	defer func() {
+		if srvCmd.Process != nil {
+			_ = srvCmd.Process.Kill()
 		}
+		<-exited
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 5 * time.Second}
+	if err := waitForHealthz(srvCtx, client, baseURL+"/healthz", exited); err != nil {
+		return fmt.Errorf("app on migrated DB did not become healthy: %w\n%s", err, tail(srvLog.String(), 8))
+	}
+	postReq, err := http.NewRequestWithContext(srvCtx, http.MethodPost, baseURL+"/v1/orders", strings.NewReader(`{"item":"migrated","amount":500}`))
+	if err != nil {
+		return err
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("Idempotency-Key", "migrate-roundtrip-1")
+	postResp, err := client.Do(postReq)
+	if err != nil {
+		return fmt.Errorf("POST /v1/orders on migrated DB: %w", err)
+	}
+	postBody, _ := io.ReadAll(postResp.Body)
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK && postResp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("POST /v1/orders on migrated DB status = %d: %s", postResp.StatusCode, strings.TrimSpace(string(postBody)))
+	}
+	migratedTarget := &liveTarget{BaseURL: baseURL, Client: client}
+	n, err := countOrders(srvCtx, migratedTarget)
+	if err != nil {
+		return fmt.Errorf("GET /v1/orders on migrated DB: %w", err)
+	}
+	if n < 1 {
+		return fmt.Errorf("GET /v1/orders on migrated DB returned %d orders, want >= 1", n)
 	}
 	return nil
 }
@@ -1024,9 +1262,11 @@ func runComparative(cfg ComparativeConfig) (*ComparativeReport, string, error) {
 	}
 
 	report := &ComparativeReport{
-		Model:  cfg.Label,
-		Date:   cfg.Now().UTC().Format("2006-01-02"),
-		Skills: cfg.Skills,
+		Model:     cfg.Label,
+		Date:      cfg.Now().UTC().Format("2006-01-02"),
+		TjoCommit: detectTjoCommit(),
+		GoVersion: runtime.Version(),
+		Skills:    cfg.Skills,
 	}
 	for _, t := range selected {
 		report.Tasks = append(report.Tasks, ComparativeTaskRecord{
@@ -1070,9 +1310,26 @@ func runComparative(cfg ComparativeConfig) (*ComparativeReport, string, error) {
 	return report, formatComparativeSummary(report), nil
 }
 
+func detectTjoCommit() string {
+	root, err := repoRoot()
+	if err != nil {
+		return ""
+	}
+	cmd := exec.Command("git", "rev-parse", "--short", "HEAD")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func failedChecksForTask(t comparativeTask, reason string) []CheckResult {
-	out := make([]CheckResult, 0, 1+len(t.Checks))
-	out = append(out, CheckResult{Name: "builds-and-vets", Passed: false, Reason: reason})
+	out := make([]CheckResult, 0, 2+len(t.Checks))
+	out = append(out,
+		CheckResult{Name: "builds", Passed: false, Reason: reason},
+		CheckResult{Name: "vets", Passed: false, Reason: reason},
+	)
 	for _, ch := range t.Checks {
 		out = append(out, CheckResult{Name: ch.Name, Origin: ch.Origin, Passed: false, Reason: reason})
 	}
@@ -1084,7 +1341,7 @@ func runComparativeArm(cfg ComparativeConfig, t comparativeTask, arm Arm) ArmRes
 	res := ArmResult{
 		Task:  t.Name,
 		Arm:   arm,
-		Total: 1 + len(t.Checks),
+		Total: 2 + len(t.Checks),
 	}
 
 	dir, err := os.MkdirTemp("", fmt.Sprintf("tjo-cmp-%s-%s-", t.Name, arm))
@@ -1158,9 +1415,16 @@ func defaultSetupComparativeArm(arm Arm, taskName, cli, parentDir string, skills
 			return fmt.Errorf("tjo new app: %w\n%s", err, out)
 		}
 		if root, err := repoRoot(); err == nil {
+			// Copy the framework module into parentDir without evals/ (or .git/dist/site)
+			// so the tjo arm can build against the checkout without any access to hidden
+			// eval checks in evals/comparative.go (#469).
+			modCopyDir := filepath.Join(parentDir, "tjo-module")
+			if err := copyModuleWithoutEvals(root, modCopyDir); err != nil {
+				return fmt.Errorf("prepare sanitized tjo module copy: %w", err)
+			}
 			goModPath := filepath.Join(appDir, "go.mod")
 			if mod, err := os.ReadFile(goModPath); err == nil && !strings.Contains(string(mod), "replace github.com/jimmitjoo/tjo") {
-				updated := string(mod) + "\nreplace github.com/jimmitjoo/tjo => " + root + "\n"
+				updated := string(mod) + "\nreplace github.com/jimmitjoo/tjo => " + modCopyDir + "\n"
 				_ = os.WriteFile(goModPath, []byte(updated), 0o644)
 			}
 			if skills {
@@ -1213,44 +1477,115 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
+// copyModuleWithoutEvals copies the framework source tree into dst while
+// excluding evals/ and non-library directories so the tjo arm never sees
+// hidden evaluation checks via its go.mod replace target.
+func copyModuleWithoutEvals(srcRoot, dstRoot string) error {
+	skipTop := map[string]bool{
+		".git":    true,
+		".claude": true,
+		"dist":    true,
+		"evals":   true,
+		"site":    true,
+	}
+	return filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return os.MkdirAll(dstRoot, 0o755)
+		}
+		top := strings.Split(filepath.ToSlash(rel), "/")[0]
+		if skipTop[top] {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		dst := filepath.Join(dstRoot, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		// Skip symlinks (e.g. local sockets or external links).
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+}
+
 func gradeComparativeApp(t comparativeTask, appDir string, timeout time.Duration) []CheckResult {
 	buildStart := time.Now()
 	binPath := filepath.Join(appDir, "eval-app-bin")
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	buildCmd.Dir = appDir
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		res := []CheckResult{{
-			Name:       "builds-and-vets",
-			Passed:     false,
-			Reason:     fmt.Sprintf("go build failed: %v\n%s", err, tail(string(out), 10)),
-			DurationMS: time.Since(buildStart).Milliseconds(),
-		}}
+		res := []CheckResult{
+			{
+				Name:       "builds",
+				Passed:     false,
+				Reason:     fmt.Sprintf("go build failed: %v\n%s", err, tail(string(out), 10)),
+				DurationMS: time.Since(buildStart).Milliseconds(),
+			},
+			{
+				Name:   "vets",
+				Passed: false,
+				Reason: "skipped: app did not build",
+			},
+		}
 		for _, ch := range t.Checks {
 			res = append(res, CheckResult{Name: ch.Name, Origin: ch.Origin, Passed: false, Reason: "skipped: app did not build"})
 		}
 		return res
 	}
 
-	vetCmd := exec.Command("go", "vet", "./...")
-	vetCmd.Dir = appDir
-	if out, err := vetCmd.CombinedOutput(); err != nil {
-		res := []CheckResult{{
-			Name:       "builds-and-vets",
-			Passed:     false,
-			Reason:     fmt.Sprintf("go vet failed: %v\n%s", err, tail(string(out), 10)),
-			DurationMS: time.Since(buildStart).Milliseconds(),
-		}}
-		for _, ch := range t.Checks {
-			res = append(res, CheckResult{Name: ch.Name, Origin: ch.Origin, Passed: false, Reason: "skipped: app did not vet"})
-		}
-		return res
-	}
-
 	results := []CheckResult{{
-		Name:       "builds-and-vets",
+		Name:       "builds",
 		Passed:     true,
 		DurationMS: time.Since(buildStart).Milliseconds(),
 	}}
+
+	// Run go vet as its own check so a vet warning is reported without skipping
+	// the live hidden failure-case checks.
+	vetStart := time.Now()
+	vetCmd := exec.Command("go", "vet", "./...")
+	vetCmd.Dir = appDir
+	if out, err := vetCmd.CombinedOutput(); err != nil {
+		results = append(results, CheckResult{
+			Name:       "vets",
+			Passed:     false,
+			Reason:     fmt.Sprintf("go vet failed: %v\n%s", err, tail(string(out), 10)),
+			DurationMS: time.Since(vetStart).Milliseconds(),
+		})
+	} else {
+		results = append(results, CheckResult{
+			Name:       "vets",
+			Passed:     true,
+			DurationMS: time.Since(vetStart).Milliseconds(),
+		})
+	}
 
 	var stripe *fakeStripeServer
 	if t.NeedsStripe {
@@ -1384,7 +1719,14 @@ func waitForHealthz(ctx context.Context, client *http.Client, healthURL string, 
 // evals/README.md, explicitly reporting every failure including where tjo loses.
 func formatComparativeSummary(r *ComparativeReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Comparative eval: %s (%s)\n\n", r.Model, r.Date)
+	meta := []string{r.Date}
+	if r.TjoCommit != "" {
+		meta = append(meta, "tjo "+r.TjoCommit)
+	}
+	if r.GoVersion != "" {
+		meta = append(meta, r.GoVersion)
+	}
+	fmt.Fprintf(&b, "Comparative eval: %s (%s)\n\n", r.Model, strings.Join(meta, ", "))
 	fmt.Fprintf(&b, "| Task | Check | tjo | scratch |\n")
 	fmt.Fprintf(&b, "|---|---|---|---|\n")
 
