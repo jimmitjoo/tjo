@@ -1,6 +1,9 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,7 +33,50 @@ func consentViews(t *testing.T) fstest.MapFS {
 	return fsys
 }
 
-// The skeleton's banner is a plain form: shown until the visitor answers,
+// A new project asks about no optional cookie, so it shows no banner: the
+// skeleton's optionalCookies is empty, and with it the real layout renders
+// the page alone. The banner appears once the application adds a purpose,
+// as TestTheSkeletonBannerAsksUntilAnswered does (#175).
+func TestANewProjectShowsNoBanner(t *testing.T) {
+	src, err := skeletonFS.ReadFile("skeleton/consent.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "consent.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var purposes *ast.CompositeLit
+	ast.Inspect(file, func(n ast.Node) bool {
+		if v, ok := n.(*ast.ValueSpec); ok && len(v.Names) == 1 && v.Names[0].Name == "optionalCookies" && len(v.Values) == 1 {
+			purposes, _ = v.Values[0].(*ast.CompositeLit)
+		}
+		return true
+	})
+	if purposes == nil || len(purposes.Elts) != 0 {
+		t.Fatal("the skeleton's consent.go: want var optionalCookies = []string{}, empty")
+	}
+	if !strings.Contains(string(src), "Purposes: optionalCookies") {
+		t.Fatal("the skeleton's consent.go does not ask about optionalCookies")
+	}
+
+	cc, err := gdpr.NewCookieConsent(gdpr.CookieConfig{Version: 1, Secret: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer := &render.Render{Views: consentViews(t), RequestFuncs: cc.RequestFuncs()}
+	rec := httptest.NewRecorder()
+	cc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := renderer.Page(w, r, "home", nil); err != nil {
+			t.Fatal(err)
+		}
+	})).ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if body := rec.Body.String(); strings.Contains(body, `action="/consent"`) || !strings.Contains(body, "Go build something awesome") {
+		t.Error("a new project shows the banner")
+	}
+}
+
+// With a purpose configured, the skeleton's banner is a plain form: shown until the visitor answers,
 // posting to /consent with the CSRF field and the page to return to, with
 // rejecting as easy as accepting.
 func TestTheSkeletonBannerAsksUntilAnswered(t *testing.T) {

@@ -440,7 +440,7 @@ func docFeatureFlags(ctx context.Context, db *sql.DB, app *tjo.Tjo, r chi.Router
 	// used, so a block added to the guide is compiled without a line here.
 	mark("gdpr.md")
 	var gdprBody strings.Builder
-	gdprDecl := regexp.MustCompile(`(?m)^([A-Za-z_]\w*(?:, *[A-Za-z_]\w*)*) *:=`)
+	gdprDecl := regexp.MustCompile(`(?m)^(?:var +)?([A-Za-z_]\w*(?:, *[A-Za-z_]\w*)*) *(?::=|= )`)
 	gdprBlocks := 0
 	for _, b := range extractFencedBlocks(t, "gdpr.md") {
 		if b.lang == "go" {

@@ -175,7 +175,6 @@ func TestCookieConsentRefusesWhatIsNotAnAnswer(t *testing.T) {
 func TestNewCookieConsentRefusesABadConfig(t *testing.T) {
 	for name, cfg := range map[string]gdpr.CookieConfig{
 		"short secret":  {Purposes: []string{"analytics"}, Version: 1, Secret: []byte("short")},
-		"no purposes":   {Version: 1, Secret: cookieSecret},
 		"bad purpose":   {Purposes: []string{"Analytics Cookies"}, Version: 1, Secret: cookieSecret},
 		"twice":         {Purposes: []string{"analytics", "analytics"}, Version: 1, Secret: cookieSecret},
 		"zero version":  {Purposes: []string{"analytics"}, Secret: cookieSecret},
@@ -184,6 +183,25 @@ func TestNewCookieConsentRefusesABadConfig(t *testing.T) {
 		if _, err := gdpr.NewCookieConsent(cfg); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// With no optional purpose there is nothing to ask: the banner is not
+// shown, and nothing is allowed. A new project starts so, and its banner
+// appears once the application adds a purpose (#175).
+func TestCookieConsentWithNoPurposeAsksNothing(t *testing.T) {
+	cc, err := gdpr.NewCookieConsent(gdpr.CookieConfig{Version: 1, Secret: cookieSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked, allowed, shown bool
+	cc.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		asked = gdpr.Asked(r.Context())
+		allowed = gdpr.Allowed(r.Context(), "analytics")
+		shown = !cc.RequestFuncs()["consentAsked"](r).(func() bool)()
+	})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	if !asked || allowed || shown {
+		t.Errorf("asked %v, allowed %v, banner shown %v; want asked, nothing allowed, no banner", asked, allowed, shown)
 	}
 }
 

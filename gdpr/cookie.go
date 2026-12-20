@@ -22,7 +22,9 @@ const CookieName = "tjo_consent"
 type CookieConfig struct {
 	// Purposes are the optional purposes the banner asks about, such as
 	// "analytics" and "marketing", named as a Source is. Cookies that are
-	// strictly necessary need no consent and have no purpose here.
+	// strictly necessary need no consent and have no purpose here. With
+	// none there is nothing to ask: every visitor counts as asked, nothing
+	// is allowed, and the banner is not shown.
 	Purposes []string
 
 	// Version is the version of the terms the banner shows. Raise it when
@@ -65,8 +67,6 @@ func NewCookieConsent(cfg CookieConfig) (*CookieConsent, error) {
 	switch {
 	case len(cfg.Secret) < 16:
 		return nil, errors.New("gdpr: the cookie consent secret (the application's KEY) needs at least 16 bytes")
-	case len(cfg.Purposes) == 0:
-		return nil, errors.New("gdpr: the cookie consent needs a purpose to ask about")
 	case cfg.Version < 1:
 		return nil, fmt.Errorf("gdpr: cookie consent version %d, want 1 or more", cfg.Version)
 	case (cfg.Consents == nil) != (cfg.Subject == nil):
@@ -98,10 +98,13 @@ type answerKey struct{}
 type answer struct{ allowed []string }
 
 // Middleware puts the visitor's answer, if it is valid, in the request's
-// context.
+// context. With no purpose to ask about, the answer is that nothing is
+// allowed.
 func (c *CookieConsent) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a, ok := c.read(r); ok {
+		if len(c.cfg.Purposes) == 0 {
+			r = r.WithContext(context.WithValue(r.Context(), answerKey{}, answer{}))
+		} else if a, ok := c.read(r); ok {
 			r = r.WithContext(context.WithValue(r.Context(), answerKey{}, a))
 		}
 		next.ServeHTTP(w, r)

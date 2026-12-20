@@ -178,9 +178,21 @@ ok, err := consents.Given(ctx, userID, "analytics", 2)
 
 ## The cookie banner
 
-A new project has a cookie banner: `views/partials/consent.html`, wired in
-`consent.go` and `routes.go`. It asks before the site sets a cookie it does not
-need to work, such as one for analytics, and a handler checks the answer:
+A new project has the wiring for a cookie banner:
+`views/partials/consent.html`, `consent.go` and two lines in `routes.go`. It
+asks before the site sets a cookie it does not need to work, such as one for
+analytics.
+
+**A new project shows no banner.** It sets no optional cookie, so
+`optionalCookies` in `consent.go` is empty, and with nothing to ask every
+visitor counts as asked and nothing is allowed. Add a purpose there when the
+site starts to set such a cookie, and the banner asks every visitor about it:
+
+```go
+var optionalCookies = []string{"analytics"}
+```
+
+A handler then checks the answer before it sets the cookie:
 
 ```go
 if gdpr.Allowed(r.Context(), "analytics") {
@@ -237,9 +249,8 @@ consent, err := gdpr.NewCookieConsent(gdpr.CookieConfig{
   `render` gives `consentAsked`, `consentPurposes` and `consentReturnTo`
   defaults that show no banner.
 - **Strictly necessary cookies need no consent,** and have no purpose here. The
-  session cookie is one. A site that sets only such cookies needs no banner:
-  remove `consent.go`, the two consent lines in `routes.go` and the
-  `consentBanner` line in `views/layouts/base.html`.
+  session cookie is one. A site that sets only such cookies needs no banner,
+  and the empty `optionalCookies` shows none.
 
 ## Export and erase
 
