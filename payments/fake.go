@@ -78,6 +78,7 @@ type fakeIntentState struct {
 type FakeDriver struct {
 	name          string
 	webhookSecret string
+	instanceID    string
 	autoSucceed   bool
 
 	mu                 sync.Mutex
@@ -96,13 +97,17 @@ type FakeDriver struct {
 }
 
 // NewFakeDriver creates a new in-memory FakeDriver with a per-instance random
-// webhook signing secret.
+// webhook signing secret and random ID namespace so multiple instances or
+// processes sharing one database do not collide on provider IDs (#303).
 func NewFakeDriver(opts ...FakeOption) *FakeDriver {
 	var raw [24]byte
 	_, _ = rand.Read(raw[:])
+	var inst [8]byte
+	_, _ = rand.Read(inst[:])
 	d := &FakeDriver{
 		name:          "fake",
 		webhookSecret: "whsec_fake_" + hex.EncodeToString(raw[:]),
+		instanceID:    hex.EncodeToString(inst[:]),
 		customers:     make(map[string]string),
 		intents:       make(map[string]*fakeIntentState),
 		refunds:       make(map[string]ProviderRefund),
@@ -114,6 +119,17 @@ func NewFakeDriver(opts ...FakeOption) *FakeDriver {
 		}
 	}
 	return d
+}
+
+// nextID mints a provider ID scoped to this FakeDriver instance so a second
+// process sharing the same database does not hit unique provider-ID constraints.
+// Caller must hold d.mu.
+func (d *FakeDriver) nextID(prefix string) string {
+	d.seq++
+	if d.instanceID == "" {
+		return fmt.Sprintf("%s_%d", prefix, d.seq)
+	}
+	return fmt.Sprintf("%s_%s_%d", prefix, d.instanceID, d.seq)
 }
 
 // Name returns the driver's registered provider name.
@@ -175,8 +191,7 @@ func (d *FakeDriver) CreateCustomer(_ context.Context, req CreateCustomerRequest
 			return id, nil
 		}
 	}
-	d.seq++
-	id := fmt.Sprintf("cus_fake_%d", d.seq)
+	id := d.nextID("cus_fake")
 	if req.IdempotencyKey != "" {
 		d.customers[req.IdempotencyKey] = id
 	}
@@ -191,8 +206,7 @@ func (d *FakeDriver) CreateIntent(_ context.Context, req CreateIntentRequest, pr
 		d.failNextCreate = nil
 		return ProviderIntent{}, err
 	}
-	d.seq++
-	pid := fmt.Sprintf("fake_pi_%d", d.seq)
+	pid := d.nextID("fake_pi")
 	secret := fmt.Sprintf("%s_secret_%d", pid, d.seq)
 	status := StatusPending
 	var captured int64
@@ -339,9 +353,8 @@ func (d *FakeDriver) Refund(_ context.Context, providerIntentID string, amount m
 		if prev, ok := d.refunds[cacheKey]; ok {
 			return prev, nil
 		}
-		d.seq++
 		pr := ProviderRefund{
-			ProviderRefundID: fmt.Sprintf("fake_re_%d", d.seq),
+			ProviderRefundID: d.nextID("fake_re"),
 			Status:           RefundStatusSucceeded,
 			Amount:           amount.Amount,
 		}
@@ -349,8 +362,7 @@ func (d *FakeDriver) Refund(_ context.Context, providerIntentID string, amount m
 		d.refunds[cacheKey] = pr
 		return pr, nil
 	}
-	d.seq++
-	refID := fmt.Sprintf("fake_re_%d", d.seq)
+	refID := d.nextID("fake_re")
 	st.refunded += amount.Amount
 	return ProviderRefund{
 		ProviderRefundID: refID,
@@ -364,8 +376,7 @@ func (d *FakeDriver) SaveMethod(_ context.Context, req SaveMethodRequest) (Provi
 	defer d.mu.Unlock()
 	pid := req.ProviderMethodID
 	if pid == "" {
-		d.seq++
-		pid = fmt.Sprintf("fake_pm_%d", d.seq)
+		pid = d.nextID("fake_pm")
 	}
 	pm := ProviderMethod{
 		ProviderMethodID: pid,
