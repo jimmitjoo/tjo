@@ -236,7 +236,7 @@ func TestAddNeedsCreateOnARelatedResourceThatIsNotReadOnly(t *testing.T) {
 		if strings.Contains(get(t, h, "/r/authors/1").Body.String(), "Add Article") {
 			t.Error("Add is shown without ActionCreate")
 		}
-		if rec := get(t, h, "/r/articles/new?author_id=1"); rec.Code != http.StatusForbidden {
+		if rec := get(t, h, "/new/articles?author_id=1"); rec.Code != http.StatusForbidden {
 			t.Errorf("the new form without ActionCreate = %d", rec.Code)
 		}
 

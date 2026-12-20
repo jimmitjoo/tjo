@@ -84,7 +84,7 @@ func TestAdminPanelWorksUnderTheProductionCSP(t *testing.T) {
 	// The list with a filter set too: its form, the filter applied and its
 	// remove link, the notice of one ignored, and the export form.
 	filtered := "/admin/r/widgets?f_name=sp&f_id.from=abc"
-	for _, path := range []string{"/admin/", "/admin/r/widgets", "/admin/r/widgets/new", "/admin/r/widgets/1", filtered} {
+	for _, path := range []string{"/admin/", "/admin/r/widgets", "/admin/new/widgets", "/admin/r/widgets/1", filtered} {
 		rec := fetch(path)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s: %d", path, rec.Code)
@@ -148,7 +148,7 @@ func TestAdminWritesPassTjoCSRF(t *testing.T) {
 	panel.Register(admin.Resource{Model: csrfWidget{}, Table: "widgets"})
 	mux.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
 
-	req := httptest.NewRequest(http.MethodGet, "/admin/r/widgets/new", nil)
+	req := httptest.NewRequest(http.MethodGet, "/admin/new/widgets", nil)
 	req.Host = "example.test"
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)

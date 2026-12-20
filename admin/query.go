@@ -189,7 +189,8 @@ var plainDecimal = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+
 // OrWhere for the rest, which made "filter AND a LIKE ? OR b LIKE ?" and let
 // every row matching b past the filters. Every value is bound: a choice or
 // a relation as an IN list, a boolean as a bool, a range's bounds as the
-// column's type (timeArg for a time).
+// column's type (timeArg for a time). A whole number is a sqlarg.BigInt,
+// which PostgreSQL compares with an INT column even past its range (#305).
 func (p *Panel) query(r *Resource, params listParams, cols columns) *database.QueryBuilder {
 	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(r.Table)
 
@@ -201,7 +202,11 @@ func (p *Panel) query(r *Resource, params listParams, cols columns) *database.Qu
 		case FilterBool:
 			qb = qb.Where(column, "=", f.in[0])
 		case FilterChoice, FilterRelation:
-			qb = qb.WhereIn(column, f.in)
+			in := make([]any, len(f.in))
+			for i, v := range f.in {
+				in[i] = p.bindArg(v)
+			}
+			qb = qb.WhereIn(column, in)
 		case FilterRange:
 			if f.lo != nil {
 				qb = qb.Where(column, ">=", p.bindArg(f.lo))
@@ -303,6 +308,48 @@ func (p *Panel) load(w http.ResponseWriter, ctx context.Context, r *Resource, id
 		key = display(v)
 	}
 	return record, key, true
+}
+
+// keyedNew is the record keyed "new" in r, and its key, when the person
+// may view it. A resource keyed by a whole number is not asked: PostgreSQL
+// refuses "new" as an integer, and MySQL and MariaDB compare it as 0. A
+// lookup that fails otherwise is answered with a 500, and failed is true.
+func (p *Panel) keyedNew(w http.ResponseWriter, ctx Context, r *Resource) (record map[string]any, key string, failed bool) {
+	if f, ok := r.Field(r.key()); ok && r.comparedKind(f) == KindNumber {
+		return nil, "", false
+	}
+	record, err := p.find(ctx, r, "new")
+	switch {
+	case err != nil && unreadableKey(err):
+		return nil, "", false
+	case err != nil:
+		p.serverError(w, ctx, r, err)
+		return nil, "", true
+	case record == nil:
+		return nil, "", false
+	}
+	if p.allow(ctx, Query{Action: ActionView, Resource: r.slug(), Record: record}) != nil {
+		return nil, "", false
+	}
+	key = "new"
+	if v, present := record[r.key()]; present && v != nil {
+		key = display(v)
+	}
+	return record, key, false
+}
+
+// mayCreate answers a create form the person may not open, and reports
+// whether they may.
+func (p *Panel) mayCreate(w http.ResponseWriter, ctx Context, r *Resource) bool {
+	if r.ReadOnly {
+		p.deny(w, nil)
+		return false
+	}
+	if err := p.allow(ctx, Query{Action: ActionCreate, Resource: r.slug()}); err != nil {
+		p.deny(w, err)
+		return false
+	}
+	return true
 }
 
 // unreadableKey reports whether err is the database refusing the key

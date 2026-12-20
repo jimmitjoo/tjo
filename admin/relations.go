@@ -449,7 +449,7 @@ func (p *Panel) related(ctx Context, parent *Resource, h HasMany, id string) (bl
 		p.allow(ctx, Query{Action: ActionCreate, Resource: rel.slug()}) == nil &&
 		p.columnsFor(ctx, rel, ActionCreate, nil).write[h.ForeignKey] {
 		q := url.Values{h.ForeignKey: {id}, "return": {parent.slug() + "/" + id}}
-		block.AddURL = p.url("r", rel.slug(), "new") + "?" + q.Encode()
+		block.AddURL = p.url("new", rel.slug()) + "?" + q.Encode()
 		block.AddLabel = l.T("admin.add_resource", "resource", l.Singular(rel))
 	}
 	return block, true, nil

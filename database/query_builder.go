@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/sqlarg"
 )
 
 // DB is what both *sql.DB and *sql.Tx implement, so a QueryBuilder runs the
@@ -838,8 +841,8 @@ func (qb *QueryBuilder) selectSQL() (string, []interface{}, error) {
 			if i > 0 {
 				query.WriteString(fmt.Sprintf(" %s ", cond.logic))
 			}
-			query.WriteString(fmt.Sprintf("%s %s ?", cond.column, cond.operator))
-			params = append(params, cond.value)
+			query.WriteString(fmt.Sprintf("%s %s %s", cond.column, cond.operator, placeholderOf(cond.value, qb.dialect)))
+			params = append(params, argOf(cond.value))
 		}
 	}
 
@@ -902,7 +905,7 @@ func (qb *QueryBuilder) whereSQL() (string, []interface{}) {
 		if i > 0 {
 			b.WriteString(" AND ")
 		}
-		params = writeCondition(&b, cond, params)
+		params = writeCondition(&b, cond, params, qb.dialect)
 	}
 	if len(qb.whereConds) > 0 {
 		grouped := len(qb.requiredConds) > 0
@@ -913,7 +916,7 @@ func (qb *QueryBuilder) whereSQL() (string, []interface{}) {
 			if i > 0 {
 				b.WriteString(" " + cond.logic + " ")
 			}
-			params = writeCondition(&b, cond, params)
+			params = writeCondition(&b, cond, params, qb.dialect)
 		}
 		if grouped {
 			b.WriteString(")")
@@ -923,7 +926,7 @@ func (qb *QueryBuilder) whereSQL() (string, []interface{}) {
 }
 
 // writeCondition writes one condition and appends its parameters.
-func writeCondition(b *strings.Builder, cond whereCondition, params []interface{}) []interface{} {
+func writeCondition(b *strings.Builder, cond whereCondition, params []interface{}, d Dialect) []interface{} {
 	if cond.raw != "" {
 		b.WriteString(cond.raw)
 		return append(params, cond.params...)
@@ -933,13 +936,52 @@ func writeCondition(b *strings.Builder, cond whereCondition, params []interface{
 	case "IS NULL", "IS NOT NULL":
 		fmt.Fprintf(b, "%s %s", cond.column, cond.operator)
 	case "IN", "BETWEEN":
-		fmt.Fprintf(b, "%s %s %s", cond.column, cond.operator, cond.value)
-		params = append(params, cond.params...)
+		fmt.Fprintf(b, "%s %s %s", cond.column, cond.operator, castPlaceholders(fmt.Sprint(cond.value), cond.params, d))
+		for _, p := range cond.params {
+			params = append(params, argOf(p))
+		}
 	default:
-		fmt.Fprintf(b, "%s %s ?", cond.column, cond.operator)
-		params = append(params, cond.value)
+		fmt.Fprintf(b, "%s %s %s", cond.column, cond.operator, placeholderOf(cond.value, d))
+		params = append(params, argOf(cond.value))
 	}
 	return params
+}
+
+// placeholderOf is the placeholder v is bound with: ?::bigint for a
+// sqlarg.BigInt on PostgreSQL, ? otherwise.
+func placeholderOf(v interface{}, d Dialect) string {
+	if _, ok := v.(sqlarg.BigInt); ok && d == DialectDollar {
+		return "?::bigint"
+	}
+	return "?"
+}
+
+// argOf is v as the driver binds it.
+func argOf(v interface{}) interface{} {
+	if n, ok := v.(sqlarg.BigInt); ok {
+		return int64(n)
+	}
+	return v
+}
+
+// castPlaceholders gives each ? of an IN list or a BETWEEN the placeholder
+// of the parameter it binds. Without a sqlarg.BigInt on PostgreSQL it is
+// sql unchanged.
+func castPlaceholders(sql string, params []interface{}, d Dialect) string {
+	if d != DialectDollar || !slices.ContainsFunc(params, func(p interface{}) bool { _, ok := p.(sqlarg.BigInt); return ok }) {
+		return sql
+	}
+	var b strings.Builder
+	i := 0
+	for _, c := range sql {
+		if c == '?' && i < len(params) {
+			b.WriteString(placeholderOf(params[i], d))
+			i++
+			continue
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
 }
 
 // Get executes the query and returns the rows unscanned. Most callers want

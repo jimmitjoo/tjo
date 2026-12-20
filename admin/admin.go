@@ -348,7 +348,10 @@ func (p *Panel) Handler(mount string) http.Handler {
 	mux.HandleFunc("GET /{$}", p.handleDashboard)
 	mux.HandleFunc("GET /_static/{file}", p.handleStatic)
 	mux.HandleFunc("GET /r/{resource}", p.handleList)
-	mux.HandleFunc("GET /r/{resource}/new", p.handleForm)
+	// The create form is outside /r/{resource}/ too, so a record keyed
+	// "new" can be shown. /r/{resource}/new, where it used to be, is a 303
+	// to it unless such a record exists (#305).
+	mux.HandleFunc("GET /new/{resource}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}", p.handleCreate)
 	mux.HandleFunc("GET /r/{resource}/{id}", p.handleForm)
 	mux.HandleFunc("POST /r/{resource}/{id}", p.handleUpdate)

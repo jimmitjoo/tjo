@@ -27,6 +27,12 @@ That is a list with search, per-column filters, sorting and pagination, and a
 form with an input per column. Field types, labels and which columns are
 searchable are read off the struct.
 
+A record is `/r/<resource>/<key>`, and the create form is
+`/new/<resource>`, outside `/r/<resource>/`, so a record keyed `new` is shown
+like any other. `/r/<resource>/new`, where the form used to be, is a 303 to
+`/new/<resource>` with its query kept, unless a record is keyed `new`. A
+resource keyed by a whole number is never looked up for it.
+
 `CSRFToken` is what lets the panel's forms through tjo's CSRF middleware:
 every POST form it renders, and the ops dashboard's retry and discard forms,
 carries the token as a hidden `csrf_token` field. Mounted on the app's
@@ -602,7 +608,7 @@ nobody), or `Add` without a registered resource is an error from `Err` and
 
 **`Add`** shows an "Add &lt;singular&gt;" button to someone who may create the
 related resource and write its foreign key. It opens
-`/r/<related>/new?<foreign key>=<id>&return=<resource>/<id>`:
+`/new/<related>?<foreign key>=<id>&return=<resource>/<id>`:
 
 - The create form starts with the foreign key filled in. Any column the person
   may write on a new record can be filled in from the form's URL this way.
