@@ -1,7 +1,7 @@
 # The tjo CLI
 
 ```
-tjo new <name> [-t default|blog|api|saas|shop] [-d postgres|mysql|mariadb|sqlite]
+tjo new <name> [-t default|blog|api|saas|shop|inertia] [-d postgres|mysql|mariadb|sqlite]
 tjo make handler <Name>
 tjo make controller <Name>          # resource controller
 tjo make api-controller <Name>

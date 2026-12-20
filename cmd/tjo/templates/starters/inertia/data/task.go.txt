@@ -45,24 +45,32 @@ func (m TaskModel) Insert(ctx context.Context, userID int, title string) (int, e
 	return int(id), err
 }
 
-// ToggleDone flips done for a task owned by userID. Returns sql.ErrNoRows if
-// the task does not exist or belongs to another user.
+// ToggleDone flips done for a task owned by userID using a compare-and-set
+// update on the observed done value so concurrent toggles do not lose an
+// update. Returns sql.ErrNoRows if the task does not exist or belongs to
+// another user.
 func (m TaskModel) ToggleDone(ctx context.Context, id, userID int) error {
-	task, err := database.One[*Task](ctx, m.table().Where("id", "=", id).Where("user_id", "=", userID))
-	if err != nil {
-		return err
+	for range 3 {
+		task, err := database.One[*Task](ctx, m.table().Where("id", "=", id).Where("user_id", "=", userID))
+		if err != nil {
+			return err
+		}
+		res, err := m.table().
+			Where("id", "=", task.ID).
+			Where("user_id", "=", userID).
+			Where("done", "=", task.Done).
+			Update(ctx, map[string]any{
+				"done":       !task.Done,
+				"updated_at": time.Now().UTC(),
+			})
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
+		}
 	}
-	res, err := m.table().Where("id", "=", task.ID).Where("user_id", "=", userID).Update(ctx, map[string]any{
-		"done":       !task.Done,
-		"updated_at": time.Now().UTC(),
-	})
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return sql.ErrNoRows
 }
 
 // Delete removes a task owned by userID. Returns sql.ErrNoRows if the task
