@@ -5,7 +5,7 @@
 > authentication package, an admin panel, and server-sent events. Batteries
 > included, standard library first.
 
-Version: v0.23.0. Go 1.26 is the language floor and the toolchain line.
+Version: v0.23.1. Go 1.26 is the language floor and the toolchain line.
 
 ## What models get this wrong about
 

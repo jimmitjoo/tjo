@@ -1,6 +1,6 @@
 # Tjo, in full
 
-Version v0.23.0. Everything in llms.txt, plus the signatures and the worked
+Version v0.23.1. Everything in llms.txt, plus the signatures and the worked
 examples. If you are generating Tjo code, read the "what models get this wrong
 about" section of llms.txt first: it is short and it is where the mistakes are.
 
