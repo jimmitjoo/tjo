@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	defaultOutboundQueue     = "default"
 	defaultDisableAfter      = 24 * time.Hour
 	defaultOutboundTimeout   = 10 * time.Second
 	maxResponseExcerptBytes  = 1024
@@ -170,7 +169,8 @@ func WithOutboundHTTPClient(c *http.Client) OutboundOption {
 	}
 }
 
-// WithOutboundQueue sets the job queue name for delivery jobs (default "default").
+// WithOutboundQueue sets the job queue name for delivery jobs. Without it, jobs
+// go to the job manager's DefaultQueue.
 func WithOutboundQueue(name string) OutboundOption {
 	return func(o *Outbound) {
 		if name != "" {
@@ -259,7 +259,6 @@ func NewOutbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...
 		db:           db,
 		dialect:      dialect,
 		jobs:         jm,
-		queueName:    defaultOutboundQueue,
 		retryDelays:  slices.Clone(defaultRetryDelays),
 		disableAfter: defaultDisableAfter,
 		logger:       slog.Default(),

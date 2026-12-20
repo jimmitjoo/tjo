@@ -24,7 +24,6 @@ import (
 
 const (
 	defaultMaxBodyBytes  = 1 << 20 // 1 MiB
-	defaultInboundQueue  = "default"
 	maxDedupIDLen        = 191
 	inboundDedupIndex    = "tjo_inbound_webhooks_dedup"
 	inboundReceivedIndex = "tjo_inbound_webhooks_received"
@@ -96,7 +95,8 @@ func WithMaxBodyBytes(n int64) InboundOption {
 	}
 }
 
-// WithQueue sets the job queue name used for webhook processing jobs (default "default").
+// WithQueue sets the job queue name used for webhook processing jobs. Without
+// it, jobs go to the job manager's DefaultQueue.
 func WithQueue(name string) InboundOption {
 	return func(in *Inbound) {
 		if name != "" {
@@ -135,7 +135,6 @@ func NewInbound(db *sql.DB, dialect jobs.Dialect, jm *jobs.JobManager, opts ...I
 		dialect:      dialect,
 		jobs:         jm,
 		maxBodyBytes: defaultMaxBodyBytes,
-		queueName:    defaultInboundQueue,
 		logger:       slog.Default(),
 		providers:    make(map[string]bool),
 	}

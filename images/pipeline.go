@@ -23,7 +23,6 @@ import (
 )
 
 const (
-	defaultQueueName       = "default"
 	defaultMaxSourceBytes  = 20 << 20   // 20 MiB
 	defaultMaxSourcePixels = 25_000_000 // 25 MP decompression bomb and memory guard
 	processJobType         = "images.process"
@@ -115,7 +114,8 @@ func WithVariants(variants ...Variant) Option {
 	}
 }
 
-// WithQueue sets the job queue name used for image processing jobs (default "default").
+// WithQueue sets the job queue name used for image processing jobs. Without it,
+// jobs go to the job manager's DefaultQueue.
 func WithQueue(name string) Option {
 	return func(p *Pipeline) error {
 		if name != "" {
@@ -179,7 +179,6 @@ func New(fs filesystems.FS, jm *jobs.JobManager, opts ...Option) (*Pipeline, err
 	p := &Pipeline{
 		fs:              fs,
 		jobs:            jm,
-		queueName:       defaultQueueName,
 		maxSourceBytes:  defaultMaxSourceBytes,
 		maxSourcePixels: defaultMaxSourcePixels,
 		webpEncoder:     defaultWebP,

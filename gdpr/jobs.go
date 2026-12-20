@@ -23,7 +23,8 @@ const (
 // claimed it before another delivery may take it over.
 const DefaultLease = 15 * time.Minute
 
-// Enqueuer is what Request needs of a job manager.
+// Enqueuer is what Request needs of a job manager. Request leaves the job's
+// queue empty, so a *jobs.JobManager puts it on its DefaultQueue.
 type Enqueuer interface {
 	Enqueue(job *jobs.Job) error
 }
@@ -74,7 +75,7 @@ func (j *Jobs) Request(ctx context.Context, q Enqueuer, kind, subjectID string) 
 	if err != nil {
 		return "", fmt.Errorf("gdpr: request: %w", err)
 	}
-	if err := q.Enqueue(jobs.NewJob(jobType, "default", map[string]any{"request_id": id})); err != nil {
+	if err := q.Enqueue(jobs.NewJob(jobType, "", map[string]any{"request_id": id})); err != nil {
 		// The row says so, rather than waiting for a job that never comes.
 		record, cancel := outcomeContext(ctx)
 		defer cancel()
