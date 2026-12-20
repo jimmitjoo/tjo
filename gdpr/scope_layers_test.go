@@ -3,6 +3,7 @@ package gdpr_test
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 
@@ -12,13 +13,20 @@ import (
 
 // scope is what tenant.Scope said in one call.
 type scope struct {
-	id  string
-	all bool
+	id     string
+	all    bool
+	reason string
 }
 
 func scopeOf(ctx context.Context) scope {
-	id, all, _ := tenant.Scope(ctx)
-	return scope{id, all}
+	id, all, reason := tenant.Scope(ctx)
+	return scope{id, all, reason}
+}
+
+// gdprAll is every tenant, for a data subject's request: tenant.All with
+// gdpr's own reason, which the audit log keeps.
+func gdprAll(s scope) bool {
+	return s.id == "" && s.all && strings.HasPrefix(s.reason, "gdpr: ")
 }
 
 // scopeSource is a source of an application's own that records the tenant
@@ -64,11 +72,13 @@ func TestRegistryGivesEverySourceTheSubjectsScope(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
-		want scope
+		ok   func(scope) bool
 	}{
-		{"no scope on the context", context.Background(), scope{all: true}},
-		{"one tenant chosen", tenant.With(context.Background(), "acme"), scope{id: "acme"}},
-		{"all tenants chosen", tenant.All(context.Background(), "test"), scope{all: true}},
+		{"no scope on the context", context.Background(), gdprAll},
+		{"one tenant chosen", tenant.With(context.Background(), "acme"), func(s scope) bool { return s == scope{id: "acme"} }},
+		{"all tenants chosen, with the caller's reason", tenant.All(context.Background(), "support ticket 7"), func(s scope) bool {
+			return s == scope{all: true, reason: "support ticket 7"}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &scopeSource{}
@@ -83,8 +93,8 @@ func TestRegistryGivesEverySourceTheSubjectsScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, call := range []string{"export", "erase"} {
-				if got := src.saw(call); got != tc.want {
-					t.Errorf("%s saw %+v, want %+v", call, got, tc.want)
+				if got := src.saw(call); !tc.ok(got) {
+					t.Errorf("%s saw %+v", call, got)
 				}
 			}
 		})
@@ -116,12 +126,11 @@ func TestJobsRunARequestInTheSubjectsScope(t *testing.T) {
 				t.Fatalf("%s: %v", kind, err)
 			}
 		}
-		all := scope{all: true}
-		if len(resolved) != 2 || resolved[0] != all || resolved[1] != all {
+		if len(resolved) != 2 || !gdprAll(resolved[0]) || !gdprAll(resolved[1]) {
 			t.Errorf("Resolve saw %+v, want every tenant for both requests", resolved)
 		}
 		for _, call := range []string{"export", "erase"} {
-			if got := src.saw(call); got != all {
+			if got := src.saw(call); !gdprAll(got) {
 				t.Errorf("the source's %s saw %+v, want every tenant", call, got)
 			}
 		}
