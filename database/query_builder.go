@@ -498,10 +498,16 @@ func (qb *QueryBuilder) Require(column, operator string, value interface{}) *Que
 	return qb
 }
 
-// WhereIn adds a WHERE IN condition
+// WhereIn adds a WHERE IN condition. A nil or empty slice matches no rows
+// (1 = 0) rather than emitting "IN ()", which PostgreSQL, MySQL and MariaDB
+// reject as a syntax error (#375).
 func (qb *QueryBuilder) WhereIn(column string, values []interface{}) *QueryBuilder {
 	if !qb.validIdent(column) {
 		qb.err = fmt.Errorf("invalid column name in WhereIn: %q", column)
+		return qb
+	}
+	if len(values) == 0 {
+		qb.whereConds = append(qb.whereConds, whereCondition{logic: "AND", raw: "1 = 0"})
 		return qb
 	}
 	placeholders := make([]string, len(values))
