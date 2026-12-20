@@ -12,7 +12,7 @@ import (
 )
 
 func setup(arg1, arg2 string) {
-	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" && arg1 != "tailwind" && !(arg1 == "make" && arg2 == "ts") {
+	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" && arg1 != "tailwind" && arg1 != "upgrade" && !(arg1 == "make" && arg2 == "ts") {
 		err := godotenv.Load()
 		if err != nil {
 			exitGracefully(err)
@@ -115,6 +115,7 @@ func helpText() string {
 	tailwind build [--watch]     - build public/css/styles.css (./bin, PATH, then npm)
 	mcp                          - start MCP server for AI assistants
 	doctor                       - check the application for common mistakes
+	upgrade [--to <ver>] [--dry-run] - guided upgrade of framework, CLI and mechanical rewrites
 	migrate, migrate up [n|all]  - runs all migrations up (or n steps)
 	migrate down [n]             - runs the last migration down (or n steps)
 	migrate down all             - rolls back all migrations

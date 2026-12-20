@@ -6,7 +6,16 @@ releases between your current version and the latest release.
 
 ## Standard upgrade steps
 
-1. Update the framework and CLI together so generated templates match the
+Run `tjo upgrade --dry-run` first to preview the `go.mod` update, any mechanical
+source rewrites, and the remaining manual steps for your version range, then run
+`tjo upgrade` (or bump the framework and CLI by hand):
+
+```bash
+tjo upgrade --dry-run
+tjo upgrade
+```
+
+1. Or update the framework and CLI manually so generated templates match the
    library version:
 
    ```bash
