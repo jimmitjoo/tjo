@@ -1,0 +1,7 @@
+### SaaS starter directories
+
+- `routes-saas.go`: team dashboard and billing routes
+- `handlers/billing/`, `handlers/dashboard/`: Stripe billing and team dashboard handlers
+- `data/` (`team.go`, `subscription.go`): team, membership, and subscription models
+- `views/billing/`, `views/dashboard/`: billing and dashboard views
+- `public/js/`: client-side scripts served under the production CSP

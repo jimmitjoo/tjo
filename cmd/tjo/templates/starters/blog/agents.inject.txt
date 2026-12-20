@@ -1,0 +1,6 @@
+### Blog starter directories
+
+- `routes-blog.go`: blog post and author routes
+- `handlers/` (`posts.go`, `authors.go`): post and author handlers and tests
+- `data/post.go`: post model and SQL queries
+- `views/posts/`: post list, detail, create, and edit templates

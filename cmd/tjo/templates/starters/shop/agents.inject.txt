@@ -1,0 +1,8 @@
+### Shop starter directories
+
+- `routes-shop.go`: storefront, checkout, webhook, and backoffice routes
+- `shop/`: domain logic (cart, catalog, orders, payments, receipts, customers, dashboard)
+- `handlers/storefront/`, `handlers/backoffice/`: customer storefront and admin backoffice handlers
+- `policies/`: authorization policies for orders, products, variants, and customers
+- `views/shop/`, `views/mail/`, `views/partials/`: storefront, receipt email, and partial templates
+- `public/css/`, `public/js/`: stylesheets and scripts served under the production CSP
