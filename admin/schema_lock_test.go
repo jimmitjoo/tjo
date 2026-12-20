@@ -18,7 +18,7 @@ func TestMigrateTakesTheSchemaLock(t *testing.T) {
 			t.Skip("only PostgreSQL migrations take the schema lock")
 		}
 		db := e.Open(t)
-		testdb.SchemaLock(t, db, int64(pglock.AdminSchema), "tjo_admin_audit", func(ctx context.Context) error {
+		testdb.SchemaLock(t, db, int64(pglock.ActivitySchema), "tjo_activity", func(ctx context.Context) error {
 			return admin.NewAudit(db, "postgres").Migrate(ctx)
 		})
 	})

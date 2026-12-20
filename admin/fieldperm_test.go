@@ -138,7 +138,7 @@ func TestAuditRecordsTheCreatedRecordsIDOnEveryDatabase(t *testing.T) {
 		}
 		if len(entries) != 1 {
 			var ids []string
-			if rows, _ := db.Query(`SELECT COALESCE(record_id, '<null>') FROM tjo_admin_audit`); rows != nil {
+			if rows, _ := db.Query(`SELECT COALESCE(subject_id, '<null>') FROM tjo_activity`); rows != nil {
 				for rows.Next() {
 					var s string
 					rows.Scan(&s)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -524,16 +523,12 @@ func TestTheExportsAuditHasTheCanonicalQuery(t *testing.T) {
 		if out := postExport(t, p.Handler("/admin"), "fx_orders", raw); out.Code != http.StatusOK {
 			t.Fatalf("%d", out.Code)
 		}
-		var changes string
-		if err := db.QueryRow(`SELECT changes FROM tjo_admin_audit WHERE resource = 'fx_orders'`).Scan(&changes); err != nil {
-			t.Fatal(err)
+		entries, err := p.audit.About(context.Background(), "fx_orders", "")
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("About(fx_orders): %+v, %v", entries, err)
 		}
-		var got map[string]any
-		if err := json.Unmarshal([]byte(changes), &got); err != nil {
-			t.Fatal(err)
-		}
-		if got["query"] != "f_status=paid&q=y.example&sort=id" {
-			t.Errorf("audited query %q, want f_status=paid&q=y.example&sort=id", got["query"])
+		if entries[0].Changes["query"] != "f_status=paid&q=y.example&sort=id" {
+			t.Errorf("audited query %q, want f_status=paid&q=y.example&sort=id", entries[0].Changes["query"])
 		}
 	})
 }

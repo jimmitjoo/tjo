@@ -432,28 +432,29 @@ func TestExportIsAudited(t *testing.T) {
 		if out := postExport(t, p.Handler("/admin"), "fx_orders", "f_status=paid&q=y.example"); out.Code != http.StatusOK {
 			t.Fatalf("%d", out.Code)
 		}
-		var actor, action, changes string
-		if err := db.QueryRow(`SELECT actor, action, changes FROM tjo_admin_audit WHERE resource = 'fx_orders'`).Scan(&actor, &action, &changes); err != nil {
-			t.Fatal(err)
+		entries, err := p.audit.About(context.Background(), "fx_orders", "")
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("About(fx_orders): %+v, %v", entries, err)
 		}
-		var got map[string]any
-		if err := json.Unmarshal([]byte(changes), &got); err != nil {
-			t.Fatal(err)
+		entry := entries[0]
+		if entry.Actor != "user:7" || entry.Action != ActionExport {
+			t.Errorf("entry by %q, %q", entry.Actor, entry.Action)
 		}
-		if actor != "user:7" || action != "export" {
-			t.Errorf("entry by %q, %q", actor, action)
-		}
-		query, _ := url.ParseQuery(got["query"].(string))
+		query, _ := url.ParseQuery(entry.Changes["query"].(string))
 		if query.Get("f_status") != "paid" || query.Get("q") != "y.example" {
-			t.Errorf("query = %v", got["query"])
+			t.Errorf("query = %v", entry.Changes["query"])
 		}
-		if got["rows"] != float64(1) {
-			t.Errorf("rows = %v, want 1", got["rows"])
+		if entry.Changes["rows"] != float64(1) {
+			t.Errorf("rows = %v, want 1", entry.Changes["rows"])
 		}
-		if cols, _ := json.Marshal(got["columns"]); string(cols) != `["id","email"]` {
+		if cols, _ := json.Marshal(entry.Changes["columns"]); string(cols) != `["id","email"]` {
 			t.Errorf("columns = %s", cols)
 		}
-		if strings.Contains(changes, "@") {
+		var rawChanges string
+		if err := db.QueryRow(`SELECT changes FROM tjo_activity WHERE subject = 'fx_orders'`).Scan(&rawChanges); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(rawChanges, "@") {
 			t.Error("the entry carries a value")
 		}
 	})
@@ -560,12 +561,12 @@ func TestACancelledExportStops(t *testing.T) {
 	if rows := len(readCSV(t, w.Body.Bytes())) - 1; rows != exportPageSize {
 		t.Errorf("%d rows sent, want %d", rows, exportPageSize)
 	}
-	var changes string
-	if err := db.QueryRow(`SELECT changes FROM tjo_admin_audit WHERE action = 'export'`).Scan(&changes); err != nil {
-		t.Fatalf("the cancelled export is not audited: %v", err)
+	entries, err := p.audit.About(context.Background(), "fx_orders", "")
+	if err != nil || len(entries) != 1 || entries[0].Action != ActionExport {
+		t.Fatalf("the cancelled export is not audited: %+v, %v", entries, err)
 	}
-	if !strings.Contains(changes, `"rows":500`) {
-		t.Errorf("audited %s", changes)
+	if entries[0].Changes["rows"] != float64(exportPageSize) {
+		t.Errorf("audited rows = %v, want %d", entries[0].Changes["rows"], exportPageSize)
 	}
 }
 

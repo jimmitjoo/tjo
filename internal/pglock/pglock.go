@@ -37,8 +37,10 @@ var (
 	JobsSchema = newKey("tjo:schema:jobs")
 	// AuthSchema serializes the schema of the SQL stores in package auth.
 	AuthSchema = newKey("tjo:schema:auth")
-	// AdminSchema serializes admin's audit trail.
-	AdminSchema = newKey("tjo:schema:admin")
+	// Reserved: older releases serialized tjo_admin_audit under this key;
+	// keep it registered in declared so no future key can collide with it
+	// during rolling deploys.
+	_ = newKey("tjo:schema:admin")
 	// CacheSchema serializes the SQL cache and its locks.
 	CacheSchema = newKey("tjo:schema:cache")
 	// FlagsSchema serializes the feature flags' rules.

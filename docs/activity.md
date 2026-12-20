@@ -54,7 +54,10 @@ return tx.Commit()
   statement aborts the transaction, so the caller retries the whole
   transaction.
 - **Actor and request ID.** `Actor` comes from `WithActor` and `RequestID`
-  from chi's `middleware.RequestID` when the entry leaves them empty.
+  from `WithRequestID` when the entry leaves them empty. `tjo`'s main router
+  and `api.New` populate `WithRequestID` automatically from chi's
+  `middleware.RequestID`; applications with a custom chi router call
+  `activity.WithRequestID(ctx, middleware.GetReqID(ctx))` in their middleware.
 - **Redacted changes.** The change set is redacted before it is stored: a
   `password` field is stored as `[REDACTED]`, a card number in a note as
   `[CARD ****4242]`. `WithRedactor` changes the rules, and `redact.Off()`
@@ -62,7 +65,14 @@ return tx.Commit()
 - **Reading.** `log.For(ctx, "order", id, 50)` is the entries about one
   subject, newest first. Subject IDs are case-sensitive on every engine.
 - **Keeping.** Nothing prunes the log unless the application calls
-  `log.Prune(ctx, age)`.
+  `log.Prune(ctx, age)`, or `log.PrunePrefix(ctx, prefix, age)` (matched
+  case-sensitively) when one table is shared by several writers (for example,
+  `admin.Audit.Prune` prunes only `"admin."` entries).
+- **Admin panel.** `admin.Audit` is backed by `activity.Log` and writes to
+  `tjo_activity` under an `"admin."` action prefix (`admin.create`,
+  `admin.update`, `admin.delete`, `admin.export`, `admin.run:<name>`). Pass
+  `admin.NewAuditOn(db, log)` in `admin.Config.Audit` to share a custom
+  `activity.Log` (table, clock or redactor) with the admin panel.
 
 ## Redaction
 

@@ -29,9 +29,9 @@ import (
 // does not name with strings.HasPrefix(string(q.Action), "run:").
 func RunAction(name string) Action { return Action("run:" + name) }
 
-// MaxActionName is the longest name an action may have: "run:" and the name
-// is the audit trail's action, a VARCHAR(32) on MySQL and MariaDB, and a name
-// that does not fit would make every entry of the action fail to be written.
+// MaxActionName is the longest name an action may have: "admin.run:" and the
+// name fits inside the activity log's VARCHAR(191) action column (and the
+// legacy tjo_admin_audit VARCHAR(32) column for "run:" + name).
 const MaxActionName = 28
 
 // RowAction is something a person does to one record, from its screen: mark

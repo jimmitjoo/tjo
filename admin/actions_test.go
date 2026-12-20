@@ -732,8 +732,8 @@ func TestActionNamesAreValidated(t *testing.T) {
 	}
 }
 
-// The longest name an action may have is audited on every database, MySQL's
-// VARCHAR(32) action column included.
+// The longest name an action may have is audited on every database, stored
+// under the "admin." prefix in tjo_activity and decoded back as RunAction.
 func TestTheLongestActionNameIsAudited(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *sql.DB, driver string) {
 		seed(t, db, driver)
@@ -751,11 +751,6 @@ func TestTheLongestActionNameIsAudited(t *testing.T) {
 		entries := runEntries(t, panel, "2")
 		if len(entries) != 1 || entries[0].Action != RunAction(long) {
 			t.Errorf("audited %+v, want one run:%s", entries, long)
-		}
-		// One byte more would not have fitted.
-		err := panel.Audit().Record(context.Background(), Entry{Action: RunAction(long + "z"), Resource: "articles", RecordID: "2"})
-		if (driver == "mysql" || driver == "mariadb") && err == nil {
-			t.Error("MySQL took a 33-byte action: the limit is not what the column holds")
 		}
 	})
 }

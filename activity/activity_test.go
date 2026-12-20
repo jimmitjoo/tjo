@@ -73,9 +73,11 @@ func TestAnOrderChangeRecordsActorRequestIDAndDiff(t *testing.T) {
 		var requestID string
 		r := chi.NewRouter()
 		r.Use(middleware.RequestID)
-		r.Use(func(next http.Handler) http.Handler { // the app's auth
+		r.Use(func(next http.Handler) http.Handler { // the app's auth + request ID
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				next.ServeHTTP(w, r.WithContext(activity.WithActor(r.Context(), "user:42")))
+				ctx := activity.WithActor(r.Context(), "user:42")
+				ctx = activity.WithRequestID(ctx, middleware.GetReqID(ctx))
+				next.ServeHTTP(w, r.WithContext(ctx))
 			})
 		})
 		r.Post("/orders/{id}/{status}", func(w http.ResponseWriter, r *http.Request) {

@@ -109,8 +109,10 @@ if err := registry.Register(
     actor. The entries about their record keep what was done and when, without
     the changed values, which held their old email or name.
   - **The trail is kept for accountability,** which is a legitimate interest.
-    If you must delete it instead, register a `gdpr.NewTable` on
-    `tjo_admin_audit` with `gdpr.Delete`.
+    `admin.Audit` stores its entries in `tjo_activity` (so when you already
+    register `gdpr.Activity` on that log, it covers admin entries too). If you
+    must delete the table's rows instead, register a `gdpr.NewTable` on
+    `tjo_activity` with `gdpr.Delete`.
 
 - **`gdpr.Activity(log, subjects...)`** covers the activity log
   (`*activity.Log`), as `AdminAudit` covers the audit trail. `subjects` are the
