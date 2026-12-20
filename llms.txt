@@ -56,6 +56,7 @@ appear in generated code because the training data predates them.
 - [Extending](https://github.com/jimmitjoo/tjo/blob/main/docs/extending.md): writing your own modules and drivers
 - [Filesystems](https://github.com/jimmitjoo/tjo/blob/main/docs/filesystems.md): local, in-memory, S3 and MinIO storage
 - [Framework comparison](https://github.com/jimmitjoo/tjo/blob/main/docs/framework-comparison.md): how Tjo compares with other Go web frameworks
+- [Frontend assets](https://github.com/jimmitjoo/tjo/blob/main/docs/frontend.md): Vite manifest tags, htmx headers and block rendering
 - [HTTP client](https://github.com/jimmitjoo/tjo/blob/main/docs/http-client.md): resilient outbound client with SSRF guards and fakes
 - [i18n](https://github.com/jimmitjoo/tjo/blob/main/docs/i18n.md): translations, plural rules and RTL support
 - [Idempotency](https://github.com/jimmitjoo/tjo/blob/main/docs/idempotency.md): idempotency keys for HTTP mutations
@@ -97,6 +98,7 @@ appear in generated code because the training data predates them.
 - `email`: opt-in SMTP and API (SendGrid, Mailgun, SparkPost) mailer module
 - `events`: typed in-process event bus
 - `filesystems`: local (`localfs`), in-memory (`memfs`), S3 (`s3filesystem`) and MinIO (`miniofilesystem`) storage
+- `htmx`: htmx request and response headers, for `render.Block`
 - `httpclient`: resilient outbound HTTP client with SSRF defenses and test fake
 - `i18n`: locale catalogues, pluralization and direction helpers
 - `images`: image processing and WebP variant pipeline
@@ -124,6 +126,7 @@ appear in generated code because the training data predates them.
 - `tjotest`: test harness for driving real Tjo routers, forms, sessions and clocks
 - `urlsigner`: HMAC-signed expiring URLs
 - `validate`: declarative input validation with database rules
+- `vite`: Vite manifest asset tags, and the dev server in development
 - `webhook`: inbound webhook verification/dedup and durable outbound delivery with retries and SSRF guards
 - `websocket`: opt-in WebSocket hub, rooms and authentication module
 

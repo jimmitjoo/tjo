@@ -1,0 +1,6 @@
+{{define "browserTitle"}}Contacts{{end}}
+{{define "pageContent"}}
+<h1>Contacts</h1>
+<table><tbody id="rows">{{template "rows" .}}</tbody></table>
+{{end}}
+{{define "rows"}}{{range .Data}}<tr><td>{{.}}</td></tr>{{end}}<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">{{end}}
