@@ -1,0 +1,48 @@
+package main
+
+import (
+	"log"
+	"os"
+
+	"${APP_NAME}/handlers"
+	"${APP_NAME}/middleware"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+)
+
+type application struct {
+	App        *tjo.Tjo
+	Handlers   *handlers.Handlers
+	Middleware *middleware.Middleware
+}
+
+func main() {
+	// `go run . openapi > openapi.json` writes the OpenAPI 3.1 document for
+	// the API routes without booting the server or exposing /openapi.json over
+	// HTTP. Runs before initApplication so startup logs never mix into stdout.
+	if len(os.Args) > 1 && os.Args[1] == "openapi" {
+		mux := chi.NewRouter()
+		apiRoutes(mux, nil)
+		if err := writeOpenAPIDocument(mux, os.Stdout); err != nil {
+			log.Fatalf("openapi: %v", err)
+		}
+		return
+	}
+
+	app := initApplication()
+
+	// ./myapp migrate applies the migrations compiled into this binary and
+	// exits. It is the deploy step on a server that has the binary and no
+	// migrations folder: run it after copying the release, before starting it.
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := app.App.Migrate(); err != nil {
+			log.Fatalf("migrate: %v", err)
+		}
+		return
+	}
+
+	if err := app.App.ListenAndServe(); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}

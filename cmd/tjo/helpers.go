@@ -12,7 +12,7 @@ import (
 )
 
 func setup(arg1, arg2 string) {
-	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" {
+	if arg1 != "new" && arg1 != "version" && arg1 != "help" && arg1 != "run" && arg1 != "doctor" && !(arg1 == "make" && arg2 == "ts") {
 		err := godotenv.Load()
 		if err != nil {
 			exitGracefully(err)
