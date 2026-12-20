@@ -110,6 +110,7 @@ func TestMinio_List(t *testing.T) {
 	expectedFileListing := filesystems.Listing{
 		Etag: "mock-etag",
 		Key:  "expectedFileName",
+		Size: 1234,
 	}
 	for _, listing := range listings {
 		if listing.Key != expectedFileListing.Key {
@@ -117,6 +118,9 @@ func TestMinio_List(t *testing.T) {
 		}
 		if listing.Etag != expectedFileListing.Etag {
 			t.Errorf("Expected %v, got %v", expectedFileListing.Etag, listing.Etag)
+		}
+		if listing.Size != expectedFileListing.Size {
+			t.Errorf("Expected size %d bytes, got %d", expectedFileListing.Size, listing.Size)
 		}
 	}
 }

@@ -79,7 +79,7 @@ func (m *FS) List(ctx context.Context, prefix string) ([]filesystems.Listing, er
 	var out []filesystems.Listing
 	for key, b := range m.files {
 		if strings.HasPrefix(key, prefix) {
-			out = append(out, filesystems.Listing{Key: key, Size: float64(len(b)), LastModified: m.times[key]})
+			out = append(out, filesystems.Listing{Key: key, Size: int64(len(b)), LastModified: m.times[key]})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })

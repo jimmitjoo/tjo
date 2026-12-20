@@ -138,14 +138,11 @@ func (s *S3) List(ctx context.Context, prefix string) ([]filesystems.Listing, er
 		}
 
 		for _, key := range page.Contents {
-			b := float64(aws.ToInt64(key.Size))
-			kb := b / 1024
-			mb := kb / 1024
 			listing = append(listing, filesystems.Listing{
 				Etag:         aws.ToString(key.ETag),
 				LastModified: aws.ToTime(key.LastModified),
 				Key:          aws.ToString(key.Key),
-				Size:         mb,
+				Size:         aws.ToInt64(key.Size),
 			})
 		}
 	}

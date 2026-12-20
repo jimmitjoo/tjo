@@ -17,8 +17,10 @@ err = disk.Delete(ctx, []string{"invoices/2026/receipt.pdf"})
 ```
 
 Every backend stores `Put(fileName, folder)` under `folder/<base name of
-fileName>`. (Before v0.21.0 the S3 backend used the local path of the upload
-as the key and ignored the folder.)
+fileName>`, and `List` reports `Listing.Size` in exact bytes (`int64`). (Before
+v0.21.0 the S3 backend used the local path of the upload as the key and ignored
+the folder; before v0.24.0 `Listing.Size` was a `float64` in bytes for `localfs`
+and `memfs` and megabytes for S3 and MinIO.)
 
 ## Local disk
 

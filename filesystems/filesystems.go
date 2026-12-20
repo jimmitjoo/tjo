@@ -17,13 +17,14 @@ type FS interface {
 	Delete(ctx context.Context, items []string) error
 }
 
-// Listing is a struct that represents a file or directory in a filesystem
+// Listing represents a file or directory in a filesystem.
 type Listing struct {
 	Etag         string
 	LastModified time.Time
 	Key          string
-	Size         float64
-	IsDir        bool
+	// Size is the file size in bytes.
+	Size  int64
+	IsDir bool
 }
 
 // TemporaryURLs is implemented by a filesystem that can hand out a link to a
