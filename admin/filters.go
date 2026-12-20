@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jimmitjoo/tjo/internal/sqlarg"
 )
 
 // FilterKind is how a list filter matches its column.
@@ -471,10 +473,15 @@ func (p *Panel) timeArg(t time.Time) any {
 	return t.UTC()
 }
 
-// bindArg is a range bound as the query binds it.
+// bindArg is a filter's value as the query binds it: a time as timeArg
+// has it, and a whole number as a bigint, so that PostgreSQL compares
+// 3000000000 with an INT column instead of failing to bind it as one (#305).
 func (p *Panel) bindArg(v any) any {
-	if t, ok := v.(time.Time); ok {
-		return p.timeArg(t)
+	switch v := v.(type) {
+	case time.Time:
+		return p.timeArg(v)
+	case int64:
+		return sqlarg.BigInt(v)
 	}
 	return v
 }

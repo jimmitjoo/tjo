@@ -189,7 +189,8 @@ var plainDecimal = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+
 // OrWhere for the rest, which made "filter AND a LIKE ? OR b LIKE ?" and let
 // every row matching b past the filters. Every value is bound: a choice or
 // a relation as an IN list, a boolean as a bool, a range's bounds as the
-// column's type (timeArg for a time).
+// column's type (timeArg for a time). A whole number is a sqlarg.BigInt,
+// which PostgreSQL compares with an INT column even past its range (#305).
 func (p *Panel) query(r *Resource, params listParams, cols columns) *database.QueryBuilder {
 	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(r.Table)
 
@@ -201,7 +202,11 @@ func (p *Panel) query(r *Resource, params listParams, cols columns) *database.Qu
 		case FilterBool:
 			qb = qb.Where(column, "=", f.in[0])
 		case FilterChoice, FilterRelation:
-			qb = qb.WhereIn(column, f.in)
+			in := make([]any, len(f.in))
+			for i, v := range f.in {
+				in[i] = p.bindArg(v)
+			}
+			qb = qb.WhereIn(column, in)
 		case FilterRange:
 			if f.lo != nil {
 				qb = qb.Where(column, ">=", p.bindArg(f.lo))
