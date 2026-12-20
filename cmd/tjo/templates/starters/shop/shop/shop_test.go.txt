@@ -178,7 +178,7 @@ func openTestDB(t *testing.T) (*sql.DB, string, func() time.Time) {
 	if fresh {
 		migrator := &tjo.Tjo{}
 		tjo.WithMigrations(os.DirFS("../migrations"))(migrator)
-		if err := migrator.MigrateUp(migrateURL); err != nil {
+		if err := migrator.MigrateUp(t.Context(), migrateURL); err != nil {
 			t.Fatalf("migrate %s: %v", name, err)
 		}
 	}

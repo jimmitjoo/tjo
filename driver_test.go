@@ -1,6 +1,7 @@
 package tjo
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ func TestTjo_OpenDB(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := g.OpenDB(tt.dbType, tt.dsn)
+			db, err := g.OpenDB(context.Background(), tt.dbType, tt.dsn)
 
 			if tt.wantError {
 				if err == nil {
@@ -85,7 +86,7 @@ func TestDatabaseTypeConversion(t *testing.T) {
 		t.Run(tc.input, func(t *testing.T) {
 			// We can't easily test the internal conversion without refactoring,
 			// but we can verify the function handles these types
-			_, err := g.OpenDB(tc.input, "invalid_dsn")
+			_, err := g.OpenDB(context.Background(), tc.input, "invalid_dsn")
 			if err == nil {
 				t.Error("Expected error with invalid DSN")
 			}
@@ -106,7 +107,7 @@ func TestOpenDBResolvesSQLiteUnderBothSpellings(t *testing.T) {
 
 	for _, dbType := range []string{"sqlite", "sqlite3"} {
 		t.Run(dbType, func(t *testing.T) {
-			db, err := g.OpenDB(dbType, filepath.Join(t.TempDir(), "probe.db"))
+			db, err := g.OpenDB(context.Background(), dbType, filepath.Join(t.TempDir(), "probe.db"))
 			if err != nil {
 				t.Fatalf("OpenDB(%q): %v", dbType, err)
 			}
@@ -157,7 +158,7 @@ func TestSQLiteWaitsForTheWriteLock(t *testing.T) {
 		filepath.Join(t.TempDir(), "plain.db"),
 		filepath.Join(t.TempDir(), "query.db") + "?_pragma=foreign_keys(1)",
 	} {
-		db, err := g.OpenDB("sqlite", dsn)
+		db, err := g.OpenDB(context.Background(), "sqlite", dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +194,7 @@ func TestSQLiteForeignKeysAreEnforcedByOpenDB(t *testing.T) {
 	mig.Close()
 
 	g := &Tjo{}
-	db, err := g.OpenDB("sqlite", path)
+	db, err := g.OpenDB(context.Background(), "sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +232,7 @@ func TestSQLiteForeignKeysAreEnforcedByOpenDB(t *testing.T) {
 
 	// A DSN that explicitly disables foreign_keys must keep its setting.
 	offPath := filepath.Join(t.TempDir(), "off.db") + "?_pragma=foreign_keys(0)"
-	offDB, err := g.OpenDB("sqlite", offPath)
+	offDB, err := g.OpenDB(context.Background(), "sqlite", offPath)
 	if err != nil {
 		t.Fatal(err)
 	}

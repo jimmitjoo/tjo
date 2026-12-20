@@ -123,7 +123,7 @@ keep**.
 | `email` | `(*Mail).Send`, `(*Mail).SendContext`, `(*Mail).ChooseAPI`, `(*Mail).SendUsingAPI`, `(*Mail).SendSMTPMessage` | `email/mail.go:84,90,100,262,325` | **Rename/consolidate**: single `Send(ctx context.Context, msg Message) error`; remove `SendContext` split; pass `ctx` into SMTP/API sends (or unexport `ChooseAPI`/`SendUsingAPI`/`SendSMTPMessage`) | Removes the `Send` vs `SendContext` duplication, matching the v0.17 `filesystems.FS` cleanup. |
 | `jobs`, `gdpr`, `scheduler` | `(*JobManager).Enqueue`, `EnqueueIn`, `EnqueueAt`; `gdpr.Enqueuer.Enqueue`; `scheduler.Enqueuer.Enqueue` | `jobs/manager.go:239,306,312`, `gdpr/jobs.go:28`, `scheduler/scheduler.go:56` | **Change signature**: add `ctx context.Context` as first parameter (`Enqueue(ctx, job)`) | When backed by `SQLQueue`, enqueuing executes SQL I/O and should respect request cancellation and trace propagation. |
 | `database` | `Seeder.Run`, `RunSeeder`, `(*BaseSeeder).BulkInsert`, `TruncateTable`, `DropAndRecreateTable`, `(*Factory).Insert`, `(*SeederRegistry).Run`, `RunAll`, `(*UserSeeder).Run` | `database/seeder.go:32-439` | **Change signature**: add `ctx context.Context` as first parameter | All of these execute SQL statements against `*sql.DB`; matches `database.QueryBuilder` (updated in v0.15.0). |
-| `.` (`tjo`) | `(*Tjo).OpenDB`, `Migrate`, `MigrateUp`, `MigrateDownAll`, `MigrateForce` | `driver.go:36`, `migrations.go:63,175,194,214` | **Review**: add `ctx context.Context` first on `OpenDB` and `Migrate*`, or keep `Migrate()` for CLI ergonomics and add `MigrateContext(ctx)` | Decision needed: `tjo migrate` CLI wrappers are simple, while library callers benefit from cancellable DB open/migrate. |
+| `.` (`tjo`), `core` | `(*Tjo).OpenDB`, `Migrate`, `MigrateUp`, `MigrateDownAll`, `MigrateForce`, `Steps`; `core.MigrateUp`, `MigrateDownAll`, `MigrateSteps`, `MigrateForce` | `driver.go`, `migrations.go`, `core/migrations.go` | **Changed in v0.24.0 (Decision C)**: `ctx context.Context` first on all of them, no variant without it; `(*Tjo).Steps` renamed `MigrateSteps` | A cancelled context runs nothing, and one that ends stops between migrations with its error. `tjo migrate` and the generated `main.go` stop on Ctrl-C or SIGTERM. |
 | `.` (`tjo`) | `(*Tjo).ListenAndServe` | `tjo.go:372` | **Keep** (optionally add `ListenAndServeContext(ctx)`) | Standard Go naming (`http.Server.ListenAndServe`); already traps `SIGINT`/`SIGTERM` for graceful shutdown. |
 
 ### 2b. Non-I/O, Constructors, and Stdlib Interfaces: Keep
@@ -209,6 +209,13 @@ Decide whether `OpenDB` and `Migrate*` on `*Tjo` take `ctx context.Context` as
 their first parameter (full consistency with "context first on every I/O
 method") or keep zero-arg `Migrate()` for starter `main.go` brevity alongside a
 `MigrateContext(ctx)` variant.
+
+**Decided (#178): context first, no variants without it.** `OpenDB`,
+`Migrate`, `MigrateUp`, `MigrateDownAll`, `MigrateForce` and `MigrateSteps`
+(renamed from `Steps`) on `*Tjo`, and the four `core.Migrate*` functions, take
+`ctx` first. golang-migrate takes no context and its `GracefulStop` races, so
+`internal/migratectx` applies one migration at a time and checks `ctx` between
+them. `tjo upgrade` inserts `context.TODO()` in calls on a `*tjo.Tjo`.
 
 ---
 

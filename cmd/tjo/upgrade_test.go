@@ -96,6 +96,33 @@ func (h *Handler) SaveAndRead(ctx context.Context, fs filesystems.FS, path, fold
 }
 `
 
+	// No "context" import: the migrate-context rewrite adds it.
+	legacyMigrateGo := `package legacy
+
+import "github.com/jimmitjoo/tjo"
+
+func Migrations(app *tjo.Tjo, dsn string) error {
+	if err := app.Migrate(); err != nil {
+		return err
+	}
+	if err := app.MigrateUp(dsn); err != nil {
+		return err
+	}
+	if err := app.Steps(-1, dsn); err != nil {
+		return err
+	}
+	if err := app.MigrateForce(dsn); err != nil {
+		return err
+	}
+	db, err := app.OpenDB("sqlite", dsn)
+	if err != nil {
+		return err
+	}
+	db.Close()
+	return app.MigrateDownAll(dsn)
+}
+`
+
 	legacyTestGo := `package legacy
 
 import (
@@ -140,6 +167,7 @@ func TestUpgradedLegacyCodeWorks(t *testing.T) {
 	write("go.mod", origGoMod)
 	write("go.sum", string(sum))
 	write("legacy/legacy.go", origLegacyGo)
+	write("legacy/migrate.go", legacyMigrateGo)
 	write("legacy/legacy_test.go", legacyTestGo)
 
 	runGo := func(args ...string) ([]byte, error) {
@@ -171,6 +199,7 @@ func TestUpgradedLegacyCodeWorks(t *testing.T) {
 		"render-page",
 		"one-module",
 		"drop-jet",
+		"migrate-context",
 		"v0.17.0:",
 		"v0.23.0:",
 		"v0.24.0:",
@@ -219,6 +248,18 @@ func TestUpgradedLegacyCodeWorks(t *testing.T) {
 		if out, err := runGo(args...); err != nil {
 			gotSrc, _ := os.ReadFile(filepath.Join(dir, "legacy", "legacy.go"))
 			t.Fatalf("go %v failed after upgrade: %v\n%s\n--- legacy.go ---\n%s", args, err, out, gotSrc)
+		}
+	}
+
+	gotMigrate, err := os.ReadFile(filepath.Join(dir, "legacy", "migrate.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"context"`, "app.Migrate(context.TODO())", "app.MigrateUp(context.TODO(), dsn)",
+		"app.MigrateSteps(context.TODO(), -1, dsn)", "app.MigrateForce(context.TODO(), dsn)",
+		`app.OpenDB(context.TODO(), "sqlite", dsn)`, "app.MigrateDownAll(context.TODO(), dsn)"} {
+		if !strings.Contains(string(gotMigrate), want) {
+			t.Errorf("upgraded legacy/migrate.go lacks %q:\n%s", want, gotMigrate)
 		}
 	}
 
@@ -513,6 +554,13 @@ func (myApp) CreateFileIfNotExists(p string) error          { return nil }
 func (myApp) SanitizeHTML(s string) string                  { return s }
 func (myApp) SanitizeRichText(s string) string              { return s }
 
+type myMigrator struct{}
+
+func (myMigrator) Migrate() error                  { return nil }
+func (myMigrator) MigrateUp(dsn string) error      { return nil }
+func (myMigrator) Steps(n int, dsn string) error   { return nil }
+func (myMigrator) OpenDB(t, dsn string) (any, error) { return nil, nil }
+
 type myRender struct{}
 
 func (myRender) GoPage(w http.ResponseWriter, r *http.Request, v string, d any) error { return nil }
@@ -546,6 +594,12 @@ func useOwnTypes(w http.ResponseWriter, r *http.Request) {
 	_ = a.SanitizeHTML("<b>x</b>")
 	_ = a.SanitizeRichText("<b>x</b>")
 
+	var m myMigrator
+	_ = m.Migrate()
+	_ = m.MigrateUp("dsn")
+	_ = m.Steps(1, "dsn")
+	_, _ = m.OpenDB("sqlite", "dsn")
+
 	var render myRender
 	_ = render.GoPage(w, r, "home", nil)
 	_ = render.Page(w, r, "home", nil, nil)
@@ -576,6 +630,8 @@ func useRealTjo(ctx context.Context, app *tjo.Tjo, emb *embeddedApp, fs filesyst
 	_ = app.HTTP.Render.GoPage(w, r, "home", nil)
 	_ = app.HTTP.Render.Page(w, r, "home", nil, nil)
 	_ = emb.BuildDSN()
+	_ = emb.Migrate()
+	_ = app.Migrate(ctx)
 	return fs.GetContext(ctx, "k", "dst")
 }
 `
@@ -614,11 +670,16 @@ func useRealTjo(ctx context.Context, app *tjo.Tjo, emb *embeddedApp, fs filesyst
 		"tjo_mixed.go:21 [render-page]",
 		"tjo_mixed.go:22 [render-page]",
 		"tjo_mixed.go:23 [shim-dsn]",
-		"tjo_mixed.go:24 [fs-context]",
+		"tjo_mixed.go:24 [migrate-context]",
+		"tjo_mixed.go:26 [fs-context]",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("upgrade output missing %q:\n%s", want, out)
 		}
+	}
+	// A call that already passes a context is left alone.
+	if strings.Contains(out, "tjo_mixed.go:25 ") {
+		t.Errorf("app.Migrate(ctx) was rewritten again:\n%s", out)
 	}
 
 	// The combined package must compile and vet cleanly.

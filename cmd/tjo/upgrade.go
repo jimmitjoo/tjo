@@ -168,6 +168,7 @@ var upgradeReleaseNotes = []releaseUpgradeNotes{
 		Steps: []string{
 			"OpenTelemetry HTTP metrics/spans moved to semconv v1.43.0 (opt into old names temporarily with OTEL_SEMCONV_STABILITY_OPT_IN=http/dup) and the deprecated Zipkin exporter was removed (use OTLP).",
 			"QueryBuilder now accepts quoted identifiers only with the active dialect's own quote character around a bare identifier (\"col\" on PostgreSQL, `col` on MySQL/MariaDB/SQLite).",
+			"Pass a context.Context first to (*tjo.Tjo).OpenDB, Migrate, MigrateUp, MigrateDownAll and MigrateForce, and to core.MigrateUp, MigrateDownAll, MigrateSteps and MigrateForce; (*tjo.Tjo).Steps is now MigrateSteps(ctx, steps, dsn). tjo upgrade inserts context.TODO(): replace it with the context the caller has (signal.NotifyContext in main's migrate step).",
 		},
 	},
 }
@@ -1197,6 +1198,28 @@ func rewriteGoFile(fset *token.FileSet, file *ast.File, rel string, info *types.
 						sel.Sel = ast.NewIdent(targetMethod)
 						neededImports[tjoModulePath+"/sanitize"] = true
 						record(callPos, "helper-sanitize", fmt.Sprintf("rewrite %s(...) -> %s.%s(...)", method, sanName, targetMethod))
+					} else if importsTjo && isUnresolvedType(recvType) {
+						warnUnresolved(callPos, method)
+					}
+				}
+
+			case "Migrate", "MigrateUp", "MigrateDownAll", "MigrateForce", "Steps", "OpenDB":
+				// v0.24.0 (#178 C): a context first, and Steps renamed
+				// MigrateSteps. Only the old arity is rewritten, so a call
+				// that already passes a context is left alone.
+				oldArity := map[string]int{"Migrate": 0, "MigrateUp": 1, "MigrateDownAll": 1, "MigrateForce": 1, "Steps": 2, "OpenDB": 2}[method]
+				if len(node.Args) == oldArity {
+					if isTjoAppType(recvType) {
+						ctxName := pkgAlias("context", "context")
+						todo := &ast.CallExpr{Fun: &ast.SelectorExpr{X: ast.NewIdent(ctxName), Sel: ast.NewIdent("TODO")}}
+						node.Args = append([]ast.Expr{todo}, node.Args...)
+						newName := method
+						if method == "Steps" {
+							newName = "MigrateSteps"
+							sel.Sel = ast.NewIdent(newName)
+						}
+						neededImports["context"] = true
+						record(callPos, "migrate-context", fmt.Sprintf("rewrite %s(...) -> %s(%s.TODO(), ...)", method, newName, ctxName))
 					} else if importsTjo && isUnresolvedType(recvType) {
 						warnUnresolved(callPos, method)
 					}

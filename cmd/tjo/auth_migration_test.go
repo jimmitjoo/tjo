@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -200,7 +201,7 @@ func TestAuthMigrationsUpDownUpAcrossDialects(t *testing.T) {
 			}
 			defer db.Close()
 
-			if err := core.MigrateUp(rootDir, migrateDSN); err != nil {
+			if err := core.MigrateUp(context.Background(), rootDir, migrateDSN); err != nil {
 				t.Fatalf("MigrateUp (1): %v", err)
 			}
 			var n int
@@ -208,7 +209,7 @@ func TestAuthMigrationsUpDownUpAcrossDialects(t *testing.T) {
 				t.Fatalf("after up (1): auth tables = %d, err=%v; want 2", n, err)
 			}
 
-			if err := core.MigrateDownAll(rootDir, migrateDSN); err != nil {
+			if err := core.MigrateDownAll(context.Background(), rootDir, migrateDSN); err != nil {
 				t.Fatalf("MigrateDownAll: %v", err)
 			}
 			if err := db.QueryRow(tc.tableSQL).Scan(&n); err != nil || n != 0 {
@@ -226,7 +227,7 @@ func TestAuthMigrationsUpDownUpAcrossDialects(t *testing.T) {
 				t.Fatalf("after down: schema_migrations has %d dirty row(s)", dirtyCount)
 			}
 
-			if err := core.MigrateUp(rootDir, migrateDSN); err != nil {
+			if err := core.MigrateUp(context.Background(), rootDir, migrateDSN); err != nil {
 				t.Fatalf("MigrateUp (2): %v", err)
 			}
 			if err := db.QueryRow(tc.tableSQL).Scan(&n); err != nil || n != 2 {

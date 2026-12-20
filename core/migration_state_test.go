@@ -123,7 +123,7 @@ func names(ms []Migration) []string {
 func TestMigrationStateListsWhatIsPendingAndWritesNothing(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
 		root, dsn, db := migrationProject(t, e)
-		if err := MigrateSteps(1, root, dsn); err != nil {
+		if err := MigrateSteps(context.Background(), 1, root, dsn); err != nil {
 			t.Fatal(err)
 		}
 		before := schemaSnapshot(t, e, db)
@@ -183,7 +183,7 @@ func TestMigrationStateOfANewDatabaseCreatesNothing(t *testing.T) {
 func TestMigrationStatePlansDownNewestFirst(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
 		root, dsn, db := migrationProject(t, e)
-		if err := MigrateUp(root, dsn); err != nil {
+		if err := MigrateUp(context.Background(), root, dsn); err != nil {
 			t.Fatal(err)
 		}
 		before := schemaSnapshot(t, e, db)
@@ -212,7 +212,7 @@ func TestMigrationStatePlansDownNewestFirst(t *testing.T) {
 func TestMigrationStateReportsADirtyDatabase(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
 		root, dsn, db := migrationProject(t, e)
-		if err := MigrateSteps(1, root, dsn); err != nil {
+		if err := MigrateSteps(context.Background(), 1, root, dsn); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec(`UPDATE schema_migrations SET dirty = TRUE`); err != nil {
@@ -232,7 +232,7 @@ func TestMigrationStateReportsADirtyDatabase(t *testing.T) {
 func TestMigrationStateRefusesAVersionWithoutAFile(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
 		root, dsn, db := migrationProject(t, e)
-		if err := MigrateSteps(1, root, dsn); err != nil {
+		if err := MigrateSteps(context.Background(), 1, root, dsn); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec(`UPDATE schema_migrations SET version = 1`); err != nil {
@@ -263,7 +263,7 @@ func TestMigrationStateOfAMissingSQLiteFileLeavesNoFile(t *testing.T) {
 // A down with no .down.sql cannot be planned.
 func TestMigrationStateRefusesADownWithoutAFile(t *testing.T) {
 	root, dsn, _ := migrationProject(t, testdb.Engine{Kind: testdb.KindSQLite})
-	if err := MigrateSteps(1, root, dsn); err != nil {
+	if err := MigrateSteps(context.Background(), 1, root, dsn); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(root, "migrations", "20260101000000_create_widgets.down.sql")); err != nil {

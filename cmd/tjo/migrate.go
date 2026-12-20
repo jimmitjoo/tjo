@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/jimmitjoo/tjo/core"
 )
@@ -33,9 +35,14 @@ func (e exitCodeError) Error() string { return e.msg }
 
 // doMigrate runs tjo migrate's subcommands. rest is the arguments after
 // the subcommand: a number of steps or "all", and --dry-run.
+//
+// Ctrl-C or SIGTERM stops a migration between two migration files rather
+// than in the middle of the sequence (#178).
 func doMigrate(arg2 string, rest ...string) error {
 	dsn := getDSN()
 	rootPath := getRootPath()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	// "tjo migrate --dry-run" is up's dry run, as "tjo migrate" is up: a
 	// flag in the subcommand's place must not fall through to the help and
@@ -61,7 +68,7 @@ func doMigrate(arg2 string, rest ...string) error {
 
 	switch arg2 {
 	case "status":
-		state, err := core.ReadMigrationState(context.Background(), rootPath, dsn)
+		state, err := core.ReadMigrationState(ctx, rootPath, dsn)
 		if err != nil {
 			return err
 		}
@@ -80,9 +87,9 @@ func doMigrate(arg2 string, rest ...string) error {
 			return dryRunMigrations(rootPath, dsn, "up", steps)
 		}
 		if steps == 0 {
-			return core.MigrateUp(rootPath, dsn)
+			return core.MigrateUp(ctx, rootPath, dsn)
 		}
-		return core.MigrateSteps(steps, rootPath, dsn)
+		return core.MigrateSteps(ctx, steps, rootPath, dsn)
 	case "down":
 		steps := 1
 		if arg3 == "all" {
@@ -98,17 +105,17 @@ func doMigrate(arg2 string, rest ...string) error {
 			return dryRunMigrations(rootPath, dsn, "down", steps)
 		}
 		if steps == 0 {
-			return core.MigrateDownAll(rootPath, dsn)
+			return core.MigrateDownAll(ctx, rootPath, dsn)
 		}
-		return core.MigrateSteps(-steps, rootPath, dsn)
+		return core.MigrateSteps(ctx, -steps, rootPath, dsn)
 	case "reset":
 		if dryRun {
 			return dryRunMigrations(rootPath, dsn, "reset", 0)
 		}
-		if err := core.MigrateDownAll(rootPath, dsn); err != nil {
+		if err := core.MigrateDownAll(ctx, rootPath, dsn); err != nil {
 			return err
 		}
-		return core.MigrateUp(rootPath, dsn)
+		return core.MigrateUp(ctx, rootPath, dsn)
 	default:
 		showHelp()
 		if dryRun {

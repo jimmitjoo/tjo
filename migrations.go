@@ -1,6 +1,7 @@
 package tjo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/jimmitjoo/tjo/config"
+	"github.com/jimmitjoo/tjo/internal/migratectx"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/golang-migrate/migrate/v4"
@@ -43,7 +45,9 @@ func (g *Tjo) migrator(dsn string) (*migrate.Migrate, error) {
 // its own binary, on a server that has the binary and nothing else:
 //
 //	if len(os.Args) > 1 && os.Args[1] == "migrate" {
-//		if err := app.Migrate(); err != nil {
+//		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+//		defer stop()
+//		if err := app.Migrate(ctx); err != nil {
 //			log.Fatal(err)
 //		}
 //		return
@@ -60,7 +64,16 @@ func (g *Tjo) migrator(dsn string) (*migrate.Migrate, error) {
 //
 // With no database configured it returns an error rather than nil, so that a
 // deploy step which migrated nothing does not report success.
-func (g *Tjo) Migrate() error {
+//
+// A ctx that is already done migrates nothing and returns its error. One that
+// becomes done stops Migrate before its next migration, and Migrate returns
+// the context's error and the version reached: the migration that is running
+// when ctx ends finishes, since golang-migrate's drivers take no context.
+// Waiting for another process's SQLite migrate lock ends with ctx too.
+func (g *Tjo) Migrate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if g.Config == nil {
 		return errors.New("migrate: New has not run, so there is no database configuration")
 	}
@@ -100,7 +113,7 @@ func (g *Tjo) Migrate() error {
 				})
 			}
 		}
-		unlock, err := lockSQLiteMigrate(g.Config.Database.DSN(g.RootPath), onWait)
+		unlock, err := lockSQLiteMigrate(ctx, g.Config.Database.DSN(g.RootPath), onWait)
 		if err != nil {
 			source.Close()
 			return err
@@ -115,7 +128,7 @@ func (g *Tjo) Migrate() error {
 	}
 	defer m.Close()
 
-	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+	if err := migratectx.Up(ctx, m); err != nil && !errors.Is(err, migrate.ErrNoChange) {
 		return fmt.Errorf("migrate: %w", err)
 	}
 
@@ -172,14 +185,21 @@ func migrateURL(c config.DatabaseConfig, rootPath string) (string, error) {
 	}
 }
 
-func (g *Tjo) MigrateUp(dsn string) error {
+// MigrateUp applies every pending migration in g.Migrations to the database
+// at dsn, a golang-migrate URL, and returns migrate.ErrNoChange when there is
+// none. Migrate, which builds the URL from the configuration, is usually the
+// call to make. ctx is honoured as Migrate honours it.
+func (g *Tjo) MigrateUp(ctx context.Context, dsn string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
 	defer m.Close()
 
-	if err = m.Up(); err != nil {
+	if err = migratectx.Up(ctx, m); err != nil {
 		if g.Logging != nil && g.Logging.Logger != nil {
 			g.Logging.Logger.Error("Error while migrating up", map[string]interface{}{
 				"error": err.Error(),
@@ -191,27 +211,44 @@ func (g *Tjo) MigrateUp(dsn string) error {
 	return nil
 }
 
-func (g *Tjo) MigrateDownAll(dsn string) error {
+// MigrateDownAll rolls back every migration of the database at dsn. ctx is
+// honoured as Migrate honours it.
+func (g *Tjo) MigrateDownAll(ctx context.Context, dsn string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
 	defer m.Close()
 
-	return m.Down()
+	return migratectx.Down(ctx, m)
 }
 
-func (g *Tjo) Steps(steps int, dsn string) error {
+// MigrateSteps applies the next steps migrations, or rolls back -steps, of
+// the database at dsn. ctx is honoured as Migrate honours it. It was called
+// Steps before v0.24.0.
+func (g *Tjo) MigrateSteps(ctx context.Context, steps int, dsn string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m, err := g.migrator(dsn)
 	if err != nil {
 		return err
 	}
 	defer m.Close()
 
-	return m.Steps(steps)
+	return migratectx.Steps(ctx, m, steps)
 }
 
-func (g *Tjo) MigrateForce(dsn string) error {
+// MigrateForce marks the database at dsn clean at no version, without
+// running a migration, for recovery from a failed one. A ctx that is
+// already done does nothing.
+func (g *Tjo) MigrateForce(ctx context.Context, dsn string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m, err := g.migrator(dsn)
 	if err != nil {
 		return err

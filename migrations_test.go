@@ -1,6 +1,7 @@
 package tjo
 
 import (
+	"context"
 	"database/sql"
 	"io/fs"
 	"os"
@@ -52,7 +53,7 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 	t.Run("applies what is pending, and a second run is not an error", func(t *testing.T) {
 		g := newWithMigrations(t, widgets)
 
-		if err := g.Migrate(); err != nil {
+		if err := g.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate: %v", err)
 		}
 		// Through the application's own pool, which Migrate must leave open:
@@ -61,7 +62,7 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 			t.Fatalf("the migration did not run, or the pool was closed: %v", err)
 		}
 
-		if err := g.Migrate(); err != nil {
+		if err := g.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate with nothing pending: %v", err)
 		}
 		var n int
@@ -72,7 +73,7 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 
 	t.Run("a later release applies only what it added", func(t *testing.T) {
 		g := newWithMigrations(t, widgets)
-		if err := g.Migrate(); err != nil {
+		if err := g.Migrate(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 
@@ -80,7 +81,7 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 			"1_widgets.up.sql": widgets["1_widgets.up.sql"],
 			"2_gadgets.up.sql": {Data: []byte(`CREATE TABLE gadgets (id INTEGER PRIMARY KEY);`)},
 		}
-		if err := g.Migrate(); err != nil {
+		if err := g.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate in the next release: %v", err)
 		}
 		if _, err := g.Data.DB.Pool.Exec(`INSERT INTO gadgets (id) VALUES (1)`); err != nil {
@@ -90,7 +91,7 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 
 	t.Run("no migrations yet is not an error", func(t *testing.T) {
 		g := newWithMigrations(t, fstest.MapFS{".gitkeep": {}})
-		if err := g.Migrate(); err != nil {
+		if err := g.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate with only .gitkeep: %v", err)
 		}
 	})
@@ -99,7 +100,7 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 		g := newWithMigrations(t, fstest.MapFS{
 			"1_broken.up.sql": {Data: []byte(`CREATE TABEL widgets;`)},
 		})
-		if err := g.Migrate(); err == nil {
+		if err := g.Migrate(context.Background()); err == nil {
 			t.Fatal("Migrate returned nil for SQL the database refused")
 		}
 	})
@@ -111,20 +112,20 @@ func TestMigrateRunsTheApplicationsOwnMigrations(t *testing.T) {
 		if err := g.New(t.TempDir()); err != nil {
 			t.Fatal(err)
 		}
-		if err := g.Migrate(); err == nil {
+		if err := g.Migrate(context.Background()); err == nil {
 			t.Error("Migrate returned nil with no database configured")
 		}
 	})
 
 	t.Run("a migrations directory that is not there is an error", func(t *testing.T) {
 		g := newWithMigrations(t, nil) // nil: New falls back to RootPath/migrations
-		if err := g.Migrate(); err == nil {
+		if err := g.Migrate(context.Background()); err == nil {
 			t.Error("Migrate returned nil for a directory that does not exist")
 		}
 	})
 
 	t.Run("before New it is an error, not a panic", func(t *testing.T) {
-		if err := (&Tjo{}).Migrate(); err == nil {
+		if err := (&Tjo{}).Migrate(context.Background()); err == nil {
 			t.Error("Migrate returned nil before New")
 		}
 	})
@@ -186,7 +187,7 @@ func TestSQLiteMigrateWaitsForTheWriteLock(t *testing.T) {
 		"1_mig.up.sql": {Data: []byte("CREATE TABLE busy_mig (x INT);")},
 	}
 	p := filepath.Join(t.TempDir(), "m.db")
-	app, err := (&Tjo{}).OpenDB("sqlite", p)
+	app, err := (&Tjo{}).OpenDB(context.Background(), "sqlite", p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestSQLiteMigrateWaitsForTheWriteLock(t *testing.T) {
 		RootPath:   t.TempDir(),
 		Config:     &config.Config{Database: config.DatabaseConfig{Type: "sqlite", Name: p}},
 	}
-	err = g.Migrate()
+	err = g.Migrate(context.Background())
 	<-done
 	if err != nil {
 		var dirty bool
@@ -258,7 +259,7 @@ func TestConcurrentSQLiteMigrateAppliesEachMigrationOnce(t *testing.T) {
 					RootPath:   t.TempDir(),
 					Config:     &config.Config{Database: dbCfg},
 				}
-				if err := g.Migrate(); err != nil {
+				if err := g.Migrate(context.Background()); err != nil {
 					mu.Lock()
 					errs = append(errs, err)
 					mu.Unlock()
@@ -315,11 +316,11 @@ func TestSQLiteMigrateTableRebuildPreservesChildRows(t *testing.T) {
 		RootPath:   t.TempDir(),
 		Config:     &config.Config{Database: dbCfg},
 	}
-	if err := g.Migrate(); err != nil {
+	if err := g.Migrate(context.Background()); err != nil {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
-	db, err := g.OpenDB("sqlite", p)
+	db, err := g.OpenDB(context.Background(), "sqlite", p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +344,7 @@ func TestSQLiteMigrateTableRebuildPreservesChildRows(t *testing.T) {
 		"2_rebuild_users.down.sql": {Data: []byte(`SELECT 1;`)},
 	}
 	g.Migrations = mig2
-	if err := g.Migrate(); err != nil {
+	if err := g.Migrate(context.Background()); err != nil {
 		t.Fatalf("rebuild Migrate: %v", err)
 	}
 
@@ -376,7 +377,7 @@ func TestSQLiteMigrateReadOnlyDirUpToDateReturnsNil(t *testing.T) {
 		RootPath:   t.TempDir(),
 		Config:     &config.Config{Database: dbCfg},
 	}
-	if err := g.Migrate(); err != nil {
+	if err := g.Migrate(context.Background()); err != nil {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
@@ -387,7 +388,7 @@ func TestSQLiteMigrateReadOnlyDirUpToDateReturnsNil(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 
-	if err := g.Migrate(); err != nil {
+	if err := g.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate on up-to-date SQLite DB in 0555 directory: %v, want nil", err)
 	}
 }

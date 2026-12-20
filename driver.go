@@ -1,6 +1,7 @@
 package tjo
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 
@@ -33,7 +34,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func (g *Tjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
+// OpenDB opens a pool for the database type, postgres, mysql, mariadb or
+// sqlite, and pings it under ctx. A ctx that is already done opens nothing.
+// The pool is closed when the ping fails.
+func (g *Tjo) OpenDB(ctx context.Context, dbType, dsn string) (*sql.DB, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if dbType == "postgres" || dbType == "postgresql" {
 		dbType = "pgx"
 	} else if dbType == "mysql" || dbType == "mariadb" {
@@ -50,14 +57,12 @@ func (g *Tjo) OpenDB(dbType, dsn string) (*sql.DB, error) {
 	}
 
 	db, err := sql.Open(dbType, dsn)
-
 	if err != nil {
 		return nil, err
 	}
 
-	err = db.Ping()
-
-	if err != nil {
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 

@@ -41,6 +41,9 @@ var allowedCorePackages = map[string]bool{
 	modulePath + "/internal/clientip":   true,
 	modulePath + "/internal/httpheader": true,
 	modulePath + "/internal/jsonstrict": true,
+	// Migrate under a context (#178 C). It imports golang-migrate only,
+	// which the core already links for Migrate.
+	modulePath + "/internal/migratectx": true,
 	modulePath + "/internal/pglock":     true,
 	modulePath + "/internal/reqid":      true,
 	modulePath + "/internal/sqlerr":     true,
