@@ -13,7 +13,7 @@ import (
 // time with sql_mode empty, where a value too long for its column is cut off
 // with a warning instead of refused.
 func eachSQLMode(t *testing.T, fn func(t *testing.T, q *SQLQueue)) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		t.Run("strict", func(t *testing.T) { fn(t, q) })
 		if q.dialect != DialectMySQL {
 			return
@@ -186,7 +186,7 @@ func TestAKeyThatLooksLikeAHashIsNotTheLongKey(t *testing.T) {
 	sum := sha256.Sum256([]byte(long))
 	lookalike := "sha256:" + hex.EncodeToString(sum[:])
 
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, q *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, q *SQLQueue) {
 		ctx := context.Background()
 
 		t.Run("unique keys", func(t *testing.T) {

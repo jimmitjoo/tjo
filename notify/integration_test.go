@@ -3,11 +3,7 @@ package notify_test
 import (
 	"context"
 	"database/sql"
-	"os"
 	"testing"
-
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/config"
@@ -15,56 +11,62 @@ import (
 	"github.com/jimmitjoo/tjo/notify"
 )
 
-// The database channel on the databases CI runs, where the DDL and the
-// placeholders differ from SQLite.
-func TestDatabaseChannelOnPostgresAndMySQL(t *testing.T) {
-	for _, tc := range []struct{ name, env, driver, dialect string }{
-		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", "postgres"},
-		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", "mysql"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dsn := os.Getenv(tc.env)
-			if dsn == "" {
-				t.Skipf("%s is not set", tc.env)
-			}
-			db := testdb.Open(t, tc.driver, dsn)
+// The database channel on every engine, where the DDL and the placeholders
+// differ.
+func TestDatabaseChannelOnEveryDatabase(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db := e.Open(t)
 
-			app := &tjo.Tjo{Data: &tjo.DataService{}, Config: &config.Config{}}
-			app.Data.DB.Pool = db
-			app.Config.Database.Type = tc.dialect
-			n := notify.New(app)
-			ctx := context.Background()
-			for i := 0; i < 2; i++ { // Migrate runs on every start
-				if err := n.Migrate(ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := n.Send(ctx, notify.Recipient{ID: "u1"}, onlyDatabase{}); err != nil {
+		app := &tjo.Tjo{Data: &tjo.DataService{}, Config: &config.Config{}}
+		app.Data.DB.Pool = db
+		app.Config.Database.Type = notifyDialect(e.Kind)
+		n := notify.New(app)
+		ctx := context.Background()
+		for i := 0; i < 2; i++ { // Migrate runs on every start
+			if err := n.Migrate(ctx); err != nil {
 				t.Fatal(err)
 			}
-			unread, err := n.Unread(ctx, "u1")
-			if err != nil || len(unread) != 1 {
-				t.Fatalf("unread = %+v, err = %v", unread, err)
-			}
-			if err := n.MarkRead(ctx, "u1", unread[0].ID); err != nil {
-				t.Fatal(err)
-			}
-			if again, _ := n.Unread(ctx, "u1"); len(again) != 0 {
-				t.Fatalf("unread after MarkRead = %+v", again)
-			}
-		})
+		}
+		if err := n.Send(ctx, notify.Recipient{ID: "u1"}, onlyDatabase{}); err != nil {
+			t.Fatal(err)
+		}
+		unread, err := n.Unread(ctx, "u1")
+		if err != nil || len(unread) != 1 {
+			t.Fatalf("unread = %+v, err = %v", unread, err)
+		}
+		if err := n.MarkRead(ctx, "u1", unread[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if again, _ := n.Unread(ctx, "u1"); len(again) != 0 {
+			t.Fatalf("unread after MarkRead = %+v", again)
+		}
+	})
+}
+
+// notifyDialect is the DATABASE_TYPE an application on the engine has.
+func notifyDialect(k testdb.Kind) string {
+	switch k {
+	case testdb.KindPostgres:
+		return "postgres"
+	case testdb.KindMySQL:
+		return "mysql"
 	}
+	return "sqlite"
 }
 
 // In production the application often runs as a role that may read and write
 // rows but not create anything. Once the table exists, Migrate must not need
 // more than that.
 func TestMigrateWithARowsOnlyRoleOnPostgres(t *testing.T) {
-	dsn := os.Getenv("TJO_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TJO_TEST_POSTGRES_DSN is not set")
-	}
-	dsn = testdb.Postgres(t, dsn)
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		if e.Kind != testdb.KindPostgres {
+			t.Skip("testdb makes roles on PostgreSQL only")
+		}
+		migrateAsRowsOnlyRole(t, e.DSN(t))
+	})
+}
+
+func migrateAsRowsOnlyRole(t *testing.T, dsn string) {
 	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)

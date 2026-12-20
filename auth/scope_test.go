@@ -9,6 +9,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -37,12 +38,12 @@ func TestOrganizationFromContext(t *testing.T) {
 // against a real database. A mock that records the call proves the helper was
 // invoked, not that the rows are actually separated.
 func TestScopeToSeparatesTenantsInSQL(t *testing.T) {
-	run := func(t *testing.T, db *sql.DB, dialect database.Dialect, name string) {
+	run := func(t *testing.T, db *sql.DB, dialect database.Dialect, kind testdb.Kind) {
 		t.Helper()
 		ctx := context.Background()
 
 		db.Exec(`DROP TABLE IF EXISTS invoices`)
-		if _, err := db.Exec(`CREATE TABLE invoices (id ` + scopeIDType(name) + `, organization_id VARCHAR(50) NOT NULL, amount INT NOT NULL)`); err != nil {
+		if _, err := db.Exec(`CREATE TABLE invoices (id ` + scopeIDType(kind) + `, organization_id VARCHAR(50) NOT NULL, amount INT NOT NULL)`); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS invoices`) })
@@ -104,9 +105,9 @@ func TestScopeToSeparatesTenantsInSQL(t *testing.T) {
 // returned org-b's unpaid invoices and org-a's delete and update reached
 // org-b's rows (#315).
 func TestScopeToSurvivesOrWhere(t *testing.T) {
-	scopeDatabases(t, func(t *testing.T, db *sql.DB, dialect database.Dialect, name string) {
+	scopeDatabases(t, func(t *testing.T, db *sql.DB, dialect database.Dialect, kind testdb.Kind) {
 		db.Exec(`DROP TABLE IF EXISTS scope_invoices`)
-		if _, err := db.Exec(`CREATE TABLE scope_invoices (id ` + scopeIDType(name) + `, organization_id VARCHAR(50) NOT NULL, status VARCHAR(20) NOT NULL, note VARCHAR(20))`); err != nil {
+		if _, err := db.Exec(`CREATE TABLE scope_invoices (id ` + scopeIDType(kind) + `, organization_id VARCHAR(50) NOT NULL, status VARCHAR(20) NOT NULL, note VARCHAR(20))`); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS scope_invoices`) })
@@ -238,19 +239,23 @@ func TestMustBelongRejectsNonMembers(t *testing.T) {
 // PostgreSQL, MySQL and MariaDB, each in a database of its own as
 // eachAuthDatabase gives it. Scoping is SQL the four parse alike, which is
 // exactly what has to be shown rather than assumed.
-func scopeDatabases(t *testing.T, fn func(t *testing.T, db *sql.DB, dialect database.Dialect, name string)) {
+func scopeDatabases(t *testing.T, fn func(t *testing.T, db *sql.DB, dialect database.Dialect, kind testdb.Kind)) {
 	t.Helper()
 	eachAuthDatabase(t, func(t *testing.T, d authDB) {
-		fn(t, d.open(t, 0), database.DialectFor(d.name), d.name)
+		dialect := database.DialectQuestion
+		if d.Kind == testdb.KindPostgres {
+			dialect = database.DialectDollar
+		}
+		fn(t, d.open(t, 0), dialect, d.Kind)
 	})
 }
 
 // scopeIDType is an auto-numbered primary key in each database's spelling.
-func scopeIDType(name string) string {
-	switch name {
-	case "postgres":
+func scopeIDType(kind testdb.Kind) string {
+	switch kind {
+	case testdb.KindPostgres:
 		return "SERIAL PRIMARY KEY"
-	case "mysql", "mariadb":
+	case testdb.KindMySQL:
 		return "INT AUTO_INCREMENT PRIMARY KEY"
 	}
 	return "INTEGER PRIMARY KEY"

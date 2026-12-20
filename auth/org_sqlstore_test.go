@@ -5,74 +5,28 @@ import (
 	"database/sql"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/jimmitjoo/tjo/clock"
 	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
-// eachOrgDatabase runs fn on SQLite, PostgreSQL, MySQL (default and
-// clientFoundRows=true), and MariaDB (default and clientFoundRows=true).
+// eachOrgDatabase runs fn on every engine testdb.ForEach gives, with a
+// migrated SQLOrganizationStore on a database of the test's own.
 func eachOrgDatabase(t *testing.T, fn func(t *testing.T, d authDB, store *SQLOrganizationStore, db *sql.DB)) {
 	t.Helper()
-	cases := []struct {
-		name, env, driver string
-		dialect           Dialect
-		foundRows         bool
-	}{
-		{"sqlite", "", "sqlite", DialectSQLite, false},
-		{"postgres", "TJO_TEST_POSTGRES_DSN", "pgx", DialectPostgres, false},
-		{"mysql", "TJO_TEST_MYSQL_DSN", "mysql", DialectMySQL, false},
-		{"mysql-foundrows", "TJO_TEST_MYSQL_DSN", "mysql", DialectMySQL, true},
-		{"mariadb", "TJO_TEST_MARIADB_DSN", "mysql", DialectMySQL, false},
-		{"mariadb-foundrows", "TJO_TEST_MARIADB_DSN", "mysql", DialectMySQL, true},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			d := authDB{name: c.name, dialect: c.dialect, driver: c.driver}
-			if c.env != "" {
-				raw := os.Getenv(c.env)
-				if raw == "" {
-					t.Skip(c.env + " is not set")
-				}
-				dsn := testdb.Isolate(t, c.driver, raw)
-				if c.foundRows {
-					cfg, err := mysqldriver.ParseDSN(dsn)
-					if err != nil {
-						t.Fatalf("parse mysql DSN: %v", err)
-					}
-					cfg.ClientFoundRows = true
-					dsn = cfg.FormatDSN()
-				}
-				d.dsn = dsn
-			} else {
-				d.dsn = filepath.Join(t.TempDir(), "org.db") + "?_pragma=busy_timeout(5000)"
-			}
-
-			db, err := sql.Open(d.driver, d.dsn)
-			if err != nil {
-				t.Fatalf("open %s: %v", c.name, err)
-			}
-			// Registered after testdb.Isolate so db.Close runs before DROP DATABASE.
-			t.Cleanup(func() { _ = db.Close() })
-			if err := db.Ping(); err != nil {
-				t.Fatalf("ping %s: %v", c.name, err)
-			}
-
-			store := NewSQLOrganizationStore(db, d.dialect)
-			if err := store.Migrate(context.Background()); err != nil {
-				t.Fatalf("Migrate %s: %v", c.name, err)
-			}
-			fn(t, d, store, db)
-		})
-	}
+	eachAuthDatabase(t, func(t *testing.T, d authDB) {
+		db := d.open(t, 0)
+		store := NewSQLOrganizationStore(db, d.dialect)
+		if err := store.Migrate(context.Background()); err != nil {
+			t.Fatalf("Migrate %s: %v", d.Name, err)
+		}
+		fn(t, d, store, db)
+	})
 }
 
 func TestSQLOrganizationStoreAcceptInvitation(t *testing.T) {

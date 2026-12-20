@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
 // fill inserts n rows at the given status, a few hundred to a statement.
@@ -301,7 +303,7 @@ func BenchmarkDrain2000(b *testing.B) {
 	})
 	if dsn := os.Getenv("TJO_TEST_POSTGRES_DSN"); dsn != "" {
 		b.Run("postgres", func(b *testing.B) {
-			db := serverDB(b, "pgx", dsn)
+			db := testdb.Open(b, "pgx", dsn)
 			q := NewSQLQueue(db, "bench_drain", DialectPostgres)
 			if err := q.Migrate(context.Background()); err != nil {
 				b.Fatal(err)
@@ -312,7 +314,7 @@ func BenchmarkDrain2000(b *testing.B) {
 	}
 	if dsn := os.Getenv("TJO_TEST_MYSQL_DSN"); dsn != "" {
 		b.Run("mysql", func(b *testing.B) {
-			db := serverDB(b, "mysql", dsn)
+			db := testdb.Open(b, "mysql", dsn)
 			q := NewSQLQueue(db, "bench_drain", DialectMySQL)
 			if err := q.Migrate(context.Background()); err != nil {
 				b.Fatal(err)

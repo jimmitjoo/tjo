@@ -12,7 +12,7 @@ import (
 // modifying the row, on every supported SQL dialect including MySQL/MariaDB
 // with clientFoundRows=true.
 func TestSQLQueueRetryDiscardScopedToQueue(t *testing.T) {
-	eachSQLQueueWithMariaDB(t, func(t *testing.T, def *SQLQueue) {
+	eachSQLQueue(t, func(t *testing.T, def *SQLQueue) {
 		ctx := context.Background()
 		billing := NewSQLQueue(def.db, "billing", def.dialect)
 
