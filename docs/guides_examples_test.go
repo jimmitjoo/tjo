@@ -1095,6 +1095,37 @@ func docValidation(app *tjo.Tjo, db *sql.DB, w http.ResponseWriter, err error) {
 `+nthGoBlock("validation.md", 2)+"\n"+
 		nthGoBlock("validation.md", 3)+"\n}\n")
 
+	// inertia.md (all 2 blocks)
+	mark("inertia.md")
+	writeVirtual("docs/guidecheck/guides/inertia.go", `package guides
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"maps"
+	"net/http"
+	"os"
+
+	"github.com/alexedwards/scs/v2"
+	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/inertia"
+	"github.com/jimmitjoo/tjo/vite"
+)
+
+type inertiaTaskHandlers struct{}
+
+func (inertiaTaskHandlers) ListTasks(http.ResponseWriter, *http.Request)  {}
+func (inertiaTaskHandlers) CreateTask(http.ResponseWriter, *http.Request) {}
+func (inertiaTaskHandlers) DeleteTask(http.ResponseWriter, *http.Request) {}
+
+func popSessionErrors(*scs.SessionManager, context.Context) map[string]string { return nil }
+
+func docInertia(app *tjo.Tjo, r chi.Router, handlers inertiaTaskHandlers) error {
+`+nthGoBlock("inertia.md", 1)+"\n"+
+		nthGoBlock("inertia.md", 2)+"\nreturn nil\n}\n")
+
 	// webhooks.md
 	mark("webhooks.md")
 	writeVirtual("docs/guidecheck/guides/webhooks.go", `package guides
