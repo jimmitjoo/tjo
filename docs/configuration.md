@@ -382,7 +382,7 @@ Tracing is done by the otel module: pass `otel.NewModule()` to `app.New`.
 | `OTEL_SERVICE_NAME` | Service name in traces | - | If OTEL enabled |
 | `OTEL_SERVICE_VERSION` | Service version | - | No |
 | `OTEL_ENVIRONMENT` | Deployment environment | - | No |
-| `OTEL_EXPORTER` | Exporter: `otlp`, `zipkin`, `none` | `otlp` | No |
+| `OTEL_EXPORTER` | Exporter: `otlp`, `none` | `otlp` | No |
 | `OTEL_ENDPOINT` | Collector endpoint | - | If OTEL enabled |
 | `OTEL_INSECURE` | Disable TLS for exporter | `false` | No |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` | No |
@@ -652,7 +652,7 @@ configuration errors: PORT="80O0" is not a valid integer
 - `JOB_WORKERS`: Must be at least 1
 - `KEY`: 16, 24 or 32 characters. `tjo.New` also refuses an empty one unless
   `DEBUG=true`; the CLI does not, so `tjo make key` works in a project without one
-- `OTEL_EXPORTER`: Must be `otlp`, `zipkin`, or `none`
+- `OTEL_EXPORTER`: Must be `otlp` or `none`
 - `OTEL_SAMPLER`: Must be `always`, `never`, `ratio`, or `parent`
 - `OTEL_SAMPLE_RATIO`: Must be between 0.0 and 1.0
 

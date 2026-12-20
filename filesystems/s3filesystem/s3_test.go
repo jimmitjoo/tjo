@@ -502,3 +502,37 @@ func TestTemporaryURLIsPresigned(t *testing.T) {
 		}
 	}
 }
+
+func TestGetDownloadsObjectIntoDestination(t *testing.T) {
+	const payload = "hello from transfermanager"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/test-bucket/reports/q1.txt" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("ETag", `"etag1"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "26")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 0-25/26")
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer server.Close()
+
+	s := &S3{Key: "k", Secret: "s", Region: "us-east-1", Endpoint: server.URL, Bucket: "test-bucket"}
+	dest := t.TempDir()
+	if err := s.Get(context.Background(), dest, "reports/q1.txt"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "q1.txt"))
+	if err != nil {
+		t.Fatalf("read downloaded file: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("downloaded = %q, want %q", got, payload)
+	}
+}

@@ -117,15 +117,6 @@ func WithOTLPExporter(endpoint string, insecure bool) ModuleOption {
 	}
 }
 
-// WithZipkinExporter configures Zipkin export to the given endpoint
-func WithZipkinExporter(endpoint string) ModuleOption {
-	return func(m *Module) {
-		m.config.Exporter = ExporterZipkin
-		m.config.Endpoint = endpoint
-		m.config.EnableTracing = true
-	}
-}
-
 // WithAlwaysSample configures the always-sample strategy
 func WithAlwaysSample() ModuleOption {
 	return func(m *Module) {

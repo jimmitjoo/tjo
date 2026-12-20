@@ -171,8 +171,9 @@ func TestSpansUseRoutePatternNotRawPath(t *testing.T) {
 	})
 }
 
-// Regression (#286): net.sock.peer.addr must report the actual socket peer from
-// r.RemoteAddr and never blindly trust spoofable X-Forwarded-For or X-Real-IP.
+// Regression (#286, #475): network.peer.address must report the actual socket
+// peer from r.RemoteAddr and never blindly trust spoofable X-Forwarded-For or
+// X-Real-IP.
 func TestPeerAddrIgnoresSpoofedForwardingHeaders(t *testing.T) {
 	m := otel.NewModule()
 	app := newFromDotEnv(t, m, map[string]string{
@@ -210,9 +211,9 @@ func TestPeerAddrIgnoresSpoofedForwardingHeaders(t *testing.T) {
 				t.Fatalf("ended spans = %d, want %d", len(ended), before+1)
 			}
 			s := ended[len(ended)-1]
-			got, ok := spanAttr(s.Attributes(), "net.sock.peer.addr")
+			got, ok := spanAttr(s.Attributes(), "network.peer.address")
 			if !ok || got != tc.wantPeer {
-				t.Errorf("net.sock.peer.addr = %q (present=%v), want %q", got, ok, tc.wantPeer)
+				t.Errorf("network.peer.address = %q (present=%v), want %q", got, ok, tc.wantPeer)
 			}
 		})
 	}

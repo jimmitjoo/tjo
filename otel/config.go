@@ -27,10 +27,8 @@ type ExporterType string
 const (
 	// ExporterOTLP exports to an OTLP-compatible collector (recommended).
 	ExporterOTLP ExporterType = "otlp"
-	// ExporterJaeger exports directly to Jaeger.
+	// ExporterJaeger exports to Jaeger via OTLP.
 	ExporterJaeger ExporterType = "jaeger"
-	// ExporterZipkin exports directly to Zipkin.
-	ExporterZipkin ExporterType = "zipkin"
 	// ExporterNone disables exporting (useful for testing).
 	ExporterNone ExporterType = "none"
 )
@@ -109,7 +107,7 @@ func (c *Config) Validate() error {
 
 	// Validate exporter type
 	switch c.Exporter {
-	case ExporterOTLP, ExporterJaeger, ExporterZipkin, ExporterNone:
+	case ExporterOTLP, ExporterJaeger, ExporterNone:
 		// Valid
 	default:
 		return errors.New("otel: invalid Exporter type: " + string(c.Exporter))

@@ -48,7 +48,8 @@ Open http://localhost:16686 to see your traces in Jaeger UI.
 | `OTEL_SERVICE_NAME` | Service name in traces | Required |
 | `OTEL_SERVICE_VERSION` | Service version | Optional |
 | `OTEL_ENVIRONMENT` | Deployment environment | Optional |
-| `OTEL_EXPORTER` | Exporter type: `otlp`, `zipkin`, `none` | `otlp` |
+| `OTEL_EXPORTER` | Exporter type: `otlp`, `none` | `otlp` |
+| `OTEL_SEMCONV_STABILITY_OPT_IN` | Set to `http/dup` to emit legacy v1.24 HTTP span attributes alongside stable semconv names | Optional |
 | `OTEL_ENDPOINT` | Collector endpoint | Required |
 | `OTEL_INSECURE` | Disable TLS | `false` |
 | `OTEL_SAMPLER` | Sampling strategy: `always`, `never`, `ratio`, `parent` | `always` |
@@ -263,21 +264,13 @@ Disables sampling completely. Spans are still created but not exported.
 
 ### OTLP (Recommended)
 
-Works with any OpenTelemetry Collector, Jaeger, Grafana Tempo, etc.
+Works with any OpenTelemetry Collector, Jaeger, Grafana Tempo, Zipkin (via OTLP
+collector or OTLP receiver), etc.
 
 ```env
 OTEL_EXPORTER=otlp
 OTEL_ENDPOINT=localhost:4317
 OTEL_INSECURE=true
-```
-
-### Zipkin
-
-Direct export to Zipkin:
-
-```env
-OTEL_EXPORTER=zipkin
-OTEL_ENDPOINT=http://localhost:9411/api/v2/spans
 ```
 
 ### None (Testing)

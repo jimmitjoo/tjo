@@ -336,7 +336,7 @@ OTEL_SERVICE_VERSION=1.0.0
 OTEL_ENVIRONMENT=production
 
 # Exporter
-OTEL_EXPORTER=otlp  # otlp, zipkin, none
+OTEL_EXPORTER=otlp  # otlp, none
 OTEL_ENDPOINT=localhost:4317
 OTEL_INSECURE=true  # Set false for production
 
@@ -366,12 +366,6 @@ app.New(rootPath, otel.NewModule(
     otel.WithEnvironment("production"),
     otel.WithOTLPExporter("localhost:4317", true),
     otel.WithRatioSample(0.1),
-))
-
-// Option 3: Zipkin exporter
-app.New(rootPath, otel.NewModule(
-    otel.WithServiceName("my-app"),
-    otel.WithZipkinExporter("http://localhost:9411/api/v2/spans"),
 ))
 ```
 
