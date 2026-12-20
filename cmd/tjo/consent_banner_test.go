@@ -1,0 +1,107 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/jimmitjoo/tjo/gdpr"
+	"github.com/jimmitjoo/tjo/render"
+)
+
+// consentViews are the skeleton's layout, home page and banner partial.
+func consentViews(t *testing.T) fstest.MapFS {
+	t.Helper()
+	fsys := fstest.MapFS{}
+	for src, dst := range map[string]string{
+		"skeleton/views/layouts/base.html":     "layouts/base.html",
+		"skeleton/views/home.html":             "home.html",
+		"skeleton/views/partials/consent.html": "partials/consent.html",
+	} {
+		b, err := skeletonFS.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fsys[dst] = &fstest.MapFile{Data: b}
+	}
+	return fsys
+}
+
+// The skeleton's banner is a plain form: shown until the visitor answers,
+// posting to /consent with the CSRF field and the page to return to, with
+// rejecting as easy as accepting.
+func TestTheSkeletonBannerAsksUntilAnswered(t *testing.T) {
+	cc, err := gdpr.NewCookieConsent(gdpr.CookieConfig{Purposes: []string{"analytics"}, Version: 1, Secret: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer := &render.Render{Views: consentViews(t), RequestFuncs: cc.RequestFuncs()}
+	page := func(cookies []*http.Cookie) string {
+		rec := httptest.NewRecorder()
+		cc.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := renderer.Page(w, r, "home", nil); err != nil {
+				t.Fatal(err)
+			}
+		})).ServeHTTP(rec, func() *http.Request {
+			r := httptest.NewRequest("GET", "/shop?page=2", nil)
+			for _, c := range cookies {
+				r.AddCookie(c)
+			}
+			return r
+		}())
+		return rec.Body.String()
+	}
+
+	body := page(nil)
+	for _, want := range []string{
+		`method="post" action="/consent"`,
+		`name="csrf_token"`,
+		`name="return_to" value="/shop?page=2"`,
+		`name="purpose" value="analytics"`,
+		`name="choice" value="all"`,
+		`name="choice" value="none"`,
+		`name="choice" value="custom"`,
+		"Go build something awesome",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the banner lacks %s", want)
+		}
+	}
+
+	r := httptest.NewRequest("POST", "/consent", strings.NewReader(url.Values{"choice": {"none"}}.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	cc.Handler().ServeHTTP(rec, r)
+	if body := page(rec.Result().Cookies()); strings.Contains(body, `action="/consent"`) || !strings.Contains(body, "Go build something awesome") {
+		t.Error("the banner is still shown after the visitor answered")
+	}
+}
+
+// Every starter mounts the banner's middleware and form: the layout they
+// share calls its template functions.
+func TestEveryStarterMountsTheConsentBanner(t *testing.T) {
+	for _, p := range []string{
+		"skeleton/routes.go.txt",
+		"templates/starters/api/routes.go.txt",
+		"templates/starters/blog/routes.go.txt",
+		"templates/starters/saas/routes.go.txt",
+		"templates/starters/shop/routes.go.txt",
+	} {
+		fsys := templateFS
+		if strings.HasPrefix(p, "skeleton/") {
+			fsys = skeletonFS
+		}
+		b, err := fsys.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(b)
+		mount, first := strings.Index(src, "a.cookieConsent()"), strings.Index(src, "a.App.HTTP.Router.Get(")
+		if mount < 0 || first < 0 || mount > first || !strings.Contains(src, `Router.Post("/consent", consent.ServeHTTP)`) {
+			t.Errorf("%s: want a.cookieConsent() above the first route and POST /consent mounted", p)
+		}
+	}
+}

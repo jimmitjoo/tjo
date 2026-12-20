@@ -1,0 +1,48 @@
+package main
+
+import (
+	"crypto/rand"
+	"log"
+	"maps"
+	"net/http"
+
+	"github.com/jimmitjoo/tjo/gdpr"
+)
+
+// cookieConsent sets up the cookie banner, views/partials/consent.html. It
+// asks about Purposes, the optional cookies this site sets, and a handler
+// or view checks one with gdpr.Allowed(r.Context(), "analytics") before
+// setting it. Cookies the site needs to work, such as the session's, need
+// no consent and no purpose here.
+//
+// Raise Version when what the banner says changes: every visitor is then
+// asked again. With Consents and Subject the answer of a visitor who is
+// signed in is also kept, as proof (see the GDPR guide).
+//
+// A site that sets only the cookies it needs has nothing to ask: remove
+// this file, the two consent lines in routes.go and the consentBanner line
+// in views/layouts/base.html.
+//
+// It adds a middleware, so routes calls it above the first route, and it
+// returns the handler for the banner's form, POST /consent.
+func (a *application) cookieConsent() http.Handler {
+	secret := []byte(a.App.EncryptionKey)
+	if len(secret) == 0 {
+		// DEBUG=true without a KEY: an answer lasts until a restart.
+		secret = []byte(rand.Text())
+	}
+	consent, err := gdpr.NewCookieConsent(gdpr.CookieConfig{
+		Purposes: []string{"analytics"},
+		Version:  1,
+		Secret:   secret,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if a.App.HTTP.Render.RequestFuncs == nil {
+		a.App.HTTP.Render.RequestFuncs = map[string]func(*http.Request) any{}
+	}
+	maps.Copy(a.App.HTTP.Render.RequestFuncs, consent.RequestFuncs())
+	a.App.HTTP.Router.Use(consent.Middleware)
+	return consent.Handler()
+}

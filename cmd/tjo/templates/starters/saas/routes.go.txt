@@ -16,6 +16,9 @@ func (a *application) routes() *chi.Mux {
 	// Middleware goes here, above the first route: chi panics on a Use after
 	// one.
 
+	// The cookie banner (consent.go) adds a middleware, so it comes first.
+	consent := a.cookieConsent()
+
 	// Public routes
 	a.App.HTTP.Router.Get("/", a.Handlers.Home)
 
@@ -27,6 +30,9 @@ func (a *application) routes() *chi.Mux {
 			log.Fatalf("saas routes: %v", err)
 		}
 	}
+
+	// The cookie banner's form
+	a.App.HTTP.Router.Post("/consent", consent.ServeHTTP)
 
 	// Static files
 	fileServer := http.FileServer(http.Dir("./public"))

@@ -176,6 +176,69 @@ ok, err := consents.Given(ctx, userID, "analytics", 2)
   - **If you must delete the history instead,** register a `gdpr.NewTable` on
     `tjo_consents` keyed by `subject_id`, with `gdpr.Delete`.
 
+## The cookie banner
+
+A new project has a cookie banner: `views/partials/consent.html`, wired in
+`consent.go` and `routes.go`. It asks before the site sets a cookie it does not
+need to work, such as one for analytics, and a handler checks the answer:
+
+```go
+if gdpr.Allowed(r.Context(), "analytics") {
+	// set the analytics cookie, or render its script tag
+}
+```
+
+- **The banner is a plain form.** `POST /consent` takes `choice` (`all`,
+  `none`, or `custom` with a `purpose` field for each purpose allowed) and
+  `return_to`, the page to go back to.
+  - **It needs no JavaScript,** and it has no inline script and no `style`
+    attribute, so it passes the production CSP.
+  - **It carries the CSRF token,** and the handler is mounted behind the
+    framework's CSRF check.
+  - **Rejecting takes one click,** as accepting does.
+- **The answer is a signed cookie,** `tjo_consent`, holding the purposes, the
+  version and the time.
+  - **The cookie is signed** with a key derived from the application's `KEY`.
+    It is `HttpOnly`, `Secure` and `SameSite=Lax`, and lasts 180 days unless
+    `MaxAge` says otherwise.
+  - **A cookie that does not verify counts as no answer:** the visitor is
+    asked again, and nothing is allowed. So does one that has expired, or one
+    that answered an older `Version`.
+- **Raise `Version` when what the banner says changes,** and every visitor is
+  asked again.
+- **A purpose the site no longer lists is not allowed,** even by an answer
+  that allowed it.
+- **`return_to` must be a path on this site.** Anything else, such as
+  `//other.example`, `/\other.example`, or a full URL, goes to `/`.
+- **For a visitor who is signed in, the answer can also be kept as proof.**
+  Set `Consents` and `Subject` in the `gdpr.CookieConfig`:
+
+```go
+consent, err := gdpr.NewCookieConsent(gdpr.CookieConfig{
+	Purposes: []string{"analytics"},
+	Version:  1,
+	Secret:   []byte(a.App.EncryptionKey),
+	Consents: consents,
+	Subject: func(r *http.Request) string {
+		if id := a.App.HTTP.Session.GetInt(r.Context(), "userID"); id != 0 {
+			return strconv.Itoa(id)
+		}
+		return ""
+	},
+})
+```
+
+  Each answer then adds one row per purpose to `tjo_consents`, with the source
+  `cookie_banner`.
+- **Where the banner is not mounted, the layout renders without it.** This
+  is the case in a handler's test that builds the app without `routes()`:
+  `render` gives `consentAsked`, `consentPurposes` and `consentReturnTo`
+  defaults that show no banner.
+- **Strictly necessary cookies need no consent,** and have no purpose here. The
+  session cookie is one. A site that sets only such cookies needs no banner:
+  remove `consent.go`, the two consent lines in `routes.go` and the
+  `consentBanner` line in `views/layouts/base.html`.
+
 ## Export and erase
 
 ```go
@@ -255,10 +318,3 @@ The same reasoning applies when an erasure anonymizes rather than deletes, such
 as the `users` row that orders point at. The record stays, and the person's
 data goes. If a table must be deleted outright, register it with
 `gdpr.Delete`.
-
-## Coming next
-
-The rest of #175 adds:
-
-- **A cookie consent banner** in the skeleton, recording into `Consents` for a
-  visitor who is signed in.

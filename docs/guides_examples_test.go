@@ -493,7 +493,7 @@ var models struct{ Users users }
 type application struct{ App *tjo.Tjo }
 
 func docGDPR(ctx context.Context, db *sql.DB, app *tjo.Tjo, a *application, w io.Writer, r *http.Request, userID string,
-	registry *gdpr.Registry, notifier *notify.Notifier, panel *admin.Panel, log *activity.Log,
+	registry *gdpr.Registry, consents *gdpr.Consents, notifier *notify.Notifier, panel *admin.Panel, log *activity.Log,
 	resets *auth.SQLResetStore, identities *auth.SQLIdentityStore, orgs *auth.SQLOrganizationStore, passkeys *auth.SQLPasskeyStore) error {
 `+gdprBody.String()+"return nil\n}\n")
 
