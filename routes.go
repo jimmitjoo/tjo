@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jimmitjoo/tjo/clock"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/jimmitjoo/tjo/logging"
 	"github.com/jimmitjoo/tjo/security"
 )
@@ -37,6 +38,7 @@ func (g *Tjo) routes() (*chi.Mux, error) {
 
 	mux := chi.NewRouter()
 	mux.Use(middleware.RequestID)
+	mux.Use(reqid.Bridge(middleware.GetReqID))
 
 	// chi's middleware.RealIP is deliberately NOT installed.
 	//

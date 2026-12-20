@@ -869,14 +869,19 @@ panel.Audit().Retain = 90 * 24 * time.Hour
 panel.Audit().Prune(ctx)       // from the scheduler
 ```
 
-`Prune` deletes only `"admin."` entries older than `Retain`, leaving
-application entries in the shared `tjo_activity` table untouched. To share a
-pre-configured `*activity.Log` (custom table, clock or redactor), pass
+`admin.Audit.For` (and the edit screen's history) reads from the shared
+`tjo_activity` table, so application activity entries about the same record
+(such as `order.cancelled`) appear alongside admin entries, with changed
+columns still filtered by field permissions. `Prune` deletes only `"admin."`
+entries older than `Retain`, leaving application entries untouched. To share
+a pre-configured `*activity.Log` (custom table, clock or redactor), pass
 `admin.NewAuditOn(db, log)` in `admin.Config.Audit`. Applications upgrading
 from a pre-v0.24 `tjo_admin_audit` table can call
-`panel.Audit().CopyFrom(ctx, "tjo_admin_audit")` once after migrating
-`tjo_activity` (re-running skips already-copied rows and preserves timestamps
-while redacting change values).
+`panel.Audit().CopyFrom(ctx, "tjo_admin_audit")` after migrating
+`tjo_activity`: each batch is recorded into `tjo_activity` (preserving
+timestamps and redacting change values) and deleted from the legacy table in
+the same transaction, leaving `tjo_admin_audit` empty so re-running after an
+interruption or a GDPR erasure never duplicates or resurrects rows.
 
 Give it an actor or the trail records the action and not who took it:
 

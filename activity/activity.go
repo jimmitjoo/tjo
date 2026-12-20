@@ -27,10 +27,10 @@ import (
 	"reflect"
 	"strings"
 	"time"
-
-	"github.com/go-chi/chi/v5/middleware"
+	"unicode/utf8"
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/redact"
@@ -61,7 +61,7 @@ type Entry struct {
 	Action    string // what, such as "order.cancelled"; required
 	Subject   string // the kind of thing changed, such as "order"; required
 	SubjectID string
-	RequestID string // the request's ID from chi's middleware.RequestID when left empty
+	RequestID string // WithRequestID's value (populated by tjo's router and api.New) when left empty
 	Changes   map[string]Change
 }
 
@@ -125,6 +125,19 @@ func ActorFrom(ctx context.Context) string {
 	return s
 }
 
+// WithRequestID returns ctx carrying the request ID that Record fills in
+// when Entry.RequestID is empty. tjo's main router and api.New set this
+// automatically from chi's middleware.RequestID; applications with a custom
+// router call WithRequestID in their own middleware.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return reqid.With(ctx, id)
+}
+
+// RequestIDFrom is the request ID WithRequestID put in ctx.
+func RequestIDFrom(ctx context.Context) string {
+	return reqid.From(ctx)
+}
+
 // Diff is what differs between before and after, field by field.
 func Diff(before, after map[string]any) map[string]Change {
 	out := map[string]Change{}
@@ -177,7 +190,7 @@ func (l *Log) Record(ctx context.Context, exec Execer, e Entry) error {
 		e.Actor = ActorFrom(ctx)
 	}
 	if e.RequestID == "" {
-		e.RequestID = middleware.GetReqID(ctx)
+		e.RequestID = RequestIDFrom(ctx)
 	}
 	at := e.At
 	if at.IsZero() {
@@ -293,10 +306,11 @@ func (l *Log) Prune(ctx context.Context, olderThan time.Duration) (int64, error)
 	return n, nil
 }
 
-// PrunePrefix deletes the entries whose Action starts with prefix and that
-// are older than olderThan, and says how many. It is for callers that share
-// one activity table with other writers, such as admin.Audit pruning its own
-// "admin." entries without touching the application's.
+// PrunePrefix deletes the entries whose Action starts with prefix (matched
+// case-sensitively) and that are older than olderThan, and says how many. It
+// is for callers that share one activity table with other writers, such as
+// admin.Audit pruning its own "admin." entries without touching the
+// application's.
 func (l *Log) PrunePrefix(ctx context.Context, prefix string, olderThan time.Duration) (int64, error) {
 	if prefix == "" {
 		return 0, errors.New("activity: PrunePrefix needs a non-empty prefix")
@@ -304,11 +318,18 @@ func (l *Log) PrunePrefix(ctx context.Context, prefix string, olderThan time.Dur
 	if olderThan <= 0 {
 		return 0, errors.New("activity: PrunePrefix needs an age above zero")
 	}
-	pattern := escapeLikePrefix(prefix) + "%"
+	// Match exact prefix via SUBSTR (character count) rather than LIKE so
+	// wildcard characters (%, _, !) are literal and comparison is case-sensitive
+	// on every engine (MySQL/MariaDB default collations are case-insensitive).
+	nRunes := utf8.RuneCountInString(prefix)
+	cond := `SUBSTR(action, 1, ?) = ?`
+	if l.driver == "mysql" {
+		cond = `CAST(SUBSTR(action, 1, ?) AS BINARY) = CAST(? AS BINARY)`
+	}
 	var n int64
 	err := sqlerr.Retry(ctx, func() error {
-		res, err := l.db.ExecContext(ctx, l.bind(`DELETE FROM `+l.table+` WHERE action LIKE ? ESCAPE '!' AND at < ?`),
-			pattern, l.clock().Add(-olderThan).UnixMilli())
+		res, err := l.db.ExecContext(ctx, l.bind(`DELETE FROM `+l.table+` WHERE `+cond+` AND at < ?`),
+			nRunes, prefix, l.clock().Add(-olderThan).UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -319,12 +340,6 @@ func (l *Log) PrunePrefix(ctx context.Context, prefix string, olderThan time.Dur
 		return 0, fmt.Errorf("activity: prune prefix: %w", err)
 	}
 	return n, nil
-}
-
-// escapeLikePrefix escapes SQL LIKE wildcards using '!' as the escape
-// character so MySQL's default backslash string escaping never collides.
-func escapeLikePrefix(s string) string {
-	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s)
 }
 
 // Migrate creates the table and its index when they are missing. Instances

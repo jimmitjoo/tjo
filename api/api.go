@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jimmitjoo/tjo/internal/reqid"
 	"github.com/jimmitjoo/tjo/logging"
 )
 
@@ -69,6 +70,7 @@ func New(config *APIConfig) *API {
 func (api *API) setupMiddleware() {
 	// Request ID
 	api.Router.Use(middleware.RequestID)
+	api.Router.Use(reqid.Bridge(middleware.GetReqID))
 
 	// chi's middleware.RealIP is deliberately NOT installed here. It rewrites
 	// r.RemoteAddr from X-Forwarded-For without checking that the peer is a

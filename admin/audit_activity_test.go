@@ -91,6 +91,12 @@ func TestAuditWritesToActivityTableWithRedactionAndRequestID(t *testing.T) {
 
 		r := chi.NewRouter()
 		r.Use(middleware.RequestID)
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx := activity.WithRequestID(r.Context(), middleware.GetReqID(r.Context()))
+				next.ServeHTTP(w, r.WithContext(ctx))
+			})
+		})
 		r.Mount("/admin", http.StripPrefix("/admin", panel.Handler("/admin")))
 
 		form := url.Values{"body": {"card 4242 4242 4242 4242"}}.Encode()
@@ -495,6 +501,95 @@ func TestAuditCopyFromLegacyTableIsIdempotent(t *testing.T) {
 		redacted7, err := audit.About(ctx, "users", "7")
 		if err != nil || len(redacted7) != 1 || redacted7[0].Changes != nil {
 			t.Fatalf("audit.About(users, 7) = %+v, %v; want 1 entry with nil Changes", redacted7, err)
+		}
+
+		// Legacy table must be empty after CopyFrom moves its rows.
+		var remainingLegacy int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + legacyTable).Scan(&remainingLegacy); err != nil {
+			t.Fatalf("count legacy table: %v", err)
+		}
+		if remainingLegacy != 0 {
+			t.Fatalf("legacy table still has %d rows after CopyFrom, want 0", remainingLegacy)
+		}
+	})
+}
+
+// Fail-first regression (#592 review): re-running CopyFrom after a GDPR
+// erasure (ReplaceActor + Redact) must NOT resurrect the erased actor or
+// values, and the legacy table must be empty after CopyFrom completes.
+func TestAuditCopyFromAfterGDPRErasureDoesNotResurrect(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db := e.Open(t)
+		driver := auditActivityDriver(e.Kind)
+		ctx := context.Background()
+
+		ns := time.Now().UnixNano() % 1_000_000_000
+		legacyTable := fmt.Sprintf("legacy_gdpr_audit_%d", ns)
+		actTable := fmt.Sprintf("tjo_act_gdpr_copy_%d", ns)
+		t.Cleanup(func() {
+			_, _ = db.Exec("DROP TABLE IF EXISTS " + legacyTable)
+			_, _ = db.Exec("DROP TABLE IF EXISTS " + actTable)
+		})
+
+		var legacyDDL string
+		switch driver {
+		case "postgres":
+			legacyDDL = `CREATE TABLE ` + legacyTable + ` (
+				id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ NOT NULL, actor TEXT,
+				action TEXT NOT NULL, resource TEXT NOT NULL, record_id TEXT, changes TEXT)`
+		case "mysql":
+			legacyDDL = `CREATE TABLE ` + legacyTable + ` (
+				id BIGINT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL, actor VARCHAR(191),
+				action VARCHAR(32) NOT NULL, resource VARCHAR(191) NOT NULL, record_id VARCHAR(191), changes TEXT)`
+		default:
+			legacyDDL = `CREATE TABLE ` + legacyTable + ` (
+				id INTEGER PRIMARY KEY AUTOINCREMENT, at DATETIME NOT NULL, actor TEXT,
+				action TEXT NOT NULL, resource TEXT NOT NULL, record_id TEXT, changes TEXT)`
+		}
+		if _, err := db.Exec(legacyDDL); err != nil {
+			t.Fatalf("create legacy table: %v", err)
+		}
+
+		t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+		insertSQL := auditRebind(e.Kind, `INSERT INTO `+legacyTable+` (at, actor, action, resource, record_id, changes) VALUES (?, ?, ?, ?, ?, ?)`)
+		if _, err := db.Exec(insertSQL, t0, "user:42", "update", "users", "42", `{"name":["Ada","Ada L"]}`); err != nil {
+			t.Fatalf("insert legacy row: %v", err)
+		}
+
+		actLog := activity.New(db, driver).WithTable(actTable)
+		audit := admin.NewAuditOn(db, actLog)
+		if err := audit.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate: %v", err)
+		}
+
+		n1, err := audit.CopyFrom(ctx, legacyTable)
+		if err != nil || n1 != 1 {
+			t.Fatalf("CopyFrom first = %d, %v; want 1, nil", n1, err)
+		}
+		if err := audit.ReplaceActor(ctx, "user:42", "erased:1"); err != nil {
+			t.Fatalf("ReplaceActor: %v", err)
+		}
+		if err := audit.Redact(ctx, "users", "42"); err != nil {
+			t.Fatalf("Redact: %v", err)
+		}
+
+		n2, err := audit.CopyFrom(ctx, legacyTable)
+		if err != nil || n2 != 0 {
+			t.Fatalf("CopyFrom after erasure = %d, %v; want 0, nil", n2, err)
+		}
+		if by, err := audit.ByActor(ctx, "user:42"); err != nil || len(by) != 0 {
+			t.Fatalf("erased actor resurrected: ByActor(user:42) = %+v, %v", by, err)
+		}
+		about, err := audit.About(ctx, "users", "42")
+		if err != nil || len(about) != 1 || about[0].Actor != "erased:1" || about[0].Changes != nil {
+			t.Fatalf("About(users, 42) = %+v, %v; want 1 erased redacted entry", about, err)
+		}
+		var left int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + legacyTable).Scan(&left); err != nil {
+			t.Fatalf("count legacy table: %v", err)
+		}
+		if left != 0 {
+			t.Fatalf("legacy table still has %d rows, want 0", left)
 		}
 	})
 }

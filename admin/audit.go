@@ -171,11 +171,17 @@ func (a *Audit) Prune(ctx context.Context) (int64, error) {
 	return a.log.PrunePrefix(ctx, adminActionPrefix, a.Retain)
 }
 
-// CopyFrom copies entries from a legacy tjo_admin_audit table into this
+type legacyAuditRow struct {
+	id    int64
+	entry Entry
+}
+
+// CopyFrom moves entries from a legacy tjo_admin_audit table into this
 // Audit's activity log, preserving timestamps, prefixing actions with
 // "admin.", and passing change sets through the activity log's redactor.
-// Calling CopyFrom again skips entries that are already present, so it is
-// safe to re-run after an interrupted upgrade.
+// Each batch is recorded and deleted from oldTable in a single transaction,
+// leaving oldTable empty once complete so re-running after an interrupted
+// upgrade or a GDPR erasure never duplicates or resurrects entries.
 func (a *Audit) CopyFrom(ctx context.Context, oldTable string) (int64, error) {
 	if a == nil || a.db == nil || a.log == nil {
 		return 0, nil
@@ -184,55 +190,20 @@ func (a *Audit) CopyFrom(ctx context.Context, oldTable string) (int64, error) {
 		return 0, fmt.Errorf("admin: invalid legacy audit table name %q", oldTable)
 	}
 
-	type subjKey struct{ resource, recordID string }
-	type rowKey struct {
-		atMilli int64
-		actor   string
-		action  string
-	}
-	// Existing counts per (resource, recordID), loaded lazily on first touch
-	// so re-runs skip already-copied entries (including redacted values and
-	// multiple entries that share a timestamp).
-	existing := map[subjKey]map[rowKey]int{}
-	loadExisting := func(resource, recordID string) (map[rowKey]int, error) {
-		sk := subjKey{resource: resource, recordID: recordID}
-		if m, ok := existing[sk]; ok {
-			return m, nil
-		}
-		entries, err := a.log.About(ctx, resource, recordID)
-		if err != nil {
-			return nil, err
-		}
-		m := make(map[rowKey]int, len(entries))
-		for _, e := range entries {
-			m[rowKey{atMilli: e.At.UnixMilli(), actor: e.Actor, action: e.Action}]++
-		}
-		existing[sk] = m
-		return m, nil
-	}
-
 	const batchSize = 500
-	type legacyRow struct {
-		id    int64
-		entry Entry
-	}
-	var (
-		copied  int64
-		lastID  int64
-		hasLast bool
-	)
+	var moved int64
 	for {
-		q := `SELECT id, at, actor, action, resource, record_id, changes FROM ` + oldTable
-		if hasLast {
-			q += ` WHERE id > ` + strconv.FormatInt(lastID, 10)
-		}
-		q += ` ORDER BY id ASC LIMIT ` + strconv.Itoa(batchSize)
+		// Always read the lowest-id batch still in oldTable; each committed
+		// batch deletes the rows it moved so the next iteration advances
+		// cleanly and a re-run after an interruption picks up where it stopped.
+		q := `SELECT id, at, actor, action, resource, record_id, changes FROM ` + oldTable +
+			` ORDER BY id ASC LIMIT ` + strconv.Itoa(batchSize)
 
 		rows, err := a.db.QueryContext(ctx, q)
 		if err != nil {
-			return copied, fmt.Errorf("admin: copy audit from %s: %w", oldTable, err)
+			return moved, fmt.Errorf("admin: copy audit from %s: %w", oldTable, err)
 		}
-		var batch []legacyRow
+		var batch []legacyAuditRow
 		for rows.Next() {
 			var (
 				id                       int64
@@ -242,21 +213,21 @@ func (a *Audit) CopyFrom(ctx context.Context, oldTable string) (int64, error) {
 			)
 			if err := rows.Scan(&id, &atRaw, &actor, &action, &resource, &recordID, &changes); err != nil {
 				_ = rows.Close()
-				return copied, fmt.Errorf("admin: copy audit from %s: %w", oldTable, err)
+				return moved, fmt.Errorf("admin: copy audit from %s: %w", oldTable, err)
 			}
 			at, err := parseLegacyTime(atRaw)
 			if err != nil {
 				_ = rows.Close()
-				return copied, fmt.Errorf("admin: copy audit row %d: %w", id, err)
+				return moved, fmt.Errorf("admin: copy audit row %d: %w", id, err)
 			}
 			var ch map[string]any
 			if changes.Valid && changes.String != "" {
 				if err := json.Unmarshal([]byte(changes.String), &ch); err != nil {
 					_ = rows.Close()
-					return copied, fmt.Errorf("admin: copy audit row %d changes: %w", id, err)
+					return moved, fmt.Errorf("admin: copy audit row %d changes: %w", id, err)
 				}
 			}
-			batch = append(batch, legacyRow{
+			batch = append(batch, legacyAuditRow{
 				id: id,
 				entry: Entry{
 					At:       at,
@@ -271,36 +242,50 @@ func (a *Audit) CopyFrom(ctx context.Context, oldTable string) (int64, error) {
 		rowsErr := rows.Err()
 		_ = rows.Close()
 		if rowsErr != nil {
-			return copied, fmt.Errorf("admin: copy audit from %s: %w", oldTable, rowsErr)
+			return moved, fmt.Errorf("admin: copy audit from %s: %w", oldTable, rowsErr)
 		}
 		if len(batch) == 0 {
-			return copied, nil
+			return moved, nil
 		}
-		for _, row := range batch {
-			lastID = row.id
-			hasLast = true
-			counts, err := loadExisting(row.entry.Resource, row.entry.RecordID)
-			if err != nil {
-				return copied, fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
-			}
-			rk := rowKey{
-				atMilli: row.entry.At.UnixMilli(),
-				actor:   row.entry.Actor,
-				action:  prefixAdminAction(row.entry.Action),
-			}
-			if counts[rk] > 0 {
-				counts[rk]--
-				continue
-			}
-			if err := a.Record(ctx, row.entry); err != nil {
-				return copied, fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
-			}
-			copied++
+
+		n, err := a.moveBatch(ctx, oldTable, batch)
+		if err != nil {
+			return moved, err
 		}
+		moved += n
 		if len(batch) < batchSize {
-			return copied, nil
+			return moved, nil
 		}
 	}
+}
+
+func (a *Audit) moveBatch(ctx context.Context, oldTable string, batch []legacyAuditRow) (int64, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("admin: copy audit begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, row := range batch {
+		e := row.entry
+		if err := a.log.Record(ctx, tx, activity.Entry{
+			At:        e.At,
+			Actor:     e.Actor,
+			Action:    prefixAdminAction(e.Action),
+			Subject:   e.Resource,
+			SubjectID: e.RecordID,
+			Changes:   encodeAuditChanges(e.Changes),
+		}); err != nil {
+			return 0, fmt.Errorf("admin: copy audit row %d: %w", row.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+oldTable+` WHERE id = `+strconv.FormatInt(row.id, 10)); err != nil {
+			return 0, fmt.Errorf("admin: copy audit delete legacy row %d: %w", row.id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("admin: copy audit commit: %w", err)
+	}
+	return int64(len(batch)), nil
 }
 
 func prefixAdminAction(a Action) string {

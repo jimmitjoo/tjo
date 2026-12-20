@@ -23,6 +23,7 @@ func TestPrunePrefixDeletesOnlyMatchingPrefixOnAllEngines(t *testing.T) {
 		entries := []activity.Entry{
 			{At: oldAt, Actor: "admin:1", Action: "admin.update", Subject: "orders", SubjectID: "1"},
 			{At: oldAt, Actor: "admin:1", Action: "admin.run:refund", Subject: "orders", SubjectID: "1"},
+			{At: oldAt, Actor: "admin:1", Action: "ADMIN.update", Subject: "orders", SubjectID: "1"},
 			{At: oldAt, Actor: "admin:1", Action: "admin_other.update", Subject: "orders", SubjectID: "1"},
 			{At: oldAt, Actor: "user:2", Action: "order.cancelled", Subject: "orders", SubjectID: "1"},
 			{At: recentAt, Actor: "admin:1", Action: "admin.delete", Subject: "orders", SubjectID: "1"},
@@ -58,14 +59,14 @@ func TestPrunePrefixDeletesOnlyMatchingPrefixOnAllEngines(t *testing.T) {
 		if err != nil {
 			t.Fatalf("About(orders, 1): %v", err)
 		}
-		if len(got) != 3 {
-			t.Fatalf("surviving entries on orders/1 = %d (%+v), want 3", len(got), got)
+		if len(got) != 4 {
+			t.Fatalf("surviving entries on orders/1 = %d (%+v), want 4", len(got), got)
 		}
 		seen := map[string]bool{}
 		for _, g := range got {
 			seen[g.Action] = true
 		}
-		for _, want := range []string{"admin_other.update", "order.cancelled", "admin.delete"} {
+		for _, want := range []string{"ADMIN.update", "admin_other.update", "order.cancelled", "admin.delete"} {
 			if !seen[want] {
 				t.Errorf("missing surviving action %q in %+v", want, got)
 			}
