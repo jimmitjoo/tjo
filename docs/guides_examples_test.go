@@ -108,6 +108,33 @@ func TestAllGuidesWithGoExamplesAreCompiled(t *testing.T) {
 	}
 	writeVirtual("docs/guidecheck/querybuilder/main.go", qbComplete+"\n")
 
+	// The ListSpec section after the Complete Example (#395).
+	qbListSpecIdx := 0
+	qbIdx = 0
+	for _, b := range qbBlocks {
+		if b.lang != "go" {
+			continue
+		}
+		qbIdx++
+		if strings.HasPrefix(strings.TrimSpace(b.code), "list := database.ListSpec{") {
+			qbListSpecIdx = qbIdx
+			break
+		}
+	}
+	if qbListSpecIdx == 0 {
+		t.Fatal("query-builder.md: missing ListSpec block")
+	}
+	writeVirtual("docs/guidecheck/guides/query_builder_listspec.go", `package guides
+
+import (
+	"net/http"
+
+	"github.com/jimmitjoo/tjo/database"
+)
+
+func docQueryBuilderListSpec(db *database.QueryBuilder, r *http.Request) {
+`+nthGoBlock("query-builder.md", qbListSpecIdx)+"\n_, _ = qb, err\n}\n")
+
 	mark("testing-the-framework.md")
 	writeVirtual("docs/guidecheck/testingframework/example.go",
 		nthGoBlock("testing-the-framework.md", 1)+"\n\n"+nthGoBlock("testing-the-framework.md", 2)+"\n\nfunc IsValidEmail(string) bool { return true }\n")
@@ -306,7 +333,7 @@ func docActivity(ctx context.Context, db *sql.DB, r chi.Router, userID func(*htt
 		nthGoBlock("activity.md", 4)+"\n_ = log\n}\n"+
 		nthGoBlock("activity.md", 3)+"\n}\n")
 
-	// feature-flags.md (all 3 blocks)
+	// feature-flags.md (all 5 blocks)
 	mark("feature-flags.md")
 	ffBlock3 := strings.Replace(nthGoBlock("feature-flags.md", 3), "{ ... }", "{}", 1)
 	writeVirtual("docs/guidecheck/guides/feature_flags.go", `package guides
@@ -318,19 +345,28 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jimmitjoo/tjo"
+	"github.com/jimmitjoo/tjo/admin"
 	"github.com/jimmitjoo/tjo/flags"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
-func docFeatureFlags(ctx context.Context, db *sql.DB, app *tjo.Tjo, r chi.Router, newCheckout, oldCheckout http.HandlerFunc, userID string) error {
+func docFeatureFlags(ctx context.Context, db *sql.DB, app *tjo.Tjo, r chi.Router, newCheckout, oldCheckout http.HandlerFunc, userID string, panel *admin.Panel) error {
 `+nthGoBlock("feature-flags.md", 1)+"\n_ = err\n"+
 		nthGoBlock("feature-flags.md", 2)+"\n"+
-		ffBlock3+"\nreturn nil\n}\n")
+		ffBlock3+"\n"+
+		nthGoBlock("feature-flags.md", 4)+"\n"+
+		nthGoBlock("feature-flags.md", 5)+"\nreturn nil\n}\n")
 
-	// multi-tenancy.md (all 3 blocks)
+	// multi-tenancy.md (all 5 blocks)
 	mark("multi-tenancy.md")
 	mtBlock2 := nthGoBlock("multi-tenancy.md", 2)
 	mtDecls, mtQuery, _ := strings.Cut(mtBlock2, "\norders, err :=")
+	// Block 4 shows two alternatives, each with its own err :=; the second
+	// becomes an assignment so both compile in one scope.
+	mtBlock4 := nthGoBlock("multi-tenancy.md", 4)
+	if i := strings.LastIndex(mtBlock4, "err := "); i > strings.Index(mtBlock4, "err := ") {
+		mtBlock4 = mtBlock4[:i] + "err = " + mtBlock4[i+len("err := "):]
+	}
 	writeVirtual("docs/guidecheck/guides/multi_tenancy.go", `package guides
 
 import (
@@ -339,8 +375,12 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/auth"
+	"github.com/jimmitjoo/tjo/cache/tenantcache"
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/filesystems/tenantfs"
+	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/tenant"
 )
 
@@ -351,9 +391,11 @@ type Models struct {
 
 `+mtDecls+`
 
-func docMultiTenancy(ctx context.Context, r chi.Router, orgs auth.OrganizationStore, accountID func(*http.Request) (string, bool), m *Models) {
+func docMultiTenancy(ctx context.Context, r chi.Router, orgs auth.OrganizationStore, accountID func(*http.Request) (string, bool), m *Models, app *tjo.Tjo, tx *sql.Tx, payload map[string]interface{}) {
 `+nthGoBlock("multi-tenancy.md", 1)+"\n{\norders, err :="+mtQuery+"\n_, _ = orders, err\n}\n{\n"+
-		nthGoBlock("multi-tenancy.md", 3)+"\n_, _, _ = total, n, err\n}\n}\n")
+		nthGoBlock("multi-tenancy.md", 3)+"\n_, _, _ = total, n, err\n}\n{\n"+
+		mtBlock4+"\n_ = err\n}\n{\n"+
+		nthGoBlock("multi-tenancy.md", 5)+"\n_, _ = c, files\n}\n}\n")
 
 	// authorization.md
 	mark("authorization.md")
@@ -955,12 +997,14 @@ func docWebhooks(ctx context.Context, app *tjo.Tjo, dialect jobs.Dialect, tx *sq
 			3: "single struct field fragment (already compiled in block 1)",
 		},
 	}
-	// query-builder.md has 50 short 1-line SQL snippet illustrations followed
-	// by the full standalone Complete Example (block 51), which is compiled above.
-	qbSkips := make(map[int]string, 50)
+	// query-builder.md has 50 short 1-line SQL snippet illustrations and a
+	// security fragment (block 51), followed by the full standalone Complete
+	// Example (block 52) and the ListSpec section (block 53), both compiled above.
+	qbSkips := make(map[int]string, 51)
 	for i := 1; i <= 50; i++ {
-		qbSkips[i] = "short query-builder clause illustration (Complete Example in block 51 is compiled)"
+		qbSkips[i] = "short query-builder clause illustration (Complete Example in block 52 is compiled)"
 	}
+	qbSkips[51] = "security fragment whose lines are meant to fail (invalid table, column and operator)"
 	skippedBlocks["query-builder.md"] = qbSkips
 
 	// Guard: every docs/*.md file containing ```go code must be compiled by
