@@ -116,18 +116,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	create := func(q pglock.Querier) error {
 		for _, o := range objects {
-			exists, err := s.exists(ctx, q, o.name)
-			if err != nil {
-				return fmt.Errorf("inventory: migrate: %w", err)
-			}
-			if exists {
-				continue
-			}
-			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
-				// Another instance may have created it between the check and here.
-				if again, _ := s.exists(ctx, q, o.name); again {
-					continue
-				}
+			// Another instance may be creating it at the same moment: looking
+			// and creating are tried again when they lose to its DDL (#508).
+			if err := sqlerr.Ensure(ctx, q, o.name, o.ddl, func() (bool, error) { return s.exists(ctx, q, o.name) }); err != nil {
 				return fmt.Errorf("inventory: migrate: %w", err)
 			}
 		}

@@ -209,17 +209,9 @@ func MigrateHistory(ctx context.Context, db *sql.DB, dialect jobs.Dialect) error
 	}
 	create := func(q pglock.Querier) error {
 		for _, o := range objects {
-			ok, err := exists(q, o.name)
-			if err != nil {
-				return fmt.Errorf("statemachine: migrate: %w", err)
-			}
-			if ok {
-				continue
-			}
-			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
-				if again, _ := exists(q, o.name); again { // created concurrently
-					continue
-				}
+			// Looking and creating are tried again when they lose to another
+			// instance's DDL: MySQL's 1213 (#508).
+			if err := sqlerr.Ensure(ctx, q, o.name, o.ddl, func() (bool, error) { return exists(q, o.name) }); err != nil {
 				return fmt.Errorf("statemachine: migrate: %w", err)
 			}
 		}

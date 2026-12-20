@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -240,16 +241,12 @@ func (d *SQLDriver) Migrate(ctx context.Context) error {
 
 	create := func(q pglock.Querier) error {
 		for _, obj := range objects {
-			exists, err := d.schemaHas(ctx, q, obj)
-			if err != nil {
-				return fmt.Errorf("search: migrate: checking %s: %w", obj.name, err)
-			}
-			if exists {
-				continue
-			}
-			if _, err := q.ExecContext(ctx, obj.ddl); err != nil {
-				if again, checkErr := d.schemaHas(ctx, q, obj); checkErr == nil && again {
-					continue
+			// Looking and creating are tried again when they lose to another
+			// instance's DDL: MySQL's 1213 (#508).
+			if err := sqlerr.Ensure(ctx, q, obj.name, obj.ddl, func() (bool, error) { return d.schemaHas(ctx, q, obj) }); err != nil {
+				var look *sqlerr.LookError
+				if errors.As(err, &look) {
+					return fmt.Errorf("search: migrate: checking %s: %w", obj.name, look.Err)
 				}
 				return fmt.Errorf("search: migrate: creating %s: %w", obj.name, err)
 			}

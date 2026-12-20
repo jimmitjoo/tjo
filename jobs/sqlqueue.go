@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
 
 // ErrNoJob is returned by TryPop when the queue is empty.
@@ -437,26 +438,28 @@ func anyMissing(ctx context.Context, db pglock.Querier, dialect Dialect, objects
 
 func ensureObjects(ctx context.Context, db pglock.Querier, dialect Dialect, objects []schemaObject) error {
 	for _, o := range objects {
-		exists, err := schemaHas(ctx, db, dialect, o)
-		if err != nil {
-			return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, err)
-		}
-		if exists {
-			continue
-		}
 		if o.typesOn != "" {
 			// Said, never run: see mysqlTypes.
-			slog.Warn("jobs: this table has column types from an older version, with keys that ignore case and accents and values cut off at 64 KB; run the ddl once, at a quiet moment",
-				"table", o.typesOn, "ddl", o.ddl)
+			exists, err := schemaHas(ctx, db, dialect, o)
+			if err != nil {
+				return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, err)
+			}
+			if !exists {
+				slog.Warn("jobs: this table has column types from an older version, with keys that ignore case and accents and values cut off at 64 KB; run the ddl once, at a quiet moment",
+					"table", o.typesOn, "ddl", o.ddl)
+			}
 			continue
 		}
 
-		_, failed := db.ExecContext(ctx, o.ddl)
+		// Looking and creating are tried again when they lose to another
+		// instance's DDL: MySQL's 1213 (#508).
+		failed := sqlerr.Ensure(ctx, db, o.name, o.ddl, func() (bool, error) { return schemaHas(ctx, db, dialect, o) })
 		if failed == nil {
 			continue
 		}
-		if exists, err := schemaHas(ctx, db, dialect, o); err == nil && exists {
-			continue
+		var look *sqlerr.LookError
+		if errors.As(failed, &look) {
+			return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, look.Err)
 		}
 
 		if o.indexOn != "" && !o.required {
