@@ -17,6 +17,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 )
 
 // Dialect selects the SQL syntax and placeholder style for SQLCache.
@@ -98,12 +99,12 @@ type cacheSchemaObject struct {
 	ddl      string
 }
 
-// mysqlKey is the MySQL type of a key column. Binary, so a key is the bytes
-// it was given, as on PostgreSQL and SQLite; the server's default collation
-// ignores case and accents (#354).
-const mysqlKey = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+// A MySQL key column is sqlkeys.Type(collation, mysqlKeyChars): exact, so
+// a key is the bytes it was given, as on PostgreSQL and SQLite. The server's
+// default collation ignores case and accents (#354), and utf8mb4_bin, which
+// came next, trailing spaces (#444).
 
-// mysqlKeyChars is how many characters mysqlKey holds. MySQL counts
+// mysqlKeyChars is how many characters a key column holds. MySQL counts
 // characters, not bytes. The TEXT key columns of PostgreSQL and SQLite hold
 // any key.
 const mysqlKeyChars = 191
@@ -125,27 +126,25 @@ func (c *SQLCache) storedKey(full string) string {
 	return c.Prefix + hashed + hex.EncodeToString(sum[:])
 }
 
-// binaryKeys is a table's key columns being binary, which MySQL tables made
-// before #354 are not. Other dialects compare bytes already.
+// exactKeys is a table's key columns being exact, which MySQL tables made
+// before #354 (the server's default collation) and before #444 (utf8mb4_bin)
+// are not. Other dialects compare bytes already.
 //
 // Migrate says the ALTER TABLE that converts them and never runs it.
 // Changing a column's collation rebuilds the table with ALGORITHM=COPY, which
 // blocks every write to it until the copy is done; tjo_cache can be large,
-// and Migrate runs at start.
-//
-// The ALTER can fail on MySQL 8 when two keys differ only in trailing spaces:
-// its default collation is NO PAD and utf8mb4_bin is PAD SPACE, so the two
-// become one key. It then fails with the duplicate and changes nothing.
-func binaryKeys(table string, columns ...string) cacheSchemaObject {
-	modify := make([]string, len(columns))
+// and Migrate runs at start. The ALTER cannot collide: keys equal byte for
+// byte were one key under the older collation too.
+func exactKeys(table, collation string, columns ...string) cacheSchemaObject {
+	cols := make([]sqlkeys.Column, len(columns))
 	for i, column := range columns {
-		modify[i] = "MODIFY " + column + " " + mysqlKey + " NOT NULL"
+		cols[i] = sqlkeys.Column{Name: column, Size: mysqlKeyChars}
 	}
 	return cacheSchemaObject{
 		name:   table + " key collation",
 		keysOn: table,
 		keys:   columns,
-		ddl:    "ALTER TABLE " + table + " " + strings.Join(modify, ", "),
+		ddl:    sqlkeys.Modify(table, collation, cols...),
 	}
 }
 
@@ -153,7 +152,7 @@ func binaryKeys(table string, columns ...string) cacheSchemaObject {
 // expiry indexes if they do not already exist. Safe for concurrent startups
 // and rows-only roles when the schema already exists.
 func (c *SQLCache) Migrate(ctx context.Context) error {
-	var cacheTable, lockTable string
+	var cacheTable, lockTable, collation, key string
 	switch c.dialect {
 	case DialectPostgres:
 		cacheTable = `CREATE TABLE IF NOT EXISTS tjo_cache (
@@ -167,14 +166,19 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 			expires_at TIMESTAMPTZ NOT NULL
 		)`
 	case DialectMySQL:
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, c.db); err != nil {
+			return fmt.Errorf("cache: migrate: %w", err)
+		}
+		key = sqlkeys.Type(collation, mysqlKeyChars)
 		cacheTable = `CREATE TABLE IF NOT EXISTS tjo_cache (
-			cache_key  ` + mysqlKey + ` PRIMARY KEY,
+			cache_key  ` + key + ` PRIMARY KEY,
 			value      LONGBLOB NOT NULL,
 			expires_at DATETIME(6) NULL
 		)`
 		lockTable = `CREATE TABLE IF NOT EXISTS tjo_cache_locks (
-			lock_key   ` + mysqlKey + ` PRIMARY KEY,
-			owner      ` + mysqlKey + ` NOT NULL,
+			lock_key   ` + key + ` PRIMARY KEY,
+			owner      ` + key + ` NOT NULL,
 			expires_at DATETIME(6) NOT NULL
 		)`
 	default:
@@ -192,15 +196,16 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 
 	objects := []cacheSchemaObject{
 		{name: "tjo_cache", ddl: cacheTable},
-		binaryKeys("tjo_cache", "cache_key"),
+		exactKeys("tjo_cache", collation, "cache_key"),
 		{name: "tjo_cache_expires", indexOn: "tjo_cache", ddl: `CREATE INDEX tjo_cache_expires ON tjo_cache (expires_at)`},
 		{name: "tjo_cache_locks", ddl: lockTable},
-		binaryKeys("tjo_cache_locks", "lock_key", "owner"),
+		exactKeys("tjo_cache_locks", collation, "lock_key", "owner"),
 		{name: "tjo_cache_locks_expires", indexOn: "tjo_cache_locks", ddl: `CREATE INDEX tjo_cache_locks_expires ON tjo_cache_locks (expires_at)`},
 		// Counters (#400) came after the other two tables, so a role that
 		// may only read and write rows, on a schema made before them, still
 		// starts: Migrate says the DDL and goes on, and only Incr fails.
-		{name: "tjo_cache_counters", optional: true, ddl: counterTable(c.dialect)},
+		{name: "tjo_cache_counters", optional: true, ddl: counterTable(key)},
+		exactKeys("tjo_cache_counters", collation, "counter_key"),
 		{name: "tjo_cache_counters_expires", indexOn: "tjo_cache_counters", ddl: `CREATE INDEX tjo_cache_counters_expires ON tjo_cache_counters (expires_at)`},
 	}
 
@@ -223,13 +228,13 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 func (c *SQLCache) ensureObjects(ctx context.Context, q pglock.Querier, objects []cacheSchemaObject) error {
 	for _, o := range objects {
 		if o.keysOn != "" {
-			// Said, never run: see binaryKeys.
+			// Said, never run: see exactKeys.
 			exists, err := c.schemaHas(ctx, q, o)
 			if err != nil {
 				return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, err)
 			}
 			if !exists {
-				slog.Warn("cache: the key columns of this table ignore case and accents, so different keys can be taken for one; run the ddl once, at a quiet moment",
+				slog.Warn("cache: the key columns of this table ignore case and accents, or trailing spaces, so different keys can be taken for one; run the ddl once, at a quiet moment",
 					"table", o.keysOn, "ddl", o.ddl)
 			}
 			continue
@@ -267,14 +272,13 @@ func (c *SQLCache) schemaHas(ctx context.Context, q pglock.Querier, o cacheSchem
 	case o.keysOn != "" && c.dialect != DialectMySQL:
 		return true, nil
 	case o.keysOn != "":
-		query = `SELECT COUNT(*) FROM information_schema.columns
-		         WHERE table_schema = DATABASE() AND table_name = ? AND collation_name = 'utf8mb4_bin'
-		           AND column_name IN (?` + strings.Repeat(", ?", len(o.keys)-1) + `)`
-		args = []any{o.keysOn}
-		for _, k := range o.keys {
-			args = append(args, k)
+		bad, err := sqlkeys.Inexact(ctx, q, o.keysOn, o.keys...)
+		if errors.Is(err, sqlkeys.ErrNoTable) {
+			// The optional counters table a rows-only role could not
+			// create: its own object says so.
+			return true, nil
 		}
-		want = len(o.keys)
+		return len(bad) == 0, err
 	case c.dialect == DialectPostgres:
 		query, args = `SELECT COUNT(*) FROM (SELECT to_regclass($1) AS rel) found WHERE rel IS NOT NULL`, []any{o.name}
 	case c.dialect == DialectMySQL && o.indexOn != "":

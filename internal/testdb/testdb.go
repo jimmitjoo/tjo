@@ -231,6 +231,26 @@ func PostgresRole(t testing.TB, dsn string) (role, roleDSN string) {
 	return role, u.String()
 }
 
+// MySQLRowsOnly creates a user, unique to the run, that may read and write
+// the rows of the database dsn names (one from MySQL, with a database
+// selected) and change nothing in its schema, and returns dsn logging in as
+// it. It is how a production database is set up, and a Migrate that finds
+// nothing to do must work for it. The user is dropped when t ends, before the
+// database is.
+func MySQLRowsOnly(t testing.TB, dsn string) string {
+	t.Helper()
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("testdb: parse mysql DSN: %v", err)
+	}
+	user := Name("tjo_rows")
+	exec(t, "mysql", dsn, "CREATE USER '"+user+"'@'%' IDENTIFIED BY 'rows'")
+	t.Cleanup(func() { exec(t, "mysql", dsn, "DROP USER IF EXISTS '"+user+"'@'%'") })
+	exec(t, "mysql", dsn, "GRANT SELECT, INSERT, UPDATE, DELETE ON `"+cfg.DBName+"`.* TO '"+user+"'@'%'")
+	cfg.User, cfg.Passwd = user, "rows"
+	return cfg.FormatDSN()
+}
+
 func exec(t testing.TB, driver, dsn, stmt string) {
 	t.Helper()
 	db, err := sql.Open(driver, dsn)

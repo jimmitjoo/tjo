@@ -15,6 +15,7 @@ import (
 
 	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 )
 
 // ErrNoJob is returned by TryPop when the queue is empty.
@@ -147,6 +148,10 @@ func rebind(dialect Dialect, query string) string {
 // Migrate creates the jobs table and its index, whichever of them is missing.
 // See ensureSchema for what it does not do when they are there.
 func (q *SQLQueue) Migrate(ctx context.Context) error {
+	key, collation, err := keyType(ctx, q.db, q.dialect)
+	if err != nil {
+		return err
+	}
 	var table string
 
 	switch q.dialect {
@@ -178,9 +183,9 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		// created_at and came out in no particular order, and a delay or a
 		// backoff could fire up to half a second early.
 		table = `CREATE TABLE IF NOT EXISTS tjo_jobs (
-			id           ` + mysqlKey + ` PRIMARY KEY,
-			queue        ` + mysqlKey + ` NOT NULL,
-			type         ` + mysqlKey + ` NOT NULL,
+			id           ` + key + ` PRIMARY KEY,
+			queue        ` + key + ` NOT NULL,
+			type         ` + key + ` NOT NULL,
 			priority     INT NOT NULL DEFAULT 0,
 			payload      ` + mysqlLong + ` NOT NULL,
 			status       VARCHAR(32) NOT NULL,
@@ -188,13 +193,13 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 			max_attempts INT NOT NULL DEFAULT 3,
 			scheduled_at DATETIME(6) NULL,
 			locked_at    DATETIME(6) NULL,
-			locked_by    ` + mysqlKey + ` NULL,
+			locked_by    ` + key + ` NULL,
 			last_error   TEXT NULL,
-			unique_key      ` + mysqlKey + ` NULL,
-			unique_key_orig ` + mysqlKey + ` NULL,
-			batch_id        ` + mysqlKey + ` NULL,
+			unique_key      ` + key + ` NULL,
+			unique_key_orig ` + key + ` NULL,
+			batch_id        ` + key + ` NULL,
 			wake_requested  BOOLEAN NOT NULL DEFAULT FALSE,
-			tenant          ` + mysqlKey + ` NULL,
+			tenant          ` + key + ` NULL,
 			created_at   DATETIME(6) NOT NULL,
 			updated_at   DATETIME(6) NOT NULL
 		)`
@@ -225,11 +230,11 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 	var addUniqueCol, addUniqueOrigCol, addBatchCol, addWakeCol, addTenantCol, uniqueIdx, batchIdx string
 	switch q.dialect {
 	case DialectMySQL:
-		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key ` + mysqlKey + ` NULL`
-		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig ` + mysqlKey + ` NULL`
-		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id ` + mysqlKey + ` NULL`
+		addUniqueCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key ` + key + ` NULL`
+		addUniqueOrigCol = `ALTER TABLE tjo_jobs ADD COLUMN unique_key_orig ` + key + ` NULL`
+		addBatchCol = `ALTER TABLE tjo_jobs ADD COLUMN batch_id ` + key + ` NULL`
 		addWakeCol = `ALTER TABLE tjo_jobs ADD COLUMN wake_requested BOOLEAN NOT NULL DEFAULT FALSE`
-		addTenantCol = `ALTER TABLE tjo_jobs ADD COLUMN tenant ` + mysqlKey + ` NULL`
+		addTenantCol = `ALTER TABLE tjo_jobs ADD COLUMN tenant ` + key + ` NULL`
 		// MySQL and MariaDB have no partial unique indexes; NULLs are distinct,
 		// so clearing unique_key on terminal status (and in sweep for rows left
 		// by older binaries during a rolling deploy) keeps uniqueness active
@@ -274,7 +279,7 @@ func (q *SQLQueue) Migrate(ctx context.Context) error {
 		schemaObject{name: "wake_requested", columnOn: "tjo_jobs", ddl: addWakeCol},
 		// The tenant a job runs for (#171).
 		schemaObject{name: "tenant", columnOn: "tjo_jobs", ddl: addTenantCol},
-		mysqlTypes("tjo_jobs",
+		mysqlTypes("tjo_jobs", collation,
 			mysqlColumn{name: "id", typ: mysqlKey}, mysqlColumn{name: "queue", typ: mysqlKey},
 			mysqlColumn{name: "type", typ: mysqlKey}, mysqlColumn{name: "locked_by", typ: mysqlKey, null: true},
 			mysqlColumn{name: "unique_key", typ: mysqlKey, null: true},
@@ -337,10 +342,24 @@ type schemaObject struct {
 	ddl      string
 }
 
-// mysqlKey is the MySQL type of a column rows are looked up by. Binary, so a
-// key is the bytes it was given, as on Postgres and SQLite; the server's
-// default collation ignores case and accents (#351).
-const mysqlKey = "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+// mysqlKey marks a mysqlColumn rows are looked up by. Its type is
+// sqlkeys.Type(collation, maxUniqueKeyLen): exact, so a key is the bytes it
+// was given, as on Postgres and SQLite. The server's default collation
+// ignores case and accents (#351), and utf8mb4_bin, which came next, trailing
+// spaces (#444).
+const mysqlKey = "key"
+
+// keyType is the MySQL type of a key column on the server db reaches, and
+// its collation. On other dialects both are "", and nothing uses them.
+func keyType(ctx context.Context, db *sql.DB, dialect Dialect) (typ, collation string, err error) {
+	if dialect != DialectMySQL {
+		return "", "", nil
+	}
+	if collation, err = sqlkeys.Collation(ctx, db); err != nil {
+		return "", "", fmt.Errorf("jobs: migrate: %w", err)
+	}
+	return sqlkeys.Type(collation, maxUniqueKeyLen), collation, nil
+}
 
 // mysqlLong is the MySQL type of a column that holds a value: a payload, a
 // step result, a serialized job. TEXT holds 65,535 bytes, and a longer value
@@ -354,17 +373,21 @@ type mysqlColumn struct {
 	null bool
 }
 
-// has is the condition on information_schema.columns for c having its type.
+// has is the condition on information_schema.columns for c having its type:
+// for a key, a VARCHAR, not a TEXT from before #351, in an exact collation.
 func (c mysqlColumn) has() string {
 	if c.typ == mysqlKey {
-		return `(column_name = ? AND data_type = 'varchar' AND collation_name = 'utf8mb4_bin')`
+		return `(column_name = ? AND data_type = 'varchar' AND LOWER(collation_name) IN ('` +
+			strings.Join(sqlkeys.Exacts(), "', '") + `'))`
 	}
 	return `(column_name = ? AND data_type = 'longtext')`
 }
 
 // mysqlTypes is a table's columns having the types this version declares,
 // which MySQL tables made before #351 and #352 do not: keys that ignore case
-// and accents, and values cut off at 64 KB. Other dialects have neither.
+// and accents, and values cut off at 64 KB. Nor do tables made before #444:
+// keys in utf8mb4_bin, which ignores trailing spaces. Other dialects have
+// none of these.
 //
 // ensureSchema says the ALTER TABLE that converts them and never runs it.
 // Changing a column's collation rebuilds the table with ALGORITHM=COPY, which
@@ -373,10 +396,9 @@ func (c mysqlColumn) has() string {
 // with 30 seconds. Run at start, a large table would stop the queue for the
 // whole copy, or the copy would be cancelled and rolled back on every start.
 //
-// The ALTER can fail on MySQL 8 when two rows differ only in trailing spaces:
-// its default collation is NO PAD and utf8mb4_bin is PAD SPACE, so the two
-// become one key. It then fails with the duplicate and changes nothing.
-func mysqlTypes(table string, columns ...mysqlColumn) schemaObject {
+// The ALTER cannot collide: rows equal byte for byte were equal under the
+// older collation too, so its keys already kept them apart.
+func mysqlTypes(table, collation string, columns ...mysqlColumn) schemaObject {
 	o := schemaObject{name: table + " column types", typesOn: table, types: columns}
 	modify := make([]string, len(columns))
 	for i, c := range columns {
@@ -384,7 +406,11 @@ func mysqlTypes(table string, columns ...mysqlColumn) schemaObject {
 		if c.null {
 			null = " NULL"
 		}
-		modify[i] = "MODIFY " + c.name + " " + c.typ + null
+		typ := c.typ
+		if typ == mysqlKey {
+			typ = sqlkeys.Type(collation, maxUniqueKeyLen)
+		}
+		modify[i] = "MODIFY " + c.name + " " + typ + null
 	}
 	o.ddl = "ALTER TABLE " + table + " " + strings.Join(modify, ", ")
 	return o
@@ -445,7 +471,7 @@ func ensureObjects(ctx context.Context, db pglock.Querier, dialect Dialect, obje
 				return fmt.Errorf("jobs: migrate: looking for %s: %w", o.name, err)
 			}
 			if !exists {
-				slog.Warn("jobs: this table has column types from an older version, with keys that ignore case and accents and values cut off at 64 KB; run the ddl once, at a quiet moment",
+				slog.Warn("jobs: this table has column types from an older version, with keys that ignore case and accents or trailing spaces, or values cut off at 64 KB; run the ddl once, at a quiet moment",
 					"table", o.typesOn, "ddl", o.ddl)
 			}
 			continue
@@ -543,10 +569,10 @@ const (
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 )
 
-// maxUniqueKeyLen matches the VARCHAR(191) width of mysqlKey.
+// maxUniqueKeyLen is the VARCHAR(191) width of a MySQL key column.
 const maxUniqueKeyLen = 191
 
-// fitKey is key as a mysqlKey column can hold it. A longer key is its
+// fitKey is key as a MySQL key column can hold it. A longer key is its
 // SHA-256, so two long keys sharing their first 191 bytes are never cut off
 // to one: unique keys on every dialect, and on MySQL step and event names. A
 // key written the way a hash is stored is hashed as well, or it would be the

@@ -6,11 +6,12 @@ import (
 	"errors"
 	"fmt"
 	mathrand "math/rand/v2"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 )
 
 // Linking a provider identity to an account.
@@ -241,7 +242,7 @@ func (s *SQLIdentityStore) rebind(q string) string {
 
 // Migrate creates the table if it does not exist.
 func (s *SQLIdentityStore) Migrate(ctx context.Context) error {
-	var ddl string
+	var ddl, collation string
 	switch s.dialect {
 	case DialectPostgres:
 		ddl = `CREATE TABLE IF NOT EXISTS ` + s.table + ` (
@@ -260,11 +261,16 @@ func (s *SQLIdentityStore) Migrate(ctx context.Context) error {
 		// sensitive (Microsoft's pairwise ones are base64url), and the
 		// server's default collation is not: one person's sign-in resolved
 		// to another's account, and linking one deleted the other's
-		// identity (#353).
+		// identity (#353). utf8mb4_bin, which came next, ignores trailing
+		// spaces (#444).
+		var err error
+		if collation, err = sqlkeys.Collation(ctx, s.db); err != nil {
+			return fmt.Errorf("auth: migrate identities: %w", err)
+		}
 		ddl = `CREATE TABLE IF NOT EXISTS ` + s.table + ` (
-			provider       ` + identityKeyColumns["provider"] + ` NOT NULL,
-			subject        ` + identityKeyColumns["subject"] + ` NOT NULL,
-			account_id     ` + identityKeyColumns["account_id"] + ` NOT NULL,
+			provider       ` + sqlkeys.Type(collation, 64) + ` NOT NULL,
+			subject        ` + sqlkeys.Type(collation, 191) + ` NOT NULL,
+			account_id     ` + sqlkeys.Type(collation, 191) + ` NOT NULL,
 			email          VARCHAR(191) NOT NULL DEFAULT '',
 			email_verified BOOLEAN NOT NULL DEFAULT FALSE,
 			name           VARCHAR(191) NOT NULL DEFAULT '',
@@ -297,52 +303,46 @@ func (s *SQLIdentityStore) Migrate(ctx context.Context) error {
 		return fmt.Errorf("auth: migrate identities: %w", err)
 	}
 	if s.dialect == DialectMySQL {
-		if err := s.makeKeysCaseSensitive(ctx); err != nil {
+		if err := s.makeKeysExact(ctx, collation); err != nil {
 			return fmt.Errorf("auth: migrate identities: %w", err)
 		}
 	}
 	return nil
 }
 
-// identityKeyColumns are the MySQL types of the columns an identity is
-// looked up by.
-var identityKeyColumns = map[string]string{
-	"provider":   "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
-	"subject":    "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
-	"account_id": "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+// identityKeys are the columns an identity is looked up by.
+var identityKeys = []sqlkeys.Column{
+	{Name: "account_id", Size: 191},
+	{Name: "provider", Size: 64},
+	{Name: "subject", Size: 191},
 }
 
-// makeKeysCaseSensitive converts a table made before #353, whose key
-// columns took the server's case-insensitive collation. Every pair of rows
-// that differed before still differs byte for byte, so the primary key and
-// the unique index cannot collide; the ALTER is one atomic statement, and a
-// Migrate that runs again finds the columns converted and does nothing.
-func (s *SQLIdentityStore) makeKeysCaseSensitive(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT column_name, COALESCE(collation_name, '')
-		FROM information_schema.columns
-		WHERE table_schema = DATABASE() AND table_name = ?`, s.table)
-	if err != nil {
+// makeKeysExact converts a table an older version made: before #353 its key
+// columns took the server's case-insensitive collation, and before #444 they
+// were utf8mb4_bin, which ignores trailing spaces. The table is small, so
+// Migrate converts it rather than saying how.
+//
+// It cannot collide: rows that are equal byte for byte were equal under the
+// older collation too, so its primary key and unique index already kept them
+// apart. The ALTER is one atomic statement, and a Migrate that runs again
+// finds the columns exact and runs no DDL, which a role with rights to the
+// rows alone can do.
+func (s *SQLIdentityStore) makeKeysExact(ctx context.Context, collation string) error {
+	names := make([]string, len(identityKeys))
+	for i, c := range identityKeys {
+		names[i] = c.Name
+	}
+	bad, err := sqlkeys.Inexact(ctx, s.db, s.table, names...)
+	if err != nil || len(bad) == 0 {
 		return err
 	}
-	defer rows.Close()
-	var modify []string
-	for rows.Next() {
-		var column, collation string
-		if err := rows.Scan(&column, &collation); err != nil {
-			return err
-		}
-		if typ, ok := identityKeyColumns[strings.ToLower(column)]; ok && collation != "utf8mb4_bin" {
-			modify = append(modify, "MODIFY "+strings.ToLower(column)+" "+typ+" NOT NULL")
+	var modify []sqlkeys.Column
+	for _, c := range identityKeys {
+		if slices.Contains(bad, c.Name) {
+			modify = append(modify, c)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(modify) == 0 {
-		return nil
-	}
-	sort.Strings(modify)
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE `+s.table+` `+strings.Join(modify, ", "))
+	_, err = s.db.ExecContext(ctx, sqlkeys.Modify(s.table, collation, modify...))
 	return err
 }
 

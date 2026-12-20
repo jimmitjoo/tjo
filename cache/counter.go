@@ -138,11 +138,11 @@ func (c *SQLCache) ResetCounter(ctx context.Context, key string) error {
 	return err
 }
 
-// counterTable is tjo_cache_counters in dialect's syntax.
-func counterTable(d Dialect) string {
-	key := "TEXT"
-	if d == DialectMySQL {
-		key = mysqlKey
+// counterTable is tjo_cache_counters with key the MySQL key column type, or
+// "" for TEXT on the other dialects.
+func counterTable(key string) string {
+	if key == "" {
+		key = "TEXT"
 	}
 	return `CREATE TABLE IF NOT EXISTS tjo_cache_counters (
 			counter_key ` + key + ` PRIMARY KEY,

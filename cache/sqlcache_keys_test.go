@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jimmitjoo/tjo/internal/sqlkeys"
 	"github.com/jimmitjoo/tjo/internal/testdb"
 )
 
@@ -42,6 +43,42 @@ func TestSQLCacheKeysDifferingInCaseAreDistinct(t *testing.T) {
 		got, err := GetTyped[string](ctx, c, "user:Alice")
 		if err != nil || got != "upper" {
 			t.Errorf("Get(user:Alice) = (%q, %v), want (upper, nil): the write to user:alice overwrote it", got, err)
+		}
+	})
+}
+
+// utf8mb4_bin, which the MySQL key columns were before #444, ignores
+// trailing spaces: "k" and "k " were one key, one lock and one counter.
+func TestSQLCacheKeysDifferingInATrailingSpaceAreDistinct(t *testing.T) {
+	eachSQLCache(t, func(t *testing.T, c *SQLCache) {
+		ctx := context.Background()
+		if err := c.Set(ctx, "k", "bare"); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := c.Get(ctx, "k "); !errors.Is(err, ErrNotFound) {
+			t.Errorf(`Get("k ") after only Set("k") = (%#v, %v), want ErrNotFound`, v, err)
+		}
+		if err := c.Set(ctx, "k ", "spaced"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := GetTyped[string](ctx, c, "k"); err != nil || got != "bare" {
+			t.Errorf(`Get("k") = (%q, %v), want bare`, got, err)
+		}
+		a, err := c.Lock(ctx, "lock", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Release(ctx)
+		b, err := c.Lock(ctx, "lock ", time.Minute)
+		if err != nil {
+			t.Fatalf(`Lock("lock ") while Lock("lock") is held: %v`, err)
+		}
+		defer b.Release(ctx)
+		if n, err := c.Incr(ctx, "n", time.Minute); err != nil || n != 1 {
+			t.Fatalf("Incr(n): %d, %v", n, err)
+		}
+		if n, err := c.Incr(ctx, "n ", time.Minute); err != nil || n != 1 {
+			t.Errorf(`Incr("n ") after Incr("n") = %d, %v, want 1`, n, err)
 		}
 	})
 }
@@ -210,26 +247,42 @@ func TestSQLCacheStoredNilIsAHit(t *testing.T) {
 	})
 }
 
-// oldTables is what Migrate created on MySQL and MariaDB before #354.
-var oldTables = []string{
-	`DROP TABLE IF EXISTS tjo_cache, tjo_cache_locks`,
-	`CREATE TABLE tjo_cache (
-		cache_key  VARCHAR(191) PRIMARY KEY,
+// oldTables is what Migrate created on MySQL and MariaDB before #354, with
+// keys in the server's default collation, and before #444 (v0.23), with
+// keys in utf8mb4_bin, which ignores trailing spaces.
+func oldTables(keys string) []string {
+	return []string{
+		`DROP TABLE IF EXISTS tjo_cache, tjo_cache_locks, tjo_cache_counters`,
+		`CREATE TABLE tjo_cache (
+		cache_key  VARCHAR(191) ` + keys + ` PRIMARY KEY,
 		value      LONGBLOB NOT NULL,
 		expires_at DATETIME(6) NULL
 	)`,
-	`CREATE INDEX tjo_cache_expires ON tjo_cache (expires_at)`,
-	`CREATE TABLE tjo_cache_locks (
-		lock_key   VARCHAR(191) PRIMARY KEY,
-		owner      VARCHAR(191) NOT NULL,
+		`CREATE INDEX tjo_cache_expires ON tjo_cache (expires_at)`,
+		`CREATE TABLE tjo_cache_locks (
+		lock_key   VARCHAR(191) ` + keys + ` PRIMARY KEY,
+		owner      VARCHAR(191) ` + keys + ` NOT NULL,
 		expires_at DATETIME(6) NOT NULL
 	)`,
-	`CREATE INDEX tjo_cache_locks_expires ON tjo_cache_locks (expires_at)`,
+		`CREATE INDEX tjo_cache_locks_expires ON tjo_cache_locks (expires_at)`,
+		`CREATE TABLE tjo_cache_counters (
+		counter_key VARCHAR(191) ` + keys + ` PRIMARY KEY,
+		n           BIGINT NOT NULL,
+		expires_at  BIGINT NOT NULL
+	)`,
+		`CREATE INDEX tjo_cache_counters_expires ON tjo_cache_counters (expires_at)`,
+	}
+}
+
+// olds are the key collations of oldTables: before #354 and before #444.
+var olds = []struct{ name, keys string }{
+	{"default collation", ""},
+	{"utf8mb4_bin", "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"},
 }
 
 // keyColumns are the columns #354 makes binary, written out here rather than
 // read from the code under test.
-var keyColumns = []string{"tjo_cache.cache_key", "tjo_cache_locks.lock_key", "tjo_cache_locks.owner"}
+var keyColumns = []string{"tjo_cache.cache_key", "tjo_cache_counters.counter_key", "tjo_cache_locks.lock_key", "tjo_cache_locks.owner"}
 
 // eachMySQLServer runs fn on MySQL and MariaDB, in a database of its own
 // with no tables in it, and gives it that database's DSN.
@@ -255,16 +308,16 @@ func eachMySQLServer(t *testing.T, fn func(t *testing.T, db *sql.DB, dsn string)
 	}
 }
 
-func makeOldTables(t *testing.T, db *sql.DB) {
+func makeOldTables(t *testing.T, db *sql.DB, keys string) {
 	t.Helper()
-	for _, stmt := range oldTables {
+	for _, stmt := range oldTables(keys) {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for column, collation := range keyCollations(t, db) {
-		if collation == "utf8mb4_bin" {
-			t.Fatalf("setting up an old table: %s is utf8mb4_bin already", column)
+		if sqlkeys.Exact(collation) {
+			t.Fatalf("setting up an old table: %s is %s already", column, collation)
 		}
 	}
 }
@@ -274,7 +327,7 @@ func keyCollations(t *testing.T, db *sql.DB) map[string]string {
 	t.Helper()
 	rows, err := db.Query(`SELECT CONCAT(table_name, '.', column_name), COALESCE(collation_name, '')
 		FROM information_schema.columns
-		WHERE table_schema = DATABASE() AND table_name IN ('tjo_cache', 'tjo_cache_locks')`)
+		WHERE table_schema = DATABASE() AND table_name IN ('tjo_cache', 'tjo_cache_locks', 'tjo_cache_counters')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,8 +353,8 @@ func keyCollations(t *testing.T, db *sql.DB) map[string]string {
 func assertBinaryKeys(t *testing.T, db *sql.DB, when string) {
 	t.Helper()
 	for column, collation := range keyCollations(t, db) {
-		if collation != "utf8mb4_bin" {
-			t.Errorf("%s: %s has collation %q, want utf8mb4_bin", when, column, collation)
+		if !sqlkeys.Exact(collation) {
+			t.Errorf("%s: %s has collation %q, want an exact one", when, column, collation)
 		}
 	}
 }
@@ -369,38 +422,65 @@ func TestSQLCacheMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 		}
 		assertBinaryKeys(t, db, "new tables")
 
-		makeOldTables(t, db)
-		if err := c.Set(ctx, "kept", "v"); err != nil {
+		rows := asRowsOnlyRole(t, db, dsn)
+		for _, old := range olds {
+			t.Run(old.name, func(t *testing.T) {
+				makeOldTables(t, db, old.keys)
+				if err := c.Set(ctx, "kept", "v"); err != nil {
+					t.Fatal(err)
+				}
+				_, advised, err := migrateSaying(t, c)
+				if err != nil {
+					t.Fatalf("Migrate on old tables: %v", err)
+				}
+				for column, collation := range keyCollations(t, db) {
+					if sqlkeys.Exact(collation) {
+						t.Errorf("Migrate converted %s at start", column)
+					}
+				}
+				if err := NewSQLCache(rows, DialectMySQL, "old:").Migrate(ctx); err != nil {
+					t.Errorf("Migrate as a rows-only role on old tables: %v", err)
+				}
+
+				for _, table := range []string{"tjo_cache", "tjo_cache_counters", "tjo_cache_locks"} {
+					ddl := advised[table]
+					if !strings.HasPrefix(ddl, "ALTER TABLE "+table+" ") {
+						t.Fatalf("Migrate advised %q for %s", ddl, table)
+					}
+					if _, err := db.Exec(ddl); err != nil {
+						t.Fatalf("running the advised %q: %v", ddl, err)
+					}
+				}
+				assertBinaryKeys(t, db, "after the advised statements")
+				if got, err := GetTyped[string](ctx, c, "kept"); err != nil || got != "v" {
+					t.Errorf("after the advised statements Get(kept) = (%q, %v), want (v, nil)", got, err)
+				}
+				if logged, _, err := migrateSaying(t, c); err != nil || logged != "" {
+					t.Errorf("Migrate on converted tables: err=%v, logged %s", err, logged)
+				}
+				// And the next start, as a role with rights to the rows
+				// only, runs no DDL and says nothing.
+				if logged, _, err := migrateSaying(t, NewSQLCache(rows, DialectMySQL, "old:")); err != nil || logged != "" {
+					t.Errorf("Migrate on converted tables, rows only: err=%v, logged %s", err, logged)
+				}
+			})
+		}
+	})
+}
+
+// A role that may only read and write rows, on a schema made before the
+// counters table, starts: there is no counters table to check the keys of.
+func TestSQLCacheMigrateWithoutTheCountersTableAsARowsOnlyRole(t *testing.T) {
+	eachMySQLServer(t, func(t *testing.T, db *sql.DB, dsn string) {
+		c := NewSQLCache(db, DialectMySQL, "old:")
+		if err := c.Migrate(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		_, advised, err := migrateSaying(t, c)
-		if err != nil {
-			t.Fatalf("Migrate on old tables: %v", err)
+		if _, err := db.Exec(`DROP TABLE tjo_cache_counters`); err != nil {
+			t.Fatal(err)
 		}
-		for column, collation := range keyCollations(t, db) {
-			if collation == "utf8mb4_bin" {
-				t.Errorf("Migrate converted %s at start", column)
-			}
-		}
-		if err := NewSQLCache(asRowsOnlyRole(t, db, dsn), DialectMySQL, "old:").Migrate(ctx); err != nil {
-			t.Errorf("Migrate as a rows-only role on old tables: %v", err)
-		}
-
-		for _, table := range []string{"tjo_cache", "tjo_cache_locks"} {
-			ddl := advised[table]
-			if !strings.HasPrefix(ddl, "ALTER TABLE "+table+" ") {
-				t.Fatalf("Migrate advised %q for %s", ddl, table)
-			}
-			if _, err := db.Exec(ddl); err != nil {
-				t.Fatalf("running the advised %q: %v", ddl, err)
-			}
-		}
-		assertBinaryKeys(t, db, "after the advised statements")
-		if got, err := GetTyped[string](ctx, c, "kept"); err != nil || got != "v" {
-			t.Errorf("after the advised statements Get(kept) = (%q, %v), want (v, nil)", got, err)
-		}
-		if logged, _, err := migrateSaying(t, c); err != nil || logged != "" {
-			t.Errorf("Migrate on converted tables: err=%v, logged %s", err, logged)
+		if err := NewSQLCache(asRowsOnlyRole(t, db, dsn), DialectMySQL, "old:").Migrate(context.Background()); err != nil {
+			t.Errorf("Migrate as a rows-only role without tjo_cache_counters: %v", err)
 		}
 	})
 }
@@ -411,7 +491,7 @@ func TestSQLCacheMigrateLeavesOldKeyColumnsAndSaysWhatToRun(t *testing.T) {
 func TestSQLCacheOnAnOldTableAnotherSpellingIsAMiss(t *testing.T) {
 	eachMySQLServer(t, func(t *testing.T, db *sql.DB, _ string) {
 		ctx := context.Background()
-		makeOldTables(t, db)
+		makeOldTables(t, db, "")
 		c := NewSQLCache(db, DialectMySQL, "old:")
 		if err := c.Set(ctx, "user:Alice", "upper"); err != nil {
 			t.Fatal(err)

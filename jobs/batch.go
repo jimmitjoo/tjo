@@ -202,6 +202,10 @@ const batchesCreatedIndex = "tjo_job_batches_created"
 
 // Migrate creates tjo_job_batches and its index if they do not already exist.
 func (b *Batches) Migrate(ctx context.Context) error {
+	key, collation, err := keyType(ctx, b.db, b.dialect)
+	if err != nil {
+		return err
+	}
 	var table string
 	switch b.dialect {
 	case DialectPostgres:
@@ -223,8 +227,8 @@ func (b *Batches) Migrate(ctx context.Context) error {
 		)`
 	case DialectMySQL:
 		table = `CREATE TABLE IF NOT EXISTS tjo_job_batches (
-			id           ` + mysqlKey + ` PRIMARY KEY,
-			name         ` + mysqlKey + ` NOT NULL,
+			id           ` + key + ` PRIMARY KEY,
+			name         ` + key + ` NOT NULL,
 			total_jobs   INT NOT NULL,
 			pending_jobs INT NOT NULL,
 			failed_jobs  INT NOT NULL DEFAULT 0,
@@ -260,7 +264,7 @@ func (b *Batches) Migrate(ctx context.Context) error {
 	idx := `CREATE INDEX ` + batchesCreatedIndex + ` ON tjo_job_batches (created_at DESC)`
 	return ensureSchema(ctx, b.db, b.dialect,
 		schemaObject{name: "tjo_job_batches", ddl: table},
-		mysqlTypes("tjo_job_batches",
+		mysqlTypes("tjo_job_batches", collation,
 			mysqlColumn{name: "id", typ: mysqlKey}, mysqlColumn{name: "name", typ: mysqlKey},
 			mysqlColumn{name: "then_job", typ: mysqlLong, null: true},
 			mysqlColumn{name: "catch_job", typ: mysqlLong, null: true},
