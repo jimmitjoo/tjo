@@ -17,6 +17,8 @@ const eagerChunk = 500
 // to each, which is a wrong answer rather than an error.
 var ErrEagerLimit = errors.New("database: an eager load cannot take a builder with Limit, Offset or Union")
 
+var errEagerFuncs = errors.New("database: an eager load needs its parentKey, childKey and set functions")
+
 // LoadMany loads a has-many relation for every parent in one query per 500
 // distinct keys, instead of one query per parent (#393):
 //
@@ -36,6 +38,9 @@ var ErrEagerLimit = errors.New("database: an eager load cannot take a builder wi
 // fails, and no query runs when no parent is given.
 func LoadMany[P any, C any, K comparable](ctx context.Context, qb *QueryBuilder, parents []P, column string,
 	parentKey func(P) K, childKey func(C) K, set func(P, []C)) error {
+	if parentKey == nil || childKey == nil || set == nil {
+		return errEagerFuncs
+	}
 	keys := make([]K, 0, len(parents))
 	for _, p := range parents {
 		keys = append(keys, parentKey(p))
@@ -67,6 +72,9 @@ func LoadMany[P any, C any, K comparable](ctx context.Context, qb *QueryBuilder,
 // as LoadMany uses it.
 func LoadOne[P any, C any, K comparable](ctx context.Context, qb *QueryBuilder, parents []P, column string,
 	parentKey func(P) (K, bool), childKey func(C) K, set func(P, C)) error {
+	if parentKey == nil || childKey == nil || set == nil {
+		return errEagerFuncs
+	}
 	keys := make([]K, 0, len(parents))
 	has := make([]bool, len(parents))
 	for i, p := range parents {
@@ -95,8 +103,16 @@ func LoadOne[P any, C any, K comparable](ctx context.Context, qb *QueryBuilder, 
 // eagerLoad runs qb once per chunk of the distinct keys, with column IN the
 // chunk required, and groups the rows by childKey.
 func eagerLoad[C any, K comparable](ctx context.Context, qb *QueryBuilder, column string, keys []K, childKey func(C) K) (map[K][]C, error) {
+	// Every check runs with no parents too: an empty list is not a way
+	// around one.
 	if qb == nil {
 		return nil, ErrNoConnection
+	}
+	if qb.err != nil {
+		return nil, qb.err
+	}
+	if qb.table == "" {
+		return nil, errors.New("database: an eager load needs a builder with a Table")
 	}
 	if !isValidIdentifier(column) {
 		return nil, fmt.Errorf("database: invalid column name in an eager load: %q", column)
@@ -112,6 +128,15 @@ func eagerLoad[C any, K comparable](ctx context.Context, qb *QueryBuilder, colum
 			seen[k] = true
 			distinct = append(distinct, k)
 		}
+	}
+
+	if len(distinct) == 0 {
+		// No query, but a tenant-owned table still needs a tenant. Asked only
+		// here: a query asks itself, and would log AllTenants twice.
+		if _, err := qb.mode(ctx); err != nil {
+			return nil, err
+		}
+		return nil, nil
 	}
 
 	groups := make(map[K][]C, len(distinct))

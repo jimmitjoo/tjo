@@ -282,3 +282,74 @@ func TestLoadOne(t *testing.T) {
 		}
 	})
 }
+
+// What would be refused with parents is refused without them too, before
+// any query runs: an empty list is not a way around a check (review of #393).
+func TestLoadFailsClosedWithoutParents(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		db, qb := eagerDB(t, e)
+		ctx := context.Background()
+		tenancy := TenantScope{Column: "organization_id", Tables: []string{"comments"}}
+		for name, c := range map[string]struct {
+			b          *QueryBuilder
+			parentKey  func(*ePost) int64
+			childKey   func(*eComment) int64
+			set        func(*ePost, []*eComment)
+			wantTenant bool
+		}{
+			"builder error": {b: qb().Table("comments").Where("bad column", "=", 1), parentKey: postKey, childKey: commentKey, set: setComments},
+			"no table":      {b: qb(), parentKey: postKey, childKey: commentKey, set: setComments},
+			"no parentKey":  {b: qb().Table("comments"), childKey: commentKey, set: setComments},
+			"no childKey":   {b: qb().Table("comments"), parentKey: postKey, set: setComments},
+			"no set":        {b: qb().Table("comments"), parentKey: postKey, childKey: commentKey},
+			"no tenant":     {b: qb().WithTenancy(tenancy).Table("comments"), parentKey: postKey, childKey: commentKey, set: setComments, wantTenant: true},
+		} {
+			for _, ps := range [][]*ePost{nil, posts(1)} {
+				db.n.Store(0)
+				err := LoadMany(ctx, c.b, ps, "post_id", c.parentKey, c.childKey, c.set)
+				if err == nil || db.n.Load() != 0 || (c.wantTenant && !errors.Is(err, ErrNoTenant)) {
+					t.Errorf("%s, %d parents: %v, %d queries", name, len(ps), err, db.n.Load())
+				}
+			}
+		}
+		for name, f := range map[string]func() error{
+			"no parentKey": func() error {
+				return LoadOne[*ePost, *eComment, int64](ctx, qb().Table("comments"), nil, "post_id", nil, commentKey, func(*ePost, *eComment) {})
+			},
+			"no childKey": func() error {
+				return LoadOne[*ePost, *eComment, int64](ctx, qb().Table("comments"), nil, "post_id", func(*ePost) (int64, bool) { return 0, false }, nil, func(*ePost, *eComment) {})
+			},
+			"no set": func() error {
+				return LoadOne[*ePost, *eComment, int64](ctx, qb().Table("comments"), nil, "post_id", func(*ePost) (int64, bool) { return 0, false }, commentKey, nil)
+			},
+		} {
+			if err := f(); err == nil {
+				t.Errorf("LoadOne %s: no error", name)
+			}
+		}
+		db.n.Store(0)
+		err := LoadOne(ctx, qb().WithTenancy(tenancy).Table("comments"), []*ePost{{ID: 3}}, "post_id",
+			func(*ePost) (int64, bool) { return 0, false }, commentKey, func(*ePost, *eComment) {})
+		if !errors.Is(err, ErrNoTenant) || db.n.Load() != 0 {
+			t.Errorf("LoadOne without keys or tenant: %v, %d queries", err, db.n.Load())
+		}
+	})
+}
+
+// A join and a table-qualified column work with tenancy (review of #393).
+func TestLoadManyWithAJoinAndAQualifiedColumn(t *testing.T) {
+	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
+		_, qb := eagerDB(t, e)
+		ctx := tenant.With(context.Background(), "org_1")
+		b := qb().WithTenancy(TenantScope{Column: "organization_id", Tables: []string{"comments"}}).
+			Table("comments").Select("comments.id", "comments.post_id", "comments.body").
+			LeftJoin("authors", "authors.id = comments.post_id").OrderBy("comments.id", "ASC")
+		ps := posts(1, 2)
+		if err := LoadMany(ctx, b, ps, "comments.post_id", postKey, commentKey, setComments); err != nil {
+			t.Fatal(err)
+		}
+		if bodies(ps[0]) != "a,b,e" || bodies(ps[1]) != "" {
+			t.Errorf("children %q %q", bodies(ps[0]), bodies(ps[1]))
+		}
+	})
+}

@@ -645,8 +645,14 @@ err = database.LoadOne(ctx, qb().Table("users"), posts, "id",
   slice of its own: an empty, non-nil one when it has no children.
 - **`LoadOne` calls `set` only when the related row exists.** If several rows
   share a key, the first in the builder's order wins.
+- **Soft delete is not added for you.** The builder filters deleted rows
+  only when it says so: add `.WhereNull("deleted_at")` to leave them out.
+- **A join works.** Name the column with its table, such as
+  `"comments.post_id"`, when the join makes it ambiguous.
 - **No parents, no query.** An empty list, or parents with no key, run
-  nothing.
+  nothing. Every check still applies: a builder error, a missing table or
+  function, and a tenant-owned table with no tenant in `ctx` are errors with
+  no parents too.
 - **Refused before any query runs:** a builder with `Limit`, `Offset` or
   `Union` gets `ErrEagerLimit`. The limit would apply to all parents together,
   not to each one.
