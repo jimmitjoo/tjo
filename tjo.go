@@ -847,3 +847,8 @@ func (g *Tjo) getenv(key string) string {
 	}
 	return os.Getenv(key)
 }
+
+type initPaths struct {
+	rootPath    string
+	folderNames []string
+}
