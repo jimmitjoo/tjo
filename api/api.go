@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jimmitjoo/tjo/logging"
 )
 
 // API represents the main API structure
@@ -86,8 +87,9 @@ func (api *API) setupMiddleware() {
 		api.Router.Use(debugRequestLogger)
 	}
 
-	// Recoverer
-	api.Router.Use(middleware.Recoverer)
+	// The framework's recoverer, as g.routes() mounts it, for a panic
+	// outside ErrorHandler; ErrorHandler answers the rest (#305).
+	api.Router.Use(logging.RecoveryMiddleware(nil))
 	api.Router.Use(ErrorHandler(api.Config.Debug))
 
 	// Security headers

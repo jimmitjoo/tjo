@@ -63,3 +63,12 @@ func (w *startedWriter) Push(target string, opts *http.PushOptions) error {
 }
 
 func (w *startedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// TrackStart wraps w as RecoveryMiddleware does and reports, through
+// started, whether the response has begun: for a recoverer of its own,
+// such as api.ErrorHandler, which must break a begun response off rather
+// than write an error into it.
+func TrackStart(w http.ResponseWriter) (tracked http.ResponseWriter, started func() bool) {
+	sw := &startedWriter{ResponseWriter: w}
+	return sw, func() bool { return sw.started }
+}

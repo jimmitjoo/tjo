@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jimmitjoo/tjo/internal/jsonstrict"
+	"github.com/jimmitjoo/tjo/logging"
 )
 
 // contextKey is a custom type for context keys
@@ -42,31 +43,40 @@ type APIConfig struct {
 	RateLimiter RateLimiter
 }
 
-// ErrorHandler handles panics and errors in API routes
+// ErrorHandler answers a panic in an API route with the JSON 500, and logs
+// it with its stack, as the framework's own recoverer does. A panic after
+// the response has begun is logged and broken off instead: a JSON error
+// written into a body that has begun would end it as if it were whole
+// (#305). http.ErrAbortHandler, a handler asking for the connection to be
+// broken off, is passed on. debug is kept for compatibility; the stack is
+// logged either way.
 func ErrorHandler(debug bool) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tracked, started := logging.TrackStart(w)
 			defer func() {
-				if err := recover(); err != nil {
-					// A handler asking for the connection to be broken
-					// off (a stream that failed midway) gets that.
-					if err == http.ErrAbortHandler {
-						panic(err)
-					}
-					// Log stack trace
-					if debug {
-						fmt.Printf("Panic: %v\n", err)
-						fmt.Printf("Stack: %s\n", string(rdebug.Stack()))
-					}
-
-					// Send error response
-					ErrorFor(w, r, http.StatusInternalServerError, "INTERNAL_ERROR",
-						"An unexpected error occurred", nil,
-						WithRequestID(middleware.GetReqID(r.Context())))
+				rvr := recover()
+				if rvr == nil {
+					return
 				}
+				if rvr == http.ErrAbortHandler {
+					panic(rvr)
+				}
+				logging.FromContext(r.Context()).Error("Panic recovered", map[string]interface{}{
+					"panic":  fmt.Sprintf("%v", rvr),
+					"stack":  string(rdebug.Stack()),
+					"method": r.Method,
+					"path":   r.URL.Path,
+				})
+				if started() {
+					panic(http.ErrAbortHandler)
+				}
+				ErrorFor(w, r, http.StatusInternalServerError, "INTERNAL_ERROR",
+					"An unexpected error occurred", nil,
+					WithRequestID(middleware.GetReqID(r.Context())))
 			}()
 
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(tracked, r)
 		})
 	}
 }

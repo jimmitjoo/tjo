@@ -657,3 +657,39 @@ func TestAUUIDKeyedResourceExportsOnEveryDatabase(t *testing.T) {
 		}
 	})
 }
+
+// JSONNote is a row of a view whose note is computed per row.
+type JSONNote struct {
+	ID   int64  `db:"id"`
+	Note string `db:"note"`
+}
+
+// The first page is read before the file begins, as the bound is: a first
+// page that fails after the bound was read is a 500 page, not a file of a
+// header and no rows (#305). A view that computes a column per row fails
+// on the page and not on MAX(id): SQLite reads the key without computing
+// json_extract on a row whose JSON is malformed.
+func TestAFirstPageThatFailsAfterTheBoundIsA500(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+t.TempDir()+"/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mustExec(t, db, `CREATE TABLE raw_notes (id INTEGER PRIMARY KEY, body TEXT)`)
+	mustExec(t, db, `INSERT INTO raw_notes (id, body) VALUES (1, '{"n":"one"}'), (2, 'not json')`)
+	mustExec(t, db, `CREATE VIEW json_notes AS SELECT id, json_extract(body, '$.n') AS note FROM raw_notes`)
+	var max int64
+	if err := db.QueryRow(`SELECT MAX(id) FROM json_notes`).Scan(&max); err != nil || max != 2 {
+		t.Fatalf("the bound must succeed: %v, %v", max, err)
+	}
+
+	p := New(Config{DB: db, Driver: "sqlite", Authorizer: AllowAll})
+	p.Register(Resource{Model: JSONNote{}, Table: "json_notes", PrimaryKey: "id"})
+	if err := p.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rec, aborted := boundedExport(t, p.Handler("/admin"), "json_notes")
+	if aborted || rec.Code != http.StatusInternalServerError || rec.Header().Get("Content-Disposition") != "" {
+		t.Errorf("aborted %v, %d %q, body %q", aborted, rec.Code, rec.Header().Get("Content-Disposition"), rec.Body.String())
+	}
+}
