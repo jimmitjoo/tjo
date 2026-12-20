@@ -93,3 +93,76 @@ func TestCanonicalFoldMatchesUnicodeSimpleFold(t *testing.T) {
 func utf8Valid(r rune) bool {
 	return r >= 0 && r <= unicode.MaxRune && !(r >= 0xD800 && r <= 0xDFFF)
 }
+
+// Bind the property directly to encoding/json (not just unicode.SimpleFold):
+// whenever encoding/json maps a case-variant key onto a struct field whose
+// canonical tag is lower-case, RejectDuplicateKeys must reject an object
+// containing both keys.
+func TestRejectsEveryCaseVariantEncodingJSONMapsToSameStructField(t *testing.T) {
+	pairs := []struct {
+		tag     string
+		variant string
+		target  any
+		read    func(any) string
+	}{
+		{
+			tag: "role", variant: "ROLE",
+			target: &struct {
+				Role string `json:"role"`
+			}{},
+			read: func(v any) string {
+				return v.(*struct {
+					Role string `json:"role"`
+				}).Role
+			},
+		},
+		{
+			tag: "k", variant: "\u212a",
+			target: &struct {
+				K string `json:"k"`
+			}{},
+			read: func(v any) string {
+				return v.(*struct {
+					K string `json:"k"`
+				}).K
+			},
+		},
+		{
+			tag: "status", variant: "\u017ftatus",
+			target: &struct {
+				Status string `json:"status"`
+			}{},
+			read: func(v any) string {
+				return v.(*struct {
+					Status string `json:"status"`
+				}).Status
+			},
+		},
+		{
+			tag: "å", variant: "Å",
+			target: &struct {
+				A string `json:"å"`
+			}{},
+			read: func(v any) string {
+				return v.(*struct {
+					A string `json:"å"`
+				}).A
+			},
+		},
+	}
+
+	for _, p := range pairs {
+		body := []byte(`{"` + p.tag + `":"first","` + p.variant + `":"second"}`)
+		if err := json.Unmarshal(body, p.target); err != nil {
+			t.Fatalf("json.Unmarshal(%s): %v", body, err)
+		}
+		// Confirm encoding/json itself actually resolves variant onto the same field.
+		if got := p.read(p.target); got != "second" {
+			t.Fatalf("encoding/json did not fold %q onto %q (got %q)", p.variant, p.tag, got)
+		}
+		// Therefore RejectDuplicateKeys must reject the pair.
+		if err := RejectDuplicateKeys(body); !errors.Is(err, ErrDuplicateKey) {
+			t.Errorf("RejectDuplicateKeys(%s) = %v, want ErrDuplicateKey", body, err)
+		}
+	}
+}
