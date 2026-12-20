@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,11 +12,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// healthNames is the DatabaseType the health checker reports for each kind.
-var healthNames = map[testdb.Kind]string{
-	testdb.KindSQLite:   "SQLite",
-	testdb.KindPostgres: "PostgreSQL",
-	testdb.KindMySQL:    "MySQL",
+// healthName is the DatabaseType the health checker reports for e. MariaDB
+// speaks MySQL's SQL, but it is a server of its own and is reported as one.
+func healthName(e testdb.Engine) string {
+	switch {
+	case e.Kind == testdb.KindSQLite:
+		return "SQLite"
+	case e.Kind == testdb.KindPostgres:
+		return "PostgreSQL"
+	case strings.HasPrefix(e.Name, "mariadb"):
+		return "MariaDB"
+	default:
+		return "MySQL"
+	}
 }
 
 // The query builder, the health checker and the seeder on every engine, each
@@ -24,11 +33,12 @@ var healthNames = map[testdb.Kind]string{
 // (#283).
 func TestIntegrationOnEveryDatabase(t *testing.T) {
 	testdb.ForEach(t, func(t *testing.T, e testdb.Engine) {
-		integrationOn(t, e.Kind, e.Open(t))
+		integrationOn(t, e, e.Open(t))
 	})
 }
 
-func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
+func integrationOn(t *testing.T, e testdb.Engine, db *sql.DB) {
+	kind := e.Kind
 	t.Run("query builder", func(t *testing.T) {
 		_, err := db.Exec(`
 			CREATE TABLE users (
@@ -106,9 +116,6 @@ func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
 	})
 
 	t.Run("health checker", func(t *testing.T) {
-		if kind == testdb.KindMySQL {
-			t.Skip("SELECT version() answers on MySQL too, so the checker reports PostgreSQL (#472)")
-		}
 		hc := NewHealthChecker(db, 5*time.Second)
 
 		ctx := context.Background()
@@ -116,7 +123,7 @@ func integrationOn(t *testing.T, kind testdb.Kind, db *sql.DB) {
 
 		assert.Equal(t, "healthy", status.Status)
 		assert.Empty(t, status.Errors)
-		assert.Equal(t, healthNames[kind], status.DatabaseType)
+		assert.Equal(t, healthName(e), status.DatabaseType)
 		assert.NotEmpty(t, status.Version)
 		assert.Equal(t, "passed", status.Checks["ping"])
 		assert.Equal(t, "passed", status.Checks["query_execution"])
