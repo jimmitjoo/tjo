@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -25,6 +26,8 @@ const (
 // source changes.
 var watchIgnoredDirs = map[string]bool{
 	".git":         true,
+	"db-data":      true,
+	"logs":         true,
 	"node_modules": true,
 	"tmp":          true,
 	"vendor":       true,
@@ -171,9 +174,21 @@ func watchRun(ctx context.Context, cfg watchConfig) error {
 	)
 
 	for {
+		var childDone <-chan error
+		if current != nil {
+			childDone = current.done
+		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case exitErr := <-childDone:
+			_ = os.Remove(current.binPath)
+			current = nil
+			if exitErr != nil {
+				fmt.Fprintf(cfg.stderr, "Server exited (%v), waiting for a change...\n", exitErr)
+			} else {
+				fmt.Fprintf(cfg.stderr, "Server exited, waiting for a change...\n")
+			}
 		case <-ticker.C:
 			next, err := scanWatchedFiles(cfg.root, outDir, watchViews)
 			if err != nil {
@@ -299,7 +314,16 @@ func scanWatchedFiles(root, outDir string, watchViews bool) (map[string]fileStam
 	stamps := make(map[string]fileStamp)
 	err = filepath.WalkDir(rootAbs, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if os.IsNotExist(walkErr) {
+			if p == rootAbs {
+				return walkErr
+			}
+			// Skip unreadable subdirectories (such as Docker's 0700 Postgres
+			// data dir) and transiently removed entries instead of aborting
+			// the entire watch scan (#397).
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			if errors.Is(walkErr, fs.ErrPermission) || os.IsNotExist(walkErr) {
 				return nil
 			}
 			return walkErr

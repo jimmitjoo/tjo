@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -120,5 +121,43 @@ func TestRunHasNoAirInstall(t *testing.T) {
 	}
 	if _, err := skeletonFS.ReadFile("skeleton/.air.toml"); err == nil {
 		t.Error("skeleton/.air.toml must be removed (#397)")
+	}
+}
+
+// Regression (#518 review): docker-compose mounts ./db-data/postgres owned by
+// uid 999 with mode 0700. An unreadable directory anywhere in the tree must be
+// skipped rather than stopping `tjo run --watch` from starting or polling.
+func TestWatchScanFilesSkipsUnreadableAndDBDataDirs(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"db-data/postgres/data.go", "logs/app.go"} {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		locked := filepath.Join(root, "locked-dir")
+		if err := os.MkdirAll(locked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	}
+
+	got, err := scanWatchedFiles(root, "", true)
+	if err != nil {
+		t.Fatalf("scanWatchedFiles returned error with unreadable/db-data dirs: %v", err)
+	}
+	if len(got) != 1 || got["main.go"].size == 0 {
+		t.Fatalf("got stamps = %v, want only main.go", got)
 	}
 }

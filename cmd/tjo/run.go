@@ -29,9 +29,11 @@ func runWithWatch() error {
 	color.Green("Starting development server with built-in watcher...")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Leave stdin nil: the child runs in its own process group (Setpgid), so
+	// inheriting the controlling terminal's stdin would trigger SIGTTIN if it
+	// ever tried to read from stdin.
 	return watchRun(ctx, watchConfig{
 		stdout: os.Stdout,
 		stderr: os.Stderr,
-		stdin:  os.Stdin,
 	})
 }
