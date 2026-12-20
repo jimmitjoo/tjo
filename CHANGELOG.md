@@ -14,9 +14,11 @@ A patch release on the v0.23 line with fixes only. `Where` and `OrWhere` take
 misreads grouped amounts in three-decimal currencies. On MySQL and MariaDB,
 job values and names are stored whole and SQL cache keys compare as bytes.
 `tjo help` lists every `make` and `migrate` subcommand, and `jsonstrict`
-folds object member names the way `encoding/json` does. One call changes:
-a `Where` that passed `IN` or `BETWEEN` values as text now returns an error,
-and the entry below says what to pass instead.
+folds object member names the way `encoding/json` does. Two calls that
+were wrong now return an error: a `Where` that passed `IN` or `BETWEEN`
+values as text, and a `money.Parse` of an ambiguous grouped amount such as
+`"1,000"` in a three-decimal currency. The entries below say what to do
+instead.
 
 ### Fixed
 
