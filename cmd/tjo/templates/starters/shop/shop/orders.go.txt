@@ -1127,21 +1127,31 @@ func (s *Shop) tx(tx *sql.Tx, table string) *database.QueryBuilder {
 }
 
 // inTx runs fn in a transaction: READ COMMITTED on MySQL and MariaDB, as the
-// inventory needs (see docs/inventory.md), the default elsewhere.
+// inventory needs (see docs/inventory.md), the default elsewhere. A retryable
+// statemachine.ErrConflict rolls the transaction back and tries again.
 func (s *Shop) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	var opts *sql.TxOptions
 	if s.jobsDialect == jobs.DialectMySQL {
 		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	}
-	tx, err := s.DB.BeginTx(ctx, opts)
-	if err != nil {
+	const maxAttempts = 5
+	for attempt := 0; ; attempt++ {
+		err := func() error {
+			tx, err := s.DB.BeginTx(ctx, opts)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := fn(tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}()
+		if errors.Is(err, statemachine.ErrConflict) && attempt+1 < maxAttempts && ctx.Err() == nil {
+			continue
+		}
 		return err
 	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
 }
 
 // q rewrites ? placeholders for PostgreSQL.

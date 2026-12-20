@@ -5,7 +5,12 @@
 // The allowed transitions are checked in Go, and the write is a compare and
 // set in SQL: UPDATE ... SET state = to WHERE id = ? AND state = from. Two
 // payment webhooks arriving together therefore cannot both move the order;
-// the second gets ErrStale.
+// the second gets ErrStale, or ErrConflict when the transaction read before
+// writing and the database aborted it (MariaDB 11 under REPEATABLE READ,
+// SQLite WAL with a deferred transaction, or a deadlock/serialization
+// failure). Callers should roll back, re-read state, and retry on ErrConflict.
+// For transactions that read before calling Transition, open them with
+// sql.LevelReadCommitted on MySQL/MariaDB and _txlock=immediate on SQLite.
 //
 //	orders := statemachine.New(statemachine.Config{Entity: "order", Table: "orders", Dialect: jobs.DialectPostgres},
 //		map[OrderState][]OrderState{
@@ -25,6 +30,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/jimmitjoo/tjo/internal/sqlerr"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -34,6 +40,13 @@ var (
 	// ErrStale is returned when the row was not in the from state: another
 	// transition got there first, or the caller read an old state.
 	ErrStale = errors.New("statemachine: state changed")
+	// ErrConflict is returned when the database aborts or refuses the write
+	// because of a concurrent transaction (for example MariaDB 1020 under
+	// REPEATABLE READ, SQLite BUSY after a read, or a deadlock/serialization
+	// failure). The error wraps the underlying driver cause. Roll the
+	// transaction back, re-read state, and retry: unlike ErrStale, the row
+	// may still be in the from state.
+	ErrConflict = errors.New("statemachine: concurrent transaction conflict")
 )
 
 // Config says where the state lives.
@@ -135,6 +148,9 @@ func (m *Machine[S]) Transition(ctx context.Context, tx *sql.Tx, id string, from
 		`UPDATE %s SET %s = ? WHERE %s = ? AND %s = ?`, m.cfg.Table, m.cfg.State, m.cfg.ID, m.cfg.State)),
 		string(to), id, string(from))
 	if err != nil {
+		if sqlerr.Transient(err) {
+			return fmt.Errorf("%w: %w", ErrConflict, err)
+		}
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil {
@@ -145,6 +161,9 @@ func (m *Machine[S]) Transition(ctx context.Context, tx *sql.Tx, id string, from
 	if _, err := tx.ExecContext(ctx, m.rebind(
 		`INSERT INTO tjo_state_history (entity, entity_id, from_state, to_state, created_at) VALUES (?, ?, ?, ?, ?)`),
 		m.cfg.Entity, id, string(from), string(to), m.now().UnixMilli()); err != nil {
+		if sqlerr.Transient(err) {
+			return fmt.Errorf("%w: %w", ErrConflict, err)
+		}
 		return err
 	}
 	for _, h := range m.hooks {
