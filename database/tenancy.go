@@ -31,6 +31,27 @@ type TenantScope struct {
 	Columns map[string]string
 }
 
+// Validate reports why WithTenancy would refuse s for dialect d: a table or
+// column that is not a valid identifier, or no table at all.
+func (s TenantScope) Validate(d Dialect) error {
+	_, err := newTenancy(d, s)
+	return err
+}
+
+// ColumnFor is the tenant column of table, or "" when s owns no such table.
+// It matches table as a scoped query does: without quotes, in any letter
+// case, and by its last part when it is schema-qualified.
+func (s TenantScope) ColumnFor(table string) string {
+	t := &tenancy{owned: map[string]string{}}
+	for _, name := range s.Tables {
+		t.owned[normTable(name)] = s.Column
+	}
+	for name, column := range s.Columns {
+		t.owned[normTable(name)] = column
+	}
+	return t.column(table)
+}
+
 // tenancy is a validated TenantScope, or the reason one was refused. It is
 // never changed once made, so builders share it. A refused one travels with
 // the builder like a valid one, so no builder made from it runs unscoped.

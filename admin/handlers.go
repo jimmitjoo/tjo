@@ -366,7 +366,7 @@ func (p *Panel) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(values) > 0 {
-		_, err = database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+		_, err = p.builder().
 			Table(resource.Table).Where(resource.key(), "=", id).Update(ctx, values)
 		if err != nil {
 			p.saveFailed(w, r, ctx, resource, values, id, err)
@@ -401,7 +401,7 @@ func (p *Panel) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+	if _, err := p.builder().
 		Table(resource.Table).Where(resource.key(), "=", id).Delete(ctx); err != nil {
 		p.fail(w, err)
 		return
@@ -537,7 +537,7 @@ func (p *Panel) handlePagePost(w http.ResponseWriter, r *http.Request) {
 // when it is not 0; otherwise the key is unknown and audited empty, never
 // as a value the row does not have.
 func (p *Panel) insert(ctx Context, resource *Resource, values map[string]any) (string, error) {
-	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(resource.Table)
+	qb := p.builder().Table(resource.Table)
 	key := resource.key()
 	_, modelled := resource.Field(key)
 

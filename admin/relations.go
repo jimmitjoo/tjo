@@ -174,7 +174,7 @@ func (p *Panel) options(ctx Context, rel *BelongsTo) ([]Choice, optionsState, er
 
 	if related == nil {
 		label := unregisteredLabel(rel)
-		rows, err := p.relationRows(ctx, database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+		rows, err := p.relationRows(ctx, p.builder().
 			Table(rel.Table).Select(rel.Key, label).OrderBy(label, "ASC").Limit(limit+1))
 		if err != nil {
 			return nil, optionsDropdown, err
@@ -198,7 +198,7 @@ func (p *Panel) options(ctx Context, rel *BelongsTo) ([]Choice, optionsState, er
 	// the row as the related resource's model, and a policy judging half a
 	// record is judging zero values for the rest. Ordered by the label only
 	// when it may be read: an order is a little of the column too.
-	rows, err := p.relationRows(ctx, database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+	rows, err := p.relationRows(ctx, p.builder().
 		Table(related.Table).OrderBy(label, "ASC").Limit(limit+1))
 	if err != nil {
 		return nil, optionsDropdown, err
@@ -250,7 +250,7 @@ func (p *Panel) labels(ctx Context, rel *BelongsTo, keys []any) (map[string]stri
 		if label == rel.Key {
 			return out, nil
 		}
-		rows, err := p.relationRows(ctx, database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+		rows, err := p.relationRows(ctx, p.builder().
 			Table(rel.Table).Select(rel.Key, label).WhereIn(rel.Key, in))
 		if err != nil {
 			return nil, err
@@ -270,7 +270,7 @@ func (p *Panel) labels(ctx Context, rel *BelongsTo, keys []any) (map[string]stri
 	if label == rel.Key {
 		return out, nil
 	}
-	rows, err := p.relationRows(ctx, database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+	rows, err := p.relationRows(ctx, p.builder().
 		Table(related.Table).WhereIn(rel.Key, in))
 	if err != nil {
 		return nil, err
@@ -317,7 +317,7 @@ func (p *Panel) checkRelated(ctx Context, rel *BelongsTo, key string) error {
 		return errNoSuchRelated
 	}
 
-	result, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+	result, err := p.builder().
 		Table(rel.Table).Where(rel.Key, "=", key).Limit(1).Get(ctx)
 	if err != nil {
 		// A key the column cannot hold ("abc" for an integer on
@@ -456,7 +456,7 @@ func (p *Panel) related(ctx Context, parent *Resource, h HasMany, id string) (bl
 }
 
 func (p *Panel) relatedRows(ctx context.Context, table string, h HasMany, id string, limit int, columns []string, order string, desc bool) ([]map[string]any, []string, error) {
-	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(table)
+	qb := p.builder().Table(table)
 	if len(columns) > 0 {
 		qb = qb.Select(columns...)
 	}

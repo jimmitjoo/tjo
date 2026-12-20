@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strconv"
 
-	"github.com/jimmitjoo/tjo/database"
 	"github.com/jimmitjoo/tjo/i18n"
 )
 
@@ -424,7 +423,7 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 		for _, id := range ids {
 			values = append(values, id)
 		}
-		if _, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+		if _, err := p.builder().
 			Table(resource.Table).WhereIn(resource.key(), values).Delete(ctx); err != nil {
 			p.fail(w, err)
 			return

@@ -201,4 +201,38 @@ What it writes, and what it checks:
 
 `tjo make handler` writes an empty handler with no query of its own. Its routes need `tenant.Middleware` (see [Resolving the tenant](#resolving-the-tenant)), and the models it calls are scoped by `data.Tenancy`.
 
-The admin panel follows in the last part of #171.
+## The admin panel
+
+Without new configuration the panel is not scoped: it queries `Config.DB` as it always has. A panel over tenant-owned tables says which tables those are and which of two panels it is:
+
+```go
+scope := database.TenantScope{Column: "organization_id", Tables: []string{"invoices", "customers"}}
+
+operators := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: staff,
+	Tenancy: &scope, TenantMode: admin.CrossTenant("support desk")})
+
+backOffice := admin.New(admin.Config{DB: db, Driver: "postgres", Authorizer: members,
+	Tenancy: &scope, TenantMode: admin.RequestTenant})
+```
+
+Every query the panel makes is then scoped: the lists, the counts, the forms, the relation pickers and labels, the related rows, the CSV export, and the row and bulk actions.
+
+A dashboard card is different, because its value is cached and shared by every viewer. Its `Value` gets a context with nothing of any request in it, so no tenant either. A card that counts a tenant-owned table through a scoped builder gets `database.ErrNoTenant` and shows as unavailable. It never shows one tenant's figure to another. A card across tenants scopes its own query with `AllTenants(reason)`, and a figure per tenant belongs on a custom page.
+
+**`admin.CrossTenant(reason)`** is the operator's panel:
+- **Every tenant.** Each request runs under `tenant.All(ctx, "admin: "+reason)`, so the panel sees every tenant's rows, and the database logs each statement with the reason. The application's code in actions and custom pages gets the same context.
+- **The tenant column** is an ordinary field. A create must name the tenant, as any insert across tenants must, and an edit may change it.
+
+**`admin.RequestTenant`** is a customer's back office. Mount it behind `tenant.Middleware`, with an `Authorize` that says who may act for the tenant:
+- **One tenant.** A request scoped to no tenant, or to every tenant, is refused with 403 before any query.
+- **The tenant column is hidden.** It is not in a list, a form, a filter or an export. A form posted with it is refused, as with any column the person may not write.
+- **Creates and edits.** A create gets the tenant from the request, and an edit never moves a row to another tenant.
+- **Other tenants' rows.** Another tenant's row is a 404 on every path. The pickers offer the tenant's rows only, so a record cannot be linked to another tenant's, and a link that already points at another tenant's row shows its key, not its label.
+
+**A half-configured panel refuses to serve.** `Err` and `Handler` report it:
+- `Tenancy` without `TenantMode`;
+- `TenantMode` without `Tenancy`;
+- `CrossTenant` without a reason;
+- a `Tenancy` that `WithTenancy` would refuse.
+
+The audit trail records the actor and the record as before, not the tenant.

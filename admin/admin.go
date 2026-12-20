@@ -111,6 +111,17 @@ type Config struct {
 	// Without it the panel relies on its cross-origin protection alone.
 	CSRFToken func(*http.Request) string
 
+	// Tenancy says which of the panel's tables are tenant-owned (#171), as
+	// database.QueryBuilder.WithTenancy takes it. Every query the panel makes
+	// is then scoped. With it, TenantMode is required. Without it, the panel
+	// is not scoped at all.
+	Tenancy *database.TenantScope
+
+	// TenantMode is admin.CrossTenant(reason), the operator's panel, or
+	// admin.RequestTenant, a customer's back office. It is required with
+	// Tenancy, and refused without it.
+	TenantMode *TenantMode
+
 	// Location is the time zone a person filters dates in: a date filter
 	// ?f_created_at.to=2026-12-19 is up to the end of that day here, and an
 	// export is named after the day it is here. Nil is UTC. The list's
@@ -151,6 +162,11 @@ type Panel struct {
 	// untypedWarned holds the resources whose rows were found unreadable as
 	// their model, so that is logged once rather than once per row.
 	untypedWarned sync.Map
+
+	// tenancy is Config.Tenancy, and tenantMode Config.TenantMode, once
+	// both are checked.
+	tenancy    *database.TenantScope
+	tenantMode *TenantMode
 
 	// location is Config.Location, never nil.
 	location *time.Location
@@ -226,7 +242,7 @@ func New(cfg Config) *Panel {
 		location = time.UTC
 	}
 
-	return &Panel{
+	p := &Panel{
 		location: location,
 		exports:  make(chan struct{}, MaxConcurrentExports),
 		now:      time.Now,
@@ -245,6 +261,8 @@ func New(cfg Config) *Panel {
 		byPath:             map[string]*Page{},
 		metricByName:       map[string]*metricState{},
 	}
+	p.configureTenancy(cfg)
+	return p
 }
 
 // Register adds a resource. The first invalid one is reported by Handler.
@@ -255,6 +273,7 @@ func (p *Panel) Register(resources ...Resource) *Panel {
 	for i := range resources {
 		r := resources[i]
 
+		p.hideTenantColumn(&r)
 		if err := r.validate(); err != nil {
 			if p.registerErr == nil {
 				p.registerErr = err
@@ -392,7 +411,7 @@ func (p *Panel) Handler(mount string) http.Handler {
 		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
 	}))
 
-	return protection.Handler(p.withCSRFToken(mux))
+	return protection.Handler(p.withCSRFToken(p.withTenantMode(mux)))
 }
 
 // csrfTokenKey carries the request's CSRF token in its context.

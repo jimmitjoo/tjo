@@ -192,7 +192,7 @@ var plainDecimal = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+
 // column's type (timeArg for a time). A whole number is a sqlarg.BigInt,
 // which PostgreSQL compares with an INT column even past its range (#305).
 func (p *Panel) query(r *Resource, params listParams, cols columns) *database.QueryBuilder {
-	qb := database.NewQueryBuilder(p.db).WithDialect(p.dialect).Table(r.Table)
+	qb := p.builder().Table(r.Table)
 
 	for _, f := range params.Filters {
 		column := f.Field
@@ -261,7 +261,7 @@ func (p *Panel) list(ctx context.Context, r *Resource, params listParams, cols c
 
 // find returns one record, or (nil, nil) when there is none.
 func (p *Panel) find(ctx context.Context, r *Resource, id string) (map[string]any, error) {
-	result, err := database.NewQueryBuilder(p.db).WithDialect(p.dialect).
+	result, err := p.builder().
 		Table(r.Table).Where(r.key(), "=", id).Limit(1).Get(ctx)
 	if err != nil {
 		return nil, err
