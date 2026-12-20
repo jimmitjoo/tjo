@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/jobs"
 )
 
@@ -246,25 +247,49 @@ func (in *Inbound) Migrate(ctx context.Context) error {
 		},
 	}
 
-	for _, o := range objects {
-		exists, err := in.schemaHas(ctx, o)
-		if err != nil {
-			return fmt.Errorf("webhook: migrate: looking for %s: %w", o.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := in.db.ExecContext(ctx, o.ddl); err != nil {
-			if again, checkErr := in.schemaHas(ctx, o); checkErr == nil && again {
-				continue
-			}
-			return fmt.Errorf("webhook: migrate: %w", err)
-		}
-	}
-	return nil
+	return ensureSchema(ctx, in.db, in.dialect, objects)
 }
 
-func (in *Inbound) schemaHas(ctx context.Context, o ddlObject) (bool, error) {
+// ensureSchema makes every object exist, for Inbound and Outbound: it looks
+// for each, creates what is missing, and looks again when a create fails,
+// because another instance starting at the same moment may have made it.
+func ensureSchema(ctx context.Context, db *sql.DB, dialect jobs.Dialect, objects []ddlObject) error {
+	in := &Inbound{db: db, dialect: dialect}
+	create := func(q pglock.Querier) error {
+		for _, o := range objects {
+			exists, err := in.schemaHas(ctx, q, o)
+			if err != nil {
+				return fmt.Errorf("webhook: migrate: looking for %s: %w", o.name, err)
+			}
+			if exists {
+				continue
+			}
+			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
+				if again, checkErr := in.schemaHas(ctx, q, o); checkErr == nil && again {
+					continue
+				}
+				return fmt.Errorf("webhook: migrate: %w", err)
+			}
+		}
+		return nil
+	}
+	if in.dialect != jobs.DialectPostgres {
+		return create(db)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, db, pglock.WebhookSchema, func(q pglock.Querier) bool {
+		for _, o := range objects {
+			if ok, err := in.schemaHas(ctx, q, o); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
+}
+
+func (in *Inbound) schemaHas(ctx context.Context, q pglock.Querier, o ddlObject) (bool, error) {
 	var (
 		query string
 		args  []any
@@ -287,7 +312,7 @@ func (in *Inbound) schemaHas(ctx context.Context, o ddlObject) (bool, error) {
 		args = []any{o.name}
 	}
 	var n int
-	if err := in.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil

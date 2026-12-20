@@ -18,9 +18,11 @@ func TestKeyForIsStable(t *testing.T) {
 }
 
 func TestKeysAreDistinct(t *testing.T) {
-	keys := map[string]Key{"JobsSchema": JobsSchema, "AuthSchema": AuthSchema}
+	if len(declared) < 10 {
+		t.Fatalf("%d keys declared, want every package's", len(declared))
+	}
 	seen := map[Key]string{}
-	for name, k := range keys {
+	for name, k := range declared {
 		if other, ok := seen[k]; ok {
 			t.Errorf("%s and %s are the same lock", name, other)
 		}

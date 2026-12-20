@@ -37,6 +37,7 @@ import (
 
 	"github.com/jimmitjoo/tjo"
 	"github.com/jimmitjoo/tjo/i18n"
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/safehttp"
 	"github.com/jimmitjoo/tjo/jobs"
 	"github.com/jimmitjoo/tjo/sms"
@@ -382,26 +383,44 @@ func (n *Notifier) Migrate(ctx context.Context) error {
 			{"tjo_notifications_unread", `CREATE INDEX IF NOT EXISTS tjo_notifications_unread ON tjo_notifications (recipient_id, read_at, created_at DESC)`},
 		}
 	}
-	for _, o := range objects {
-		exists, err := n.exists(ctx, o.name)
-		if err != nil {
-			return fmt.Errorf("notify: migrate: looking for %s: %w", o.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := n.db.ExecContext(ctx, o.ddl); err != nil {
-			if again, checkErr := n.exists(ctx, o.name); checkErr == nil && again {
+	create := func(q pglock.Querier) error {
+		for _, o := range objects {
+			exists, err := n.exists(ctx, q, o.name)
+			if err != nil {
+				return fmt.Errorf("notify: migrate: looking for %s: %w", o.name, err)
+			}
+			if exists {
 				continue
 			}
-			return fmt.Errorf("notify: migrate: %w", err)
+			if _, err := q.ExecContext(ctx, o.ddl); err != nil {
+				if again, checkErr := n.exists(ctx, q, o.name); checkErr == nil && again {
+					continue
+				}
+				return fmt.Errorf("notify: migrate: %w", err)
+			}
 		}
+		return nil
 	}
-	return nil
+	switch n.dialect {
+	case "postgres", "postgresql", "pgx":
+	default:
+		return create(n.db)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, n.db, pglock.NotifySchema, func(q pglock.Querier) bool {
+		for _, o := range objects {
+			if ok, err := n.exists(ctx, q, o.name); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
 }
 
 // exists reports whether a table or index of that name is in the catalogue.
-func (n *Notifier) exists(ctx context.Context, name string) (bool, error) {
+func (n *Notifier) exists(ctx context.Context, q pglock.Querier, name string) (bool, error) {
 	var query string
 	switch n.dialect {
 	case "postgres", "postgresql", "pgx":
@@ -412,7 +431,7 @@ func (n *Notifier) exists(ctx context.Context, name string) (bool, error) {
 		query = `SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = ?`
 	}
 	var found bool
-	err := n.db.QueryRowContext(ctx, query, name).Scan(&found)
+	err := q.QueryRowContext(ctx, query, name).Scan(&found)
 	return found, err
 }
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jimmitjoo/tjo/database"
+	"github.com/jimmitjoo/tjo/internal/pglock"
 )
 
 // Audit records who changed what.
@@ -127,12 +128,28 @@ func (a *Audit) Migrate(ctx context.Context) error {
 		// often than by anything else.
 		{name: index, indexOn: a.table, ddl: `CREATE INDEX ` + index + ` ON ` + a.table + ` (resource, record_id)`},
 	}
-	for _, o := range objects {
-		if err := a.ensure(ctx, o.name, o.indexOn, o.ddl); err != nil {
-			return err
+	create := func(q pglock.Querier) error {
+		for _, o := range objects {
+			if err := a.ensure(ctx, q, o.name, o.indexOn, o.ddl); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	return nil
+	if a.driver != "postgres" {
+		return create(a.db)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, a.db, pglock.AdminSchema, func(q pglock.Querier) bool {
+		for _, o := range objects {
+			if ok, err := a.schemaHas(ctx, q, o.name, o.indexOn); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, create)
 }
 
 // migrateAttempts bounds how often Migrate looks and creates again when a
@@ -145,7 +162,7 @@ const migrateAttempts = 5
 // and when either fails looks and tries again a few times, because the
 // object another instance is creating at the same moment may not be visible
 // yet when the first look-again runs.
-func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
+func (a *Audit) ensure(ctx context.Context, q pglock.Querier, name, indexOn, ddl string) error {
 	var last error
 	wait := 50 * time.Millisecond
 	for attempt := 1; attempt <= migrateAttempts; attempt++ {
@@ -157,7 +174,7 @@ func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
 			}
 			wait *= 2
 		}
-		exists, err := a.schemaHas(ctx, name, indexOn)
+		exists, err := a.schemaHas(ctx, q, name, indexOn)
 		if err != nil {
 			last = fmt.Errorf("admin: migrate audit: looking for %s: %w", name, err)
 			continue
@@ -165,7 +182,7 @@ func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
 		if exists {
 			return nil
 		}
-		if _, err := a.db.ExecContext(ctx, ddl); err != nil {
+		if _, err := q.ExecContext(ctx, ddl); err != nil {
 			last = fmt.Errorf("admin: migrate audit: %w", err)
 			continue
 		}
@@ -173,7 +190,7 @@ func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
 	}
 	// The last create may have lost to another instance that committed the
 	// object a moment later: look once more before giving up.
-	if exists, err := a.schemaHas(ctx, name, indexOn); err == nil && exists {
+	if exists, err := a.schemaHas(ctx, q, name, indexOn); err == nil && exists {
 		return nil
 	}
 	return last
@@ -181,7 +198,7 @@ func (a *Audit) ensure(ctx context.Context, name, indexOn, ddl string) error {
 
 // schemaHas reports whether the table, or with indexOn set the index on that
 // table, exists.
-func (a *Audit) schemaHas(ctx context.Context, name, indexOn string) (bool, error) {
+func (a *Audit) schemaHas(ctx context.Context, q pglock.Querier, name, indexOn string) (bool, error) {
 	var (
 		query string
 		args  []any
@@ -200,7 +217,7 @@ func (a *Audit) schemaHas(ctx context.Context, name, indexOn string) (bool, erro
 		query, args = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, []any{name}
 	}
 	var n int
-	if err := a.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil

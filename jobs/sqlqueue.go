@@ -416,21 +416,12 @@ func mysqlTypes(table string, columns ...mysqlColumn) schemaObject {
 // time, each finding what the one before it made. A start on a complete
 // schema finds nothing missing and takes no lock.
 func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...schemaObject) error {
-	if dialect != DialectPostgres || !anyMissing(ctx, db, dialect, objects) {
+	if dialect != DialectPostgres {
 		return ensureObjects(ctx, db, dialect, objects)
 	}
-	var failed error
-	err := pglock.Do(ctx, db, pglock.JobsSchema, func(q pglock.Querier) error {
-		failed = ensureObjects(ctx, q, dialect, objects)
-		return failed
-	})
-	if failed != nil {
-		return failed
-	}
-	if err != nil {
-		return fmt.Errorf("jobs: migrate: %w", err)
-	}
-	return nil
+	return pglock.Ensure(ctx, db, pglock.JobsSchema,
+		func(q pglock.Querier) bool { return anyMissing(ctx, q, dialect, objects) },
+		func(q pglock.Querier) error { return ensureObjects(ctx, q, dialect, objects) })
 }
 
 // anyMissing reports whether an object is missing, or could not be looked

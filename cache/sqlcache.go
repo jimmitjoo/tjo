@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jimmitjoo/tjo/internal/pglock"
 	"github.com/jimmitjoo/tjo/internal/sqlerr"
 )
 
@@ -196,8 +197,25 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 		{name: "tjo_cache_locks_expires", indexOn: "tjo_cache_locks", ddl: `CREATE INDEX tjo_cache_locks_expires ON tjo_cache_locks (expires_at)`},
 	}
 
+	if c.dialect != DialectPostgres {
+		return c.ensureObjects(ctx, c.db, objects)
+	}
+	// Looking again is not enough on PostgreSQL: the loser of the race failed
+	// with 42710 and did not find the winner's table (#486). So what is
+	// missing is created one instance at a time.
+	return pglock.Ensure(ctx, c.db, pglock.CacheSchema, func(q pglock.Querier) bool {
+		for _, o := range objects {
+			if ok, err := c.schemaHas(ctx, q, o); err != nil || !ok {
+				return true
+			}
+		}
+		return false
+	}, func(q pglock.Querier) error { return c.ensureObjects(ctx, q, objects) })
+}
+
+func (c *SQLCache) ensureObjects(ctx context.Context, q pglock.Querier, objects []cacheSchemaObject) error {
 	for _, o := range objects {
-		exists, err := c.schemaHas(ctx, o)
+		exists, err := c.schemaHas(ctx, q, o)
 		if err != nil {
 			return fmt.Errorf("cache: migrate: looking for %s: %w", o.name, err)
 		}
@@ -210,8 +228,8 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 				"table", o.keysOn, "ddl", o.ddl)
 			continue
 		}
-		if _, failed := c.db.ExecContext(ctx, o.ddl); failed != nil {
-			if exists, err := c.schemaHas(ctx, o); err == nil && exists {
+		if _, failed := q.ExecContext(ctx, o.ddl); failed != nil {
+			if exists, err := c.schemaHas(ctx, q, o); err == nil && exists {
 				continue
 			}
 			if o.indexOn != "" {
@@ -225,7 +243,7 @@ func (c *SQLCache) Migrate(ctx context.Context) error {
 	return nil
 }
 
-func (c *SQLCache) schemaHas(ctx context.Context, o cacheSchemaObject) (bool, error) {
+func (c *SQLCache) schemaHas(ctx context.Context, q pglock.Querier, o cacheSchemaObject) (bool, error) {
 	var (
 		query string
 		args  []any
@@ -258,7 +276,7 @@ func (c *SQLCache) schemaHas(ctx context.Context, o cacheSchemaObject) (bool, er
 	}
 
 	var n int
-	if err := c.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return false, err
 	}
 	return n >= want, nil

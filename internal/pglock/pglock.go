@@ -21,19 +21,58 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 )
 
-// Key names one advisory lock. Every lock tjo takes is declared below, so the
-// test can see that no two collide.
+// Key names one advisory lock. Every lock tjo takes is declared below, with
+// newKey, so the test can see that no two collide.
 type Key int64
 
+// Each package that creates its own tables on start has a lock of its own. A
+// lock shared by all of them would deadlock the first Migrate that ever ran
+// another package's Migrate while creating its schema.
 var (
 	// JobsSchema serializes the schema of package jobs: the queue, batches
 	// and workflows.
-	JobsSchema = KeyFor("tjo:schema:jobs")
+	JobsSchema = newKey("tjo:schema:jobs")
 	// AuthSchema serializes the schema of the SQL stores in package auth.
-	AuthSchema = KeyFor("tjo:schema:auth")
+	AuthSchema = newKey("tjo:schema:auth")
+	// AdminSchema serializes admin's audit trail.
+	AdminSchema = newKey("tjo:schema:admin")
+	// CacheSchema serializes the SQL cache and its locks.
+	CacheSchema = newKey("tjo:schema:cache")
+	// InventorySchema serializes the inventory and its reservations.
+	InventorySchema = newKey("tjo:schema:inventory")
+	// NotifySchema serializes the database notification channel.
+	NotifySchema = newKey("tjo:schema:notify")
+	// PaymentsSchema serializes the payment intents, refunds and methods.
+	PaymentsSchema = newKey("tjo:schema:payments")
+	// SearchSchema serializes the SQL search driver's documents and facets.
+	SearchSchema = newKey("tjo:schema:search")
+	// StateMachineSchema serializes the state machine's history.
+	StateMachineSchema = newKey("tjo:schema:statemachine")
+	// WebhookSchema serializes the inbound webhook log.
+	WebhookSchema = newKey("tjo:schema:webhook")
 )
+
+// declared is every key newKey made, by name.
+var declared = map[string]Key{}
+
+// String names what the key guards, as errors say it: "jobs schema".
+func (k Key) String() string {
+	for name, d := range declared {
+		if d == k {
+			return strings.TrimPrefix(name, "tjo:schema:") + " schema"
+		}
+	}
+	return fmt.Sprintf("schema of lock %d", int64(k))
+}
+
+func newKey(name string) Key {
+	k := KeyFor(name)
+	declared[name] = k
+	return k
+}
 
 // KeyFor derives a key from a name, with 64-bit FNV-1a. The derivation must
 // not change between versions: two versions running side by side during a
@@ -48,7 +87,29 @@ func KeyFor(name string) Key {
 // and the locked transaction inside it.
 type Querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// Ensure creates what is missing of a store's schema on PostgreSQL, one
+// instance at a time. missing looks, on q, whether anything needs creating;
+// create looks again and creates it, on q. A start on a complete schema finds
+// nothing missing and returns without taking the lock, so a role that may
+// only read and write rows starts as before and a warm start waits for no
+// one. create's own error is returned as it is.
+func Ensure(ctx context.Context, db *sql.DB, key Key, missing func(Querier) bool, create func(Querier) error) error {
+	if !missing(db) {
+		return nil
+	}
+	var failed error
+	err := Do(ctx, db, key, func(q Querier) error {
+		failed = create(q)
+		return failed
+	})
+	if failed != nil {
+		return failed
+	}
+	return err
 }
 
 // Do runs fn in a transaction that holds the advisory lock key, waiting for
@@ -68,14 +129,17 @@ func Do(ctx context.Context, db *sql.DB, key Key, fn func(Querier) error) error 
 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(key)); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("pglock: waiting for another instance creating the schema: %w", errors.Join(ctxErr, err))
+			return fmt.Errorf("pglock: waiting for another instance creating the %s: %w", key, errors.Join(ctxErr, err))
 		}
-		return fmt.Errorf("pglock: taking the schema lock: %w", err)
+		return fmt.Errorf("pglock: taking the lock on the %s: %w", key, err)
 	}
 	if err := fn(savepoints{tx}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("pglock: committing the %s: %w", key, err)
+	}
+	return nil
 }
 
 type savepoints struct{ tx *sql.Tx }
@@ -94,6 +158,10 @@ func (s savepoints) ExecContext(ctx context.Context, query string, args ...any) 
 		return nil, errors.Join(err, release)
 	}
 	return res, err
+}
+
+func (s savepoints) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return s.tx.QueryContext(ctx, query, args...)
 }
 
 func (s savepoints) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {

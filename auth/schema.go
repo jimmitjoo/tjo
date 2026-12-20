@@ -40,21 +40,12 @@ const migrateAttempts = 5
 // NOT EXISTS failed with 42710 and did not find the winner's table (#486). A
 // start on a complete schema finds nothing missing and takes no lock.
 func ensureSchema(ctx context.Context, db *sql.DB, dialect Dialect, objects ...schemaObject) error {
-	if dialect != DialectPostgres || !anyMissing(ctx, db, dialect, objects) {
+	if dialect != DialectPostgres {
 		return ensureObjects(ctx, db, dialect, objects)
 	}
-	var failed error
-	err := pglock.Do(ctx, db, pglock.AuthSchema, func(q pglock.Querier) error {
-		failed = ensureObjects(ctx, q, dialect, objects)
-		return failed
-	})
-	if failed != nil {
-		return failed
-	}
-	if err != nil {
-		return fmt.Errorf("auth: migrate: %w", err)
-	}
-	return nil
+	return pglock.Ensure(ctx, db, pglock.AuthSchema,
+		func(q pglock.Querier) bool { return anyMissing(ctx, q, dialect, objects) },
+		func(q pglock.Querier) error { return ensureObjects(ctx, q, dialect, objects) })
 }
 
 // anyMissing reports whether an object is missing, or could not be looked
