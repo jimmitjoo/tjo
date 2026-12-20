@@ -889,6 +889,17 @@ timestamps and redacting change values) and deleted from the legacy table in
 the same transaction, leaving `tjo_admin_audit` empty so re-running after an
 interruption or a GDPR erasure never duplicates or resurrects rows.
 
+On a tenanted panel (`Config.Tenancy` set), the default `Audit` created by
+`admin.New` enables `TenantOwned()`, so unscoped audit reads and writes fail
+closed with `activity.ErrNoTenant`. `RequestTenant` writes stamp the request's
+tenant and scope `Audit.Recent`, `Audit.For`, `Audit.ForTenant` and the edit
+screen's history to that tenant alone. `CrossTenant` row writes (create, update, delete, row actions and bulk actions)
+stamp the record's own tenant column so a customer's `RequestTenant` back
+office sees operator edits to its records, while cross-tenant exports leave
+`Tenant` empty. An update in a `CrossTenant` panel that moves a record from
+tenant `a` to tenant `b` stamps the entry with `b` (the updated tenant), so
+`a`'s trail does not show the record leaving.
+
 Give it an actor or the trail records the action and not who took it:
 
 ```go

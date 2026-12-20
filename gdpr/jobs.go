@@ -121,6 +121,7 @@ func outcomeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (j *Jobs) run(ctx context.Context, id, kind string) (string, error) {
+	ctx = subjectContext(ctx)
 	r, err := j.Requests.Get(ctx, id)
 	if err != nil {
 		return "", err

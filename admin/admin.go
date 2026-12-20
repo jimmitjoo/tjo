@@ -262,6 +262,9 @@ func New(cfg Config) *Panel {
 		metricByName:       map[string]*metricState{},
 	}
 	p.configureTenancy(cfg)
+	if p.tenancy != nil && cfg.Audit == nil && p.audit != nil {
+		p.audit.TenantOwned()
+	}
 	return p
 }
 

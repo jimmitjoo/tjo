@@ -63,7 +63,24 @@ return tx.Commit()
   `[CARD ****4242]`. `WithRedactor` changes the rules, and `redact.Off()`
   stores change sets as they are.
 - **Reading.** `log.For(ctx, "order", id, 50)` is the entries about one
-  subject, newest first. Subject IDs are case-sensitive on every engine.
+  subject, newest first. `log.Recent(ctx, 50)` is the latest entries visible
+  under `ctx`, and `log.ForTenant(ctx, tenantID, 50)` reads one tenant's trail.
+  Subject IDs are case-sensitive on every engine.
+- **Multi-tenancy.** When `ctx` carries a tenant (`tenant.With`), `Record`
+  stamps `Entry.Tenant` from `ctx`, and `For`, `Recent`, `ByActor`, `About`,
+  `ReplaceActor`, `Redact`, `Prune` and `PrunePrefix` automatically scope to
+  that tenant. Call `log.TenantOwned()` on multi-tenant logs so unscoped
+  contexts fail closed with `activity.ErrNoTenant` unless `tenant.All` or an
+  explicit `Entry.Tenant` is supplied. An explicit `Entry.Tenant` is validated
+  with `tenant.Valid` (`ErrInvalidTenant`) and refused with `ErrTenantMismatch`
+  if it disagrees with a single-tenant context. `Migrate` adds the `tenant`
+  column and `(tenant, at, id)` index in place to existing tables without
+  losing rows; legacy rows keep `tenant IS NULL` and are visible only unscoped
+  or under `tenant.All`.
+- **GDPR completeness.** Because `ByActor`, `About`, `ReplaceActor` and
+  `Redact` scope to `tenant.From(ctx)` when a single tenant is set, run
+  cross-tenant GDPR exports and erasures unscoped (or under `tenant.All` when
+  `TenantOwned()` is enabled) so entries in other tenants are not missed.
 - **Keeping.** Nothing prunes the log unless the application calls
   `log.Prune(ctx, age)`, or `log.PrunePrefix(ctx, prefix, age)` (matched
   case-sensitively) when one table is shared by several writers (for example,

@@ -22,7 +22,23 @@ import (
 	"io"
 	"regexp"
 	"time"
+
+	"github.com/jimmitjoo/tjo/tenant"
 )
+
+const crossTenantGDPRReason = "gdpr: a data subject's request covers every tenant"
+
+// subjectContext attaches tenant.All when ctx carries neither a single tenant
+// nor All, so a data subject's export or erasure covers every tenant on
+// TenantOwned logs and tenanted tables (#603). An explicit single-tenant or
+// All scope already on ctx is preserved.
+func subjectContext(ctx context.Context) context.Context {
+	id, all, _ := tenant.Scope(ctx)
+	if id != "" || all {
+		return ctx
+	}
+	return tenant.All(ctx, crossTenantGDPRReason)
+}
 
 // Subject is the person a request is about. ID is the user's ID as the
 // application stores it, as text: a source whose key is a number binds it
@@ -111,6 +127,7 @@ func (r *Registry) Export(ctx context.Context, s Subject, w io.Writer) error {
 	if s.ID == "" {
 		return errors.New("gdpr: Export needs a subject ID")
 	}
+	ctx = subjectContext(ctx)
 	files := make([][]byte, len(r.sources))
 	m := manifest{SubjectID: s.ID, GeneratedAt: r.now().UTC(), Files: make([]string, len(r.sources))}
 	for i, src := range r.sources {
@@ -156,6 +173,7 @@ func (r *Registry) Erase(ctx context.Context, s Subject) error {
 	if s.ID == "" {
 		return errors.New("gdpr: Erase needs a subject ID")
 	}
+	ctx = subjectContext(ctx)
 	var errs []error
 	for i := len(r.sources) - 1; i >= 0; i-- {
 		if err := r.sources[i].Erase(ctx, s); err != nil {

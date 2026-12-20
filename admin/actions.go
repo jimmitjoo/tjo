@@ -261,7 +261,7 @@ func (p *Panel) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := action.Run(ctx, id, record)
-	p.record(ctx, RunAction(action.Name), resource, id, actionResult(err))
+	p.record(ctx, RunAction(action.Name), resource, id, actionResult(err), record)
 	if err != nil {
 		logActionError(ctx, resource, action.Name, id, err)
 		text, ok := problemText(err)
@@ -398,8 +398,8 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 		} else {
 			ok = len(ids)
 		}
-		for _, id := range ids {
-			p.record(ctx, permission, resource, id, actionResult(err))
+		for i, id := range ids {
+			p.record(ctx, permission, resource, id, actionResult(err), records[i])
 		}
 
 	case row != nil:
@@ -409,7 +409,7 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			err := row.Run(ctx, id, records[i])
-			p.record(ctx, permission, resource, id, actionResult(err))
+			p.record(ctx, permission, resource, id, actionResult(err), records[i])
 			if err != nil {
 				logActionError(ctx, resource, name, id, err)
 				failed++
@@ -428,8 +428,8 @@ func (p *Panel) handleBulk(w http.ResponseWriter, r *http.Request) {
 			p.fail(w, err)
 			return
 		}
-		for _, id := range ids {
-			p.record(ctx, ActionDelete, resource, id, map[string]any{"bulk": true})
+		for i, id := range ids {
+			p.record(ctx, ActionDelete, resource, id, map[string]any{"bulk": true}, records[i])
 		}
 		http.Redirect(w, r, list, http.StatusSeeOther)
 		return

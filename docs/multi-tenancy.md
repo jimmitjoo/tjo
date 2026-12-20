@@ -235,4 +235,8 @@ A dashboard card is different, because its value is cached and shared by every v
 - `CrossTenant` without a reason;
 - a `Tenancy` that `WithTenancy` would refuse.
 
-The audit trail records the actor and the record as before, not the tenant.
+The audit trail records the tenant on every entry (#603):
+- `admin.New` marks its default `Audit` as `TenantOwned()` whenever `Tenancy` is set, so unscoped reads or writes fail closed with `activity.ErrNoTenant` unless scoped to a tenant or `tenant.All`.
+- A `RequestTenant` panel stamps the request's tenant on every write and scopes `Audit.Recent`, `Audit.For`, `Audit.ForTenant` and the edit screen's history to that tenant.
+- A `CrossTenant` panel stamps the record's own tenant column on row writes (create, update, delete, row actions and bulk actions) so the customer's `RequestTenant` audit trail includes operator changes to its records; cross-tenant exports leave `Tenant` empty.
+- Application code using `activity.Log` directly gets the same isolation: `Record` stamps `tenant.From(ctx)`, `Recent` and `ForTenant` read a tenant's trail, and `log.TenantOwned()` fails closed on unscoped contexts. Run cross-tenant GDPR exports and erasures unscoped (or under `tenant.All` when `TenantOwned` is enabled).

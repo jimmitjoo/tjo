@@ -1,0 +1,1 @@
+- Record the tenant on `activity.Entry` and `admin.Entry`, add `Recent`, `ForTenant` and opt-in fail-closed `TenantOwned()` scoping to `activity.Log` and `admin.Audit`, stamp record tenants on `admin.CrossTenant` row writes, and upgrade existing `tjo_activity` tables in place with a nullable `tenant` column and `(tenant, at, id)` index (#603).

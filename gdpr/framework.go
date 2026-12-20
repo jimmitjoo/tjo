@@ -89,6 +89,7 @@ func actors(sub Subject) []string {
 }
 
 func (s trailSource[E]) Export(ctx context.Context, sub Subject) (any, error) {
+	ctx = subjectContext(ctx)
 	out := auditExport[E]{By: []E{}, About: map[string][]E{}}
 	for _, a := range actors(sub) {
 		by, err := s.trail.ByActor(ctx, a)
@@ -111,6 +112,7 @@ func (s trailSource[E]) Export(ctx context.Context, sub Subject) (any, error) {
 }
 
 func (s trailSource[E]) Erase(ctx context.Context, sub Subject) error {
+	ctx = subjectContext(ctx)
 	for _, r := range s.resources {
 		if err := s.trail.Redact(ctx, r, sub.ID); err != nil {
 			return fmt.Errorf("%s: %w", r, err)
