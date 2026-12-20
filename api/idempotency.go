@@ -485,7 +485,7 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 	defer cancelHandler(nil)
 
 	var renewalFailed atomic.Bool
-	stopExtender := startIdempotencyLockExtender(lk, takenAt, c.lockTTL, func(cause error) {
+	stopExtender := startIdempotencyLockExtender(c.locker, lockKey, lk, takenAt, c.lockTTL, func(cause error) {
 		renewalFailed.Store(true)
 		cancelHandler(cause)
 	})
@@ -496,20 +496,20 @@ func (c *idempotencyConfig) serveHTTP(w http.ResponseWriter, r *http.Request, ne
 		if completed {
 			return
 		}
-		stopExtender()
+		cur := stopExtender()
 		// A handler that panicked is released so the client can retry, unless
 		// the renewer gave up first: then the lock is kept for a full TTL, for
 		// the reasons finishAfterGiveUp gives.
 		if renewalFailed.Load() {
-			c.reclaimLock(lk, lockKey)
+			c.reclaimLock(cur, lockKey)
 		} else {
-			c.releaseLock(lk)
+			c.releaseLock(cur)
 		}
 	}()
 
 	next.ServeHTTP(buf, r.WithContext(handlerCtx))
 	completed = true
-	stopExtender()
+	lk = stopExtender()
 
 	status := buf.status
 	if status == 0 {
@@ -913,15 +913,36 @@ func renewAttemptTimeout(remaining time.Duration) time.Duration {
 //
 // It keeps renewing after that until stopped, as well as it can: a handler
 // may ignore its cancelled context and run on, and while it does, the lock
-// must still keep a retry out. The renewer used to stop for good when it gave
-// up, so the lock expired at most a margin later while the handler still ran
-// (#247). Extend is fenced by the lock's token, so renewing a lock that was
-// lost and taken by another request fails rather than taking it back; that
-// ends the renewing.
-func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Duration, onLost func(error)) func() {
+// must still keep a retry out. (A handler that never returns therefore holds
+// the key for as long as it runs, and retries keep getting 409.) The renewer
+// used to stop for good when it gave up, so the lock expired at most a margin
+// later while the handler still ran (#247).
+//
+// If Extend reports cache.ErrLockNotHeld (the lock expired during a longer
+// outage or was evicted from Redis), the renewer calls locker.Lock to take
+// the key back if it is free, narrowing the window in which a retry can run
+// alongside an uncancellable handler (#284). The window between loss and
+// retake is narrowed, not eliminated. If another request already holds the
+// key (cache.ErrLockNotAcquired), the renewer stops without stealing it,
+// unless an earlier re-acquire Lock returned an ambiguous error (for example
+// a timeout after SET NX applied) within the last ttl, in which case it keeps
+// retrying until that potential orphan expires.
+//
+// The returned stop function waits for the renewer goroutine to exit and
+// returns the latest *cache.Lock (the original lk, or the most recently
+// re-acquired lock) so finishAfterGiveUp and panic cleanup operate on the
+// active token with no data race.
+func startIdempotencyLockExtender(
+	locker cache.Locker,
+	lockKey string,
+	lk *cache.Lock,
+	takenAt time.Time,
+	ttl time.Duration,
+	onLost func(error),
+) func() *cache.Lock {
 	every := ttl / 3
 	if every <= 0 {
-		return func() {}
+		return func() *cache.Lock { return lk }
 	}
 	margin := ttl / 6
 	if margin > 5*time.Second {
@@ -934,24 +955,31 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	cur := lk
 	go func() {
 		defer close(done)
 
 		confirmed := takenAt
 		wait := max(time.Until(confirmed.Add(every)), 0)
 		gaveUp := false
+		lockLost := false
+		var ambiguousUntil time.Time
 		giveUp := func(cause error) {
 			gaveUp = true
 			onLost(cause)
 		}
 
 		for {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			} else if ctx.Err() != nil {
 				return
-			case <-timer.C:
 			}
 
 			giveUpAt := confirmed.Add(ttl - margin)
@@ -969,8 +997,47 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 			}
 
 			attemptStart := time.Now()
+			if lockLost {
+				if locker == nil {
+					return
+				}
+				reacqCtx, reacqCancel := context.WithTimeout(ctx, opTimeout)
+				fresh, err := locker.Lock(reacqCtx, lockKey, ttl)
+				reacqCancel()
+
+				if err == nil {
+					// Record fresh even if ctx was cancelled concurrently so
+					// stopExtender hands it to serveHTTP instead of orphaning it.
+					cur = fresh
+					if ctx.Err() != nil {
+						return
+					}
+					lockLost = false
+					ambiguousUntil = time.Time{}
+					confirmed = attemptStart
+					wait = max(time.Until(confirmed.Add(every)), 0)
+					continue
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, cache.ErrLockNotAcquired) {
+					if !ambiguousUntil.IsZero() && time.Now().Before(ambiguousUntil) {
+						wait = retryDelay
+						continue
+					}
+					return
+				}
+				// Ambiguous failure (timeout, network error, store outage): the
+				// store may have written our lock before the reply was lost, so
+				// treat ErrLockNotAcquired as maybe-ours for one full ttl.
+				ambiguousUntil = time.Now().Add(ttl)
+				wait = retryDelay
+				continue
+			}
+
 			extCtx, extCancel := context.WithTimeout(ctx, opTimeout)
-			err := lk.Extend(extCtx, ttl)
+			err := cur.Extend(extCtx, ttl)
 			extCancel()
 
 			if ctx.Err() != nil {
@@ -986,7 +1053,8 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 				if !gaveUp {
 					giveUp(cache.ErrLockNotHeld)
 				}
-				return
+				lockLost = true
+				wait = 0
 
 			case gaveUp:
 				wait = retryDelay
@@ -1004,8 +1072,9 @@ func startIdempotencyLockExtender(lk *cache.Lock, takenAt time.Time, ttl time.Du
 		}
 	}()
 
-	return func() {
+	return func() *cache.Lock {
 		cancel()
 		<-done
+		return cur
 	}
 }

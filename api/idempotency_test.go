@@ -995,12 +995,13 @@ func TestIdempotencyLostLockDoesNotOverwriteANewerResponse(t *testing.T) {
 		go func() { defer close(done); outagePost(r, "lost-2") }()
 		<-entered
 		b.loseLock()
-		waitClosed(t, cancelled, "the handler to be cancelled")
 
-		// The lock is gone, so a second request takes it and completes.
+		// A second request arrives in the window before A's renewer retakes
+		// the key (#284), takes the lock, and completes first.
 		if rec := outagePost(r, "lost-2"); rec.Body.String() != `{"run":"second"}` {
 			t.Fatalf("second request = (%d, %q), want a fresh run", rec.Code, rec.Body.String())
 		}
+		waitClosed(t, cancelled, "the handler to be cancelled")
 		close(proceed)
 		<-done
 
@@ -1046,10 +1047,12 @@ func TestIdempotencyLostLockStoresNothingWhileAnotherRequestHoldsIt(t *testing.T
 		go func() { defer close(aDone); outagePost(r, "held-by-b") }()
 		<-aEntered
 		b.loseLock()
-		waitClosed(t, aCancelled, "A to be cancelled")
+		// B arrives in the window before A's renewer retakes the key (#284)
+		// and takes ownership of the lock.
 		var bRec *httptest.ResponseRecorder
 		go func() { defer close(bDone); bRec = outagePost(r, "held-by-b") }()
 		waitClosed(t, bEntered, "B to start")
+		waitClosed(t, aCancelled, "A to be cancelled")
 		close(aProceed)
 		waitClosed(t, aDone, "A to finish")
 
